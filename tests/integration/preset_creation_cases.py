@@ -144,6 +144,10 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         assert native["answer"]["status"] == "accepted", native
         native_session = native["answer"]["session"]
         restricted(inspect(native_session)["session"])
+        switched = value("session", "configure", "--store", store, "--session", native_session,
+                         "--connection", "codex", "--model", "gpt-6.2-astra")
+        assert switched["answer"]["status"] == "accepted", switched
+        assert inspect(native_session)["session"]["compaction_trigger"] == "100000"
 
         loaded_only, loaded_capture = capture("--preset", "restricted", "--loaded-tools", "find_tools",
                                               "--test-drop-reply", "after-commit")
@@ -209,6 +213,11 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         reset_compact_session = reset_compact_reply["context"]["session"]
         compact_saved = inspect(reset_compact_session)["session"]
         assert compact_saved["compaction_trigger_override"] == str(compaction_trigger("openai", preset["model"])), compact_saved
+        value("session", "configure", "--store", store, "--session", reset_compact_session,
+              "--connection", "codex", "--model", "gpt-6.2-astra")
+        value("session", "configure", "--store", store, "--session", reset_compact_session,
+              "--connection", "openai")
+        assert inspect(reset_compact_session)["session"]["compaction_trigger"] == str(compaction_trigger("openai", "gpt-6.2-astra"))
 
         missing, _ = capture("--preset", "missing", expect=3)
         assert recover(missing, expect=3)["answer"]["code"] == "unknown_preset"

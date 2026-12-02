@@ -211,6 +211,7 @@ paste: Paste = .none,
 drawn: Drawn = .{},
 scroll: usize = 0,
 task: ClientTask = .{},
+exchange: std.Io.Mutex = .init,
 gate: std.atomic.Value(enum(u8) { cancellable, cancelled, publishing }) = .init(.cancellable),
 code: core.Code = .{},
 shown_pending: bool = false,
@@ -255,11 +256,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    var original: host_start.ConnectionInfo = .{};
-    try original.endpoint.set(host_start.openai_endpoint);
-    if (self.init) |init_| if (self.target.len != 0) {
-        original = try host_start.inspectConnection(init_, self.target.slice());
-    };
+    const original = try host_start.formStart(self.init, self.target.slice());
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
@@ -408,8 +405,8 @@ const Shown = union(enum) {
 };
 fn publishShown(shown: Shown) !void {
     const self = current;
-    self.task.mutex.lockUncancelable(self.init.?.io);
-    defer self.task.mutex.unlock(self.init.?.io);
+    self.exchange.lockUncancelable(self.init.?.io);
+    defer self.exchange.unlock(self.init.?.io);
     switch (shown) {
         .code => |code| try self.code.set(code),
         .link => |link_| try self.browser.?.value.link.set(link_),
@@ -433,8 +430,8 @@ fn show(shown: plan_login.Shown) !void {
 }
 fn pasted(buffer: []u8) ?usize {
     const self = current;
-    self.task.mutex.lockUncancelable(self.init.?.io);
-    defer self.task.mutex.unlock(self.init.?.io);
+    self.exchange.lockUncancelable(self.init.?.io);
+    defer self.exchange.unlock(self.init.?.io);
     return self.browser.?.value.take(buffer);
 }
 fn browserFailure(failure: plan_login.Failure) core.Failure {
@@ -555,10 +552,10 @@ fn setupFailed(self: *Self, ctx: *vxfw.EventContext, cause: anyerror) !void {
 }
 fn advance(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.task.thread == null) return;
-    self.task.mutex.lockUncancelable(self.init.?.io);
+    self.exchange.lockUncancelable(self.init.?.io);
     const pending = self.shown_pending;
     self.shown_pending = false;
-    self.task.mutex.unlock(self.init.?.io);
+    self.exchange.unlock(self.init.?.io);
     ctx.redraw = ctx.redraw or pending;
     if (self.task.completed()) try self.settle(.{ .screen = ctx });
 }
@@ -744,7 +741,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         const endpoint_edit = form.endpointEdit();
         const endpoint = switch (endpoint_edit) {
             .unchanged => |value| value,
-            .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses") catch {
+            .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch {
                 self.issue = "Use an HTTPS base URL without credentials, query or fragment.";
                 _ = self.state.step(.{ .invalid = .base });
                 return false;
@@ -860,8 +857,8 @@ fn copyClipboard(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
 fn editAddress(self: *Self, change: Edit) void {
     const mapped = self.browser orelse return;
     const locked = self.task.thread != null;
-    if (locked) self.task.mutex.lockUncancelable(self.init.?.io);
-    defer if (locked) self.task.mutex.unlock(self.init.?.io);
+    if (locked) self.exchange.lockUncancelable(self.init.?.io);
+    defer if (locked) self.exchange.unlock(self.init.?.io);
     mapped.value.edit(change);
 }
 fn formEvent(self: *Self, field: core.Field, input: vxfw.Event, pasting: bool) !void {
@@ -1056,8 +1053,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var browser_stray = false;
     {
         const locked = self.task.thread != null;
-        if (locked) self.task.mutex.lockUncancelable(self.init.?.io);
-        defer if (locked) self.task.mutex.unlock(self.init.?.io);
+        if (locked) self.exchange.lockUncancelable(self.init.?.io);
+        defer if (locked) self.exchange.unlock(self.init.?.io);
         code = self.code;
         if (self.browser) |mapped| {
             browser_link = try a.dupe(u8, mapped.value.link.slice());
@@ -1192,7 +1189,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 .selection = look.selection,
                 .quiet = look.quiet,
                 .title = look.title,
-                .rule = look.stitch(.horizontal),
+                .rule = look.rule(.horizontal),
             },
         },
         .selected = selected,
@@ -1360,8 +1357,8 @@ const BrowserRig = struct {
     }
 
     fn browserField(page: *Self, comptime field: []const u8) bool {
-        page.task.mutex.lockUncancelable(page.init.?.io);
-        defer page.task.mutex.unlock(page.init.?.io);
+        page.exchange.lockUncancelable(page.init.?.io);
+        defer page.exchange.unlock(page.init.?.io);
         const browser = (page.browser orelse return false).value;
         return if (comptime std.mem.eql(u8, field, "link")) browser.link.len != 0 else @field(browser, field);
     }
@@ -1375,8 +1372,8 @@ const BrowserRig = struct {
     }
 
     fn deviceCode(page: *Self) bool {
-        page.task.mutex.lockUncancelable(page.init.?.io);
-        defer page.task.mutex.unlock(page.init.?.io);
+        page.exchange.lockUncancelable(page.init.?.io);
+        defer page.exchange.unlock(page.init.?.io);
         return page.code.len != 0;
     }
 
@@ -2086,8 +2083,8 @@ test "Sign-in browser shows URL rejects stray long callback and switches only af
     rig.page.editAddress(.confirm);
     try rig.wait(testingCompleted);
     {
-        rig.page.task.mutex.lockUncancelable(rig.page.init.?.io);
-        defer rig.page.task.mutex.unlock(rig.page.init.?.io);
+        rig.page.exchange.lockUncancelable(rig.page.init.?.io);
+        defer rig.page.exchange.unlock(rig.page.init.?.io);
         try std.testing.expect(rig.page.task.thread != null and rig.page.browser != null);
         try std.testing.expect(rig.page.browser.?.value.failure == .answer);
     }
@@ -2934,8 +2931,10 @@ test "Sign-in draws its card in the app's current skin and depth, as the scrim b
         const drawn = try testingDraw(&page, arena.allocator(), 80, 24);
         const laid = drawn.children[1].surface;
         const raised = @import("widget_style.zig").of(caps, .{ .background = .raised });
-        try std.testing.expect(laid.readCell(0, 0).style.bg.eql(raised.bg));
-        try std.testing.expect(!raised.bg.eql(@import("widget_style.zig").backdrop(caps).bg));
+        const backdrop = @import("widget_style.zig").backdrop(caps);
+        try std.testing.expect(laid.readCell(1, 1).style.bg.eql(raised.bg));
+        try std.testing.expect(laid.readCell(0, 0).style.bg.eql(backdrop.bg));
+        try std.testing.expect(!raised.bg.eql(backdrop.bg));
     };
 }
 

@@ -160,7 +160,7 @@ pub fn renderActionRead(response: protocol.JsonOut, value: *const @import("actio
     try response.writer.writeByte('[');
     for (value.values.items[0..value.values.count], 0..) |item, index| {
         if (index != 0) try response.writer.writeByte(',');
-        try response.appendShape(shapes.item, .{ item.ordinal, item.key.slice(), value.values.bytes[item.start..][0..item.length] });
+        try response.appendShape(shapes.item, .{ item.ordinal, item.key.slice(), item.published_at, value.values.bytes[item.start..][0..item.length] });
     }
     try response.writer.writeByte(']');
     try response.appendShape(shapes.values_tail, .{ value.values.next, value.values.more });
@@ -591,6 +591,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         .{ .session_changed = .{ .revision = max, .field = Worst.tag(protocol.SessionField), .report = worst_report, .provider = @import("connection.zig").Name.parse(&@as([16]u8, @splat('a'))) } },
         .{ .compacted = .{ .operation = max, .dropped = max } },
         .{ .instruction = .{ .turn = max, .revision = max, .content = text } },
+        .{ .agents_md = .{ .turn = max, .content = text } },
         .{ .skill = .{ .admission = max, .turn = max, .ordinal = max, .name = .{ .bytes = @splat(1), .len = @import("skill_reference.zig").max_name_bytes }, .content = text } },
         .{ .model_call = .{ .model = .{ .bytes = @splat(1), .len = protocol.max_model_bytes }, .served_model = .{ .bytes = @splat(1), .len = protocol.max_model_bytes }, .input_tokens = max, .output_tokens = max, .cached_tokens = max, .latency_ms = max, .first_event_ms = max, .status = code, .attempts = max } },
     };
@@ -610,7 +611,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     try std.testing.expectEqual(activity_reply.ItemJson.max_json_bytes, longest_item_bytes);
     var facts: protocol.ActivityFacts = .{ .end = max, .direction = Worst.tag(@FieldType(protocol.ActivityPage, "direction")), .count = 16, .more = false };
     @memset(&facts.items, longest_item);
-    var aggregates: activity_facts.Aggregates = .{ .as_of = max, .call_activity = .{ .total = max, .count = 3 } };
+    var aggregates: activity_facts.Aggregates = .{ .as_of = max, .call_activity = .{ .total = max, .count = activity_facts.CallActivity.max_entries } };
     @memset(&aggregates.call_activity.entries, .{ .operation = max, .ordinal = max, .presentation = presentation });
     aggregates.queued = .{ .count = max, .oldest_position = max, .newest_admission = max, .newest_position = max, .newest_content = .{ .parts = .{ .identity = .{ .length = max, .digest = @splat(0xff) }, .owner = .{ .message = max } } } };
     facts.aggregates = aggregates;
@@ -675,7 +676,7 @@ test "Action read JSON reaches its exact bound with an escaped final window" {
     value.values.next = max;
     @memset(&value.values.bytes, 1);
     for (&value.values.items, 0..) |*item, i| {
-        item.* = .{ .ordinal = max, .key = .{ .bytes = @splat(1), .len = 128 }, .start = 0, .length = if (i == 0) value.values.length else 0 };
+        item.* = .{ .ordinal = max, .published_at = max, .key = .{ .bytes = @splat(1), .len = 128 }, .start = 0, .length = if (i == 0) value.values.length else 0 };
     }
     const bytes = try std.testing.allocator.alloc(u8, protocol.action_read_reply.max_bytes);
     defer std.testing.allocator.free(bytes);

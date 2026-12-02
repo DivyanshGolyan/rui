@@ -24,6 +24,7 @@ const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
 const forward_domain = @import("forward.zig");
 const session_link = @import("session_link.zig");
+const agents_md = @import("agents_md.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
 
@@ -849,11 +850,12 @@ const resolve_action = rsql.Write(.{
 });
 
 pub const SettleAttempt = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.always}, .parts = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.always}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, io: std.Io };
+    /// `captures` holds the AGENTS.md files the call reached; they commit with its result or not at all.
+    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
     pub const Guards = store_core.Ordinary.action_attempt;
@@ -906,10 +908,13 @@ pub const SettleAttempt = struct {
                 try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
                 turn_domain.queueContinuation(r, binding.turn_id, found.session);
-                if (r.faults().before_commit) return error.InjectedCommitFailure;
-                return .commit;
+                t.input.captures.begin(&found.session);
             },
+            .capture => try t.input.captures.save(r, r.faults()),
         }
+        if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return .commit;
     }
 
     pub fn committed(t: *const SettleAttempt) Result {

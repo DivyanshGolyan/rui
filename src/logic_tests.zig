@@ -9,6 +9,7 @@ const cores = .{
     .{ "action_value_limits.zig", @import("action_value_limits.zig") },
     .{ "ActionConsent.zig", @import("ActionConsent.zig") },
     .{ "activity_facts.zig", @import("activity_facts.zig") },
+    .{ "activity_group.zig", @import("activity_group.zig") },
     .{ "activity_read.zig", @import("activity_read.zig") },
     .{ "activity_reply.zig", @import("activity_reply.zig") },
     .{ "answer_link_click.zig", @import("answer_link_click.zig") },
@@ -16,6 +17,7 @@ const cores = .{
     .{ "attempt.zig", @import("attempt.zig") },
     .{ "attention.zig", @import("attention.zig") },
     .{ "bash_action_text.zig", @import("bash_action_text.zig") },
+    .{ "bash_paths.zig", @import("bash_paths.zig") },
     .{ "BashLifecycle.zig", @import("BashLifecycle.zig") },
     .{ "bounded.zig", @import("bounded.zig") },
     .{ "built_in_tool.zig", @import("built_in_tool.zig") },
@@ -79,6 +81,7 @@ const cores = .{
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
     .{ "github_watch_origin.zig", @import("github_watch_origin.zig") },
     .{ "h2/connection_state.zig", @import("h2/connection_state.zig") },
+    .{ "h2/job_state.zig", @import("h2/job_state.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
@@ -90,8 +93,6 @@ const cores = .{
     .{ "host_settings_handoff.zig", @import("host_settings_handoff.zig") },
     .{ "hosted_action.zig", @import("hosted_action.zig") },
     .{ "HostStartupWait.zig", @import("HostStartupWait.zig") },
-    .{ "http1/Parser.zig", @import("http1/Parser.zig") },
-    .{ "http1/request.zig", @import("http1/request.zig") },
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
     .{ "input_media.zig", @import("input_media.zig") },
     .{ "input_parts.zig", @import("input_parts.zig") },
@@ -121,14 +122,17 @@ const cores = .{
     .{ "message_admission.zig", @import("message_admission.zig") },
     .{ "message_agent_arguments.zig", @import("message_agent_arguments.zig") },
     .{ "message_observation.zig", @import("message_observation.zig") },
+    .{ "message_reveal.zig", @import("message_reveal.zig") },
     .{ "model_capability.zig", @import("model_capability.zig") },
     .{ "model_catalog.zig", @import("model_catalog.zig") },
     .{ "model_catalog_snapshot.zig", @import("model_catalog_snapshot.zig") },
+    .{ "model_choice_step.zig", @import("model_choice_step.zig") },
     .{ "model_evidence.zig", @import("model_evidence.zig") },
     .{ "model_list.zig", @import("model_list.zig") },
     .{ "model_picker.zig", @import("model_picker.zig") },
     .{ "model_picker_view.zig", @import("model_picker_view.zig") },
     .{ "model_refresh_state.zig", @import("model_refresh_state.zig") },
+    .{ "model_refusals.zig", @import("model_refusals.zig") },
     .{ "models_dev.zig", @import("models_dev.zig") },
     .{ "mutation_answer.zig", @import("mutation_answer.zig") },
     .{ "mysql_limits.zig", @import("mysql_limits") },
@@ -160,6 +164,7 @@ const cores = .{
     .{ "result_layout.zig", @import("result_layout.zig") },
     .{ "retention_capacity.zig", @import("retention_capacity.zig") },
     .{ "retry_policy.zig", @import("retry_policy.zig") },
+    .{ "retry_recovery_hold.zig", @import("retry_recovery_hold.zig") },
     .{ "saved_label.zig", @import("saved_label.zig") },
     .{ "schema_json.zig", @import("schema_json.zig") },
     .{ "screen_view.zig", @import("screen_view.zig") },
@@ -230,6 +235,7 @@ const cores = .{
     .{ "ViewportPosition.zig", @import("ViewportPosition.zig") },
     .{ "widgets/Feed.zig", @import("widgets/Feed.zig") },
     .{ "widgets/key_list_step.zig", @import("widgets/key_list_step.zig") },
+    .{ "widgets/lit.zig", @import("widgets/lit.zig") },
     .{ "wire_field.zig", @import("wire_field.zig") },
     .{ "wire_version.zig", @import("wire_version.zig") },
     .{ "word_search.zig", @import("word_search.zig") },
@@ -240,6 +246,7 @@ const cores = .{
 test {
     _ = @import("credential_location.zig");
     _ = @import("testing/host_settings.zig");
+    _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
     _ = @import("execution.zig");
@@ -315,6 +322,20 @@ fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
     return names;
 }
 
+test "the HTTP/1.1 parser stays within the core boundary" {
+    if (core_boundary.check(@embedFile("http1/Parser.zig"), &.{})) |violation| {
+        std.debug.print("http1/Parser.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+        return error.CoreBoundaryViolation;
+    }
+}
+
+test "the HTTP/1.1 request writer stays within the core boundary" {
+    if (core_boundary.check(@embedFile("http1/request.zig"), &.{"Parser.zig"})) |violation| {
+        std.debug.print("http1/request.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+        return error.CoreBoundaryViolation;
+    }
+}
+
 test "the HTTP/2 client's proxy logic stays within the core boundary" {
     if (core_boundary.check(@embedFile("h2/proxy.zig"), &.{})) |violation| {
         std.debug.print("h2/proxy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
@@ -388,8 +409,7 @@ test "the overview core reads session list pages as the client decodes them" {
     var state: overview_view.State = undefined;
     try state.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
     defer state.deinit();
-    _ = try overview_view.step(&state, .{ .host = .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 } });
-    _ = try overview_view.step(&state, .{ .tick = 1_792_925_500_000 });
+    try overview_view.testPolling(&state, 1_792_925_500_000, .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 });
     _ = try overview_view.step(&state, .{ .list = .{ .page = read } });
     var full: protocol_reply.SessionListPage = .{ .count = 1, .delta = .full, .since = .{ .instance = @splat(9), .generation = 3 }, .next = null };
     full.rows[0] = page.rows[1];
@@ -401,7 +421,7 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expectEqual(@as(usize, 0), state.rows.items.len);
     try std.testing.expect(state.walk.token == null);
     _ = try overview_view.step(&state, .{ .host = .{ .instance = full.since.instance, .started_at = 1_792_925_501, .slots = 2, .slots_in_use = 0 } });
-    _ = try overview_view.step(&state, .{ .tick = state.walk.next_ms });
+    _ = try overview_view.testWalk(&state);
     _ = try overview_view.step(&state, .{ .list = .{ .page = restarted } });
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     try std.testing.expect(state.find("r4t9vw".*) != null);
@@ -522,8 +542,7 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             var state: overview_view.State = undefined;
             try state.init(counting.allocator(), .{ .cwd = "/home/d/code/project-0", .home = "/home/d" });
             defer state.deinit();
-            _ = try overview_view.step(&state, .{ .host = .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 } });
-            _ = try overview_view.step(&state, .{ .tick = now_s * 1000 });
+            try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);
             initial_ns[run] = try listAll(&state, rows, 1);
             _ = try overview_view.step(&state, .{ .tick = (now_s + 1) * 1000 });

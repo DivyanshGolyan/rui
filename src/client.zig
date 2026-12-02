@@ -105,7 +105,7 @@ pub const Requests = struct {
         return err;
     }
 
-    fn check(self: Requests) error{Cancelled}!void {
+    pub fn check(self: Requests) error{Cancelled}!void {
         if (self.cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
     }
 
@@ -135,10 +135,11 @@ pub const Requests = struct {
         try self.check();
         if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
         const paths = try resolveClientPaths(self.io, store_path);
-        return self.observeCommandAt(&paths, key, since, reply_buffer, until);
+        return self.observeCommandAt(&paths, key, since, reply_buffer, until, null);
     }
 
-    pub fn observeCommandAt(self: Requests, paths: *const platform.Paths, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer, until: ?i128) !protocol_reply.ObservationReply {
+    /// `instance` binds the read: a Host of another instance refuses it `host_instance_changed`.
+    pub fn observeCommandAt(self: Requests, paths: *const platform.Paths, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer, until: ?i128, instance: ?*const protocol.InstanceId) !protocol_reply.ObservationReply {
         reply_buffer.len = 0;
         try self.check();
         if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
@@ -147,7 +148,7 @@ pub const Requests = struct {
         try body.appendShape(protocol.observe_command_request.head, .{ paths.store_identity.slice(), key });
         if (since) |token| try body.appendShape(protocol.observe_command_request.since, .{@as(?[]const u8, token.format(&token_buffer))});
         try body.appendShape(protocol.observe_command_request.tail, .{});
-        const reply = try sendSource(self, paths, "/v1/observe-command", .{}, body.len, null, body.slice(), null, null, reply_buffer, until).get();
+        const reply = try sendSource(self, paths, "/v1/observe-command", .{}, body.len, null, body.slice(), instance, null, reply_buffer, until).get();
         return protocol_reply.ObservationReply.parse(reply, key, since);
     }
 
@@ -159,7 +160,7 @@ pub const Requests = struct {
 
     pub fn observeMessageAt(self: Requests, paths: *const platform.Paths, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
         var buffer: ObservationBuffer = .{};
-        const reply = try self.observeCommandAt(paths, address.key.slice(), null, &buffer, null);
+        const reply = try self.observeCommandAt(paths, address.key.slice(), null, &buffer, null, null);
         return switch (reply) {
             .observation => |observation| .{ .observation = .{ .facts = try observation.facts.forMessage(address), .since = observation.since } },
             .not_modified => error.InvalidObservation,
@@ -853,6 +854,16 @@ pub fn hostStatusAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128) p
     };
 }
 
+/// What a Host status read means to a restart decision: only a Host whose Store lease is free
+/// has stopped; one that holds its lease but cannot answer is held, not stopped.
+pub fn restartSeen(io: std.Io, paths: *const platform.Paths, status: protocol_reply.HostStatus) @import("host_restart.zig").Seen {
+    return switch (status) {
+        .ready => .up,
+        .unavailable => .{ .stopped = platform.StoreLease.lastStopAt(io, paths) },
+        .owned_unavailable, .incompatible, .access_failure => .held,
+    };
+}
+
 pub const ObservedHost = struct {
     ready: @FieldType(protocol_reply.HostStatus, "ready"),
     pid: c_int,
@@ -901,6 +912,11 @@ pub const HostControlObservation = struct {
 
     pub fn directory(self: *const HostControlObservation) []const u8 {
         return if (self.host_directory.len != 0) self.host_directory.slice() else self.facts.store.slice();
+    }
+
+    /// Same Host by process, instance and store; the wire and the directory route do not identify it.
+    pub fn isSameHost(self: HostControlObservation, other: HostControlObservation) bool {
+        return self.pid == other.pid and std.mem.eql(u8, &self.facts.instance, &other.facts.instance) and std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice());
     }
 };
 
@@ -1329,6 +1345,28 @@ fn uploadHostInfoRequest(requests: Requests, fd: std.posix.fd_t, store: []const 
     const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/host-info HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ protocol.wire_version, body.len });
     try writeAllRequest(requests, fd, header, until);
     try writeAllRequest(requests, fd, body.slice(), until);
+}
+
+test "upgrade lifecycle control equates a Host by process, instance and store, not by wire" {
+    var original: HostControlObservation = .{
+        .foreign = false,
+        .pid = 123,
+        .facts = .{ .store = .{ .len = 0 }, .instance = @splat(1), .active_capacity = 2 },
+    };
+    try original.facts.store.set("/fixture/store");
+    try std.testing.expect(original.isSameHost(original));
+    var replacement = original;
+    replacement.foreign = true;
+    try std.testing.expect(original.isSameHost(replacement));
+    replacement = original;
+    replacement.facts.instance = @splat(2);
+    try std.testing.expect(!original.isSameHost(replacement));
+    replacement = original;
+    replacement.pid += 1;
+    try std.testing.expect(!original.isSameHost(replacement));
+    replacement = original;
+    try replacement.facts.store.set("/fixture/other");
+    try std.testing.expect(!original.isSameHost(replacement));
 }
 
 test "upgrade Host observation validates exact foreign rejection envelopes" {
@@ -1849,86 +1887,6 @@ pub fn observeCommand(
     return (Requests{ .io = io }).observeCommand(store_path, key, since, reply_buffer);
 }
 
-pub const WaitDisposition = @import("request_wait.zig").Disposition;
-
-pub const WaitResult = union(enum) {
-    observed: struct {
-        disposition: WaitDisposition,
-        observation: ?protocol_reply.CommandObservation,
-    },
-    failure: protocol_reply.ReadFailure,
-};
-
-pub fn waitCommand(
-    io: std.Io,
-    store_path: []const u8,
-    key: []const u8,
-    timeout_seconds: u32,
-    cancellation: *const Cancellation,
-) !WaitResult {
-    const policy = @import("request_wait.zig");
-    if (timeout_seconds == 0 or timeout_seconds > policy.max_timeout_seconds) return error.InvalidArguments;
-    if (cancellation.stopped.load(.acquire)) return .{ .observed = .{ .disposition = .later, .observation = null } };
-    const paths = try resolveClientPaths(io, store_path);
-    return waitCommandAt(io, &paths, key, timeout_seconds, cancellation);
-}
-
-pub fn waitCommandAt(io: std.Io, paths: *const platform.Paths, key: []const u8, timeout_seconds: u32, cancellation: *const Cancellation) !WaitResult {
-    const policy = @import("request_wait.zig");
-    if (timeout_seconds == 0 or timeout_seconds > policy.max_timeout_seconds) return error.InvalidArguments;
-    const requests: Requests = .{ .io = io, .cancellation = cancellation };
-    const until = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + @as(i128, timeout_seconds) * std.time.ns_per_s;
-    var buffer: ObservationBuffer = .{};
-    var latest: ?protocol_reply.CommandObservation = null;
-    var since: ?protocol_reply.SessionToken = null;
-    var delay = policy.first_poll_ms;
-    while (true) {
-        if (cancellation.stopped.load(.acquire) or std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= until) {
-            return .{ .observed = .{ .disposition = .later, .observation = latest } };
-        }
-        const reply = requests.observeCommandAt(paths, key, since, &buffer, until) catch |err| {
-            if (err == error.Cancelled or
-                ((err == error.TransferInactive or err == error.ResponseInactive) and
-                    std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= until))
-            {
-                return .{ .observed = .{ .disposition = .later, .observation = latest } };
-            }
-            return err;
-        };
-        switch (reply) {
-            .observation => |full| {
-                latest = full.facts;
-                since = full.since;
-                if (policy.disposition(full.facts)) |disposition| {
-                    return .{ .observed = .{ .disposition = disposition, .observation = latest } };
-                }
-            },
-            .not_modified => |token| since = token,
-            .failure => |failure| {
-                if (failure.status != 503 or !protocol_reply.validHostUnavailable(buffer.slice()))
-                    return .{ .failure = failure };
-            },
-        }
-        try pauseWait(requests, @min(until, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + @as(i128, delay) * std.time.ns_per_ms));
-        delay = policy.nextPoll(delay);
-    }
-}
-
-fn pauseWait(requests: Requests, until: i128) !void {
-    while (true) {
-        requests.check() catch return;
-        const left = until - std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds;
-        if (left <= 0) return;
-        const milliseconds: c_int = @intCast(@min(100, @divTrunc(left + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-        var none: [0]std.c.pollfd = .{};
-        const result = std.c.poll(&none, 0, milliseconds);
-        switch (std.posix.errno(result)) {
-            .SUCCESS, .INTR => {},
-            else => return error.PollFailed,
-        }
-    }
-}
-
 pub fn observeMessage(io: std.Io, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
     return (Requests{ .io = io }).observeMessage(address);
 }
@@ -2192,6 +2150,11 @@ pub const CapturedRecord = struct {
 
     pub fn identity(self: *const CapturedRecord) *const protocol_reply.MutationIdentity {
         return &self.saved;
+    }
+
+    /// Whether the saved identity and target satisfy every field `expected` names.
+    pub fn matchesBinding(self: *const CapturedRecord, expected: Binding) bool {
+        return expected.matches(&self.saved, self.target);
     }
 
     pub fn close(self: *CapturedRecord, io: std.Io) void {
@@ -3661,12 +3624,13 @@ fn lineRequests() Requests {
     return .{ .io = std.Io.Threaded.global_single_threaded.io() };
 }
 
-pub fn connectLine(socket: []const u8) !std.posix.fd_t {
+/// Opening a line is bounded like any request: by `requests`' cancellation and by `until`.
+pub fn connectLine(requests: Requests, socket: []const u8, until: ?i128) !std.posix.fd_t {
     const address = try std.Io.net.UnixAddress.init(socket);
-    return connectRequest(lineRequests(), address, null);
+    return connectRequest(requests, address, until);
 }
 
-pub fn sendLineUpgrade(fd: std.posix.fd_t, instance: ?*const protocol.InstanceId, use: line_wire.Use) !void {
+pub fn sendLineUpgrade(requests: Requests, fd: std.posix.fd_t, instance: ?*const protocol.InstanceId, use: line_wire.Use, until: ?i128) !void {
     var header_buffer: [512]u8 = undefined;
     var used = (try std.fmt.bufPrint(&header_buffer, "GET /v1/line HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{})).len;
     if (instance) |id| {
@@ -3674,13 +3638,12 @@ pub fn sendLineUpgrade(fd: std.posix.fd_t, instance: ?*const protocol.InstanceId
     }
     used += (try std.fmt.bufPrint(header_buffer[used..], "{s}: {s}\r\n", .{ line_wire.use_header, @tagName(use) })).len;
     used += (try std.fmt.bufPrint(header_buffer[used..], "\r\n", .{})).len;
-    try writeAll(fd, header_buffer[0..used]);
+    try writeAllRequest(requests, fd, header_buffer[0..used], until);
 }
 
 /// A 101 head carries no envelope; any other answer must be a refusal in the strict envelope.
-pub fn readLineUpgrade(fd: std.posix.fd_t) !LineUpgrade {
-    const requests = lineRequests();
-    const fields = try readResponseEnvelopeUntil(requests, fd, .{}, null, parseResponseFields);
+pub fn readLineUpgrade(requests: Requests, fd: std.posix.fd_t, until: ?i128) !LineUpgrade {
+    const fields = try readResponseEnvelopeUntil(requests, fd, .{}, until, parseResponseFields);
     if (fields.status == 101) {
         const upgrade = fields.upgrade orelse return error.InvalidResponse;
         if (!upgrade.eql(line_wire.upgrade_token)) return error.InvalidResponse;
@@ -3691,7 +3654,7 @@ pub fn readLineUpgrade(fd: std.posix.fd_t) !LineUpgrade {
     if (!envelope.wire_matches) return error.WrongWireVersion;
     if (envelope.head.kind != .command_json) return error.InvalidResponse;
     var reply_buffer: ReplyBuffer = .{};
-    const reply = try readCommandBodyUntil(requests, fd, envelope.head, &reply_buffer, .{}, null);
+    const reply = try readCommandBodyUntil(requests, fd, envelope.head, &reply_buffer, .{}, until);
     return .{ .refused = try protocol_reply.decodeReadFailure(reply, false) };
 }
 
@@ -5762,7 +5725,7 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(protocol.model_list_reply.tail);
@@ -5815,7 +5778,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\"}");
@@ -6049,6 +6012,20 @@ test "result body publishes nothing unless EOF follows the advertised bytes" {
         try std.testing.expectError(error.InvalidResponse, readResultResponse(std.testing.io, descriptors[0], destination, &buffer));
         try std.testing.expectEqual(@as(u64, 0), try destination.length(std.testing.io));
     }
+}
+
+test "CapturedRecord matches a binding only where every named field agrees" {
+    var captured: CapturedRecord = .{ .file = .{ .handle = -1, .flags = .{ .nonblocking = false } }, .length = 0, .saved = .{ .kind = .configure }, .target = .configure, .replay = .generated, .routing = .{} };
+    try captured.saved.store.set("/store");
+    try captured.saved.session.set("s1");
+    try captured.saved.key.set("k1");
+    try std.testing.expect(captured.matchesBinding(.{}));
+    try std.testing.expect(captured.matchesBinding(.{ .store = "/store", .session = "s1", .key = "k1", .kind = .configure, .target = .configure }));
+    try std.testing.expect(!captured.matchesBinding(.{ .store = "/other" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .session = "s2" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .key = "k2" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .kind = .message }));
+    try std.testing.expect(!captured.matchesBinding(.{ .target = .session_stop }));
 }
 
 test "transport cancellation preserves caller capture and rejects before path access" {
@@ -6496,7 +6473,7 @@ test "capture loaded tools uses the tools comma-list grammar" {
 test "request wait maps actual protocol state and kind domains" {
     const policy = @import("request_wait.zig");
     for (std.enums.values(protocol.MessageRequestState)) |state| {
-        const expected: ?WaitDisposition = switch (state) {
+        const expected: ?policy.Disposition = switch (state) {
             .queued, .processing => null,
             .waiting_for_permission, .completed, .failed, .cancelled, .rejected => .done,
         };
@@ -6505,7 +6482,7 @@ test "request wait maps actual protocol state and kind domains" {
     }
     for (std.enums.values(protocol.CommandKind)) |kind| {
         const observation: protocol_reply.CommandObservation = .{ .key = .{}, .status = .accepted, .kind = kind, .state = .queued };
-        try std.testing.expectEqual(@as(?WaitDisposition, if (kind == .message) null else .done), policy.disposition(observation));
+        try std.testing.expectEqual(@as(?policy.Disposition, if (kind == .message) null else .done), policy.disposition(observation));
     }
 }
 

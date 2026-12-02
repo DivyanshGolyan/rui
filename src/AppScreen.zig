@@ -24,7 +24,9 @@ fn Screen(comptime Body: type) type {
         header: ?vxfw.Widget = null,
         tail: ?vxfw.Widget = null,
         host: ?vxfw.Widget = null,
-        content_gutter: u16 = 0,
+        /// The columns the content, the marker, the activity tail and the Host row are drawn in; null is the whole pane.
+        /// Each is drawn exactly this wide, so nothing it paints passes the column's edges.
+        column: ?@import("ConversationViewport.zig").Span = null,
         marker: ?vxfw.Widget = null,
         userdata: *anyopaque,
         on_event: *const fn (*anyopaque, *vxfw.EventContext, vxfw.Event) anyerror!void,
@@ -80,10 +82,11 @@ fn Screen(comptime Body: type) type {
                 count += 1;
             };
             lower.* = .{ .children = lower_children[0..count] };
-            const feed: vxfw.Widget = if (self.content_gutter > 0) gutter: {
+            const feed: vxfw.Widget = if (self.column) |span| column: {
+                const left = @min(span.x, size.width);
                 const padding = try ctx.arena.create(vxfw.Padding);
-                padding.* = .{ .child = lower.widget(), .padding = .{ .left = self.content_gutter } };
-                break :gutter padding.widget();
+                padding.* = .{ .child = lower.widget(), .padding = .{ .left = left, .right = size.width - left - @min(span.width, size.width - left) } };
+                break :column padding.widget();
             } else lower.widget();
             const upper = try ctx.arena.create(Stack);
             const upper_children = try ctx.arena.alloc(Stack.Child, 2);
@@ -154,6 +157,8 @@ const Ground = struct {
             const height = @min(child.surface.size.height, size.height - top);
             const width = @min(child.surface.size.width, size.width - left);
             if (height == 0) continue;
+            // A child wholly inside rows an earlier sibling covered (a footer on a painted box's bottom edge) needs no ground.
+            if (top + height <= bottom) continue;
             std.debug.assert(top >= bottom);
             try self.strip(.{ .row = origin.row + bottom, .col = origin.col }, .{ .width = size.width, .height = top - bottom });
             try self.strip(.{ .row = origin.row + top, .col = origin.col }, .{ .width = left, .height = height });
@@ -217,7 +222,7 @@ test "App screens compose content input facts status and an overlay without owni
         const drawn = try screen.draw(ctx);
         try std.testing.expectEqual(@as(usize, 1), drawn.children.len);
         const column = drawn.children[0].surface;
-        try std.testing.expectEqual(@as(i17, 20), column.children[1].origin.row);
+        try std.testing.expectEqual(@as(i17, 21), column.children[1].origin.row);
         try std.testing.expect(column.children[1].surface.widget.eql(input.widget()));
         for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
             const tiny = try screen.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
@@ -239,20 +244,20 @@ test "App screens compose content input facts status and an overlay without owni
     const column = active.children[0].surface;
     const upper = column.children[0].surface;
     const lower = upper.children[1];
-    try std.testing.expectEqual(@as(i17, 18), lower.origin.row + lower.surface.children[2].origin.row);
+    try std.testing.expectEqual(@as(i17, 19), lower.origin.row + lower.surface.children[2].origin.row);
     const marker_row = lower.surface.children[1];
-    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 17, .col = 0 }, vxfw.RelativePoint{ .row = lower.origin.row + marker_row.origin.row, .col = marker_row.origin.col });
+    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 18, .col = 0 }, vxfw.RelativePoint{ .row = lower.origin.row + marker_row.origin.row, .col = marker_row.origin.col });
     try std.testing.expectEqual(@as(u16, 80), marker_row.surface.size.width);
     try std.testing.expectEqual(@as(i17, 78), marker_row.surface.children[0].origin.col);
     try std.testing.expectEqual(@as(u8, 1), marker_row.surface.children[0].z_index);
-    try std.testing.expectEqual(@as(u16, 16), lower.surface.children[0].surface.size.height);
-    try std.testing.expectEqual(@as(i17, 20), column.children[1].origin.row);
+    try std.testing.expectEqual(@as(u16, 17), lower.surface.children[0].surface.size.height);
+    try std.testing.expectEqual(@as(i17, 21), column.children[1].origin.row);
     session.tail = null;
     const browsing = try session.widget().draw(ctx);
     const browsing_lower = browsing.children[0].surface.children[0].surface.children[1];
     const browsing_marker = browsing_lower.surface.children[1];
-    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 19, .col = 0 }, vxfw.RelativePoint{ .row = browsing_lower.origin.row + browsing_marker.origin.row, .col = browsing_marker.origin.col });
-    try std.testing.expectEqual(@as(u16, 18), browsing_lower.surface.children[0].surface.size.height);
+    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 20, .col = 0 }, vxfw.RelativePoint{ .row = browsing_lower.origin.row + browsing_marker.origin.row, .col = browsing_marker.origin.col });
+    try std.testing.expectEqual(@as(u16, 19), browsing_lower.surface.children[0].surface.size.height);
     for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
         const tiny = try session.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
         try std.testing.expect(tiny.size.width <= size.width and tiny.size.height <= size.height);
@@ -317,7 +322,8 @@ test "App screens render the original composition with painted marker rows" {
             std.hash.autoHash(&hash, cell.style);
         }
     };
-    try std.testing.expectEqual(@as(u64, 17161666746937587859), hash.final());
+    // Digest refreshed for the closed composer box with a one-cell footer lead (2026-12-01).
+    try std.testing.expectEqual(@as(u64, 3947209404781037085), hash.final());
 }
 
 test "App screens update layout state through exhausted resizes for every optional row combination" {
@@ -433,15 +439,34 @@ test "SUI-35 App screens retain one pane of cells in the cell arena" {
             for (surface.children) |child| count += try cells(child.surface, storage);
             return count;
         }
+        // A sibling that paints over another (a footer on a composer's bottom edge) is an intended double count.
+        // Only siblings that hold their own cells count; a wrapper's rect is allocated in its descendants.
+        fn painted(surface: vxfw.Surface) usize {
+            var count: usize = 0;
+            for (surface.children, 0..) |a, i| {
+                for (surface.children[i + 1 ..]) |b| count += overlapArea(a, b);
+                count += painted(a.surface);
+            }
+            return count;
+        }
+        fn overlapArea(a: vxfw.SubSurface, b: vxfw.SubSurface) usize {
+            if (a.surface.buffer.len == 0 or b.surface.buffer.len == 0) return 0;
+            const top = @max(@as(i32, a.origin.row), @as(i32, b.origin.row));
+            const bottom = @min(@as(i32, a.origin.row) + a.surface.size.height, @as(i32, b.origin.row) + b.surface.size.height);
+            const left = @max(@as(i32, a.origin.col), @as(i32, b.origin.col));
+            const right = @min(@as(i32, a.origin.col) + a.surface.size.width, @as(i32, b.origin.col) + b.surface.size.width);
+            if (bottom <= top or right <= left) return 0;
+            return @as(usize, @intCast(bottom - top)) * @as(usize, @intCast(right - left));
+        }
     };
     var bytes = "draft".*;
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 0);
     var input: InputArea = .{ .composer = .{ .editor = &editor } };
     var body: Body = .{};
     var screen: Screen(Body) = .{ .content = &body, .input = input.widget(), .userdata = &body, .on_event = Body.event, .style = .{ .bg = .{ .index = 4 } } };
-    for ([_]bool{ false, true }) |short| for ([_]u16{ 0, 1, 2 }) |gutter| for ([_]u16{ 1, 2, 46, 120, 250 }) |width| for ([_]u16{ 1, 2, 5, 40, 70 }) |height| for ([_]Screen(Body).Part{ .whole, .list }) |part| {
+    for ([_]bool{ false, true }) |short| for ([_]u16{ 0, 1, 2 }) |inset| for ([_]u16{ 1, 2, 46, 120, 250 }) |width| for ([_]u16{ 1, 2, 5, 40, 70 }) |height| for ([_]Screen(Body).Part{ .whole, .list }) |part| {
         body.short = short;
-        screen.content_gutter = gutter;
+        screen.column = .{ .x = inset, .width = width };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const storage = try std.testing.allocator.alignedAlloc(u8, .of(vaxis.Cell), 65536 + 4 * @as(usize, width) * height * @sizeOf(vaxis.Cell));
@@ -449,7 +474,7 @@ test "SUI-35 App screens retain one pane of cells in the cell arena" {
         var cell_arena: std.heap.FixedBufferAllocator = .init(storage);
         const widget = if (part == .whole) screen.widget() else screen.listWidget();
         const drawn = try widget.draw(.{ .arena = arena.allocator(), .cell_arena = cell_arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
-        try std.testing.expectEqual(@as(usize, width) * height, try Body.cells(drawn, storage));
+        try std.testing.expectEqual(@as(usize, width) * height, try Body.cells(drawn, storage) - Body.painted(drawn));
     };
 }
 
@@ -472,16 +497,16 @@ test "SUI-32 App screens ground uncovered content and preserve content hit targe
     const empty: vxfw.Text = .{ .text = "" };
     var body: Body = .{};
     var screen: Screen(Body) = .{ .content = &body, .input = empty.widget(), .userdata = &body, .on_event = Body.event, .style = style };
-    for ([_]u16{ 0, 1, 2 }) |gutter| for ([_]u16{ 1, 2, 7, 46, 120, 250 }) |width| for ([_]u16{ 1, 2, 5, 40, 70 }) |height| {
+    for ([_]u16{ 0, 1, 2 }) |inset| for ([_]u16{ 1, 2, 7, 46, 120, 250 }) |width| for ([_]u16{ 1, 2, 5, 40, 70 }) |height| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
-        screen.content_gutter = gutter;
+        screen.column = .{ .x = inset, .width = width };
         const frame = try screen.listWidget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
         var terminal: vaxis.Screen = .{ .width = width, .height = height, .width_method = .unicode, .buf = try alloc.alloc(vaxis.Cell, @as(usize, width) * height) };
         @memset(terminal.buf, .{});
         try frame.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &terminal }, empty.widget());
-        const left = @min(gutter, width);
+        const left = @min(inset, width);
         for (0..height) |y| for (0..width) |x| {
             const covered = x >= left and x < left + (width - left) / 2 and y < height / 2;
             const expected: vaxis.Cell = if (covered) .{ .char = .{ .grapheme = "x", .width = 1 }, .style = .{ .bg = .{ .index = 2 } } } else .{ .style = style };
@@ -495,4 +520,37 @@ test "SUI-32 App screens ground uncovered content and preserve content hit targe
             try std.testing.expectEqual(covered, body_hit);
         };
     };
+}
+
+test "App screens draw the content exactly as wide as its column, so nothing it paints passes either edge" {
+    const vaxis = @import("vaxis");
+    const Body = struct {
+        width: u16 = 0,
+        fn widget(self: *@This()) vxfw.Widget {
+            return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
+        }
+        fn event(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {}
+        fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // A body that fills all the room it is given, as a code band or a hover look does.
+            const size = ctx.max.size();
+            self.width = size.width;
+            const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+            @memset(surface.buffer, .{ .char = .{ .grapheme = "x", .width = 1 } });
+            return surface;
+        }
+    };
+    const empty: vxfw.Text = .{ .text = "" };
+    var body: Body = .{};
+    var screen: Screen(Body) = .{ .content = &body, .input = empty.widget(), .userdata = &body, .on_event = Body.event, .column = .{ .x = 3, .width = 10 } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const frame = try screen.widget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 20, .height = 4 }, .cell_size = .{} });
+    var terminal: vaxis.Screen = .{ .width = 20, .height = 4, .width_method = .unicode, .buf = try alloc.alloc(vaxis.Cell, 20 * 4) };
+    @memset(terminal.buf, .{});
+    try frame.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 20, .height = 4, .screen = &terminal }, empty.widget());
+    // Hand-computed: the column is cells 3 to 12 of a 20-cell pane.
+    try std.testing.expectEqual(@as(u16, 10), body.width);
+    for (0..20) |x| try std.testing.expectEqual(x >= 3 and x < 13, std.mem.eql(u8, terminal.readCell(@intCast(x), 0).?.char.grapheme, "x"));
 }

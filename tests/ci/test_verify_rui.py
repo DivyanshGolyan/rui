@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import site
 import shutil
@@ -20,7 +21,22 @@ SCRIPT = Path(__file__).parents[2] / ".claude/skills/verify-rui/scripts/verify-r
 
 
 sys.path.insert(0, str(SCRIPT.parents[4] / "tests/integration"))
-from terminal_screen import Cell, Cursor, Frame
+from terminal_screen import Cell, Cursor, Frame, composer_drawing
+
+
+# A chat's composer box as Rui draws it, and the same chat as builds before the box drew it.
+COMPOSER = "\n".join(composer_drawing(30, ["What shall we work on?"], "gpt-6.1-sol · low"))
+LEGACY_COMPOSER = "  ──────────────\n  › What shall we work on?\n  ──────────────\n gpt-6.1-sol · low"
+
+
+def drawn_composer(rows, footer="model · low", width=30, rule="─"):
+    """The composer as each build draws it: the open box (─, or - in ASCII), or before the box plain ┄ rules with the
+    footer below and a › prompt before the draft."""
+    if rule == "┄":
+        return [rule * width, *(("› " if index == 0 else "  ") + row for index, row in enumerate(rows)),
+                rule * width, footer]
+    lines = composer_drawing(width, rows, footer)
+    return [line.translate(str.maketrans("─╮│╯", "-+|+")) for line in lines] if rule == "-" else lines
 
 
 def host_cli(state):
@@ -438,30 +454,40 @@ class FramesTest(unittest.TestCase):
 
     def test_full_overview_rejects_blank_wide_chat_and_selects_drawn_row(self):
         is_overview = self.helper["is_full_overview"]
-        split = committed("+ New chat".ljust(40) + "│ chat\nChats  Archived\nSettings", columns=140)
+        split = committed("Chats  Archived".ljust(40) + "│ chat\n Root\nSettings", columns=140)
         self.assertFalse(is_overview(split))
-        full = committed("+ New chat".ljust(41) + " \nChats  Archived\n Root\nSettings", columns=140)
+        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
         self.assertTrue(is_overview(full))
         captured = []
-        capture = types.SimpleNamespace(style=lambda text: types.SimpleNamespace(bold=text == "Root"))
+        def painted(selected, bold):
+            # The selection is the row's tint alone: the label's cell is painted unlike the gap after the Chats tab.
+            rows = ["   Chats  Archived", " Root"]
+            def cell(data, row):
+                tinted = row == 1 and selected
+                return types.SimpleNamespace(data=data, bold=row == 1 and bold, bg=(1, 2, 3) if tinted else None, reverse=False)
+            cells = [[cell(data, row) for data in text] for row, text in enumerate(rows)]
+            return types.SimpleNamespace(completed="\n".join(rows), completed_cells=cells,
+                                         style=lambda text: cells[1][1] if text == "Root" else None)
+        self.assertFalse(self.helper["overview_selected"](painted(False, True), "Root"))
+        capture = painted(True, False)
         terminal = types.SimpleNamespace(frame=full, status=None, write=captured.append,
                                          wait=lambda predicate, *_a, **_k: self.assertTrue(predicate(capture)))
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         keys = self.helper["KEYS"]
         self.assertEqual(captured, [keys["Home"] + keys["S-Down"] * 2])
-        gap = committed("+ New chat\nChats  Archived\n\n Root\nSettings", columns=140)
+        gap = committed("Chats  Archived\n\n Root\nSettings", columns=140)
         terminal.frame = gap
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         self.assertEqual(captured[-1], keys["Home"] + keys["S-Down"] * 2)
-        terminal.frame = committed("+ New chat\nChats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
+        terminal.frame = committed("Chats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
         with self.assertRaisesRegex(self.helper["FrameFailure"], "scrolled"):
             self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
 
     def test_full_overview_is_required_at_readiness_and_capture(self):
         state = {"name": "fold", "full_overview": True, "expect": ["Root"]}
-        full = committed("+ New chat".ljust(41) + " \nChats  Archived\n Root\nSettings", columns=140)
+        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
         for separator in ("│", "|"):
-            split = committed("+ New chat".ljust(40) + separator + " chat\nChats  Archived\n Root\nSettings", columns=140)
+            split = committed("Chats  Archived".ljust(40) + separator + " chat\n Root\nSettings", columns=140)
             observed = []
             def wait(predicate, *_args, **_kwargs):
                 for frame in (split, full):
@@ -474,6 +500,22 @@ class FramesTest(unittest.TestCase):
                 record = self.helper["frame_capture"](run, terminal, Path(temp), state, (140, 40), None)
             self.assertFalse(record["ok"])
             self.assertEqual(record["reason"], "state left full overview before capture")
+
+    def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
+        frames = {
+            "tree-unicode": ("   ● Tree root\n   ●   Attached worker", "   ● Tree root\n   │ ╰ Attached worker"),
+            "tree-ascii": ("   * Tree root\n   *   Attached worker", "   * Tree root\n   | ` Attached worker"),
+            "sidebar-unicode": (" ● Tree root\n ●   Attached worker", " ● Tree root\n │ ╰ Attached worker"),
+            "sidebar-ascii": (" * Tree root\n *   Attached worker", " * Tree root\n | ` Attached worker"),
+        }
+        for name, (indented, guided) in frames.items():
+            state = next(item for item in scenario["states"] if item["name"] == name)
+            wide = self.helper["frame_viewport_state"](state, 140, 40)
+            self.assertTrue(wide["expect_regex"], name)
+            for pattern in wide["expect_regex"]:
+                self.assertRegex(indented, pattern, name)
+                self.assertNotRegex(guided, pattern, name)
 
     def test_edge_open_finishes_in_chat_only_on_the_new_version(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
@@ -489,7 +531,7 @@ class FramesTest(unittest.TestCase):
             self.assertEqual(narrow["expect"], ["Allow once", "Deny", "alt+i info"])
             self.assertIn("Opening", narrow["absent"])
             self.assertEqual(before["expect_viewport"], {})
-            split = committed("+ New chat".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
+            split = committed("Chats  Archived".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
             outcomes = []
             terminal = types.SimpleNamespace(frame=split, wait=lambda predicate, *_a, **_k:
                 outcomes.append(predicate(types.SimpleNamespace(frame=split, completed=split.text))))
@@ -585,9 +627,11 @@ class FramesTest(unittest.TestCase):
                 self.assertTrue(all(call.args[1] is False for call in resume.call_args_list))
 
     def test_empty_composer_wait_with_clipped_split_rule(self):
-        for bar in ("│", "|"):
-            for draft in ("", " retained | draft"):
-                frame = committed("witness".ljust(40) + bar + " ›" + draft)._replace(cursor=Cursor(43, 0), visible=True)
+        for bar, rule in (("│", "─"), ("|", "-")):
+            for draft in ("", "retained | draft"):
+                box = drawn_composer([draft], rule=rule)
+                text = "\n".join(("witness" if index == 0 else "").ljust(40) + bar + " " + row for index, row in enumerate(box))
+                frame = committed(text)._replace(cursor=Cursor(42 + len(draft), 1), visible=True)
                 outcomes = []
                 terminal = types.SimpleNamespace(wait=lambda predicate, *_args: outcomes.append(
                     predicate(types.SimpleNamespace(completed=frame.text, frame=frame))))
@@ -597,10 +641,11 @@ class FramesTest(unittest.TestCase):
 
     def test_empty_composer_wait_rejects_pre_enter_draft_and_accepts_feed_message(self):
         wait = self.helper["frame_wait"]
-        samples = [committed("› witness"), committed("› witness\n›"), committed("› witness\n›")]
-        samples[0] = samples[0]._replace(cursor=Cursor(9, 0), visible=True)
-        samples[1] = samples[1]._replace(cursor=Cursor(2, 1), visible=True)
-        samples[2] = samples[2]._replace(cursor=Cursor(2, 1), visible=False)
+        drafted = "\n".join(drawn_composer(["witness"]))
+        sent = "witness\n" + "\n".join(drawn_composer([""]))
+        samples = [committed(drafted)._replace(cursor=Cursor(7, 1), visible=True),
+                   committed(sent)._replace(cursor=Cursor(0, 2), visible=True),
+                   committed(sent)._replace(cursor=Cursor(0, 2), visible=False)]
         outcomes = []
         terminal = types.SimpleNamespace(wait=lambda predicate, *_args: outcomes.extend(
             predicate(types.SimpleNamespace(completed=frame.text, frame=frame)) for frame in samples))
@@ -614,29 +659,25 @@ class FramesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "empty_composer"):
                 self.helper["validate_scenario"](data)
 
-    def test_frame_glyph_owner_accepts_legacy_stitch_and_ascii_in_both_layouts(self):
+    def test_frame_glyph_owner_accepts_legacy_rule_and_ascii_in_both_layouts(self):
         from terminal_screen import DIVIDER_GLYPHS, RULE_GLYPHS
         wait = self.helper["frame_wait"]
         ready = self.helper["frame_chat_ready"]
         for rule, divider in zip(RULE_GLYPHS, DIVIDER_GLYPHS):
             for split in (False, True):
-                prefix = f"sidebar {divider} " if split else ""
-                prompt = ">" if divider == "|" else "›"
-                samples = [f"{prefix}{prompt} witness\n{prefix}{prompt}",
-                           f"{prefix}{prompt} witness\n{prefix}{prompt} draft"]
-                frames = [committed(text)._replace(cursor=Cursor(len(prefix) + len(prompt), 1), visible=True)
-                          for text in samples]
+                prefix = "sidebar".ljust(40) + divider + " " if split else ""
+                samples = ["\n".join(prefix + line for line in ["witness", *drawn_composer([draft], rule=rule)])
+                           for draft in ("", "draft")]
+                frames = [committed(text)._replace(cursor=Cursor(len(prefix), 2), visible=True) for text in samples]
                 outcomes = []
                 terminal = types.SimpleNamespace(wait=lambda predicate, *_args: outcomes.extend(
                     predicate(types.SimpleNamespace(completed=frame.text, frame=frame)) for frame in frames))
                 with self.subTest(rule=rule, divider=divider, split=split):
                     wait(None, terminal, "witness", empty_composer=True)
                     self.assertEqual(outcomes, [True, False])
-                    chat = "\n".join([prefix + "witness", prefix + rule * 12,
-                                       prefix + prompt + " What shall we work on?", prefix + rule * 12,
-                                       prefix + "model · low"])
+                    chat = "\n".join(prefix + line for line in ["witness", *drawn_composer(["What shall we work on?"], rule=rule)])
                     self.assertTrue(ready(chat, "witness", empty=True))
-                    self.assertFalse(ready(chat.replace("What shall we work on?", "draft"), empty=True))
+                    self.assertFalse(ready(chat.replace("What shall we work on?", "draft".ljust(22)), empty=True))
 
     def test_dim_expectations_validate_and_assert_saved_cells_not_text_alone(self):
         for value in (None, {}, [{"text": "", "dim": True}], [{"text": "Row", "dim": 1}],
@@ -1115,7 +1156,7 @@ while True:
 import os, signal, tty
 tty.setraw(0)
 def draw():
-    os.write(1, 'ESC[?2026hESC[2JESC[H› ReadyESC[?2026l'.replace('ESC', chr(27)).encode())
+    os.write(1, 'ESC[?2026hESC[2JESC[H─────────╮\r\nReady    │\r\n── x ────╯ESC[?2026l'.replace('ESC', chr(27)).encode())
 signal.signal(signal.SIGWINCH, lambda *_args: draw())
 draw()
 while True:
@@ -1317,7 +1358,7 @@ while True:
         run = types.SimpleNamespace(meta={"sha": "a" * 40})
         for size in ((140, 40), (46, 30)):
             for sid, age in (("9xt4vy", "now"), ("emged6", "7m"), ("000000", "3h"), ("zzzzzz", "12d"),
-                             ("9xt4vy", "now ┆"), ("emged6", "7m┆ Model")):
+                             ("9xt4vy", "now │"), ("emged6", "7m│ Model")):
                 with self.subTest(size=size, sid=sid, age=age), tempfile.TemporaryDirectory() as temp:
                     bad = f"{clean}\n ○ {sid}                  {age}"
 
@@ -1344,16 +1385,16 @@ while True:
                     " ○ 9xt4vy", "text mentions ○ 9xt4vy  2m"):
             with self.subTest(named_or_nonrow=row):
                 self.assertIsNone(self.helper["frame_row_failure"](state, clean + "\n" + row))
-        for row in (" ○ 9xt4vy  now ┆", " ○ emged6  now┆ Model", " ○ 000000  2m ┆chat text"):
+        for row in (" ○ 9xt4vy  now │", " ○ emged6  now│ Model", " ○ 000000  2m │chat text"):
             with self.subTest(raw_sidebar=row):
                 self.assertIsNotNone(self.helper["frame_row_failure"](state, row))
-        for row in (" ○ New chat  now ┆", " ○ New chat  now ┆Model",
-                    " ○ Existing 9xt4vy  2m ┆chat", " ○ 9xt4vy extra  2m ┆chat"):
+        for row in (" ○ New chat  now │", " ○ New chat  now │Model",
+                    " ○ Existing 9xt4vy  2m │chat", " ○ 9xt4vy extra  2m │chat"):
             with self.subTest(named_sidebar=row):
                 self.assertIsNone(self.helper["frame_row_failure"](state, row))
         self.assertIsNone(self.helper["frame_row_failure"]({"name": "unrelated"}, " ○ 9xt4vy  now"))
 
-    def test_raw_id_guard_recognizes_legacy_and_stitched_dividers_in_old_recipes(self):
+    def test_raw_id_guard_recognizes_legacy_and_solid_dividers_in_old_recipes(self):
         from terminal_screen import DIVIDER_GLYPHS
         failure = self.helper["frame_row_failure"]
         for recipe_glyph in DIVIDER_GLYPHS[:2]:
@@ -1421,14 +1462,22 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
         wide, narrow = states["wide-launch"], states["narrow-launch"]
-        self.assertIn({"wait": "+ New chat"}, wide["steps"])
+        self.assertIn({"wait": "Chats  Archived"}, wide["steps"])
         self.assertIn({"wait": "What shall we work on?", "min_columns": 100}, wide["steps"])
         self.assertEqual(wide["expect"], ["What shall we work on?"])
         self.assertIn("enter open", wide["absent"])
         self.assertEqual(narrow["sizes"], [(46, 30)])
-        self.assertEqual(narrow["expect"], ["+ New chat", "Settings"])
+        self.assertEqual(narrow["expect"], ["Chats  Archived", "Settings"])
         self.assertIn("What shall we work on?", narrow["absent"])
         self.assertIn("enter open", narrow["absent"])
+        self.assertIn("+ New chat", narrow["absent"])
+        failure = self.helper["frame_row_failure"]
+        tabs = "     Chats  Archived" + " " * 22 + "+ \n   Settings"
+        self.assertIsNone(failure(narrow, tabs))
+        self.assertIsNotNone(failure(narrow, " + New chat\n     Chats  Archived\n   Settings"))
+        before = {**narrow, **narrow["comparison"]["before"]}
+        self.assertNotIn("+ New chat", before["absent"])
+        self.assertIsNone(failure(before, " + New chat\n     Chats  Archived\n   Settings"))
 
     def test_settings_frame_opens_the_list_row_and_waits_for_the_page(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1436,7 +1485,7 @@ while True:
         self.assertEqual(state["open"], "overview")
         self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
         self.assertEqual(state["steps"], [
-            {"wait": "+ New chat"},
+            {"wait": "Chats  Archived"},
             {"wait": "What shall we work on?", "min_columns": 100},
             {"keys": ["Esc"]},
             {"gone": "What shall we work on?"},
@@ -1501,7 +1550,7 @@ while True:
                 self.assertEqual(states[name]["steps"], [{"wait": words}])
                 self.assertEqual(states[name]["expect"], [words])
         self.assertEqual(states["tools-running"]["expect"],
-                         ["◝ Build the docs", "Run the slow tests", "ctrl+x stop"])
+                         ["◝ Run the slow tests", "\u25aa stop"])
 
     def test_default_frames_cover_keys_reference(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1535,12 +1584,15 @@ while True:
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
         keys = [key for step in states["tool-open-two"]["steps"] for key in step.get("keys", [])]
-        self.assertEqual(keys.count("C-o"), 2)
+        self.assertEqual(keys.count("C-o"), 1)
+        self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("    output line 18", states["tool-open-long"]["expect"])
         self.assertIn("    … 14 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
-        self.assertIn("× Fail with exit 127", states["chat"]["expect"])
+        self.assertIn("✓ 3 steps", states["chat"]["expect"])
+        self.assertIn("2 failed", states["chat"]["expect"])
+        self.assertIn("× Fail with exit 127", states["chat"]["absent"])
 
     def test_tool_frames_require_adjacent_rows_without_exit_fields(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1550,8 +1602,9 @@ while True:
                 self.assertNotIn("exit 127", states[name]["expect"])
                 self.assertNotIn("exit 1", states[name]["expect"])
                 self.assertIn(r"× Fail with an excerpt[ \t]+exit 1[ \t]*$", states[name]["absent_regex"])
-                self.assertEqual(states[name]["expect_next"]["× Fail with exit 127"], "× Fail with an excerpt")
                 self.assertIn("Fail with exit 127 · 127", states[name]["absent"])
+                if name != "chat":
+                    self.assertEqual(states[name]["expect_next"]["× Fail with exit 127"], "× Fail with an excerpt")
 
     def test_slashlist_frames_cover_both_themes_sizes_and_matched_spans(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1579,11 +1632,11 @@ while True:
                 self.assertIn({"text": "Verify", "within": "Verify the project", "bold": True}, description["expect_style"])
                 self.assertIn({"text": " the project", "within": "Verify the project", "bold": False}, description["expect_style"])
                 self.assertIn({"text": "/help", "bold": False}, description["expect_style"])
-                self.assertIn({"text": "/new", "within": "› /new", "foreground": ink}, known["expect_style"])
+                self.assertIn({"text": "/new", "draft": True, "foreground": ink}, known["expect_style"])
                 body = "#2f2b25" if theme == "day" else "#d4cebf"
                 wash = "#dedad5" if theme == "day" else "#2b2f45"
-                self.assertIn({"text": "/help", "within": "› /help", "foreground": ink}, help_state["expect_style"])
-                self.assertIn({"text": "/verify", "within": "› /verify", "foreground": body}, description["expect_style"])
+                self.assertIn({"text": "/help", "draft": True, "foreground": ink}, help_state["expect_style"])
+                self.assertIn({"text": "/verify", "draft": True, "foreground": body}, description["expect_style"])
                 for state, marker, word in ((help_state, "/help           Verify", "/help"),
                                             (description, "/help           Verify", "/help"),
                                             (known, "/new            start", "/new")):
@@ -1594,17 +1647,18 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         state = next(state for state in scenario["states"] if state["name"] == "tool-open-two")
         self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertEqual(state["steps"][:13], [
+        self.assertEqual(state["steps"][:14], [
             {"wait": "The project has a README"},
+            {"mouse": {"at": "3 steps", "do": "click"}},
+            {"wait": "✓ List project files"},
             {"keys": ["C-o"]},
             {"wait": "    stderr:"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},
             {"wait": "    unknown option --help"},
-            {"keys": ["Up"] * 12},
+            {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
-            {"gone": "× Fail with exit 127"},
-            {"keys": ["C-o"]},
+            {"mouse": {"at": "List project files", "do": "click"}},
             {"wait": "    Bash succeeded. Exit code: 0."},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},
@@ -1668,7 +1722,7 @@ while True:
         self.assertEqual(narrow["steps"][0], {"send": {"to": narrow["open"], "text": "long bash", "wait": False}})
         self.assertEqual(narrow["steps"][1:], state["steps"][1:])
         self.assertEqual(narrow["expect"], ["▪ Stopped"])
-        self.assertIn("ctrl+x stop", narrow["absent"])
+        self.assertIn("\u25aa stop", narrow["absent"])
         self.assertEqual(state["absent"], ["Stopping"])
         stopped = states["stopped"]
         self.assertEqual(stopped["open"], "Profile the Host under load")
@@ -1833,34 +1887,77 @@ while True:
                 build(types.SimpleNamespace())
             self.assertIn("RUI_BUILD_JOBS must be a positive integer", err.getvalue())
 
-    def test_no_screen_build_skips_emulator_and_records_null(self):
+    def test_pinned_build_without_screen_records_null_and_drops_checkout_caches(self):
         build = self.helper["cmd_build"]
-        sha = "a" * 40
         calls = []
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "source"
-            (source / "zig-out/bin").mkdir(parents=True)
-            (source / "zig-out/bin/rui").write_bytes(b"pinned binary")
+            source.mkdir()
+            git = ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+            subprocess.check_call(["git", "init", "-q", str(source)])
+            subprocess.check_call(git + ["commit", "-q", "--allow-empty", "-m", "pinned"])
+            sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+
+            def scratch(*outputs):
+                (source / ".zig-cache/o").mkdir(parents=True, exist_ok=True)
+                for name in outputs:
+                    (source / "zig-out/bin").mkdir(parents=True, exist_ok=True)
+                    (source / "zig-out/bin" / name).write_bytes(name.encode())
 
             def command(argv, **_kwargs):
                 calls.append(argv)
                 if argv[0] == "git":
                     text = "" if "status" in argv else "tree\n" if "HEAD^{tree}" in argv else sha + "\n"
                 else:
+                    if argv[:3] == ["zig", "build", "-Doptimize=ReleaseSafe"]:
+                        scratch("rui")
+                    if argv[:3] == ["zig", "build", "upgrade-fixture"]:
+                        scratch("rui-upgrade-release-fixture")
                     text = "0.17.1\n" if argv[-1] == "version" else ""
                 return types.SimpleNamespace(returncode=0, stdout=text)
 
+            def leftovers():
+                return [name for name in (".zig-cache", "zig-out") if (source / name).exists()]
+
             args = types.SimpleNamespace(sha=sha, source=str(source), repo=None, force=False, pkg_dir=None, no_screen=True)
+            manifest_path = root / "cache/builds" / sha / "manifest.json"
             with patch.dict(os.environ, {"RUI_BUILD_JOBS": "2"}), patch.dict(build.__globals__, {"CACHE": root / "cache"}), patch("subprocess.run", command), \
                     contextlib.redirect_stdout(io.StringIO()):
                 build(args)
-            manifest = json.loads((root / "cache/builds" / sha / "manifest.json").read_text())
-            self.assertIsNone(manifest["screen_library"])
-            self.assertIsNone(manifest["screen_library_sha256"])
-            self.assertEqual([c for c in calls if c[:2] == ["zig", "build"]],
-                             [["zig", "build", "-Doptimize=ReleaseSafe", "-j2", "--summary", "all"]])
-            self.assertTrue(Path(manifest["binary"]).exists())
+                manifest = json.loads(manifest_path.read_text())
+                self.assertIsNone(manifest["screen_library"])
+                self.assertIsNone(manifest["screen_library_sha256"])
+                self.assertEqual([c for c in calls if c[:2] == ["zig", "build"]],
+                                 [["zig", "build", "-Doptimize=ReleaseSafe", "-j2", "--summary", "all"]])
+                self.assertTrue(Path(manifest["binary"]).exists())
+                self.assertEqual(leftovers(), [], "a fresh pinned build drops its scratch")
+                self.assertTrue(source.exists())
+
+                # A later --upgrade request on the cached build compiles its actor in the recorded checkout, even when
+                # it names another clean checkout of the same commit, and that recorded checkout is the one cleaned.
+                other = root / "other"
+                subprocess.check_call(["git", "clone", "-q", str(source), str(other)])
+                args.upgrade = True
+                args.source = str(other)
+                build(args)
+                manifest = json.loads(manifest_path.read_text())
+                self.assertEqual(manifest["source"], str(source))
+                self.assertTrue(Path(manifest["upgrade_actor"]["binary"]).exists())
+                self.assertEqual(leftovers(), [], "a cached --upgrade build drops the scratch its actor compile made")
+
+                # A cached request with nothing to drop is quiet; scratch that cannot be removed is reported and the
+                # usable build still succeeds.
+                args.upgrade = False
+                with contextlib.redirect_stderr(io.StringIO()) as quiet:
+                    build(args)
+                self.assertEqual(quiet.getvalue(), "")
+                (source / ".zig-cache").write_bytes(b"not a directory")
+                with contextlib.redirect_stderr(io.StringIO()) as noisy:
+                    build(args)
+                self.assertIn(f"could not remove build scratch {source / '.zig-cache'}", noisy.getvalue())
+                self.assertTrue(manifest_path.exists())
+                self.assertTrue(Path(manifest["binary"]).exists())
 
     def test_screen_dependent_commands_refuse_before_opening_terminal(self):
         for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
@@ -1912,8 +2009,23 @@ while True:
                                                  "require_upgrade_fixture_user": lambda: None})
         self.assertEqual(events, ["parent paused", "child entered", "child retired", "child entered", "child retired", "parent restored"])
 
+    def test_single_build_frames_read_the_pinned_commits_recipe(self):
+        source = self.helper["recipe_source"]
+        local = self.helper["HERE"].with_name("frames.json")
+        sha = "b" * 40
+        cases = (
+            ("pinned sha, no scenario", sha, None, ("revision", sha)),
+            ("pinned sha, explicit scenario", sha, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("tree build, no scenario", "tree-" + "c" * 64, None, ("file", local)),
+            ("tree build, explicit scenario", "tree-" + "c" * 64, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("short sha", "b" * 7, None, ("file", local)),
+        )
+        for label, build, scenario, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(source(build, scenario), expected)
+
     def run_frames_scenario(self, scenario, sizes=None, capture_ok=True, only=None, failing_state=None,
-                            initial_frames=("›",), real_steps=False, hooks=None):
+                            initial_frames=(COMPOSER,), real_steps=False, hooks=None):
         command = self.helper["cmd_frames"]
         calls = []
         with tempfile.TemporaryDirectory() as temp:
@@ -2033,11 +2145,11 @@ while True:
 
     def test_initial_readiness_waits_for_opening_read_before_driving_steps(self):
         cases = [
-            (["› Opening…", "›"], None, False, 2),
-            (["›", "› Opening…"], None, False, 1),
-            (["Overview", "Opening…", "› Opening…", "›"], None, False, 4),
-            (["›", "› Ready Opening…", "› Ready"], "Ready", False, 3),
-            (["› Opening… The Host stopped.", "› The Host stopped."], "The Host stopped.", True, 2),
+            ([COMPOSER + "\nOpening…", COMPOSER], None, False, 2),
+            ([COMPOSER, COMPOSER + "\nOpening…"], None, False, 1),
+            (["Overview", "Opening…", COMPOSER + "\nOpening…", COMPOSER], None, False, 4),
+            ([COMPOSER, COMPOSER + "\nReady Opening…", COMPOSER + "\nReady"], "Ready", False, 3),
+            ([COMPOSER + "\nOpening… The Host stopped.", COMPOSER + "\nThe Host stopped."], "The Host stopped.", True, 2),
         ]
         for screens, first_wait, allow_exit, count in cases:
             with self.subTest(screens=screens, first_wait=first_wait):
@@ -2052,7 +2164,7 @@ while True:
                 self.assertTrue(records[0]["ok"])
 
     def test_initial_readiness_accepts_editorless_list_and_legacy_prompt(self):
-        listed = " + New chat\n   Settings"
+        listed = "     Chats  Archived\n   Settings"
         self.assertNotIn("What shall we work on?", listed)
         def accepts_list(predicate, _description, **_kwargs):
             self.assertTrue(predicate(types.SimpleNamespace(completed=listed)),
@@ -2060,12 +2172,12 @@ while True:
         self.helper["frame_initial_ready"](types.SimpleNamespace(wait=accepts_list))
         cases = [
             ([listed], None, 1),
-            ([listed.replace("+ New chat", ""), listed], None, 2),
+            ([listed.replace("Chats  Archived", ""), listed], None, 2),
             ([listed.replace("Settings", ""), listed], None, 2),
             ([listed + " Opening…", listed], None, 2),
             ([listed, listed + " Ready"], "Ready", 2),
-            ([" › What shall we work on?"], None, 1),
-            ([" › ChatGPT    API key"], None, 1),
+            ([COMPOSER], None, 1),
+            ([LEGACY_COMPOSER], None, 1),
         ]
         for screens, first_wait, count in cases:
             with self.subTest(screens=screens, first_wait=first_wait):
@@ -2081,7 +2193,7 @@ while True:
 
     def test_initial_readiness_accepts_before_and_after_wording(self):
         def check(predicate, _description, **_kwargs):
-            for label in ("+ New Session", "+ New chat"):
+            for label in ("Sessions  Archived", "Chats  Archived"):
                 with self.subTest(label=label):
                     self.assertTrue(predicate(types.SimpleNamespace(completed=f" {label}\n Settings")))
                     self.assertFalse(predicate(types.SimpleNamespace(completed=f" {label}")))
@@ -2090,9 +2202,9 @@ while True:
                 with self.subTest(title=title):
                     self.assertTrue(predicate(types.SimpleNamespace(completed=screen)))
                     self.assertFalse(predicate(types.SimpleNamespace(completed=screen.replace(close, ""))))
-                for side in ("┆", "|"):
-                    carded = "".join(f"  {side}  {row[1:]:<40}{side}\n" for row in screen.splitlines())
-                    with self.subTest(title=title, side=side):
+                for left, right in (("▕", "▏"), ("|", "|")):
+                    carded = "".join(f"  {left}  {row[1:]:<40}{right}\n" for row in screen.splitlines())
+                    with self.subTest(title=title, side=left):
                         self.assertTrue(predicate(types.SimpleNamespace(completed=carded)))
                         self.assertFalse(predicate(types.SimpleNamespace(completed=carded.replace(close, " " * len(close)))))
         self.helper["frame_initial_ready"](types.SimpleNamespace(wait=check))
@@ -2134,7 +2246,7 @@ while True:
                              ("What shall we work on?", "Type a task"),
                              ("Welcome to Rui", "Sign in to Rui")):
             def wait(predicate, _description, **_kwargs):
-                self.assertTrue(predicate(types.SimpleNamespace(completed=f" + New Session\n Settings\n {shown}")))
+                self.assertTrue(predicate(types.SimpleNamespace(completed=f" + New Session\n Sessions  Archived\n Settings\n {shown}")))
             self.helper["frame_initial_ready"](types.SimpleNamespace(wait=wait), first)
         for expected, displayed in (("No chats yet.", "No unarchived Sessions."),
                                     ("What shall we work on?", "Type a task")):
@@ -2149,7 +2261,7 @@ while True:
 
     def test_initial_readiness_requires_complete_guided_account_controls(self):
         modal = (
-            '                                  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n'
+            '                                  ────────────────────────────────────────────────────────────────────────\n'
             '                                   Welcome to Rui\n'
             '                                     Sign in to begin. Your sign-in never enters a chat.\n'
             '                                     ChatGPT         Use your subscription\n'
@@ -2158,7 +2270,8 @@ while True:
         )
         cases = [("", False), ("Welcome to Rui", False), (modal, True),
                  (modal + "Opening…", False),
-                 (" + New chat\n   Settings", True), (" › What shall we work on?", True)]
+                 ("     Chats  Archived\n   Settings", True), (" + New chat\n   Settings", False),
+                 (COMPOSER, True), (" › What shall we work on?", False)]
         cases.extend((modal.replace(label, ""), False) for label in
                      ("Welcome to Rui", "ChatGPT", "API key", "Close"))
 
@@ -2346,7 +2459,7 @@ while True:
                     self.assertIn("New Sessions", (out / record["files"]["txt"]).read_text())
 
     def test_background_expectations_validate_before_launch(self):
-        for value in ({"› What shall we work on?": "#e6ddc8"}, {"New Session": "#ABCDEF"}, {}):
+        for value in ({"What shall we work on?": "#e6ddc8"}, {"New Session": "#ABCDEF"}, {}):
             data = self.scenario()
             data["states"][0]["expect_background"] = value
             self.assertEqual(self.helper["validate_scenario"](data)["states"][0]["expect_background"], value)
@@ -2359,9 +2472,9 @@ while True:
                 self.helper["validate_scenario"](data)
 
     def test_background_assertion_checks_committed_marker_cells_at_both_widths(self):
-        marker = "› What shall we work on?"
+        marker = "What shall we work on?"
         for color, ground in (("e6ddc8", "f3eee2"), ("1a2246", "121933")):
-            for width, prefix in ((140, "sidebar ┆ "), (46, " ")):
+            for width, prefix in ((140, "sidebar │ "), (46, " ")):
                 for bad in (None, 0, len(marker) - 1):
                     with self.subTest(color=color, width=width, bad=bad), tempfile.TemporaryDirectory() as temp:
                         cells = tuple(Cell(char, None, False, bg=color if index != bad else ground)
@@ -2387,8 +2500,8 @@ while True:
                             "missing background specimen 'missing'")
 
     def test_old_and_new_placeholder_capture_checks_real_background_cells(self):
-        for expected, displayed in (("› What shall we work on?", "› Type a task"),
-                                    ("› Type a task", "› What shall we work on?")):
+        for expected, displayed in (("What shall we work on?", "Type a task"),
+                                    ("Type a task", "What shall we work on?")):
             for bad in (False, True):
                 with self.subTest(expected=expected, displayed=displayed, bad=bad), tempfile.TemporaryDirectory() as temp:
                     cells = tuple(Cell(char, None, False, bg="000000" if bad and index == len(displayed) - 1 else "121933")
@@ -2403,13 +2516,15 @@ while True:
                         self.assertIn("must have background", result["reason"])
 
     def test_style_expectations_validate_and_check_only_the_span_inside_its_row(self):
-        for value in ([], [{"text": "/new", "bold": True}], [{"text": "new", "within": "› /new", "foreground": "#ABCDEF"}]):
+        for value in ([], [{"text": "/new", "bold": True}], [{"text": "new", "within": "/new", "foreground": "#ABCDEF"}],
+                      [{"text": "/new", "draft": True, "bold": False}]):
             data = self.scenario()
             data["states"][0]["expect_style"] = value
             self.assertEqual(self.helper["validate_scenario"](data)["states"][0]["expect_style"], value)
         for value in (None, {}, [{"text": "x"}], [{"text": "", "bold": True}], [{"text": "x", "bold": 1}],
                       [{"text": "x", "within": "y", "bold": True}], [{"text": "x", "foreground": "#fff"}],
-                      [{"text": "x", "bold": True, "unknown": 1}], [{"text": "a\nb", "bold": True}]):
+                      [{"text": "x", "bold": True, "unknown": 1}], [{"text": "a\nb", "bold": True}],
+                      [{"text": "x", "draft": 1, "bold": True}]):
             data = self.scenario()
             data["states"][0]["expect_style"] = value
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expect_style"):
@@ -2429,6 +2544,19 @@ while True:
                                  "'ne' in '› /new' must have bold=True")
         self.assertEqual(self.helper["frame_style_failure"](
             {"expect_style": [{"text": "missing", "bold": True}]}, committed("Row")), "missing style specimen 'missing'")
+        # A slash list drawn above the draft holds the same word; draft scopes the check to the cursor's row.
+        listed = tuple(Cell(char, None, False, fg_rgb=body) for char in "  /new            start a new chat")
+        typed = tuple(Cell(char, None, False, fg_rgb=ink) for char in "/new")
+        state = {"expect_style": [{"text": "/new", "draft": True, "foreground": "#" + ink}]}
+        for cursor, failure in ((Cursor(4, 1), None), (Cursor(4, 0), "'/new' must have foreground=#1f2d6b"),
+                                (Cursor(0, 2), "missing style specimen '/new' in the draft")):
+            with self.subTest(cursor=cursor):
+                frame = Frame(46, 30, cursor, True, (listed, typed, ()), "f3eee2", body, body)
+                self.assertEqual(self.helper["frame_style_failure"](state, frame), failure)
+        unscoped = {"expect_style": [{"text": "/new", "foreground": "#" + ink}]}
+        self.assertEqual(self.helper["frame_style_failure"](unscoped, Frame(46, 30, Cursor(4, 1), True, (listed, typed),
+                                                                            "f3eee2", body, body)),
+                         "'/new' must have foreground=#1f2d6b")
 
     def test_capture_expectations_over_sizes_and_state_transitions(self):
         capture = self.helper["frame_capture"]
@@ -2512,7 +2640,7 @@ while True:
         self.assertIsNotNone(failure(state, wrong))
         self.assertIsNone(failure(state, wrong.replace("Old completed answer", "Stopped")))
 
-    def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_above_the_inset(self):
+    def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_on_the_last_row(self):
         states = {state["name"]: state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]}
         for name in ("chat-no-new-session", "chat-sidebar-rows"):
             state = states[name]
@@ -2528,11 +2656,10 @@ while True:
             state = states[name]
             for _, height in state["sizes"]:
                 with self.subTest(state=name, height=height):
-                    footer = "\n" * (height - 2) + "gpt-6.1-sol · high"
-                    self.assertIsNone(failure(state, footer + "\n"))
-                    self.assertIsNotNone(failure(state, "\n" + footer))
-                    self.assertIsNotNone(failure(state, footer + "\n   Settings  ┆"))
-                    self.assertIsNotNone(failure(state, footer + "\n\n"))
+                    footer = "\n" * (height - 1) + "gpt-6.1-sol · high"
+                    self.assertIsNone(failure(state, footer))
+                    self.assertIsNotNone(failure(state, footer[1:] + "\n   Settings  │"))
+                    self.assertIsNotNone(failure(state, footer[1:] + "\n "))
 
     def test_chat_footer_frames_hide_permanent_info_and_unused_context(self):
         states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
@@ -2560,7 +2687,7 @@ while True:
         self.assertIn("Context", state["expect"])
         self.assertNotIn("Context", state["absent"])
         self.assertIn("unknown of", state["absent"])
-        for text in ("Allowed tools", "Copy last answer", "The retry draft is ready.", "› keep this retry draft"):
+        for text in ("Allowed tools", "Copy last answer", "The retry draft is ready.", "keep this retry draft"):
             self.assertIn(text, state["expect"])
         failure = self.helper["frame_row_failure"]
         self.assertIsNone(failure(state, "Context         18 of 244,800"))
@@ -3149,7 +3276,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 self.assertIn("Upgraded to {upgrade_version}", before["expect"])
                 self.assertNotIn("Upgraded to ", before["absent"])
                 self.assertNotIn("alt+i info", before["expect"])
-                after_only = "› Upgrade witness\n gpt-6.1-sol · low"
+                after_only = "Upgrade witness\n gpt-6.1-sol · low"
                 self.assertFalse(all(text in after_only for text in before["expect"]))
             else:
                 before = state["comparison"]["before"]
@@ -3165,7 +3292,7 @@ class UpgradeFramesTest(unittest.TestCase):
         reason = "Update failed"
         for before in (False, True):
             marker = "! Couldn't reach GitHub; nothing changed" if before else reason
-            chat = "  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n  › What shall we work on?\n  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n gpt-6.1-sol · low · ~/code/rui"
+            chat = "  ──────────────\n  › What shall we work on?\n  ──────────────\n gpt-6.1-sol · low · ~/code/rui"
             screens = [marker + "\nReading this chat…\n" + chat,
                        marker + "\nHost paused\n" + chat,
                        marker + "\nSettings\n gpt-6.1-sol · low",
@@ -3216,39 +3343,42 @@ class UpgradeFramesTest(unittest.TestCase):
     def test_chat_readiness_requires_settled_composer_and_footer_in_chat_pane(self):
         ready = self.helper["frame_chat_ready"]
         for split in (False, True):
-            for prompt, rule in (("›", "┄"), (">", "-")):
+            for rule in ("─", "-", "┄"):
                 for model in ("gpt-6.1-sol", "gpt-5.5", "vendor/model-v2"):
-                    with self.subTest(split=split, prompt=prompt, model=model):
-                        prefix = " Upgrade witness " + ("│" if rule == "─" else "|") if split else ""
-                        bottom = rule * (len(prefix) - 1) + ("┼" if rule == "─" else "+") + rule * 30 if split else " " + rule * 30
-                        lines = [prefix + " › Upgrade witness", prefix + " " + rule * 30,
-                                 prefix + " " + prompt + " retained draft", bottom,
-                                 prefix + f" {model} · low"]
-                        chat = "\n".join(lines)
-                        self.assertTrue(ready(chat))
-                        self.assertFalse(ready(chat, empty=True))
-                        self.assertTrue(ready(chat.replace("retained draft", "What shall we work on?"), empty=True))
-                        self.assertTrue(ready(chat, "Upgrade witness"))
-                        self.assertFalse(ready(chat, "Different witness"))
+                    with self.subTest(split=split, rule=rule, model=model):
+                        prefix = " Upgrade witness".ljust(40) + ("|" if rule == "-" else "│") if split else ""
+
+                        def chat(witness="Upgrade witness", rows=("retained draft",), footer=f"{model} · low"):
+                            return "\n".join(prefix + line for line in [" " + witness,
+                                              *(" " + row for row in drawn_composer(list(rows), footer, rule=rule))])
+
+                        self.assertTrue(ready(chat()))
+                        self.assertFalse(ready(chat(), empty=True))
+                        self.assertTrue(ready(chat(rows=("What shall we work on?",)), empty=True))
+                        self.assertTrue(ready(chat(), "Upgrade witness"))
+                        self.assertFalse(ready(chat(), "Different witness"))
                         for stale in ("Opening…", "Reading this chat…", "Host paused", "Notifications"):
-                            self.assertFalse(ready(chat + "\n" + stale))
-                        self.assertTrue(ready("\n".join(lines[:-1] + [prefix + " low"])))
-                        self.assertTrue(ready("\n".join(lines[:-1] + [prefix + " Update failed"])))
-                        self.assertFalse(ready("\n".join(lines[:-1] + [prefix + " "])))
-                        multiline = lines[:3] + [prefix + "   another line"] + lines[3:]
-                        self.assertTrue(ready("\n".join(multiline), "Upgrade witness"))
-                        self.assertFalse(ready("\n".join(multiline), empty=True))
-                        self.assertFalse(ready("\n".join(lines[:1] + [prefix + " " + rule * 30,
-                                                    prefix + " " + prompt + " Upgrade witness"] + lines[3:])
-                                               .replace("› Upgrade witness", "› Other chat"), "Upgrade witness"))
-                        self.assertFalse(ready("\n".join(lines[:2] + [prefix + " no composer"] + lines[3:])))
+                            self.assertFalse(ready(chat() + "\n" + stale))
+                        self.assertTrue(ready(chat(footer="low")))
+                        self.assertTrue(ready(chat(footer="Update failed")))
+                        self.assertFalse(ready(chat(footer="")))
+                        multiline = chat(rows=("retained draft", "another line"))
+                        self.assertTrue(ready(multiline, "Upgrade witness"))
+                        self.assertFalse(ready(multiline, empty=True))
+                        self.assertFalse(ready(chat("Other chat", ("Upgrade witness",)), "Upgrade witness"))
+                        if rule != "┄":
+                            # Without its right side the box is not a composer.
+                            broken = re.sub("retained draft +" + re.escape("|" if rule == "-" else "│"), "no composer", chat())
+                            self.assertNotEqual(broken, chat())
+                            self.assertFalse(ready(broken))
                         if split:
-                            wrong = "\n".join(line.replace("› Upgrade witness", "› Another chat") for line in lines)
-                            self.assertTrue(ready(wrong))
-                            self.assertFalse(ready(wrong, "Upgrade witness"))
+                            self.assertTrue(ready(chat("Another chat")))
+                            self.assertFalse(ready(chat("Another chat"), "Upgrade witness"))
         self.assertFalse(ready("Upgrade witness\nSettings\ngpt-6.1-sol · low"))
-        self.assertTrue(ready(" Upgrade witness │ details\n ──────\n › draft\n ──────\n model · low", "Upgrade witness"))
-        self.assertTrue(ready(" 界 │ Upgrade witness │ detail\n    │ ──────\n    │ › draft\n────┼──────\n    │ model · low", "Upgrade witness"))
+        box = drawn_composer(["draft"], "model · low")
+        self.assertTrue(ready("\n".join([" Upgrade witness │ details"] + [" " + row for row in box]), "Upgrade witness"))
+        self.assertTrue(ready("\n".join([" 界".ljust(39) + "│ Upgrade witness │ detail"]
+                                        + [" " * 40 + "│ " + row for row in box]), "Upgrade witness"))
 
     def test_rendered_junctions_and_content_in_chat_readiness(self):
         split = self.helper["frame_split_row"]
@@ -3259,9 +3389,9 @@ class UpgradeFramesTest(unittest.TestCase):
             boundary = rule * 12 + junction + rule * 20
             self.assertEqual(split(boundary), (rule * 12, junction, rule * 20))
             for draft in ("What shall we work on?", "Type a task", "retained │ draft | content + more"):
-                lines = [" witness".ljust(12) + bar + " witness │ content",
-                         "".ljust(12) + bar + " " + rule * 20, "".ljust(12) + bar + " › " + draft,
-                         boundary, "".ljust(12) + bar + " model · low"]
+                top, *rows = drawn_composer([draft], width=40, rule=rule)
+                lines = [" witness".ljust(40) + bar + " witness │ content", rule * 40 + junction + " " + top,
+                         *("".ljust(40) + bar + " " + row for row in rows)]
                 screen = "\n".join(lines)
                 with self.subTest(junction=junction, draft=draft):
                     self.assertTrue(ready(screen, "witness"))
@@ -3316,7 +3446,7 @@ class UpgradeFramesTest(unittest.TestCase):
         drive = self.helper["frame_drive_upgrade"]
         marker = "Upgrade witness"
         def chat(witness=marker, stale=""):
-            return (f" {witness}\n ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n › retained draft\n ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n"
+            return (f" {witness}\n ──────────────\n › retained draft\n ──────────────\n"
                     f" gpt-6.1-sol · low{stale}")
         for before in (False, True):
             version = "0.78.10000"
@@ -3349,13 +3479,12 @@ class UpgradeFramesTest(unittest.TestCase):
         drive = self.helper["frame_drive_upgrade"]
         settle = self.helper["frame_failure_settled"]
         for split in (False, True):
-            for rule, bar, junction in (("─", "│", "┼"), ("-", "|", "+")):
+            for rule, bar, junction in (("─", "│", "┼"), ("-", "|", "+"), ("┄", "│", "┼")):
                 for draft in ("What shall we work on?", "Type a task", "retained draft"):
-                    prefix = " ".ljust(20) + bar if split else ""
-                    top = prefix + " " + rule * 20
-                    bottom = rule * 20 + junction + rule * 20 if split else " " + rule * 20
-                    screen = "\n".join([prefix + " Upgrade witness", top, prefix + " › " + draft,
-                                         bottom, prefix + " model · low"])
+                    prefix = " ".ljust(40) + bar if split else ""
+                    witness, top, *rows = [" Upgrade witness", *(" " + row for row in drawn_composer([draft], rule=rule))]
+                    top = rule * 40 + junction + top if split else top
+                    screen = "\n".join([prefix + witness, top, *(prefix + row for row in rows)])
                     for before in (False, True):
                         with self.subTest(split=split, rule=rule, draft=draft, before=before), tempfile.TemporaryDirectory() as directory:
                             marker = "! Couldn't reach GitHub; nothing changed" if before else "Update failed"
@@ -3384,7 +3513,7 @@ class UpgradeFramesTest(unittest.TestCase):
                     with self.subTest(side=side, placeholder=placeholder, upgrade=upgrade), tempfile.TemporaryDirectory() as directory:
                         chat = ("! Couldn't reach GitHub; nothing changed\n"
                                 "couldn't reach GitHub\nUpdate failed\n · publishing\nUpdating…\n"
-                                f"  ┄┄┄┄┄┄┄┄┄\n  › {placeholder}\n  ┄┄┄┄┄┄┄┄┄\n model · low")
+                                f"  ─────────\n  › {placeholder}\n  ─────────\n model · low")
                         seen = []
                         def wait(predicate, description, *_args, **_kwargs):
                             seen.append(description)

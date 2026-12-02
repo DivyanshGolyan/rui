@@ -42,6 +42,7 @@ const session_list_read = @import("domain/session_list_read.zig");
 const session_report_read = @import("domain/session_report_read.zig");
 const rsql = @import("rsql.zig");
 const store_access = @import("access.zig");
+const agents_md_domain = @import("domain/agents_md.zig");
 const write_batch = @import("write_batch.zig");
 const pass_plan = @import("pass_plan.zig");
 const transition = @import("transition.zig");
@@ -194,7 +195,7 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         try self.engine.serve(self.servedSet());
-        io.random(&self.instance);
+        if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         try self.engine.prepareRollback();
         try loadIdentities(self, .full);
         self.queue().opened();
@@ -406,8 +407,7 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, tool_set_domain.hostToolRecordsOf(&access, set, ordinal, rows));
     }
 
-    pub fn readToolDigestsForTesting(self: *Store, set: u64, names: *const command_input.ToolsField, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
-        selection.names = names;
+    pub fn readToolDigestsForTesting(self: *Store, set: u64, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
         return self.queue().run(readToolDigestsForTestingHeld, .{ self, set, offer, selection });
     }
 
@@ -594,6 +594,42 @@ pub const Store = struct {
         try a.run();
         if (!found.get()) return error.SessionNotFound;
         out.catalog = try skills_domain.read(a, allocator, session);
+    }
+
+    pub const AgentsMdCaptured = agents_md_domain.captured.Result;
+
+    /// A Host door's question before it reads AGENTS.md files: the Session's Workspace, and which of `directories`
+    /// (digests from `agentsMdDigest`) the Session already captured, `captured[i]` answering `directories[i]`.
+    pub const AgentsMdQuery = struct {
+        workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
+        directories: []const [32]u8 = &.{},
+        captured: []AgentsMdCaptured = &.{},
+
+        pub fn isCaptured(query: *const AgentsMdQuery, index: usize) bool {
+            return query.captured[index] != null;
+        }
+    };
+
+    pub fn readAgentsMd(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
+        std.debug.assert(query.directories.len == query.captured.len);
+        try self.queue().run(readAgentsMdHeld, .{ self, session, query });
+    }
+
+    fn readAgentsMdHeld(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: Access(.read, error{SessionNotFound}) = .open(&entry);
+        defer access.deinit();
+        return entry.finish(error{SessionNotFound}, readAgentsMdOn(&access, session, query));
+    }
+
+    fn readAgentsMdOn(a: anytype, session: []const u8, query: *AgentsMdQuery) !void {
+        var row: agents_md_domain.workspace.Row = .{ .workspace = &query.workspace };
+        var found: store_access.Found = .missing;
+        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
+        for (query.directories, query.captured) |digest, *captured| a.read(agents_md_domain.captured, .{ .session = session, .directory_digest = digest }, captured);
+        try a.run();
+        if (!found.get()) return error.SessionNotFound;
     }
 
     pub fn configure(
@@ -969,26 +1005,29 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
     }
 
+    const ActivityAnswer = union(enum) {
+        not_modified: change_ring.SessionToken,
+        read,
+    };
+
     pub fn activityPage(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
         try request.validate();
-        if (self.unchangedSession(activitySince(request))) |token| {
-            out.not_modified = true;
-            out.token = token;
-            return;
+        const answer: ActivityAnswer = if (self.unchangedSession(activitySince(request))) |token| .{ .not_modified = token } else try self.queue().run(activityPageHeld, .{ self, request, out });
+        switch (answer) {
+            .not_modified => |token| {
+                out.not_modified = true;
+                out.token = token;
+            },
+            .read => out.not_modified = false,
         }
-        return self.queue().run(activityPageHeld, .{ self, request, out });
     }
 
-    fn activityPageHeld(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
+    fn activityPageHeld(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !ActivityAnswer {
         try request.validate();
         const entry = try enter(self, .none);
         defer entry.release();
         const generation = self.commitGeneration();
-        if (self.unchangedSessionHeld(activitySince(request), generation)) |token| {
-            out.not_modified = true;
-            out.token = token;
-            return;
-        }
+        if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         try entry.finish(Ordinary.page, reads_domain.activityPage(&access, request, out));
@@ -998,6 +1037,7 @@ pub const Store = struct {
             .generation = generation,
             .session = request.session.slice()[0..session_id.bytes].*,
         };
+        return .read;
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -1113,9 +1153,9 @@ pub const Store = struct {
         defer access.deinit();
         var crossings: session_list_read.RetryCrossings = .{};
         const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
-        if (crossings.touched.count != 0 or crossings.touched.everything) {
+        if (crossings.touchedSessions()) |touched| {
             const generation = self.commit_generation.fetchAdd(1, .release) + 1;
-            self.recordCommit(generation, &crossings.touched);
+            self.recordCommit(generation, &touched);
         }
         return .{ .generation = self.commitGeneration(), .next = next };
     }
@@ -1399,40 +1439,42 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, action_domain.messageAfterLaunch(&access, binding, cutoff));
     }
 
-    pub fn settleActionAttempt(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: []const u8,
-        faults: Faults,
-    ) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, null, faults });
+    /// An Action's result: text, or parts captured on the Host.
+    pub const ActionValue = union(enum) { text: []const u8, parts: @import("../InputCapture.zig").Loan };
+
+    /// What an Action Attempt settles with: its result, and the AGENTS.md files the call reached, which commit with it.
+    pub const AttemptResult = struct {
+        value: ActionValue,
+        agents_md: []const agents_md_domain.Candidate = &.{},
+    };
+
+    pub fn settleActionAttempt(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !ActionSettlement {
+        return self.settleActionAttemptResult(binding, code, .{ .value = .{ .text = result } }, faults);
     }
 
-    fn settleActionAttemptHeld(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: []const u8,
-        parts: ?@import("../InputCapture.zig").Loan,
-        faults: Faults,
-    ) !ActionSettlement {
+    pub fn settleActionAttemptParts(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: @import("../InputCapture.zig").Loan, faults: Faults) !ActionSettlement {
+        return self.settleActionAttemptResult(binding, code, .{ .value = .{ .parts = result } }, faults);
+    }
+
+    pub fn settleActionAttemptResult(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
+        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, faults });
+    }
+
+    fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.scratch_use = .none;
-        saving.* = try .init(if (parts) |captured| .{ .captured = captured } else .{ .text = .{ .slice = result } });
+        saving.* = try .init(switch (result.value) {
+            .text => |text| .{ .text = .{ .slice = text } },
+            .parts => |captured| .{ .captured = captured },
+        });
         if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = result, .saving = saving, .io = self.io }, faults);
-    }
-
-    pub fn settleActionAttemptParts(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: @import("../InputCapture.zig").Loan,
-        faults: Faults,
-    ) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, &.{}, result, faults });
+        const text = switch (result.value) {
+            .text => |text| text,
+            .parts => &.{},
+        };
+        var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
+        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io }, faults);
     }
 
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
@@ -1496,7 +1538,8 @@ pub const Store = struct {
     }
 
     fn deliverAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentDelivery {
-        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured }, faults);
+        var skills: skills_domain.SavingBound = .{};
+        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured, .skills = &skills }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
@@ -1901,6 +1944,7 @@ pub const AttemptBinding = attempt.AttemptBinding;
 
 pub const OpenOptions = struct {
     served: provider_route.Served = provider_route.builtIns(.endpoint),
+    instance: ?[16]u8 = null,
     cache_spill: bool = true,
     cache_kib: u32 = 1024,
     found_schema_version: ?*u32 = null,
@@ -2547,7 +2591,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
-    self.touched.everything = true;
+    self.touched.rolledBack();
     var executor: BatchExecutor = .{ .store = self };
     try write_batch.executeRollback(&executor, batchState(self), faults.rollback_failure);
 }

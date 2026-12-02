@@ -99,6 +99,7 @@ pub fn Reply(comptime Capture: type) type {
                 .resolved_actions => try reply.capture.append("],\"resolved\":["),
                 .rejected_calls => try appendShape(reply.capture, .{ "]},\"rejected_calls\":{\"count\":\"", H.decimal, "\",\"items\":[" }, .{reply.rejected_calls}),
                 .actionable_permissions => try reply.capture.append("]},\"actionable_permissions\":["),
+                .background_actions => try reply.capture.append("],\"background_actions\":["),
             }
         }
 
@@ -141,6 +142,17 @@ pub fn Reply(comptime Capture: type) type {
                     presentation(call.presentation),
                 }),
                 .actionable_permissions => |action| try appendShape(capture, CurrentJson.Actionable.json_shape, .{ action.action, action.permission_revision }),
+                .background_actions => |action| {
+                    try appendShape(capture, CurrentJson.Background.head ++ .{H{ .json = ToolName }}, .{ action.action, ToolName{ .name = action.tool } });
+                    if (action.server) |server| try appendShape(capture, CurrentJson.Background.server, .{ToolName{ .name = server }});
+                    try appendShape(capture, CurrentJson.Background.tail, .{
+                        presentation(action.presentation),
+                        action.attempted_at,
+                        action.background_at,
+                        action.values,
+                        if (action.latest_value) |value| CurrentJson.BackgroundValue{ .ordinal = value.ordinal, .published_at = value.published_at, .text = reference(value.text) } else null,
+                    });
+                },
             }
         }
 
@@ -381,7 +393,7 @@ pub const shapes = struct {
     const head = .{"{\"version\":\"" ++ wire_version ++ "\",\"type\":\"session_report\",\"profile\":\""};
     const current_head = .{"{\"version\":\"" ++ wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\""};
     const facts = .{ session_text, H{ .json = CurrentJson.Settings } } ++ after_settings ++ .{H{ .json = CurrentJson.Work }} ++ after_work ++
-        .{ ListOf(CurrentJson.Recent), ",\"actions\":", H{ .json = CurrentJson.Actions }, ",\"rejected_calls\":", H{ .json = CurrentJson.RejectedCalls }, ",\"actionable_permissions\":", ListOf(CurrentJson.Actionable) };
+        .{ ListOf(CurrentJson.Recent), ",\"actions\":", H{ .json = CurrentJson.Actions }, ",\"rejected_calls\":", H{ .json = CurrentJson.RejectedCalls }, ",\"actionable_permissions\":", ListOf(CurrentJson.Actionable), ",\"background_actions\":", ListOf(CurrentJson.Background) };
     const tail_text = .{",\"execution\":"};
     pub const tail = tail_text ++ .{ H{ .json = ExecutionJson }, "}" };
     pub const current = current_head ++ .{"current"} ++ facts ++ tail;
@@ -495,6 +507,36 @@ pub const CurrentJson = struct {
     pub const RejectedCalls = struct {
         pub const openapi_name = "domainreportCurrentJsonRejectedCalls";
         pub const json_shape = .{ "{\"count\":\"", H.decimal, "\",\"items\":", ListOf(Rejected), "}" };
+    };
+    pub const Background = struct {
+        pub const openapi_name = "domainreportCurrentJsonBackground";
+        const head = .{ "{\"action\":\"", H.decimal, "\",\"tool\":" };
+        const server = .{ ",\"server\":", H{ .json = ToolName } };
+        const tail = .{
+            ",\"presentation\":",    H{ .json = protocol.ToolPresentationJson },
+            ",\"attempted_at\":",    H.optional_id,
+            ",\"background_at\":\"", H.decimal,
+            "\",\"values\":\"",      H.decimal,
+            "\",\"latest_value\":",  H{ .optional_json = BackgroundValue },
+            "}",
+        };
+        pub const openapi_shapes = .{
+            head ++ .{ "\"", H{ .tag = built_in_tool.BuiltInTool }, "\"" } ++ tail,
+            head ++ .{H{ .json = ToolName }} ++ server ++ tail,
+        };
+    };
+    pub const BackgroundValue = struct {
+        ordinal: u64,
+        published_at: u64,
+        text: Reference,
+
+        pub const openapi_name = "domainreportCurrentJsonBackgroundValue";
+        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"published_at\":\"", H.decimal, "\",\"text\":", H{ .json = Reference }, "}" };
+        pub const max_json_bytes = protocol.shapeBytes(json_shape);
+
+        pub fn writeJson(self: *const BackgroundValue, out: *std.Io.Writer) !void {
+            try protocol.writeShape(out, json_shape, .{ self.ordinal, self.published_at, self.text });
+        }
     };
     pub const Actionable = struct {
         pub const openapi_name = "domainreportCurrentJsonActionable";

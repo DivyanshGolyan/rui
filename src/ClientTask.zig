@@ -50,7 +50,6 @@ pub fn completed(self: *Self) bool {
 }
 
 pub fn cancel(self: *Self) void {
-    if (self.thread == null) return;
     self.cancellation.requestStop();
 }
 
@@ -59,6 +58,18 @@ pub fn join(self: *Self) !void {
     thread.join();
     self.thread = null;
     try self.result.outcome.?;
+}
+
+pub const Joined = struct { outcome: anyerror!void, read_failure: ?protocol_reply.ReadFailure };
+
+/// Joins a started worker and takes its read diagnostic, so the next launch starts clean.
+pub fn joinRead(self: *Self) Joined {
+    std.debug.assert(self.thread != null);
+    self.thread.?.join();
+    self.thread = null;
+    const failure = self.read_failure;
+    self.read_failure = null;
+    return .{ .outcome = self.result.outcome.?, .read_failure = failure };
 }
 
 test "ClientTask read diagnostic survives join with isolated borrowers and resets on reuse" {
@@ -82,19 +93,51 @@ test "ClientTask read diagnostic survives join with isolated borrowers and reset
     var second_code: []const u8 = "other\x1b\n";
     try first.start(std.testing.io, @ptrCast(&first_code), Worker.run);
     try second.start(std.testing.io, @ptrCast(&second_code), Worker.run);
-    try std.testing.expectError(error.CanonicalStoreFailure, first.join());
-    try std.testing.expectError(error.CanonicalStoreFailure, second.join());
-    for ([_]*const Self{ &first, &second }, [_][]const u8{ first_code, second_code }) |task, code| {
-        const failure = task.read_failure.?;
+    const first_joined = first.joinRead();
+    const second_joined = second.joinRead();
+    try std.testing.expectError(error.CanonicalStoreFailure, first_joined.outcome);
+    try std.testing.expectError(error.CanonicalStoreFailure, second_joined.outcome);
+    const failures = [_]protocol_reply.ReadFailure{ first_joined.read_failure.?, second_joined.read_failure.? };
+    for (failures, [_][]const u8{ first_code, second_code }) |failure, code| {
         try std.testing.expectEqual(@as(u16, 503), failure.status);
         try std.testing.expectEqualStrings("busy", failure.diagnostic.type.slice());
         try std.testing.expectEqualStrings(code, failure.diagnostic.code.slice());
     }
+    try std.testing.expect(first.read_failure == null and second.read_failure == null);
     first_code = "";
     try first.start(std.testing.io, @ptrCast(&first_code), Worker.run);
-    try first.join();
+    const reused = first.joinRead();
+    try reused.outcome;
+    try std.testing.expect(reused.read_failure == null);
     try std.testing.expect(first.read_failure == null);
-    try std.testing.expectEqualStrings(second_code, second.read_failure.?.diagnostic.code.slice());
+}
+
+test "ClientTask requests report cancellation until the next launch resets it" {
+    const Worker = struct {
+        fn run(_: *anyopaque, task: *Self) !void {
+            try task.requests().check();
+        }
+    };
+    var context: u8 = 0;
+    var task: Self = .{};
+    try task.requests().check();
+    task.cancel();
+    try std.testing.expectError(error.Cancelled, task.requests().check());
+    try task.start(std.testing.io, &context, Worker.run);
+    try task.join();
+}
+
+test "ClientTask worker that cancels itself joins as Cancelled" {
+    const Worker = struct {
+        fn run(_: *anyopaque, task: *Self) !void {
+            task.cancel();
+            try task.requests().check();
+        }
+    };
+    var context: u8 = 0;
+    var task: Self = .{};
+    try task.start(std.testing.io, &context, Worker.run);
+    try std.testing.expectError(error.Cancelled, task.join());
 }
 
 test "ClientTask read context binds the joined result and resets origin for each launch" {

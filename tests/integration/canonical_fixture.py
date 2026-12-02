@@ -3,6 +3,7 @@ import os
 import pathlib
 import re
 import os_semantics
+import socket
 import socketserver
 import subprocess
 import threading
@@ -40,6 +41,9 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
         self.match_record = match_record
         self.exchanges = []
         self.mutations = []
+        # Live lines spliced through the proxy; a client keeps its line open, so closing the proxy cuts them.
+        self.lines = set()
+        self.lines_lock = threading.Lock()
         staging = self.path.with_name("~" + self.path.name[1:])
         os.link(self.path, self.backend)
         bound = False
@@ -67,12 +71,51 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
             if after_restore is not None:
                 after_restore()
         finally:
-            host_process.dispose_all(self.shutdown, self.server_close,
+            host_process.dispose_all(self.shutdown, self.cut_lines, self.server_close,
                                      lambda: self.thread.join(timeout=5), self.backend.unlink)
             assert not self.thread.is_alive(), "reply proxy did not join"
 
+    def cut_lines(self):
+        with self.lines_lock:
+            lines = list(self.lines)
+        for side in lines:
+            try:
+                side.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
 
 class Exchange(socketserver.BaseRequestHandler):
+    def splice(self, first):
+        """Passes a live-line upgrade through untouched, both ways, until either side closes."""
+        self.request.settimeout(None)
+        with os_semantics.unix_stream() as backend:
+            backend.connect(str(self.server.backend))
+            backend.sendall(first)
+
+            def pump(source, sink):
+                try:
+                    while part := source.recv(65536):
+                        sink.sendall(part)
+                except OSError:
+                    pass
+                for side in (source, sink):
+                    try:
+                        side.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            with self.server.lines_lock:
+                self.server.lines.update((self.request, backend))
+            try:
+                back = threading.Thread(target=pump, args=(backend, self.request))
+                back.start()
+                pump(self.request, backend)
+                back.join(timeout=5)
+            finally:
+                with self.server.lines_lock:
+                    self.server.lines.difference_update((self.request, backend))
+
     def handle(self):
         self.request.settimeout(15)
         data = b""
@@ -82,6 +125,8 @@ class Exchange(socketserver.BaseRequestHandler):
             data += part
         head, body = data.split(b"\r\n\r\n", 1)
         fields = dict(line.split(b": ", 1) for line in head.split(b"\r\n")[1:])
+        if b"Upgrade" in fields:
+            return self.splice(head + b"\r\n\r\n" + body)
         length = int(fields[b"Content-Length"])
         while len(body) < length:
             part = self.request.recv(length - len(body))

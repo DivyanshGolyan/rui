@@ -35,6 +35,7 @@ test {
     _ = @import("widgets/cell_line.zig");
     _ = @import("widgets/List.zig");
     _ = @import("widgets/Feed.zig");
+    _ = @import("surface_dim.zig");
     _ = @import("feed_window.zig");
     _ = @import("feed_reads.zig");
     _ = @import("AppScreen.zig");
@@ -99,7 +100,7 @@ test {
     _ = @import("start_report.zig");
     _ = @import("mysql_url.zig");
     _ = @import("openapi.zig");
-    _ = @import("http1/Exchange.zig");
+    _ = @import("mcp/Exchange.zig");
     _ = @import("mcp/Call.zig");
     _ = @import("mcp/result_text.zig");
     _ = @import("mcp/result_text_golden_test.zig");
@@ -141,6 +142,7 @@ test {
     _ = @import("line.zig");
     _ = @import("line_wire.zig");
     _ = @import("line_client.zig");
+    _ = @import("line_client_tests.zig");
     _ = @import("server_execution.zig");
     _ = @import("model_timing_owner_tests.zig");
     _ = @import("server_host.zig");
@@ -173,6 +175,8 @@ test {
     _ = @import("find_tools_tests.zig");
     _ = @import("mcp_refresh_tests.zig");
     _ = @import("skills.zig");
+    _ = @import("repository.zig");
+    _ = @import("agents_md.zig");
     _ = @import("session_skills.zig");
     _ = @import("client.zig");
     _ = @import("cli.zig");

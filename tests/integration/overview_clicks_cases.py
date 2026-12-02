@@ -50,7 +50,7 @@ def finished(report):
 
 
 def row_of(frame, label):
-    found = [n + 1 for n, line in enumerate(frame.split("\n")) if re.match(rf"   (?:[│╰ ] )*. {re.escape(label)}( |$)", line)]
+    found = [n + 1 for n, line in enumerate(frame.split("\n")) if re.match(rf"   . (?:  )*{re.escape(label)}( |$)", line)]
     assert len(found) == 1, (label, found, frame)
     return found[0]
 
@@ -61,13 +61,19 @@ def line_of(frame, predicate, description):
     return found[0]
 
 
+def click_new_chat(screen, frame):
+    """Click the `+` new-chat mark at the right end of the tab row."""
+    row = line_of(frame, lambda line: "Chats  Archived" in line, "tab row")
+    screen.click(frame.split("\n")[row - 1].rindex("+") + 1, row)
+
+
 def click_label(screen, frame, label):
     row = row_of(frame, label)
     screen.click(frame.split("\n")[row - 1].index(label) + 1, row)
 
 
 def is_overview(frame):
-    return "+ New chat" in frame and "Settings" in frame and "enter open" not in frame and "What shall we work on?" not in frame and not chat_footer_shown(frame)
+    return "Chats  Archived" in frame and "Settings" in frame and "enter open" not in frame and "What shall we work on?" not in frame and not chat_footer_shown(frame)
 
 
 def conversation_of(screen, label):
@@ -125,7 +131,7 @@ def opening_and_views():
             panel = screen.wait(lambda frame: "earlier message" in frame and "tool output" in frame, "the keys panel")
             assert all(stale not in panel for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice")), panel
             under = panel.split("\n")[alpha_row - 1]
-            edges = [col for col, char in enumerate(under) if char in "\u2506|"]
+            edges = [col for col, char in enumerate(under) if char in "\u2595\u258f\u2506|"]
             assert len(edges) == 2 and "alpha" in under[:edges[0]], (under, panel)
             inside = under[edges[0] + 1:edges[1]]
             assert inside.strip(), (under, panel)
@@ -158,11 +164,12 @@ def flat_list():
             assert any(re.fullmatch(r"     (?:lead|peer-[0-6]) +(?:now|\d+[mhd])", line) for line in lines), listed
             assert not any(re.fullmatch(r"   \S.* · \d+", line) for line in lines), listed
             assert " more" not in listed, listed
-            screen.click(4, line_of(listed, lambda line: "+ New chat" in line, "New chat"))
+            click_new_chat(screen, listed)
             screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), "New Session opens chat")
             listed = back_to_overview(screen, *peers_by_label)
             lines = listed.split("\n")
-            assert all(re.match(r"   [│╰]   peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
+            # Nesting is indent only: no guide glyph, the mark keeps its column and the name moves in two cells.
+            assert all(re.match(r"   [^│╰] {3}peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
             label = max(peers_by_label, key=lambda peer: row_of(listed, peer))
             click_label(screen, listed, label)
             screen.wait(lambda frame: conversation_of(screen, label)(frame) and "peer done" in frame,
@@ -174,7 +181,7 @@ def flat_list():
 def empty_list():
     for columns in (46, 140):
         with world("clicks-empty", {"first task": answer("new", "first task answered")}) as w, w.overview(columns=columns, rows=30) as screen:
-            frame = screen.wait(lambda frame: "+ New chat" in frame and "No chats yet." in frame,
+            frame = screen.wait(lambda frame: "Chats  Archived" in frame and "No chats yet." in frame,
                                 "listed empty view")
             assert "What shall we work on?" not in frame, frame
             known = {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]}
@@ -183,7 +190,7 @@ def empty_list():
             for gesture in ("click", "Enter"):
                 before = set((w.home / ".config/rui/requests").glob("*.json"))
                 if gesture == "click":
-                    screen.click(4, line_of(frame, lambda line: "+ New chat" in line, "New Session"))
+                    click_new_chat(screen, frame)
                 else:
                     screen.keys(b"\x1b[H\r")
                 chat = screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), f"{gesture} opens an empty chat")
@@ -201,7 +208,7 @@ def empty_list():
                 assert json.loads(captured.read_bytes())["kind"] == "configure", captured.read_text()
                 if gesture == "Enter":
                     screen.keys(b"first task")
-                    screen.contains("› first task")
+                    screen.wait(lambda _: screen.capture.draft("first task", 10), "typing reaches the new chat")
                     screen.keys(b"\r")
                     screen.contains("first task answered")
                     wait_for_host(w, [created], finished, "the chat Message finishes")
@@ -228,9 +235,9 @@ def wide_launch_reuses_empty():
         for _ in range(2):
             with w.overview(columns=140, rows=30, keep_launch=True) as screen:
                 screen.keys(b"hello")
-                screen.wait(lambda _: screen.capture.draft("hello", 7), "typing reaches the launch input")
+                screen.wait(lambda _: screen.capture.draft("hello", 5), "typing reaches the launch input")
                 screen.keys(b"\x7f" * 5)
-                screen.wait(lambda _: screen.capture.draft("", 2), "empty launch draft")
+                screen.wait(lambda _: screen.capture.draft("", 0), "empty launch draft")
                 back_to_overview(screen)
             rows = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
             references = {row["reference"] for row in rows}

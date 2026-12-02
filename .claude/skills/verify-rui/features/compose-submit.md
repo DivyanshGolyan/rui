@@ -1,6 +1,6 @@
 # Compose and submit
 
-The user types a request at `› `, sees exactly that text in the composer, presses Enter once and gets one answer. Exactly one Message is admitted, with one capture key.
+The user types a request in the composer box, sees exactly that text there, presses Enter once and gets one answer. Exactly one Message is admitted, with one capture key.
 
 ## Sub-features
 
@@ -32,8 +32,8 @@ Preconditions:
 - Note the provider request count first: `jq -s 'map(select(.kind))|length' "$RUN/evidence/provider.jsonl"`.
 
 - **Scripted proof.** Run `$V journey "$RUN" j1 --surface tmux-detached` (or `pty` / `tmux-attached`). It prints a PASS/ISSUES verdict and writes `evidence/journey-j1.json`.
-- **Open.** Run `$V term "$RUN" c1 --surface pty` and `$V wait "$RUN" c1 --marker '›' --composer`. A frame shows the conversation with the cursor on `› `. Record its gen as G0.
-- **Draft.** Run `$V send "$RUN" c1 --text 'Investigate the failing test'` and `$V wait "$RUN" c1 --marker '› Investigate the failing test' --after G0`. The caret row equals `› Investigate the failing test`, the cursor x is 2 plus the text length, and the provider count is unchanged.
+- **Open.** Run `$V term "$RUN" c1 --surface pty` and `$V wait "$RUN" c1 --composer`. A frame shows the conversation with the cursor in the composer box. Record its gen as G0.
+- **Draft.** Run `$V send "$RUN" c1 --text 'Investigate the failing test'` and `$V wait "$RUN" c1 --marker 'Investigate the failing test' --composer --after G0`. The cursor's row of the box reads `Investigate the failing test` from the box's left edge, the cursor sits the text length past that edge, and the provider count is unchanged.
 - **Paste.** Run `$V send "$RUN" c1 --hex 1b5b3230307e6c696e65310a6c696e65321b5b3230317e` (`ESC[200~line1\nline2ESC[201~`). The draft shows two lines and nothing is sent.
 - **Submit.** Run `$V send "$RUN" c1 --keys Enter` and `$V wait "$RUN" c1 --marker 'Fixture answer' --composer --after G1`. Exactly one new `provider.jsonl` entry exists, and its `user_text` is the exact draft.
 - **Capture.** Run `$V rui "$RUN" request list` and diff it against the earlier list. One new key appears. Its capture `HOME/.config/rui/requests/KEY.json` has `text.value` equal to the draft, and `request inspect --store STORE --key KEY` shows `kind: message` with `input.bytes` equal to the text length. `input.sha256` is Rui's domain-separated digest, not a plain sha256.

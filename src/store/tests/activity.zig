@@ -229,7 +229,7 @@ test "every activity row is dated by the fact that owns it" {
                     .turn_ended => 107,
                     .stop => 108,
                     .approval_requested => 104,
-                    .hosted_call, .received, .session_changed, .compacted, .instruction, .skill => unreachable,
+                    .hosted_call, .received, .session_changed, .compacted, .instruction, .skill, .agents_md => unreachable,
                 };
                 try std.testing.expectEqual(expected, item.at);
                 seen.insert(item.value);
@@ -445,8 +445,10 @@ test "live tool activity survives completed Turns and split result pages" {
             const session = try configureTestSession(&storage, "live-config");
             try submitTestMessage(&storage, &tmp, "live-input", "input", session.slice(), "propose");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            var identities: [20][24]u8 = undefined;
-            var calls: [20]TestingCall = undefined;
+            // Four calls more than a page carries, so the oldest fall outside its window.
+            const window = protocol.CallActivity.max_entries;
+            var identities: [window + 4][24]u8 = undefined;
+            var calls: [window + 4]TestingCall = undefined;
             for (&calls, &identities, 0..) |*call, *identity, index| {
                 const id = try std.fmt.bufPrint(identity, "live-{d}", .{index});
                 call.* = .{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "", .decoded_arguments = "" };
@@ -460,11 +462,11 @@ test "live tool activity survives completed Turns and split result pages" {
             try std.testing.expect(page.more);
             try std.testing.expectEqual(page.items[page.count - 1].position, page.aggregates.?.as_of);
             for (page.items[0..page.count]) |item| try std.testing.expect(item.value != .tool_result);
-            try std.testing.expectEqual(@as(u64, 20), page.aggregates.?.call_activity.total);
-            try std.testing.expectEqual(@as(usize, 3), page.aggregates.?.call_activity.count);
+            try std.testing.expectEqual(@as(u64, calls.len), page.aggregates.?.call_activity.total);
+            try std.testing.expectEqual(@as(usize, window), page.aggregates.?.call_activity.count);
             for (page.aggregates.?.call_activity.entries, 0..) |entry, index| {
                 try std.testing.expectEqual(binding.operation_id, entry.operation);
-                try std.testing.expectEqual(index, entry.ordinal);
+                try std.testing.expectEqual(@as(u64, calls.len - window + index), entry.ordinal);
                 try std.testing.expect(entry.presentation.code == .unknown_tool);
             }
             const last = page.items[page.count - 1];
@@ -534,9 +536,9 @@ test "live tool activity counts calls past the sixteenth Operation" {
             try request.session.set(session.slice());
             const page = try store_core.activityPageForTesting(&storage, request);
             const after = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE acceptance_position>?1", .{page.items[page.count - 1].position});
-            try std.testing.expect(after > 16);
+            try std.testing.expect(after > protocol.CallActivity.max_entries);
             try std.testing.expectEqual(after, page.aggregates.?.call_activity.total);
-            try std.testing.expectEqual(@as(usize, 3), page.aggregates.?.call_activity.count);
+            try std.testing.expectEqual(@as(usize, protocol.CallActivity.max_entries), page.aggregates.?.call_activity.count);
             try std.testing.expect(page.aggregates.?.call_activity.entries[0].operation > first);
         }
     }.run);
@@ -1352,9 +1354,9 @@ test "skill rows serve each skill a Message bound, at its own position" {
             const session = try configureTestSession(&storage, "skill-rows-config");
             inline for (0..turns) |turn| {
                 const key = std.fmt.comptimePrint("skill-rows-{d}", .{turn});
-                try store_testing.submitTestMessageWithSkills(&storage, &tmp, key, key, session.slice(), "use the skills", &.{
+                try store_testing.submitTestMessageBound(&storage, &tmp, key, key, session.slice(), "use the skills", .{ .skills = &.{
                     .{ .name = name(turn, 1), .bytes = text(turn, 1) }, .{ .name = name(turn, 2), .bytes = text(turn, 2) },
-                });
+                } });
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, key, &.{.{ .encoded = "ok", .decoded = "ok" }});
             }
@@ -1441,6 +1443,7 @@ test "every kind of Conversation entry a model is given has an Activity row at i
                 .user => &.{.user},
                 .instruction => &.{.instruction},
                 .skill => &.{.skill},
+                .agents_md => &.{.agents_md},
                 .provider_output => &.{ .assistant, .call, .hosted_call, .compacted },
                 .tool_results => &.{.tool_result},
                 .operation => &.{.model_call},
@@ -1464,8 +1467,9 @@ test "every kind of Conversation entry a model is given has an Activity row at i
             var update = try completeConfiguration("complete-update", session.slice(), workspace, "model-a");
             update.configuration.instructions = try testingBytesContent(&tmp, "complete-update-text", second);
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            try store_testing.submitTestMessageWithSkills(&storage, &tmp, "complete-input", "complete-input", session.slice(), "propose", &.{
-                .{ .name = "complete-a", .bytes = "skill text a" }, .{ .name = "complete-b", .bytes = "skill text b" },
+            try store_testing.submitTestMessageBound(&storage, &tmp, "complete-input", "complete-input", session.slice(), "propose", .{
+                .skills = &.{ .{ .name = "complete-a", .bytes = "skill text a" }, .{ .name = "complete-b", .bytes = "skill text b" } },
+                .agents_md = &.{.{ .directory = "/complete", .text = "# AGENTS.md instructions for /complete\n\n<INSTRUCTIONS>\nagents text\n</INSTRUCTIONS>" }},
             });
             const calling = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, calling, "complete-calls");

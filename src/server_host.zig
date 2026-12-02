@@ -259,7 +259,9 @@ test "the hidden serve options narrow a Host" {
 
 pub const HookProgress = struct {
     response_write_once_spent: bool = false,
-    retry_recovery: enum { initial, held, released } = .initial,
+    retry_recovery: RetryRecovery = .initial,
+
+    pub const RetryRecovery = @import("retry_recovery_hold.zig").RetryRecovery;
 };
 
 pub const Phase = enum(u8) { open, fenced, ending, stopping };
@@ -615,18 +617,17 @@ pub const Probes = struct {
     }
 
     fn holdRetryRecovery(self: *Probes) ?[]const u8 {
-        if (self.hook_progress.retry_recovery != .initial) return null;
         const path = self.hooks.retry_recovery_gate_path orelse return null;
-        if (!testGateActive(path)) return null;
-        self.hook_progress.retry_recovery = .held;
-        return path;
+        const before = self.hook_progress.retry_recovery;
+        self.hook_progress.retry_recovery = before.next(.{ .retried = if (testGateActive(path)) .present else .absent });
+        return if (before == .initial and self.hook_progress.retry_recovery == .held) path else null;
     }
 
     pub fn releaseRetryRecovery(self: *Probes) bool {
-        if (self.hook_progress.retry_recovery != .held) return false;
-        if (testGateActive(self.hooks.retry_recovery_gate_path.?)) return true;
-        self.hook_progress.retry_recovery = .released;
-        return false;
+        const path = self.hooks.retry_recovery_gate_path orelse return false;
+        const before = self.hook_progress.retry_recovery;
+        self.hook_progress.retry_recovery = before.next(.{ .released_check = if (testGateActive(path)) .present else .absent });
+        return before == .held and self.hook_progress.retry_recovery == .held;
     }
 
     fn bashReclaimGatePresent(self: *const Probes) ?bool {

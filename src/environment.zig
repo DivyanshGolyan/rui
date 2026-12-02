@@ -79,6 +79,14 @@ pub const Rank = struct {
     }
 };
 
+/// The HOME a child sees: the overlay's when the Session has one, else the Host's.
+pub fn childHome(base: ?Value, facts: HostFacts) ?[]const u8 {
+    const value = base orelse return facts.home;
+    var entries = std.mem.splitScalar(u8, value, 0);
+    while (entries.next()) |entry| if (std.mem.startsWith(u8, entry, "HOME=")) return entry["HOME=".len..];
+    return null;
+}
+
 pub fn childBlock(arena: std.mem.Allocator, base: ?Value, facts: HostFacts, identity: Identity) error{OutOfMemory}!Block {
     const inherited = if (base) |value| std.mem.count(u8, value, "\x00") else 0;
     const block = try arena.allocSentinel(?[*:0]const u8, inherited + 5 + @intFromBool(identity.runtime_dir != null), null);
@@ -143,7 +151,7 @@ fn variable(arena: std.mem.Allocator, name: []const u8, value: []const u8) error
     return std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ name, value }, 0);
 }
 
-test "childBlock over every base, directory, HOME and sender handle" {
+test "childBlock and childHome over every base, directory, HOME and sender handle" {
     const system = "/usr/bin:/bin";
     const bases = [_]?Value{
         null,
@@ -198,6 +206,11 @@ test "childBlock over every base, directory, HOME and sender handle" {
             }
             try std.testing.expectEqual(count, block.len);
             for (expected[0..count], block) |want, got| try std.testing.expectEqualStrings(want, std.mem.span(got.?));
+            var seen: ?[]const u8 = null;
+            for (block) |entry| if (std.mem.startsWith(u8, std.mem.span(entry.?), "HOME=")) {
+                seen = std.mem.span(entry.?)["HOME=".len..];
+            };
+            try std.testing.expectEqualDeep(seen, childHome(base, facts));
         };
     };
 }

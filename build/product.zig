@@ -315,11 +315,13 @@ fn configureTransportWithIdentity(
     const optimize = compile.root_module.optimize.?;
     const url = addUrl(b);
     compile.root_module.addImport("url", url);
+    const http1 = addHttp1(b);
+    compile.root_module.addImport("http1", http1);
     compile.root_module.addImport("mysql_limits", addMysqlLimits(b));
     const os = useOs(b, compile.root_module);
     const tls_client = addTlsClient(b, target, optimize, maybe_pinned, url, os) orelse return;
     compile.root_module.addImport("tls_client", tls_client);
-    compile.root_module.addImport("h2", addH2(b, target, optimize, maybe_pinned, test_poll, tls_client));
+    compile.root_module.addImport("h2", addH2(b, target, optimize, maybe_pinned, test_poll, tls_client, http1));
 }
 
 pub fn addTestPoll(b: *std.Build) *std.Build.Module {
@@ -334,6 +336,36 @@ pub fn addTransportEnvironment(b: *std.Build) *std.Build.Module {
 
 pub fn addUrl(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/url.zig") });
+}
+
+pub fn addUrlRoot(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = addUrl(b);
+    module.resolved_target = target;
+    module.optimize = .ReleaseSafe;
+    return module;
+}
+
+pub fn addHttp1(b: *std.Build) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("src/http1/http1.zig") });
+}
+
+pub fn addHttp1Root(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = addHttp1(b);
+    module.resolved_target = target;
+    module.optimize = .ReleaseSafe;
+    return module;
+}
+
+/// A module rooted at a `src/` file that reaches `host_settings.zig` outside the product build, such as an
+/// integration client. The named imports that file needs are listed here once, so every such module gains a new one
+/// together instead of each hand-listed set breaking separately.
+pub fn addSettingsReader(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = .ReleaseSafe });
+    configurePosix(b, module);
+    module.addImport("url", addUrl(b));
+    module.addImport("mysql_limits", addMysqlLimits(b));
+    module.addImport("http1", addHttp1(b));
+    return module;
 }
 
 /// The MySQL credential bounds. A named module because the `mysql_connection` module roots at
@@ -406,6 +438,7 @@ pub fn addH2(
     maybe_pinned: ?PinnedTransport,
     test_poll: *std.Build.Module,
     tls_client: *std.Build.Module,
+    http1: *std.Build.Module,
 ) *std.Build.Module {
     const module = b.createModule(.{
         .root_source_file = b.path("src/h2/h2.zig"),
@@ -414,6 +447,7 @@ pub fn addH2(
         .link_libc = true,
     });
     module.addImport("url", tls_client.import_table.get("url").?);
+    module.addImport("http1", http1);
     module.addImport("os", tls_client.import_table.get("os").?);
     module.addImport("test_poll", test_poll);
     module.addImport("tls_client", tls_client);

@@ -1,8 +1,6 @@
 const std = @import("std");
 const Text = @import("../TerminalText.zig");
 
-pub const user_line = Text.user_leader;
-
 var storage: [16 * 1024]u8 = undefined;
 
 pub fn visible(bytes: []const u8) []const u8 {

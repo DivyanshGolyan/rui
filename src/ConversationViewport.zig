@@ -11,7 +11,43 @@ const display_text = @import("display_text.zig");
 pub const Document = Sized(capacity, true);
 pub const Method = gwidth.Method;
 
-const prose_width = 88;
+pub const column_width = 84;
+/// Widest a sent message's text runs before it wraps; a bubble never grows past this many cells.
+pub const bubble_text_width = 56;
+/// Tinted cells either side of a bubble's text.
+const bubble_padding = 2;
+/// Bytes from which a sent message's widest line is measured once, when the document's text settles. Messages are disjoint
+/// spans of the text, so a document of `limit` bytes holds at most `limit / measured_message_bytes` of them; a shorter message
+/// is measured from its own few lines each time it is laid out.
+const measured_message_bytes = 64;
+pub const Span = struct { x: u16, width: u16 };
+/// What a line says that a person can reveal: their sent message, or an answer.
+pub const Said = enum { sent, answer };
+/// Where one printed line sits in a view `width` wide. Pure; draw, lineRows and selection reach it only via printLine.
+pub const Box = struct { band: Span, text: Span };
+
+/// A view is exactly the feed column (`feedColumn` places it), so a line fills it and nothing it paints can pass the column's edges.
+/// A line without `message` has its text and band fill the view. A sent message (`message` = its shown cells) is a bubble on the
+/// view's right edge: its band hugs its text up to `bubble_text_width` with `bubble_padding` cells either side. A view too narrow
+/// for the padding leaves the bubble unpadded.
+pub fn box(width: u16, message: ?u16) Box {
+    const whole: Span = .{ .x = 0, .width = width };
+    const cells = message orelse return .{ .band = whole, .text = whole };
+    if (width < 2 * bubble_padding + 1) return .{ .band = whole, .text = whole };
+    const text_width = @max(1, @min(cells, bubble_text_width, width - 2 * bubble_padding));
+    const band_width = text_width + 2 * bubble_padding;
+    const band_x = width - band_width;
+    return .{ .band = .{ .x = band_x, .width = band_width }, .text = .{ .x = band_x + bubble_padding, .width = text_width } };
+}
+
+/// The feed column in a pane `width` wide whose feed is inset `inset` cells from its left edge, in pane columns: at most
+/// `column_width` cells, centred in the rest of the pane. The feed, the activity under it and the composer are each drawn
+/// exactly this wide, so they share both edges.
+pub fn feedColumn(width: u16, inset: u16) Span {
+    const room = width -| inset;
+    const w = @min(column_width, room);
+    return .{ .x = @min(width, inset) + (room - w) / 2, .width = w };
+}
 
 pub const capacity = 256 * 1024;
 pub const widest_cluster = display_text.widest_cluster;
@@ -54,13 +90,11 @@ pub const Colours = struct {
 
 pub const RetainedStyle = u16;
 const body_bit: RetainedStyle = 1 << 8;
-const feed_inset: u16 = 2;
 
 const user_message_bit: RetainedStyle = 1 << 10;
 const user_start_bit: RetainedStyle = 1 << 11;
 const user_end_bit: RetainedStyle = 1 << 12;
 const full_width_bit: RetainedStyle = 1 << 13;
-const decoration_bit: RetainedStyle = 1 << 14;
 const leader_bit: RetainedStyle = 1 << 9;
 const quoted_bit: RetainedStyle = 1 << 15;
 
@@ -70,7 +104,7 @@ const linked_index: u8 = 6;
 const address_index: u8 = 7;
 
 pub fn seamStyle(value: RetainedStyle) RetainedStyle {
-    return (value & (body_bit | user_message_bit | user_start_bit | user_end_bit | full_width_bit | decoration_bit | leader_bit | quoted_bit)) | (if (foregroundIndex(value) == code_index) @as(RetainedStyle, code_index) << 3 else 0);
+    return (value & (body_bit | user_message_bit | user_start_bit | user_end_bit | full_width_bit | leader_bit | quoted_bit)) | (if (foregroundIndex(value) == code_index) @as(RetainedStyle, code_index) << 3 else 0);
 }
 
 fn foregroundIndex(value: RetainedStyle) u8 {
@@ -83,9 +117,6 @@ fn isLinked(value: RetainedStyle) bool {
 }
 const user_bit: RetainedStyle = 1 << 6;
 const summary_bit: RetainedStyle = 1 << 7;
-pub const sidenote_width = 40;
-const sidenote_margin = 7;
-const sidenote_cells = 5;
 
 fn isSidenote(value: RetainedStyle) bool {
     return value & (user_bit | summary_bit) == summary_bit;
@@ -153,9 +184,44 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         top: ?Position = null,
         width_method: gwidth.Method = .wcwidth,
         escaped: ?Mark = null,
-        sidenotes: bool = false,
         quotes: bool = false,
         replacements: u32 = 0,
+        measured: Measured = .{},
+
+        /// The sent messages of at least `measured_message_bytes` bytes in the settled text, in document order: each one's line
+        /// span and the cells of its widest shown line. It describes the text only while `escapeOwed()` is false.
+        const Measured = struct {
+            const most = if (styled) limit / measured_message_bytes else 0;
+            comptime {
+                std.debug.assert(limit <= std.math.maxInt(u32));
+            }
+            count: usize = 0,
+            heads: [most]u32 = undefined,
+            ends: [most]u32 = undefined,
+            cells: [most]u16 = undefined,
+
+            fn add(self: *Measured, head: usize, end: usize, cells: u16) void {
+                if (most == 0) unreachable;
+                std.debug.assert(self.count < most and (self.count == 0 or self.ends[self.count - 1] <= head));
+                self.heads[self.count] = @intCast(head);
+                self.ends[self.count] = @intCast(end);
+                self.cells[self.count] = cells;
+                self.count += 1;
+            }
+
+            /// The widest line of the measured message whose span holds `offset`, or null when no measured message does.
+            fn cellsAt(self: *const Measured, offset: usize) ?u16 {
+                if (most == 0) return null;
+                var low: usize = 0;
+                var high = self.count;
+                while (low < high) {
+                    const middle = low + (high - low) / 2;
+                    if (self.heads[middle] <= offset) low = middle + 1 else high = middle;
+                }
+                if (low == 0 or offset >= self.ends[low - 1]) return null;
+                return self.cells[low - 1];
+            }
+        };
 
         pub fn append(self: *Self, input: []const u8) !void {
             if (!styled) return self.appendText(input);
@@ -175,10 +241,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                             if (self.length != 0 and !self.user_start_pending and self.styles[self.length - 1] & user_message_bit != 0) self.styles[self.length - 1] |= user_end_bit;
                             self.style &= ~user_message_bit;
                             self.user_start_pending = false;
-                        } else if (std.mem.eql(u8, code, TerminalText.decoration_on)) {
-                            self.style |= decoration_bit;
-                        } else if (std.mem.eql(u8, code, TerminalText.decoration_off)) {
-                            self.style &= ~decoration_bit;
                         } else if (std.mem.eql(u8, code, TerminalText.leader_on)) {
                             self.style |= leader_bit;
                         } else if (std.mem.eql(u8, code, TerminalText.quoted_leader_on)) {
@@ -313,11 +375,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (position >= self.length) return false;
             if (!styled) return true;
             const value = self.styles[position];
-            return !self.inlineDecoration(position) and !isSidenote(value) and !self.hidden(position);
-        }
-
-        pub fn inlineDecoration(self: *const Self, position: usize) bool {
-            return styled and self.styles[position] & decoration_bit != 0;
+            return !isSidenote(value) and !self.hidden(position);
         }
 
         pub fn clear(self: *Self) void {
@@ -348,8 +406,33 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn prepare(self: *Self) !void {
-            if (self.escapeOwed()) try self.escape();
+            if (!self.escapeOwed()) return;
+            try self.escape();
+            self.settle();
+        }
+
+        /// Records the resident text as escaped under the current mark and measures its long sent messages. Every change to
+        /// the text ends here or changes the mark, so `measured` is current whenever no escape is owed. The one exception,
+        /// closing the last message, marks the text's last byte user_end_bit, where every walk of that message already ends.
+        fn settle(self: *Self) void {
             self.escaped = self.currentMark();
+            if (!styled) return;
+            self.measured.count = 0;
+            var head: ?usize = null;
+            var line: ?usize = if (self.text().len == 0) null else 0;
+            while (line) |start| : (line = self.nextLine(start)) {
+                const sent = self.lineKind(start, self.lineMarker(start)) == .user_message;
+                if (head) |opened| if (!sent or self.lineHas(start, user_start_bit)) {
+                    self.measureMessage(opened, start);
+                    head = null;
+                };
+                if (sent and head == null) head = start;
+            }
+            if (head) |opened| self.measureMessage(opened, self.text().len);
+        }
+
+        fn measureMessage(self: *Self, head: usize, end: usize) void {
+            if (end - head >= measured_message_bytes) self.measured.add(head, end, self.widestFrom(head));
         }
 
         fn escape(self: *Self) !void {
@@ -448,6 +531,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             output,
             selected,
 
+            /// Whether the line's band is tinted: a coloured band for any non-plain kind, and the reverse-video band of a user message without colour.
+            fn paintsBand(kind: Line, colour: bool) bool {
+                return kind != .plain and (colour or kind == .user_message);
+            }
+
             fn style(kind: Line, colour: bool, base: vaxis.Style, colours: Colours) vaxis.Style {
                 var result = base;
                 if (!colour) {
@@ -465,6 +553,17 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
         };
 
+        /// Whether any byte of the line at `offset`, its newline included, carries style bit `bit`.
+        fn lineHas(self: *const Self, offset: usize, bit: RetainedStyle) bool {
+            if (!styled) return false;
+            const end = self.lineEnd(offset);
+            const after = end + @intFromBool(end < self.length);
+            for (self.styles[offset..after]) |value| {
+                if (value & bit != 0) return true;
+            }
+            return false;
+        }
+
         fn lineKind(self: *const Self, offset: usize, mark: ?LineMarker) Line {
             if (mark) |value| switch (value.marker) {
                 .output => return .output,
@@ -472,28 +571,50 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 .heading => if (self.headingOpen(offset)) return .selected,
             };
             if (styled and offset < self.length and foregroundIndex(self.styles[offset]) == code_index) return .code;
-            if (styled) {
-                const end = self.lineEnd(offset);
-                const after = end + @intFromBool(end < self.length);
-                for (self.styles[offset..after]) |value| {
-                    if (value & user_message_bit != 0) return .user_message;
-                }
-            }
+            if (self.lineHas(offset, user_message_bit)) return .user_message;
             return .plain;
         }
 
-        fn timestampShown(self: *const Self, start: usize, end: usize) bool {
-            if (!styled) return true;
-            var previous_end = start;
-            while (previous_end > 0) {
-                previous_end -= 1;
-                if (!isSidenote(self.styles[previous_end])) continue;
-                previous_end += 1;
-                var previous_start = previous_end;
-                while (previous_start > 0 and isSidenote(self.styles[previous_start - 1])) previous_start -= 1;
-                return !std.mem.eql(u8, self.bytes[previous_start..previous_end], self.bytes[start..end]);
+        /// Cells the text in `from..end` shows: graphemes of hidden links are left out, as printRange leaves them out.
+        fn shownCells(self: *const Self, from: usize, end: usize) usize {
+            const text_bytes = self.bytes[from..end];
+            var cells: usize = 0;
+            var clusters = unicode.graphemeIterator(text_bytes);
+            while (clusters.next()) |cluster| {
+                const position = from + cluster.start;
+                if (self.hidden(position) or (styled and isSidenote(self.styles[position]))) continue;
+                cells += gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
             }
-            return true;
+            return cells;
+        }
+
+        /// Cells of the sent message holding the line at `offset`: the widest shown line of the message.
+        /// A message of `measured_message_bytes` or more was measured when the text settled; a shorter one walks its lines.
+        fn messageCells(self: *const Self, offset: usize) u16 {
+            if (!self.escapeOwed()) if (self.measured.cellsAt(offset)) |cells| return cells;
+            var head = offset;
+            while (!self.headsMessage(head)) head = self.previousLine(head).?;
+            return self.widestFrom(head);
+        }
+
+        /// Whether the sent line at `offset` begins its message: it holds user_start_bit, or no sent line precedes it.
+        fn headsMessage(self: *const Self, offset: usize) bool {
+            if (self.lineHas(offset, user_start_bit)) return true;
+            const previous = self.previousLine(offset) orelse return true;
+            return self.lineKind(previous, self.lineMarker(previous)) != .user_message;
+        }
+
+        /// The widest shown line from the message head at `head` through its user_end_bit line, or through the last sent line.
+        fn widestFrom(self: *const Self, head: usize) u16 {
+            var widest: usize = 0;
+            var line: ?usize = head;
+            while (line) |start| {
+                widest = @max(widest, self.shownCells(start, self.lineEnd(start)));
+                if (self.lineHas(start, user_end_bit)) break;
+                line = self.nextLine(start);
+                if (line) |next| if (self.lineKind(next, self.lineMarker(next)) != .user_message) break;
+            }
+            return std.math.cast(u16, widest) orelse std.math.maxInt(u16);
         }
 
         pub fn printLine(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) u16 {
@@ -503,55 +624,56 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var top = false;
             var lower_cap = false;
             if (styled and kind == .user_message) {
-                for (self.styles[offset..after]) |value| {
-                    top = top or value & user_start_bit != 0;
-                    lower_cap = lower_cap or value & user_end_bit != 0;
-                }
-                if (after == self.length and self.style & user_message_bit != 0) lower_cap = true;
+                top = self.lineHas(offset, user_start_bit);
+                lower_cap = self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
             }
             const body_row = row + @as(i17, @intFromBool(top));
             const can_colour = colour and !colours.no_depth;
-            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours);
+            // Geometry depends on the line kind and its text cells alone, so measuring, drawing and selection agree at every colour depth.
+            const geometry = self.lineBox(window.width, offset, kind);
+            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry);
             if (commit and kind == .user_message) {
-                if (top) paintCap(window, row, can_colour, base, colours);
-                if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), can_colour, base, colours);
+                if (top) paintCap(window, row, geometry.band, can_colour, base, colours);
+                if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), geometry.band, can_colour, base, colours);
             }
             return used + @as(u16, @intFromBool(top)) + @as(u16, @intFromBool(lower_cap));
         }
 
-        fn paintCap(window: vaxis.Window, row: i17, colour: bool, base: vaxis.Style, colours: Colours) void {
+        fn lineBox(self: *const Self, width: u16, offset: usize, kind: Line) Box {
+            return box(width, if (kind == .user_message) self.messageCells(offset) else null);
+        }
+
+        fn paintCap(window: vaxis.Window, row: i17, band: Span, colour: bool, base: vaxis.Style, colours: Colours) void {
             if (row < 0 or row >= window.height) return;
             var style = base;
             if (colour) style.bg = colours.user_band else style.reverse = true;
-            window.child(.{ .y_off = row, .height = 1 }).fill(.{ .style = style });
+            window.child(.{ .x_off = band.x, .y_off = row, .width = band.width, .height = 1 }).fill(.{ .style = style });
         }
 
-        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) u16 {
+        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box) u16 {
             const end = self.lineEnd(offset);
             const mark = self.lineMarker(offset);
             const content_start = if (mark) |value| value.end else offset;
             const kind = self.lineKind(offset, mark);
             const output = kind == .output;
             const plain = kind.style(colour, base, colours);
-            if (commit and (colour or kind == .user_message) and kind != .plain) {
-                const used = self.printBody(window, row, offset, false, colour, base, colours);
+            if (commit and kind.paintsBand(colour)) {
+                const used = self.printBody(window, row, offset, false, colour, base, colours, geometry);
                 const first_row: i32 = @max(row, 0);
                 const last_row: i32 = @min(@as(i32, row) + used, window.height);
-                if (last_row > first_row) window.child(.{ .y_off = @intCast(first_row), .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
+                if (last_row > first_row) window.child(.{ .x_off = geometry.band.x, .y_off = @intCast(first_row), .width = geometry.band.width, .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
             }
             if (kind == .code) {
-                const line = window.child(.{ .y_off = row });
+                const line = window.child(.{ .x_off = geometry.text.x, .y_off = row, .width = geometry.text.width });
                 var leading: usize = offset;
                 while (leading < end and (self.bytes[leading] == ' ' or self.bytes[leading] == '\t')) leading += 1;
                 const indent = @min(display_text.width(self.bytes[offset..leading], .{ .viewport = self.width_method }), line.width -| 1);
                 if (commit) _ = self.printRange(line.child(.{ .width = indent, .height = 1 }), offset, leading, .word, false, true, colour, plain, colours);
                 return rowsUsed(self.printRange(line.child(.{ .x_off = indent }), leading, end, .word, false, commit, colour, plain, colours));
             }
-            var user = false;
             var single = styled and end != offset;
             var note: ?struct { start: usize, end: usize } = null;
             if (styled) for (self.styles[offset..end], offset..) |value, index| {
-                if (value & user_bit != 0) user = true;
                 if (!isSidenote(value)) {
                     if (value & (user_bit | summary_bit) != user_bit | summary_bit) single = false;
                     continue;
@@ -560,17 +682,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             };
             if (output) single = true;
             const shown = if (note) |range| (if (range.end == end) range.start else end) else end;
-            const margin: u16 = if (styled and self.sidenotes and window.width >= sidenote_width) sidenote_margin + (if (kind == .user_message) feed_inset else 0) else 0;
-            const inset: u16 = if (kind == .user_message) @min(feed_inset, window.width) else 0;
-            const right: u16 = if (kind == .user_message and margin == 0) @min(feed_inset, window.width -| inset) else 0;
-            const available = window.width -| margin -| inset -| right;
-            const prose = styled and offset < self.length and (self.styles[offset] & body_bit != 0 or kind == .user_message) and self.styles[offset] & full_width_bit == 0 and !output;
-            const body = window.child(.{ .x_off = inset, .width = if (prose) @min(available, prose_width) else available });
-            if (commit and margin != 0) if (note) |range| {
-                if (self.timestampShown(range.start, range.end)) {
-                    _ = self.printRange(window.child(.{ .x_off = window.width -| sidenote_cells -| (if (kind == .user_message) feed_inset else 0), .y_off = row, .width = sidenote_cells, .height = 1 }), range.start, range.end, .none, true, true, colour, plain, colours);
-                }
-            };
+            const body = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
             if (single) {
                 if (commit) {
                     const line = body.child(.{ .y_off = row, .height = 1 });
@@ -578,7 +690,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 }
                 return 1;
             }
-            const split = self.hanging(content_start, end, body.width, user);
+            const split = self.hanging(content_start, end, body.width);
             if (commit) _ = self.printRange(body.child(.{ .y_off = row, .height = 1 }), content_start, content_start + split.bytes, .none, false, true, colour, plain, colours);
             const rows = rowsUsed(self.printRange(body.child(.{ .x_off = split.cells, .y_off = row }), content_start + split.bytes, end, .word, false, commit, colour, plain, colours));
             if (commit and self.quotes and split.quoted) for (1..rows) |index| {
@@ -590,7 +702,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         const Hang = struct { bytes: usize, cells: u16, quoted: bool = false, mark: usize = 0, mark_column: u16 = 0 };
 
-        fn hanging(self: *const Self, from: usize, end: usize, width: u16, user: bool) Hang {
+        fn hanging(self: *const Self, from: usize, end: usize, width: u16) Hang {
             var bytes: usize = 0;
             while (from + bytes < end and self.bytes[from + bytes] == ' ') bytes += 1;
             var cells: usize = bytes;
@@ -606,10 +718,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     bytes = hang.bytes;
                 }
             }
-            if (cells * 2 > width) {
-                if (user and width >= 4 and std.mem.startsWith(u8, self.bytes[from..end], "  ")) return .{ .bytes = 2, .cells = 2 };
-                return .{ .bytes = 0, .cells = 0 };
-            }
+            if (cells * 2 > width) return .{ .bytes = 0, .cells = 0 };
             hang.bytes = bytes;
             hang.cells = @intCast(cells);
             return hang;
@@ -617,12 +726,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         fn printTruncated(self: *const Self, line: vaxis.Window, from: usize, end: usize, colour: bool, plain: vaxis.Style, colours: Colours) void {
             const text_bytes = self.bytes[from..end];
-            var whole: usize = 0;
-            var measured = unicode.graphemeIterator(text_bytes);
-            while (measured.next()) |cluster| {
-                if (!self.hidden(from + cluster.start)) whole += gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
-            }
-            if (whole <= line.width) {
+            if (self.shownCells(from, end) <= line.width) {
                 _ = self.printRange(line, from, end, .none, false, true, colour, plain, colours);
             } else if (line.width != 0) {
                 var clusters = unicode.graphemeIterator(text_bytes);
@@ -648,7 +752,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 var stop = end;
                 if (styled) {
                     stop = start + 1;
-                    const presentation = ~(body_bit | user_start_bit | user_end_bit | decoration_bit | leader_bit | quoted_bit);
+                    const presentation = ~(body_bit | user_start_bit | user_end_bit | leader_bit | quoted_bit);
                     while (stop < end and (self.styles[stop] & presentation) == (self.styles[start] & presentation)) stop += 1;
                 }
                 const shown = !styled or (isSidenote(self.styles[start]) == notes and foregroundIndex(self.styles[start]) != address_index);
@@ -681,6 +785,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 } else if (value.quiet) colours.quiet else plain.fg,
                 .bg = plain.bg,
                 .reverse = plain.reverse,
+                .dim = plain.dim,
             };
         }
 
@@ -694,8 +799,22 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return if (lower and position.row + 1 == self.lineRows(layout, position.offset)) end else position.offset;
         }
 
-        pub fn endsUserMessage(self: *const Self, end: usize) bool {
-            return styled and end != 0 and end <= self.length and self.styles[end - 1] & user_end_bit != 0;
+        /// What the line at `offset` says: a sent message's line, an answer's body line, or neither.
+        pub fn saidAt(self: *const Self, offset: usize) ?Said {
+            if (!styled or offset >= self.length) return null;
+            if (self.lineKind(offset, self.lineMarker(offset)) == .user_message) return .sent;
+            return if (self.lineMarker(offset) == null and self.lineHas(offset, body_bit)) .answer else null;
+        }
+
+        /// The first run of concealed sidenote text in `from..to`, such as a sent message's time.
+        pub fn sidenote(self: *const Self, from: usize, to: usize) ?[]const u8 {
+            if (!styled) return null;
+            const end = @min(to, self.text().len);
+            var start = from;
+            while (start < end and !isSidenote(self.styles[start])) start += 1;
+            var stop = start;
+            while (stop < end and isSidenote(self.styles[stop])) stop += 1;
+            return if (stop > start) self.bytes[start..stop] else null;
         }
 
         pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {
@@ -856,7 +975,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         pub fn adoptWidthMethod(self: *Self, method: gwidth.Method) void {
             std.debug.assert(!self.escapeOwed());
             self.width_method = method;
-            self.escaped = self.currentMark();
+            self.settle();
         }
 
         /// Retains the resident bytes [start, end), moved to the front. The text was escaped before, and a cut that keeps whole
@@ -867,7 +986,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             std.mem.copyForwards(u8, &self.bytes, self.bytes[start..end]);
             if (styled) std.mem.copyForwards(RetainedStyle, &self.styles, self.styles[start..end]);
             self.length = end - start;
-            self.escaped = self.currentMark();
+            self.settle();
         }
 
         /// Replaces the resident span [start, end) with `added` bytes. The tail moves, then `fill` writes the opened gap with
@@ -889,7 +1008,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
             self.length = length;
             fill(context, self.bytes[start..new_end], self.styles[start..new_end]);
-            self.escaped = self.currentMark();
+            self.settle();
         }
 
         pub fn prepend(self: *Self, older: anytype, layout: Layout, height: usize) !bool {
@@ -918,24 +1037,75 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn copyLine(self: *Self, source: anytype, start: usize, end: usize, tail: []const []const u8) void {
-            std.debug.assert(!source.escapeOwed());
-            const head = end - start;
-            var count = head;
-            for (tail) |piece| count += piece.len;
-            std.debug.assert(count < limit);
-            @memcpy(self.bytes[0..head], source.bytes[start..end]);
-            if (styled) @memcpy(self.styles[0..head], source.styles[start..end]);
-            var at = head;
-            for (tail) |piece| {
-                @memcpy(self.bytes[at..][0..piece.len], piece);
-                if (styled) @memset(self.styles[at..][0..piece.len], 0);
-                at += piece.len;
+            self.length = 0;
+            self.place(source, start, end);
+            self.placePlain(tail);
+            self.placePlain(&.{"\n"});
+            self.seal(source.width_method);
+        }
+
+        /// Copies the tool heading at `offset` behind `marker` (spaces, a glyph and a space), then `tail`. The marker's glyph
+        /// joins the heading's own leader, so a heading too wide for one row hangs its wrapped rows under its text. The copy
+        /// keeps the heading's marker and, under an open heading, its output's marker on a second line, so lineKind reads
+        /// it as the same kind of line: an open heading draws its selection band and answers toolIsOpen.
+        /// Returns where the heading's text starts in the copy.
+        pub fn copyHeading(self: *Self, source: anytype, offset: usize, marker: []const u8, tail: []const []const u8) usize {
+            const mark = source.lineMarker(offset).?;
+            std.debug.assert(mark.marker == .heading);
+            self.length = 0;
+            self.place(source, offset, mark.end);
+            self.placePlain(&.{marker});
+            const at = self.length;
+            self.place(source, mark.end, source.lineEnd(offset));
+            if (styled) {
+                // The glyph leads; its trailing space joins the lead only when the heading's own leader follows it.
+                const glyph = at - marker.len + (std.mem.indexOfNone(u8, marker, " ") orelse marker.len);
+                const joined = at < self.length and self.styles[at] & leader_bit != 0;
+                for (self.styles[glyph .. at - @intFromBool(!joined)]) |*style| style.* |= leader_bit;
             }
-            self.bytes[at] = '\n';
-            if (styled) self.styles[at] = 0;
-            self.length = at + 1;
-            self.width_method = source.width_method;
-            self.escaped = self.currentMark();
+            self.placePlain(tail);
+            self.placePlain(&.{"\n"});
+            if (source.headingOpen(offset)) {
+                const next = source.nextLine(offset).?;
+                self.place(source, next, source.lineMarker(next).?.end);
+                self.placePlain(&.{"\n"});
+            }
+            self.seal(source.width_method);
+            return at;
+        }
+
+        fn place(self: *Self, source: anytype, start: usize, end: usize) void {
+            std.debug.assert(!source.escapeOwed());
+            const count = end - start;
+            std.debug.assert(self.length + count <= limit);
+            @memcpy(self.bytes[self.length..][0..count], source.bytes[start..end]);
+            if (styled) @memcpy(self.styles[self.length..][0..count], source.styles[start..end]);
+            self.length += count;
+        }
+
+        fn placePlain(self: *Self, pieces: []const []const u8) void {
+            for (pieces) |piece| {
+                std.debug.assert(self.length + piece.len <= limit);
+                @memcpy(self.bytes[self.length..][0..piece.len], piece);
+                if (styled) @memset(self.styles[self.length..][0..piece.len], 0);
+                self.length += piece.len;
+            }
+        }
+
+        fn seal(self: *Self, width_method: gwidth.Method) void {
+            self.width_method = width_method;
+            self.settle();
+        }
+
+        /// Cells in start..end that are drawn: hidden address bytes count nothing.
+        pub fn cellsBetween(self: *const Self, start: usize, end: usize) usize {
+            const text_bytes = self.bytes[start..end];
+            var cells: usize = 0;
+            var clusters = unicode.graphemeIterator(text_bytes);
+            while (clusters.next()) |cluster| {
+                if (!self.hidden(start + cluster.start)) cells += gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
+            }
+            return cells;
         }
     };
 }
@@ -1056,6 +1226,37 @@ test "SUI-173 only a row's tagged leader hangs and quotes its wrapped lines, wha
             if (!tagged) {
                 try std.testing.expect(shown.len != 0 and shown[0] != ' ' and !std.mem.startsWith(u8, shown, "┆"));
             } else try std.testing.expect(std.mem.startsWith(u8, shown, if (quoted) "┆ " else "  "));
+        }
+    };
+}
+
+test "a copied tool heading's text starts at its copied span, and its wrapped rows hang under that text, with or without a leader, for every marker and width" {
+    inline for (.{ "  › ", "  > ", "  ▾ ", "  v " }) |marker| inline for (.{ false, true }) |leader| {
+        // The heading's text is the leader's glyph and space (when it has one) then the words.
+        const source_heading = if (leader) comptime lead("✓") ++ " alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
+        const plain = if (leader) "✓ alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
+        const indent = if (leader) "      " else "    ";
+        const head = if (leader) "✓ " else "";
+        const cases = [_]struct { width: u16, rows: []const []const u8 }{
+            .{ .width = 40, .rows = &.{marker ++ head ++ "alpha bravo charlie delta echo"} },
+            .{ .width = 28, .rows = &.{ marker ++ head ++ "alpha bravo charlie", indent ++ "delta echo" } },
+            .{ .width = 20, .rows = &.{ marker ++ head ++ "alpha bravo", indent ++ "charlie delta", indent ++ "echo" } },
+        };
+        for (cases) |case| {
+            errdefer std.debug.print("marker={s} leader={} width={}\n", .{ marker, leader, case.width });
+            var source: Sized(256, true) = .{};
+            try source.append(tool_fold.heading_marker ++ source_heading ++ "\n");
+            try source.prepare();
+            var copy: Sized(256, true) = .{};
+            const at = copy.copyHeading(&source, 0, marker, &.{});
+            // The copied span starts right after the given marker (behind the source's own marker bytes) and covers exactly the heading's text, then the line's newline.
+            try std.testing.expectEqualStrings(marker, copy.text()[at - marker.len .. at]);
+            try std.testing.expectEqualStrings(plain ++ "\n", copy.text()[at..]);
+            var screen: TestScreen = undefined;
+            const drawn = copy.draw(screen.window(case.width, 6), .{}, true, false, .{}, .{});
+            try std.testing.expectEqual(case.rows.len, drawn.rows);
+            var storage: [128]u8 = undefined;
+            for (case.rows, 0..) |want, row| try std.testing.expectEqualStrings(want, screen.row(@intCast(row), &storage));
         }
     };
 }
@@ -1223,15 +1424,14 @@ test "every foreground slot draws its supplied role colour or the plain foregrou
     }
 }
 
-test "user text is upright with colour and keeps its body column without it" {
+test "user text is upright with colour, and its wrapped rows start at the text edge like any text" {
     var view: Sized(128, true) = .{};
-    try view.append("\x1b[94m›\x1b[39m \x1b[2mhi \x1b[39mthere\x1b[0m\n  \x1b[2;8m┄ 3 more lines\x1b[0m\nagent \x1b[3mx\x1b[0m");
+    try view.append("\x1b[2mhi \x1b[39mthere\x1b[0m\n\x1b[2;8m┄ 3 more lines\x1b[0m\nagent \x1b[3mx\x1b[0m");
     const at = struct {
         fn style(v: *const Sized(128, true), needle: []const u8, colour: bool) CellStyle {
             return cellStyle(v.styles[std.mem.indexOf(u8, v.text(), needle).?], colour);
         }
     };
-    try std.testing.expectEqual(CellStyle{ .foreground = .user }, at.style(&view, "›", true));
     for ([_][]const u8{ "hi", "there" }) |word| {
         try std.testing.expectEqual(CellStyle{ .quiet = true }, at.style(&view, word, true));
         try std.testing.expectEqual(CellStyle{}, at.style(&view, word, false));
@@ -1242,7 +1442,7 @@ test "user text is upright with colour and keeps its body column without it" {
     try std.testing.expectEqual(CellStyle{ .italic = true }, at.style(&view, "x", false));
     var test_screen: TestScreen = undefined;
     _ = view.draw(test_screen.window(20, 3), .{}, true, true, .{}, .{ .quiet = .{ .index = 59 } });
-    const cell = test_screen.screen.readCell(2, 0).?.style;
+    const cell = test_screen.screen.readCell(0, 0).?.style;
     try std.testing.expect(!cell.dim and !cell.italic and cell.fg == .index and cell.fg.index == 59);
 
     const body = "          abc defgh ijk";
@@ -1254,10 +1454,10 @@ test "user text is upright with colour and keeps its body column without it" {
             try line.append(body);
             const drawn = line.draw(test_screen.window(12, 4), .{}, true, colour, .{}, .{});
             try std.testing.expectEqual(@as(usize, 3), drawn.rows);
-            const column: usize = if (user) 2 else 0;
+            // Ten leading cells are too wide to hang at width 12, so wrapped rows start at the text edge.
             for (1..drawn.rows) |row| {
                 const text = test_screen.row(@intCast(row), &storage);
-                try std.testing.expectEqual(column, std.mem.indexOfNone(u8, text, " ").?);
+                try std.testing.expectEqual(@as(usize, 0), std.mem.indexOfNone(u8, text, " ").?);
             }
         }
     }
@@ -1267,49 +1467,41 @@ test "user text is upright with colour and keeps its body column without it" {
     try std.testing.expectEqual(narrow.lineRows(tiny, 12), narrow.lineRows(tiny, 0));
 }
 
-test "a sidenote shows in the right margin of its line's first row in wide and narrow feeds" {
+test "a user line's time is not drawn, and its rows fill the whole view in wide and narrow feeds" {
     const ys: [56]u8 = @splat('y');
     const xs: [60]u8 = @splat('x');
-    var view: Sized(256, true) = .{ .sidenotes = true };
+    var view: Sized(256, true) = .{};
     try view.append(TerminalText.leader_on ++ "\x1b[94m›" ++ TerminalText.leader_off ++ "\x1b[39m \x1b[8m14:05\x1b[0m\x1b[2m" ++ ys ++ "\x1b[0m\n" ++ xs);
     var test_screen: TestScreen = undefined;
     var storage: [96]u8 = undefined;
-    const Case = struct { width: u16, sidenotes: bool, rows: []const []const u8 };
+    const Case = struct { width: u16, rows: []const []const u8 };
     for ([_]Case{
-        .{ .width = 64, .sidenotes = true, .rows = &.{ "› " ++ ys[0..55] ++ "  14:05", "  y", xs[0..57], "xxx" } },
-        .{ .width = 60, .sidenotes = true, .rows = &.{ "› " ++ ys[0..51] ++ "  14:05", "  yyyyy", xs[0..53], "xxxxxxx" } },
-        .{ .width = 59, .sidenotes = true, .rows = &.{ "› " ++ ys[0..50] ++ "  14:05", "  yyyyyy", xs[0..52], "xxxxxxxx" } },
-        .{ .width = 46, .sidenotes = true, .rows = &.{ "› " ++ ys[0..37] ++ "  14:05", "  " ++ ys[0..19], xs[0..39], xs[0..21] } },
-        .{ .width = 64, .sidenotes = false, .rows = &.{ "› " ++ ys, &xs } },
+        .{ .width = 64, .rows = &.{ "› " ++ ys, &xs } },
+        .{ .width = 60, .rows = &.{ "› " ++ ys, &xs } },
+        .{ .width = 59, .rows = &.{ "› " ++ ys, xs[0..59], "x" } },
+        .{ .width = 46, .rows = &.{ "› " ++ ys[0..44], "  " ++ ys[0..12], xs[0..46], xs[0..14] } },
     }) |case| {
-        view.sidenotes = case.sidenotes;
         const drawn = view.draw(test_screen.window(case.width, 4), .{}, true, true, .{}, .{});
         try std.testing.expectEqual(case.rows.len, drawn.rows);
         try std.testing.expectEqual(case.rows.len, view.measure(.{ .width = case.width, .method = .unicode }, .{}, 99).rows);
         for (case.rows, 0..) |text, index| try std.testing.expectEqualStrings(text, test_screen.row(@intCast(index), &storage));
     }
-    view.sidenotes = true;
-    _ = view.draw(test_screen.window(64, 4), .{}, true, true, .{}, .{ .quiet = .{ .index = 59 } });
-    const note = test_screen.screen.readCell(59, 0).?.style;
-    try std.testing.expect(!note.dim and !note.italic and note.fg == .index and note.fg.index == 59);
-    _ = view.draw(test_screen.window(64, 4), .{}, true, false, .{}, .{});
-    try std.testing.expectEqual(vaxis.Style{}, test_screen.screen.readCell(59, 0).?.style);
 }
 
-test "a peer line keeps one row with its time in the right margin, as a user block's" {
+test "a peer line keeps one row in the view and draws no time, as a user block's" {
     const line = "← 9f8e7d · Please review…";
     const outbound = "→ 9f8e7d · " ++ @as([40]u8, @splat('x'));
-    var view: Sized(256, true) = .{ .sidenotes = true };
+    var view: Sized(256, true) = .{};
     try view.append("\x1b[2;8m" ++ line ++ "\x1b[8m08:00\x1b[0m\n\x1b[2;8m" ++ outbound ++ "\x1b[0m");
     var test_screen: TestScreen = undefined;
     var storage: [256]u8 = undefined;
     const Case = struct { width: u16, rows: [2][]const u8 };
     for ([_]Case{
-        .{ .width = 80, .rows = .{ line ++ @as([75 - 25]u8, @splat(' ')) ++ "08:00", outbound } },
-        .{ .width = 64, .rows = .{ line ++ @as([59 - 25]u8, @splat(' ')) ++ "08:00", outbound } },
-        .{ .width = 60, .rows = .{ line ++ @as([55 - 25]u8, @splat(' ')) ++ "08:00", outbound } },
-        .{ .width = 50, .rows = .{ line ++ @as([45 - 25]u8, @splat(' ')) ++ "08:00", "→ 9f8e7d · " ++ @as([31]u8, @splat('x')) ++ "…" } },
-        .{ .width = 40, .rows = .{ line ++ @as([35 - 25]u8, @splat(' ')) ++ "08:00", "→ 9f8e7d · " ++ @as([21]u8, @splat('x')) ++ "…" } },
+        .{ .width = 80, .rows = .{ line, outbound } },
+        .{ .width = 64, .rows = .{ line, outbound } },
+        .{ .width = 60, .rows = .{ line, outbound } },
+        .{ .width = 50, .rows = .{ line, "→ 9f8e7d · " ++ @as([38]u8, @splat('x')) ++ "…" } },
+        .{ .width = 40, .rows = .{ line, "→ 9f8e7d · " ++ @as([28]u8, @splat('x')) ++ "…" } },
     }) |case| {
         const drawn = view.draw(test_screen.window(case.width, 2), .{}, true, false, .{}, .{});
         try std.testing.expectEqual(@as(u16, 2), drawn.rows);
@@ -1344,13 +1536,13 @@ test "a peer line keeps one row with its time in the right margin, as a user blo
 
 test "a peer's name links to its Session inside Rui, never through the terminal" {
     const name = TerminalText.link_open ++ TerminalText.session_link ++ "k7m2qx" ++ TerminalText.link_end ++ "\x1b[4mReview the WAL" ++ TerminalText.link_close ++ "\x1b[0m\x1b[2;8m";
-    var view: Sized(512, true) = .{ .sidenotes = true };
+    var view: Sized(512, true) = .{};
     try view.append("\x1b[2;8m→ Messaged " ++ name ++ "\x1b[8m08:00\x1b[0m\n");
     try view.prepare();
     var test_screen: TestScreen = undefined;
     var storage: [256]u8 = undefined;
     _ = view.draw(test_screen.window(60, 1), .{}, true, true, .{}, .{});
-    try std.testing.expectEqualStrings("→ Messaged Review the WAL" ++ @as([55 - 25]u8, @splat(' ')) ++ "08:00", test_screen.row(0, &storage));
+    try std.testing.expectEqualStrings("→ Messaged Review the WAL", test_screen.row(0, &storage));
     _ = view.draw(test_screen.window(20, 1), .{}, true, true, .{}, .{});
     try std.testing.expectEqualStrings("→ Messaged Review t…", test_screen.row(0, &storage));
     _ = view.draw(test_screen.window(25, 1), .{}, true, true, .{}, .{ .quiet = .{ .index = 59 } });
@@ -1373,9 +1565,9 @@ test "a peer's name links to its Session inside Rui, never through the terminal"
     try std.testing.expectEqual(@as(?[]const u8, null), answer.sessionAt(0));
 }
 
-test "shown text joins wrapped rows and leaves out margin times and link addresses" {
+test "shown text joins wrapped rows and leaves out times and link addresses" {
     const name = TerminalText.link_open ++ TerminalText.session_link ++ "k7m2qx" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\x1b[2;8m";
-    var view: Sized(512, true) = .{ .sidenotes = true };
+    var view: Sized(512, true) = .{};
     try view.append("› \x1b[2mfix\tthe flaky store test please\x1b[8m14:20\x1b[0m\n\x1b[2;8m← Received message from " ++ name ++ "\x1b[8m08:00\x1b[0m\nlast");
     try view.prepare();
     try std.testing.expect(view.lineRows(.{ .width = 16, .method = .unicode }, 0) > 1);
@@ -1400,9 +1592,10 @@ test "a peer line's wide last cluster yields to the ellipsis instead of crossing
     var test_screen: TestScreen = undefined;
     var storage: [256]u8 = undefined;
     for ([_]gwidth.Method{ .unicode, .wcwidth }) |method| {
-        var view: Sized(256, true) = .{ .sidenotes = true, .width_method = method };
+        var view: Sized(256, true) = .{ .width_method = method };
         try view.append("\x1b[2;8m" ++ kept ++ "雪\x1b[0m");
-        const window = test_screen.window(40, 1);
+        // The 32 cells before the wide cluster leave a 33-cell view: the 2-cell 雪 would cross its edge.
+        const window = test_screen.window(33, 1);
         test_screen.screen.width_method = method;
         _ = view.draw(window, .{}, true, false, .{}, .{});
         try std.testing.expectEqualStrings(kept ++ "…", test_screen.row(0, &storage));
@@ -1626,7 +1819,7 @@ test "resident text edited by splice, retain and width adoption stays escape-val
             @memset(styles, 0);
         }
     };
-    var document: Sized(64, true) = .{ .escaped = .{}, .sidenotes = true, .quotes = true };
+    var document: Sized(64, true) = .{ .escaped = .{}, .quotes = true };
     try std.testing.expect(!document.escapeOwed());
     document.splice(0, 0, 8, Fill{ .text = "one\ntwo\n" }, Fill.write);
     try std.testing.expectEqualStrings("one\ntwo\n", document.text());
@@ -1642,7 +1835,7 @@ test "resident text edited by splice, retain and width adoption stays escape-val
     try std.testing.expect(!document.escapeOwed());
     document.adoptWidthMethod(.unicode);
     try std.testing.expect(!document.escapeOwed());
-    var line: Sized(512, true) = .{ .sidenotes = true, .quotes = true };
+    var line: Sized(512, true) = .{ .quotes = true };
     line.copyLine(&document, 0, 5, &.{"!"});
     try std.testing.expectEqualStrings("three!\n", line.text());
     try std.testing.expectEqual(gwidth.Method.unicode, line.width_method);
@@ -1903,8 +2096,8 @@ test "one line band owner covers adjacent code, selected tool, output and plain 
 test "Document rows answer down within measure for every row from every first row" {
     const document = try std.testing.allocator.create(Document);
     defer std.testing.allocator.destroy(document);
-    document.* = .{ .sidenotes = true };
-    try document.append(TerminalText.user_leader ++ "a long user line that wraps \x1b[8m14:20\x1b[0m\n\n" ++ tool_fold.heading_marker ++ "$ Bash done\n  wide 漢字漢字漢字 cells wrap\n\x1b[2;8m┄ 9 more lines\x1b[0m\nlast");
+    document.* = .{};
+    try document.append("a long user line that wraps \x1b[8m14:20\x1b[0m\n\n" ++ tool_fold.heading_marker ++ "$ Bash done\n  wide 漢字漢字漢字 cells wrap\n\x1b[2;8m┄ 9 more lines\x1b[0m\nlast");
     try document.prepare();
     for ([_]u16{ 1, 3, 7, 16, 80 }) |width| {
         const layout: Layout = .{ .width = width, .method = .unicode };
@@ -1975,43 +2168,9 @@ test "quote body extraction metadata leaves grapheme layout and visual styles un
     };
 }
 
-fn timestampChanges() !void {
-    const cases = [_]struct { previous: ?[]const u8, tool: bool, current: []const u8, shown: bool }{
-        .{ .previous = null, .tool = false, .current = "08:00", .shown = true },
-        .{ .previous = "08:00", .tool = false, .current = "08:00", .shown = false },
-        .{ .previous = "08:00", .tool = false, .current = "08:01", .shown = true },
-        .{ .previous = "08:00", .tool = true, .current = "08:00", .shown = false },
-        .{ .previous = "08:00", .tool = true, .current = "08:01", .shown = true },
-    };
-    for (cases) |case| {
-        var document: Sized(512, true) = .{ .sidenotes = true };
-        if (case.previous) |previous| {
-            try document.append(TerminalText.user_leader ++ "\x1b[8m");
-            try document.append(previous);
-            try document.append("\x1b[0m\x1b[2mfirst\x1b[0m\n");
-        }
-        if (case.tool) try document.append("  Ran tool\n");
-        const offset = document.length;
-        try document.append(TerminalText.user_leader ++ "\x1b[8m");
-        const start = document.length;
-        try document.append(case.current);
-        const end = document.length;
-        try document.append("\x1b[0m\x1b[2mnext\x1b[0m\n");
-        try std.testing.expectEqual(case.shown, document.timestampShown(start, end));
-        for ([_]u16{ 46, 140 }) |width| {
-            var screen: TestScreen = undefined;
-            const window = screen.window(width, 1);
-            window.fill(.{});
-            _ = document.printLine(window, 0, offset, true, true, .{}, .{});
-            var storage: [160]u8 = undefined;
-            try std.testing.expectEqual(width >= sidenote_width and case.shown, std.mem.endsWith(u8, screen.row(0, &storage), case.current));
-        }
-    }
-}
-
 fn wrappedBand() !void {
     var document: Sized(512, true) = .{};
-    try document.append(TerminalText.user_message_on ++ "\x1b[90m›\x1b[39m \x1b[2ma long user message spanning several rows\x1b[0m\n  \x1b[2;8m┄ 3 more lines\x1b[0m\n" ++ TerminalText.user_message_off ++ "  Ran tool\n");
+    try document.append(TerminalText.user_message_on ++ "\x1b[2ma long user message spanning several rows\x1b[0m\n\x1b[2;8m┄ 3 more lines\x1b[0m\n" ++ TerminalText.user_message_off ++ "  Ran tool\n");
     for ([_]bool{ false, true }) |colour| {
         var screen: TestScreen = undefined;
         const window = screen.window(20, 8);
@@ -2037,29 +2196,36 @@ fn wrappedBand() !void {
 
 fn bandProvenance() !void {
     var document: Sized(256, true) = .{};
-    try document.append(TerminalText.user_message_on ++ "\x1b[90m›\x1b[39m \x1b[0m\n\x1b[3mupright\x1b[0m\n" ++ TerminalText.user_message_off ++ "\x1b[2;8m← Received message from peer\x1b[0m\n");
+    try document.append(TerminalText.user_message_on ++ "\x1b[0m\n\x1b[3mupright\x1b[0m\n" ++ TerminalText.user_message_off ++ "\x1b[2;8m← Received message from peer\x1b[0m\n");
     var screen: TestScreen = undefined;
     const window = screen.window(40, 5);
     const plain: vaxis.Style = .{ .bg = .{ .index = 1 } };
     const colours: Colours = .{ .user_band = .{ .index = 2 } };
     window.fill(.{ .style = plain });
     _ = document.draw(window, .{}, true, true, plain, colours);
+    // Hand-computed: the longest line is "upright" (7 cells), so the bubble is 11 wide at x 29.
     for (0..5) |row| for (0..40) |column| {
         const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
-        try std.testing.expectEqual(if (row < 4) colours.user_band else plain.bg, cell.style.bg);
+        const tinted = row < 4 and column >= 29;
+        try std.testing.expectEqual(if (tinted) colours.user_band else plain.bg, cell.style.bg);
         try std.testing.expect(!cell.style.italic);
     };
 }
 
 fn bandLines() !void {
-    const cases = [_]struct { body: []const u8, lines: usize, wraps: bool }{
-        .{ .body = TerminalText.user_leader ++ "\n", .lines = 1, .wraps = false },
-        .{ .body = "\n", .lines = 1, .wraps = false },
-        .{ .body = TerminalText.user_leader ++ "first\n\n  second\n", .lines = 3, .wraps = false },
-        .{ .body = TerminalText.user_leader ++ "first\n   \n  second\n", .lines = 3, .wraps = false },
-        .{ .body = TerminalText.user_leader ++ "a deliberately long message that wraps over several visual rows\n", .lines = 1, .wraps = true },
+    // Hand-computed. A bubble's text is its longest line's cells, at least 1 (an empty message keeps one cell)
+    // and at most 56 and the width less 4; the band adds 2 cells either side. The longest lines are 2, 0, 6, 6 and 63 cells, so the bands
+    // are 6, 5, 10, 10 and 20 wide at 20 columns (the 63-cell line is capped at 20 - 4 = 16 text cells), and 6, 5, 10, 10 and 46 at 46 columns.
+    const Band = struct { x: u16, width: u16 };
+    const cases = [_]struct { body: []const u8, lines: usize, wraps: bool, band20: Band, band46: Band }{
+        .{ .body = "hi\n", .lines = 1, .wraps = false, .band20 = .{ .x = 14, .width = 6 }, .band46 = .{ .x = 40, .width = 6 } },
+        .{ .body = "\n", .lines = 1, .wraps = false, .band20 = .{ .x = 15, .width = 5 }, .band46 = .{ .x = 41, .width = 5 } },
+        .{ .body = "first\n\nsecond\n", .lines = 3, .wraps = false, .band20 = .{ .x = 10, .width = 10 }, .band46 = .{ .x = 36, .width = 10 } },
+        .{ .body = "first\n   \nsecond\n", .lines = 3, .wraps = false, .band20 = .{ .x = 10, .width = 10 }, .band46 = .{ .x = 36, .width = 10 } },
+        .{ .body = "a deliberately long message that wraps over several visual rows\n", .lines = 1, .wraps = true, .band20 = .{ .x = 0, .width = 20 }, .band46 = .{ .x = 0, .width = 46 } },
     };
     for (cases) |case| for ([_]u16{ 20, 46 }) |width| for ([_]bool{ false, true }) |colour| {
+        const band = if (width == 20) case.band20 else case.band46;
         var document: Sized(512, true) = .{};
         try document.append(TerminalText.user_message_on);
         try document.append(case.body);
@@ -2078,7 +2244,8 @@ fn bandLines() !void {
             const used = document.printLine(window, @intCast(row), offset, true, colour, plain, colours);
             if (case.wraps and width == 20 and user) try std.testing.expect(used > 1);
             for (row..row + used) |y| for (0..width) |x| {
-                try std.testing.expectEqual(if (colour and user) colours.user_band else plain.bg, screen.screen.readCell(@intCast(x), @intCast(y)).?.style.bg);
+                const tinted = colour and user and x >= band.x and x < band.x + band.width;
+                try std.testing.expectEqual(if (tinted) colours.user_band else plain.bg, screen.screen.readCell(@intCast(x), @intCast(y)).?.style.bg);
             };
             row += used;
             offset = @min(document.lineEnd(offset) + 1, document.length);
@@ -2094,11 +2261,21 @@ fn bandLines() !void {
 
 pub fn testBandPadding() !void {
     const testing = std.testing;
-    for ([_]u16{ 46, 140 }) |width| for ([_]u8{ 0, 1, 2 }) |depth| for ([_]bool{ false, true }) |unicode_caps| {
+    // Hand-computed: the viewport is drawn exactly as wide as its column, so the view is the column: 46 and 140 cells wide.
+    // The short message "short" is 5 cells, so its bubble is 9 wide at the view's right edge with its text 2 cells in: x 37 w 9 and x 131 w 9.
+    // The wrapped message is 75 cells at 46 and 265 at 140. Its text is capped by min(width - 4, 56), so it hugs 42 and 56 text cells:
+    // x 0 w 46 at 46 and x 80 w 60 at 140, with the text 2 cells in. Each message has two cap rows and its body rows:
+    // 75 cells in 42-cell rows is 2 body rows (4 rows), and 265 cells in 56-cell rows is 5 body rows (7 rows).
+    const cases = [_]struct { width: u16, short: Span, short_text: u16, long: Span, long_text: u16, long_rows: u16 }{
+        .{ .width = 46, .short = .{ .x = 37, .width = 9 }, .short_text = 39, .long = .{ .x = 0, .width = 46 }, .long_text = 2, .long_rows = 4 },
+        .{ .width = 140, .short = .{ .x = 131, .width = 9 }, .short_text = 133, .long = .{ .x = 80, .width = 60 }, .long_text = 82, .long_rows = 7 },
+    };
+    for (cases) |case| for ([_]u8{ 0, 1, 2 }) |depth| for ([_]bool{ false, true }) |unicode_caps| {
+        const width = case.width;
         const method: Method = if (unicode_caps) .unicode else .wcwidth;
-        var document: Sized(1024, true) = .{ .sidenotes = true, .width_method = method };
-        try document.append(TerminalText.user_message_on ++ TerminalText.user_leader ++ "\x1b[8m14:20\x1b[0mshort\n" ++ TerminalText.user_message_off ++
-            TerminalText.user_message_on ++ TerminalText.user_leader);
+        var document: Sized(1024, true) = .{ .width_method = method };
+        try document.append(TerminalText.user_message_on ++ "\x1b[8m14:20\x1b[0mshort\n" ++ TerminalText.user_message_off ++
+            TerminalText.user_message_on);
         const count: usize = if (width == 46) 75 else 265;
         for (0..count) |_| try document.append("x");
         try document.append("\n" ++ TerminalText.user_message_off);
@@ -2107,7 +2284,7 @@ pub fn testBandPadding() !void {
         const layout: Layout = .{ .width = width, .method = method };
         try testing.expectEqual(@as(u16, 3), document.lineRows(layout, 0));
         const second_rows = document.lineRows(layout, second);
-        try testing.expectEqual(@as(u16, if (width == 46) 5 else 6), second_rows);
+        try testing.expectEqual(case.long_rows, second_rows);
         const colour = depth != 0;
         const band: vaxis.Color = if (depth == 1) .{ .index = 8 } else .{ .rgb = .{ 10, 20, 30 } };
         const ground: vaxis.Style = .{ .bg = .{ .index = 1 } };
@@ -2122,16 +2299,30 @@ pub fn testBandPadding() !void {
             const cell = screen.screen.readCell(@intCast(column), row).?;
             try testing.expect(document.cellOffset(cell) == null);
             try testing.expectEqualStrings(" ", cell.char.grapheme);
-            if (colour) {
-                try testing.expectEqual(band, cell.style.bg);
+            const bubble = if (row < 3) case.short else case.long;
+            if (column >= bubble.x and column < bubble.x + bubble.width) {
+                if (colour) {
+                    try testing.expectEqual(band, cell.style.bg);
+                    try testing.expect(!cell.style.reverse);
+                } else try testing.expect(cell.style.reverse);
+            } else {
+                try testing.expectEqual(ground.bg, cell.style.bg);
                 try testing.expect(!cell.style.reverse);
-            } else try testing.expect(cell.style.reverse);
+            }
         };
-        try testing.expectEqualStrings("›", screen.screen.readCell(2, 1).?.char.grapheme);
-        try testing.expectEqualStrings("s", screen.screen.readCell(4, 1).?.char.grapheme);
-        for ("14:20", 0..) |byte, index| try testing.expectEqualStrings(&.{byte}, screen.screen.readCell(width - 7 + @as(u16, @intCast(index)), 1).?.char.grapheme);
-        for (width - 2..width) |column| try testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(column), 1).?.char.grapheme);
-        for (0..2) |column| {
+        try testing.expectEqualStrings("s", screen.screen.readCell(case.short_text, 1).?.char.grapheme);
+        var storage: [160]u8 = undefined;
+        // The time is not drawn: row 1 holds the message's own text and no time.
+        try testing.expect(std.mem.indexOf(u8, screen.row(1, &storage), "14:20") == null);
+        // Tint never touches text: the two cells inside the bubble's left edge and the two right of the text are blank and tinted.
+        const short_end = case.short.x + case.short.width;
+        for ([_]u16{ case.short.x, case.short.x + 1, short_end - 2, short_end - 1 }) |column| {
+            const cell = screen.screen.readCell(column, 1).?;
+            try testing.expectEqualStrings(" ", cell.char.grapheme);
+            if (colour) try testing.expectEqual(band, cell.style.bg) else try testing.expect(cell.style.reverse);
+        }
+        // The text's own cells carry the tint too.
+        for (case.short_text..case.short_text + "short".len) |column| {
             const cell = screen.screen.readCell(@intCast(column), 1).?;
             if (colour) try testing.expectEqual(band, cell.style.bg) else try testing.expect(cell.style.reverse);
         }
@@ -2139,11 +2330,15 @@ pub fn testBandPadding() !void {
             window.fill(.{ .style = ground });
             const drawn = document.draw(window.child(.{ .height = 1 }), from, true, true, ground, colours);
             try testing.expectEqual(@as(usize, 1), drawn.rows);
-            const cell = screen.screen.readCell(0, 0).?;
-            try testing.expect(document.cellOffset(cell) == null);
+            const text_x = if (from.offset == 0) case.short_text else case.long_text;
+            const cell = screen.screen.readCell(text_x + 1, 0).?;
             if (from.offset == 0) {
-                try testing.expectEqualStrings("›", screen.screen.readCell(2, 0).?.char.grapheme);
+                // The text row: the text starts at the text edge, and its cells are document bytes.
+                try testing.expect(document.cellOffset(cell) != null);
+                try testing.expectEqualStrings("s", screen.screen.readCell(text_x, 0).?.char.grapheme);
             } else {
+                // A band padding row: its space is not a document byte.
+                try testing.expect(document.cellOffset(cell) == null);
                 try testing.expectEqualStrings(" ", cell.char.grapheme);
                 if (colour) try testing.expectEqual(band, cell.style.bg) else try testing.expect(cell.style.reverse);
             }
@@ -2152,8 +2347,9 @@ pub fn testBandPadding() !void {
 }
 
 fn legacyBandShape() !void {
+    // Hand-computed: the viewport is drawn exactly as wide as its column, so a user line starts at x 0 at both widths and draws no time.
     for ([_]u16{ 46, 140 }) |width| {
-        var document: Sized(1024, true) = .{ .sidenotes = true };
+        var document: Sized(1024, true) = .{};
         try document.append(TerminalText.leader_on ++ "\x1b[90m›" ++ TerminalText.leader_off ++ "\x1b[39m \x1b[8m14:20\x1b[0mshort\n");
         try document.append(TerminalText.leader_on ++ "\x1b[90m›" ++ TerminalText.leader_off ++ "\x1b[39m \x1b[8m14:21\x1b[0m");
         const count: usize = if (width == 46) 75 else 265;
@@ -2162,25 +2358,58 @@ fn legacyBandShape() !void {
         try document.prepare();
         const layout: Layout = .{ .width = width, .method = .unicode };
         try std.testing.expectEqual(@as(u16, 1), document.lineRows(layout, 0));
-        try std.testing.expectEqual(@as(u16, 3), document.lineRows(layout, document.nextLine(0).?));
+        // Hand-computed: a row holds `width` cells, and continuation rows hang at x+2 with `width - 2` cells.
+        // The 77-cell line at 46 and the 267-cell line at 140 each take 2 rows.
+        try std.testing.expectEqual(@as(u16, 2), document.lineRows(layout, document.nextLine(0).?));
         var screen: TestScreen = undefined;
         const window = screen.window(width, 5);
         _ = document.draw(window, .{}, true, true, .{}, .{});
-        try std.testing.expectEqualStrings("›", screen.screen.readCell(0, 0).?.char.grapheme);
-        try std.testing.expectEqualStrings("s", screen.screen.readCell(2, 0).?.char.grapheme);
-        try std.testing.expectEqualStrings("1", screen.screen.readCell(width - 5, 0).?.char.grapheme);
+        var storage: [160]u8 = undefined;
+        // The first row is the message's leader and text, with no time after it.
+        try std.testing.expectEqualStrings("› short", screen.row(0, &storage));
     }
 }
 
 pub fn testMessageLayout() !void {
-    try timestampChanges();
     try wrappedBand();
     try bandProvenance();
     try bandLines();
     try legacyBandShape();
 }
 
-test "SUI-31 answer prose has a bounded measure while code and tables use the pane" {
+test "SUI-244 a line measures, draws and selects on one geometry at every colour depth" {
+    const code_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    for ([_]bool{ false, true }) |colour| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .colour = colour, .destination = .{ .viewport = .unicode } };
+        try renderer.feed("```\n" ++ code_text ++ "\n```\n");
+        try renderer.finish();
+        var view: Sized(1024, true) = .{};
+        try view.append(TerminalText.body_on);
+        try view.append(output.written());
+        try view.append(TerminalText.body_off);
+        try view.prepare();
+        for ([_]u16{ 84, 160 }) |width| {
+            const layout: Layout = .{ .width = width, .method = .unicode };
+            var code: usize = 0;
+            while (std.mem.indexOf(u8, view.bytes[code..view.lineEnd(code)], "xxx") == null) code = view.nextLine(code).?;
+            // An 81-cell code line fits the 84-cell column in one row whether or not it is tinted.
+            try std.testing.expectEqual(@as(u16, 1), view.lineRows(layout, code));
+            var screen: TestScreen = undefined;
+            const window = screen.window(width, 12);
+            _ = view.draw(window, .{}, true, colour, .{}, .{});
+            var drawn: u16 = 0;
+            var row_buffer: [1024]u8 = undefined;
+            for (0..12) |row| {
+                if (std.mem.indexOf(u8, screen.row(@intCast(row), &row_buffer), "x") != null) drawn += 1;
+            }
+            try std.testing.expectEqual(@as(u16, 1), drawn);
+        }
+    }
+}
+
+test "SUI-31 answer prose, code and tables share the 84-column measure" {
     const word = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
     const input = word ++ "\n- " ++ word ++ "\n> " ++ word ++ "\n# " ++ word ++ "\n```\n" ++ word ++ "\n```\n| " ++ word ++ " | z |\n| --- | --- |\n| " ++ word ++ " | z |\n";
     for ([_]bool{ false, true }) |colour| {
@@ -2200,19 +2429,21 @@ test "SUI-31 answer prose has a bounded measure while code and tables use the pa
         const heading = view.nextLine(quote).?;
         const code = view.nextLine(heading).?;
         const table = view.nextLine(code).?;
-        for ([_]u16{ 86, 88, 89, 120 }) |width| {
+        // A 100-cell line wraps at the view's own edge: row 0 fills the view, so it is `width` cells long.
+        for ([_]struct { width: u16, row_len: usize }{ .{ .width = 84, .row_len = 84 }, .{ .width = 86, .row_len = 86 }, .{ .width = 88, .row_len = 88 }, .{ .width = 89, .row_len = 89 } }) |case| {
+            const width = case.width;
             const layout: Layout = .{ .width = width, .method = .unicode };
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, paragraph));
             var screen: TestScreen = undefined;
             const window = screen.window(width, 12);
             _ = view.draw(window, .{}, true, colour, .{}, .{});
             var row_buffer: [512]u8 = undefined;
-            try std.testing.expectEqual(@as(usize, @min(width, 88)), screen.row(0, &row_buffer).len);
+            try std.testing.expectEqual(case.row_len, screen.row(0, &row_buffer).len);
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, list));
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, quote));
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, heading));
-            try std.testing.expectEqual(@as(u16, if (width < 103) 2 else 1), view.lineRows(layout, code));
-            try std.testing.expectEqual(@as(u16, if (width < 105) 2 else 1), view.lineRows(layout, table));
+            try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, code));
+            try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, table));
         }
         var user: Sized(256, true) = .{};
         try user.append(TerminalText.user_message_on ++ TerminalText.body_on ++ word ++ TerminalText.body_off ++ TerminalText.user_message_off);
@@ -2236,12 +2467,435 @@ test "SUI-31 answer prose has a bounded measure while code and tables use the pa
             try view.append(TerminalText.body_off);
             try view.prepare();
             const at = std.mem.indexOf(u8, view.text(), "xxxxxxxx").?;
-            try std.testing.expect(view.lineRows(.{ .width = 120, .method = .unicode }, view.previousLine(at + 1) orelse 0) < 48);
+            // 4200 cells in the 84-cell column: a code line is 4200 / 84 = 50 rows; a table row has a 2-cell "| " lead, ceil(4202 / 84) = 51.
+            const rows: u16 = if (opening[0] == '`') 50 else 51;
+            try std.testing.expectEqual(rows, view.lineRows(.{ .width = 84, .method = .unicode }, view.previousLine(at + 1) orelse 0));
         }
     }
     var cut: Sized(512, true) = .{};
     try cut.append(TerminalText.body_on ++ TerminalText.full_width_on ++ "code\n" ++ TerminalText.body_off ++ "\x1b[0m\n" ++ TerminalText.body_on ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n");
     try cut.prepare();
     const prose = std.mem.indexOf(u8, cut.text(), "xxxxxxxx").?;
-    try std.testing.expectEqual(@as(u16, 2), cut.lineRows(.{ .width = 120, .method = .unicode }, prose));
+    // A 100-cell prose line in the 84-cell view wraps at its edge: 84 + 16 cells, so 2 rows.
+    try std.testing.expectEqual(@as(u16, 2), cut.lineRows(.{ .width = 84, .method = .unicode }, prose));
+}
+
+test "SUI-244 the feed is one centred column, and every line and bubble stays inside the view the column is drawn in" {
+    const testing = std.testing;
+    // feedColumn places the column in the pane; box lays a line out in a view exactly that wide, so no band passes its edges.
+    const messages = [_]?u16{ null, 0, 1, 4, 55, 56, 57, 300 };
+    var width: u16 = 0;
+    while (width <= 200) : (width += 1) for ([_]u16{ 0, 1, 2 }) |inset| {
+        const span = feedColumn(width, inset);
+        try testing.expect(span.width <= column_width and span.x + span.width <= width);
+        if (width > inset) try testing.expectEqual(@min(column_width, width - inset), span.width);
+        if (width > inset) try testing.expectEqual(inset + (width - inset - span.width) / 2, span.x);
+        if (width == 0) continue;
+        for (messages) |message| {
+            const geometry = box(width, message);
+            const band_end = geometry.band.x + geometry.band.width;
+            // Every band ends on the view's right edge, a bubble's included.
+            try testing.expectEqual(width, band_end);
+            try testing.expect(geometry.text.width >= 1);
+            try testing.expect(geometry.text.x >= geometry.band.x);
+            try testing.expect(geometry.text.x + geometry.text.width <= band_end);
+            if (message) |_| {
+                try testing.expect(geometry.text.width <= bubble_text_width);
+            } else {
+                try testing.expectEqual(Span{ .x = 0, .width = width }, geometry.text);
+                try testing.expectEqual(Span{ .x = 0, .width = width }, geometry.band);
+            }
+        }
+    };
+
+    // Hand-computed literals (never from the code under test).
+    const columns = [_]struct { width: u16, inset: u16, span: Span }{
+        .{ .width = 20, .inset = 1, .span = .{ .x = 1, .width = 19 } },
+        .{ .width = 84, .inset = 0, .span = .{ .x = 0, .width = 84 } },
+        .{ .width = 99, .inset = 2, .span = .{ .x = 8, .width = 84 } },
+        .{ .width = 160, .inset = 1, .span = .{ .x = 38, .width = 84 } },
+    };
+    for (columns) |case| try testing.expectEqual(case.span, feedColumn(case.width, case.inset));
+    const literal = [_]struct { width: u16, message: ?u16, text: Span, band: Span }{
+        .{ .width = 4, .message = 1, .text = .{ .x = 0, .width = 4 }, .band = .{ .x = 0, .width = 4 } },
+        .{ .width = 20, .message = null, .text = .{ .x = 0, .width = 20 }, .band = .{ .x = 0, .width = 20 } },
+        .{ .width = 20, .message = 4, .text = .{ .x = 14, .width = 4 }, .band = .{ .x = 12, .width = 8 } },
+        .{ .width = 20, .message = 72, .text = .{ .x = 2, .width = 16 }, .band = .{ .x = 0, .width = 20 } },
+        .{ .width = 84, .message = null, .text = .{ .x = 0, .width = 84 }, .band = .{ .x = 0, .width = 84 } },
+        .{ .width = 84, .message = 4, .text = .{ .x = 78, .width = 4 }, .band = .{ .x = 76, .width = 8 } },
+        .{ .width = 84, .message = 72, .text = .{ .x = 26, .width = 56 }, .band = .{ .x = 24, .width = 60 } },
+    };
+    for (literal) |case| {
+        const geometry = box(case.width, case.message);
+        try testing.expectEqual(case.text, geometry.text);
+        try testing.expectEqual(case.band, geometry.band);
+    }
+}
+
+test "SUI-245 a sent message is a right bubble that hugs its text in a view as wide as its column" {
+    const testing = std.testing;
+    const Combo = struct { width: u16 };
+    // The feed is drawn in a view exactly as wide as its column, so every bubble sits at the view's right edge.
+    const combos = [_]Combo{ .{ .width = 20 }, .{ .width = 40 }, .{ .width = 84 }, .{ .width = 160 } };
+    const Placed = struct { band: Span, text: Span };
+    // "ok" is 2 cells in a 6-cell band: x = width - 6.
+    const short = [_]Placed{
+        .{ .band = .{ .x = 14, .width = 6 }, .text = .{ .x = 16, .width = 2 } },
+        .{ .band = .{ .x = 34, .width = 6 }, .text = .{ .x = 36, .width = 2 } },
+        .{ .band = .{ .x = 78, .width = 6 }, .text = .{ .x = 80, .width = 2 } },
+        .{ .band = .{ .x = 154, .width = 6 }, .text = .{ .x = 156, .width = 2 } },
+    };
+    // A long body's text is min(width - 4, 56) cells: 16 at 20, 36 at 40, and the 56 cap at 84 and 160.
+    const wrapped = [_]Placed{
+        .{ .band = .{ .x = 0, .width = 20 }, .text = .{ .x = 2, .width = 16 } },
+        .{ .band = .{ .x = 0, .width = 40 }, .text = .{ .x = 2, .width = 36 } },
+        .{ .band = .{ .x = 24, .width = 60 }, .text = .{ .x = 26, .width = 56 } },
+        .{ .band = .{ .x = 100, .width = 60 }, .text = .{ .x = 102, .width = 56 } },
+    };
+    // The widest line is 18 cells, so its band is 22 wide, capped at the view's width 20 at 20 cells.
+    const lines = [_]Placed{
+        .{ .band = .{ .x = 0, .width = 20 }, .text = .{ .x = 2, .width = 16 } },
+        .{ .band = .{ .x = 18, .width = 22 }, .text = .{ .x = 20, .width = 18 } },
+        .{ .band = .{ .x = 62, .width = 22 }, .text = .{ .x = 64, .width = 18 } },
+        .{ .band = .{ .x = 138, .width = 22 }, .text = .{ .x = 140, .width = 18 } },
+    };
+    // `cjk` counts the 漢 and 字 glyphs the text must show whole. `wrap` is the text a 56-cell bubble carries onto its second row.
+    const messages = [_]struct { body: []const u8, cjk: usize, placed: [4]Placed, wrap: ?[]const u8 = null }{
+        .{ .body = "ok", .cjk = 0, .placed = short },
+        .{ .body = "abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi ", .cjk = 0, .placed = wrapped },
+        .{ .body = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bcde", .cjk = 0, .placed = wrapped, .wrap = "bcde" },
+        .{ .body = "first\nsecond longer line", .cjk = 0, .placed = lines },
+        .{ .body = "漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字", .cjk = 30, .placed = wrapped },
+    };
+    const band: vaxis.Color = .{ .index = 8 };
+    const ground: vaxis.Style = .{ .bg = .{ .index = 1 } };
+    inline for (messages) |message| for (combos, message.placed) |combo, placed| for ([_]bool{ false, true }) |colour| {
+        var document: Sized(1024, true) = .{};
+        try document.append(TerminalText.user_message_on ++ "\x1b[8m14:20\x1b[0m" ++ message.body ++ TerminalText.user_message_off ++ "\n");
+        try document.append(TerminalText.body_on ++ "answer" ++ TerminalText.body_off);
+        try document.prepare();
+        const layout: Layout = .{ .width = combo.width, .method = .unicode };
+        // The user message is one document line per printed line; its rows include the blank tinted rows above and below.
+        var user_rows: u16 = 0;
+        var answer: usize = 0;
+        for (0..std.mem.count(u8, message.body, "\n") + 1) |_| {
+            user_rows += document.lineRows(layout, answer);
+            answer = document.nextLine(answer).?;
+        }
+        try testing.expectEqual(@as(u16, 1), document.lineRows(layout, answer));
+        var cells: [160 * 14]vaxis.Cell = @splat(.{});
+        var screen: vaxis.Screen = .{ .width = combo.width, .height = 14, .width_method = .unicode, .buf = cells[0 .. @as(usize, combo.width) * 14] };
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = combo.width, .height = 14, .screen = &screen };
+        window.fill(.{ .style = ground });
+        const colours: Colours = .{ .user_band = band, .no_depth = !colour };
+        const drawn = document.draw(window, .{}, true, true, ground, colours);
+        try testing.expectEqual(@as(usize, user_rows) + 1, drawn.rows);
+        try testing.expectEqual(drawn.rows, document.measure(layout, .{}, 14).rows);
+
+        const band_end = placed.band.x + placed.band.width;
+        const text_end = placed.text.x + placed.text.width;
+        // Tint covers exactly the band on every user row, caps included; everything else is ground.
+        // Only text cells carry glyphs: the time is not drawn, so every other cell is blank.
+        for (0..user_rows) |row| for (0..combo.width) |column| {
+            const cell = screen.readCell(@intCast(column), @intCast(row)).?;
+            if (column >= placed.band.x and column < band_end) {
+                if (colour) {
+                    try testing.expectEqual(band, cell.style.bg);
+                    try testing.expect(!cell.style.reverse);
+                } else try testing.expect(cell.style.reverse);
+            } else {
+                try testing.expectEqual(ground.bg, cell.style.bg);
+                try testing.expect(!cell.style.reverse);
+            }
+            const in_text = row >= 1 and row + 1 < user_rows and column >= placed.text.x and column < text_end;
+            if (!in_text) try testing.expectEqualStrings(" ", cell.char.grapheme);
+        };
+        // The text starts at the text's left edge with no mark, and every wrapped or later row starts there too, with no hang.
+        try testing.expect(std.mem.startsWith(u8, message.body, screen.readCell(placed.text.x, 1).?.char.grapheme));
+        for (2..user_rows -| 1) |row| try testing.expect(!std.mem.eql(u8, " ", screen.readCell(placed.text.x, @intCast(row)).?.char.grapheme));
+        // No glyph is split: every 漢 and 字 in the text is whole.
+        var glyphs: usize = 0;
+        for (1..user_rows -| 1) |row| for (placed.text.x..text_end) |column| {
+            const grapheme = screen.readCell(@intCast(column), @intCast(row)).?.char.grapheme;
+            if (std.mem.eql(u8, grapheme, "漢") or std.mem.eql(u8, grapheme, "字")) glyphs += 1;
+        };
+        try testing.expectEqual(message.cjk, glyphs);
+        // A 57-cell line keeps its 52 a's on its first row and carries its last word to the text edge of the next.
+        if (message.wrap) |rest| if (placed.text.width == bubble_text_width) {
+            try testing.expectEqual(@as(u16, 4), user_rows);
+            try testing.expectEqualStrings("a", screen.readCell(placed.text.x, 1).?.char.grapheme);
+            try testing.expectEqualStrings("a", screen.readCell(placed.text.x + 51, 1).?.char.grapheme);
+            for (rest, 0..) |byte, index| try testing.expectEqualStrings(&.{byte}, screen.readCell(placed.text.x + @as(u16, @intCast(index)), 2).?.char.grapheme);
+        };
+        // The untinted answer line lies in the view at its left edge.
+        try testing.expectEqualStrings("a", screen.readCell(0, user_rows).?.char.grapheme);
+        try testing.expectEqualStrings("r", screen.readCell(5, user_rows).?.char.grapheme);
+    };
+}
+
+test "SUI-245 a sent bubble hugs its message's widest resident line after every change to the text" {
+    const testing = std.testing;
+    // One printed line of the model: `id` names its sent message (null for an answer line), and `inside` puts its newline in the message.
+    const Line = struct { id: ?u32, text: []const u8, inside: bool };
+    const Shown = struct { id: ?u32, cells: u16 };
+    const Model = struct {
+        lines: [96]Line = undefined,
+        count: usize = 0,
+        pool: [8192]u8 = undefined,
+        used: usize = 0,
+
+        fn generate(self: *@This(), random: std.Random, first_id: u32, most: usize) void {
+            var id = first_id;
+            var bytes: usize = 0;
+            while (self.count + 6 < self.lines.len) {
+                const sent = random.boolean();
+                const count = if (sent) random.intRangeAtMost(usize, 1, 5) else 1;
+                const inside = random.boolean();
+                const start = self.count;
+                for (0..count) |index| {
+                    const last = index + 1 == count;
+                    const length = random.intRangeAtMost(usize, @intFromBool(sent and last and !inside), 80);
+                    if (bytes + length + 1 > most) break;
+                    const text = self.pool[self.used..][0..length];
+                    for (text) |*byte| byte.* = if (random.uintLessThan(u8, 8) == 0) ' ' else 'a' + random.uintLessThan(u8, 26);
+                    self.used += length;
+                    bytes += length + 1;
+                    self.lines[self.count] = .{ .id = if (sent) id else null, .text = text, .inside = inside };
+                    self.count += 1;
+                } else {
+                    id += 1;
+                    continue;
+                }
+                self.count = start;
+                return;
+            }
+        }
+
+        fn entries(self: *const @This()) []const Line {
+            return self.lines[0..self.count];
+        }
+
+        /// Appends `lines` as the writer does; with `closed` false the last sent message is left open.
+        fn write(lines: []const Line, document: anytype, closed: bool) !void {
+            var index: usize = 0;
+            while (index < lines.len) {
+                const line = lines[index];
+                const id = line.id orelse {
+                    try document.append(TerminalText.body_on);
+                    try document.append(line.text);
+                    try document.append(TerminalText.body_off ++ "\n");
+                    index += 1;
+                    continue;
+                };
+                try document.append(TerminalText.user_message_on);
+                while (index < lines.len and lines[index].id == id) : (index += 1) {
+                    try document.append(lines[index].text);
+                    const last = index + 1 == lines.len or lines[index + 1].id != id;
+                    if (!last or lines[index].inside) try document.append("\n");
+                }
+                if (!closed and index == lines.len) return;
+                try document.append(TerminalText.user_message_off);
+                if (!lines[index - 1].inside) try document.append("\n");
+            }
+        }
+
+        fn shown(lines: []const Line, out: []Shown) []Shown {
+            for (lines, out[0..lines.len]) |line, *value| value.* = .{ .id = line.id, .cells = @intCast(line.text.len) };
+            return out[0..lines.len];
+        }
+
+        /// Byte offset of line `index` in the text `write` leaves.
+        fn offset(lines: []const Line, index: usize) usize {
+            var at: usize = 0;
+            for (lines[0..index]) |line| at += line.text.len + 1;
+            return at;
+        }
+    };
+    const Check = struct {
+        const band_colour: vaxis.Color = .{ .index = 8 };
+
+        /// The span the line at `offset` tints on its first drawn row of a 160-cell pane; empty when it draws no bubble.
+        fn band(document: anytype, offset: usize) Span {
+            var cells: [160 * 2]vaxis.Cell = @splat(.{});
+            var screen: vaxis.Screen = .{ .width = 160, .height = 2, .width_method = .unicode, .buf = &cells };
+            const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 160, .height = 2, .screen = &screen };
+            _ = document.draw(window, .{ .offset = offset }, true, true, .{ .bg = .{ .index = 1 } }, .{ .user_band = band_colour });
+            var first: ?u16 = null;
+            var width: u16 = 0;
+            for (0..160) |column| if (std.meta.eql(screen.readCell(@intCast(column), 0).?.style.bg, band_colour)) {
+                if (first == null) first = @intCast(column);
+                width += 1;
+            };
+            return .{ .x = first orelse 0, .width = width };
+        }
+
+        /// Every line of `document` draws the bubble of its message's widest line in `shown`, both from the widths
+        /// measured when its text settled and from a walk of its lines in an unsettled copy.
+        fn bubbles(document: anytype, shown: []const Shown) !void {
+            try testing.expect(!document.escapeOwed());
+            var walked = document.*;
+            walked.escaped = null;
+            var line: ?usize = if (document.text().len == 0) null else 0;
+            var index: usize = 0;
+            while (line) |offset| : ({
+                line = document.nextLine(offset);
+                index += 1;
+            }) {
+                if (index >= shown.len) return error.TestUnexpectedResult;
+                errdefer std.debug.print("line {d} at {d}: \"{s}\"\n", .{ index, offset, document.text()[offset..document.lineEnd(offset)] });
+                const expected: Span = if (shown[index].id) |id| expected: {
+                    var first = index;
+                    while (first > 0 and shown[first - 1].id == id) first -= 1;
+                    var widest: u16 = 0;
+                    for (shown[first..]) |other| {
+                        if (other.id != id) break;
+                        widest = @max(widest, other.cells);
+                    }
+                    break :expected box(160, widest).band;
+                } else .{ .x = 0, .width = 0 };
+                try testing.expectEqual(expected, band(document, offset));
+                try testing.expectEqual(expected, band(&walked, offset));
+            }
+            try testing.expectEqual(shown.len, index);
+        }
+    };
+    const Fill = struct {
+        source: []const u8,
+        styles: []const RetainedStyle,
+        fn write(self: @This(), bytes: []u8, styles: []RetainedStyle) void {
+            @memcpy(bytes, self.source);
+            @memcpy(styles, self.styles);
+        }
+    };
+    const Long = Sized(4096, true);
+    var shown_buffer: [192]Shown = undefined;
+    var prng: std.Random.DefaultPrng = .init(245);
+    const random = prng.random();
+    for (0..60) |_| {
+        var model: Model = .{};
+        model.generate(random, 0, 3000);
+        const lines = model.entries();
+        const document = try testing.allocator.create(Long);
+        defer testing.allocator.destroy(document);
+
+        // Written then settled, and again with its last message still open and then closed.
+        document.* = .{};
+        try Model.write(lines, document, true);
+        try document.prepare();
+        try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+        if (lines.len != 0 and lines[lines.len - 1].id != null) {
+            document.* = .{};
+            try Model.write(lines, document, false);
+            try document.prepare();
+            try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+            // Closing marks the last byte without changing the mark, so the settled widths stay current.
+            try document.append(TerminalText.user_message_off);
+            try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+            if (!lines[lines.len - 1].inside) {
+                try document.append("\n");
+                try document.prepare();
+                try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+            }
+        }
+
+        // Retained between two line starts, and with its front discarded.
+        if (lines.len >= 2) {
+            const from = random.uintLessThan(usize, lines.len);
+            const to = random.intRangeAtMost(usize, from + 1, lines.len);
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            document.retain(Model.offset(lines, from), Model.offset(lines, to));
+            try Check.bubbles(document, Model.shown(lines[from..to], &shown_buffer));
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            document.discardFront(Model.offset(lines, from));
+            try document.prepare();
+            try Check.bubbles(document, Model.shown(lines[from..], &shown_buffer));
+        }
+
+        // Whole entries of a second document spliced over whole entries of the first, and that document prepended.
+        var other: Model = .{};
+        other.generate(random, 1000, 900);
+        const others = other.entries();
+        const source = try testing.allocator.create(Long);
+        defer testing.allocator.destroy(source);
+        source.* = .{};
+        try Model.write(others, source, true);
+        try source.prepare();
+        {
+            var from = random.uintAtMost(usize, lines.len);
+            while (from > 0 and from < lines.len and lines[from].id != null and lines[from - 1].id == lines[from].id) from -= 1;
+            var to = random.intRangeAtMost(usize, from, lines.len);
+            while (to < lines.len and to > 0 and lines[to].id != null and lines[to - 1].id == lines[to].id) to += 1;
+            var added_from = random.uintAtMost(usize, others.len);
+            while (added_from > 0 and added_from < others.len and others[added_from].id != null and others[added_from - 1].id == others[added_from].id) added_from -= 1;
+            const added_to = others.len;
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            const added_start = Model.offset(others, added_from);
+            const added_end = Model.offset(others, added_to);
+            document.splice(Model.offset(lines, from), Model.offset(lines, to), added_end - added_start, Fill{ .source = source.bytes[added_start..added_end], .styles = source.styles[added_start..added_end] }, Fill.write);
+            var spliced: [192]Line = undefined;
+            const kept = lines[0..from].len;
+            @memcpy(spliced[0..kept], lines[0..from]);
+            @memcpy(spliced[kept..][0 .. added_to - added_from], others[added_from..added_to]);
+            @memcpy(spliced[kept + added_to - added_from ..][0 .. lines.len - to], lines[to..]);
+            try Check.bubbles(document, Model.shown(spliced[0 .. kept + added_to - added_from + lines.len - to], &shown_buffer));
+        }
+        {
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            _ = try document.prepend(source, .{ .width = 160, .method = .unicode }, 20);
+            var joined: [192]Line = undefined;
+            @memcpy(joined[0..others.len], others);
+            @memcpy(joined[others.len..][0..lines.len], lines);
+            try Check.bubbles(document, Model.shown(joined[0 .. others.len + lines.len], &shown_buffer));
+        }
+
+        // Each line copied out in turn, with a tail on it, over a written message and then over the line copied before.
+        document.* = .{};
+        try Model.write(lines, document, true);
+        try document.prepare();
+        var copy: Sized(512, true) = .{};
+        try copy.append(TerminalText.user_message_on ++ "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" ++ TerminalText.user_message_off ++ "\n");
+        try copy.prepare();
+        try Check.bubbles(&copy, &.{.{ .id = 0, .cells = 90 }});
+        for (lines, 0..) |_, index| {
+            const start = Model.offset(lines, index);
+            copy.copyLine(document, start, document.lineEnd(start), &.{ " · ", "r" });
+            const cells: u16 = @intCast(lines[index].text.len + 4);
+            // The copied line leaves its newline behind, so an empty sent line keeps no sent byte.
+            const id = if (lines[index].text.len == 0) null else lines[index].id;
+            try Check.bubbles(&copy, &.{.{ .id = id, .cells = cells }});
+        }
+    }
+
+    // A full document drops whole graphemes from its front, splitting a line, and an escape rewrites a control byte.
+    var model: Model = .{};
+    model.generate(random, 0, 3000);
+    const lines = model.entries();
+    var small: Sized(1024, true) = .{};
+    try Model.write(lines, &small, true);
+    try small.prepare();
+    const dropped: usize = @intCast(small.origin);
+    var first: usize = 0;
+    while (Model.offset(lines, first + 1) <= dropped) first += 1;
+    var resident: [96]Shown = undefined;
+    const shown = Model.shown(lines[first..], &resident);
+    shown[0].cells -= @intCast(@min(shown[0].cells, dropped - Model.offset(lines, first)));
+    if (shown[0].id != null and shown[0].cells == 0 and !lines[first].inside and (first + 1 == lines.len or lines[first + 1].id != lines[first].id)) shown[0].id = null;
+    try Check.bubbles(&small, shown);
+
+    var escaped: Sized(1024, true) = .{};
+    const control = "\x01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    try escaped.append(TerminalText.user_message_on ++ control ++ "\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" ++ TerminalText.user_message_off ++ "\n");
+    try escaped.prepare();
+    var cluster: display_text.Cluster = .{ .raw = "\x01", .method = escaped.width_method };
+    var control_cells: u16 = 0;
+    while (cluster.next()) |piece| control_cells += piece.cells;
+    try Check.bubbles(&escaped, &.{ .{ .id = 0, .cells = control_cells + 60 }, .{ .id = 0, .cells = 59 } });
 }

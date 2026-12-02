@@ -550,7 +550,7 @@ const ConnectionEntry = struct {
 };
 
 const ModelListEntry = struct {
-    pub const openapi_shape = .{ "{\"connection\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"source\":\"", Hole{ .tag = model_list.Source }, "\",\"models\":", ListOf(.{ "{\"id\":", Hole{ .string = protocol.max_model_bytes }, ",\"known\":", Hole.boolean, "}" }), "}" };
+    pub const openapi_shape = .{ "{\"connection\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"source\":\"", Hole{ .tag = model_list.Source }, "\",\"models\":", ListOf(.{ "{\"id\":", Hole{ .string = protocol.max_model_bytes }, ",\"known\":", Hole.boolean, ",\"refused\":", BoundedListOf(.{ "\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\"" }, @import("connection.zig").max_served, true), "}" }), "}" };
 };
 
 const ToolNames = struct {
@@ -1892,7 +1892,7 @@ test "action read replies conform to the published schema" {
         action.values.next = if (populated) 17 else 0;
         action.values.more = populated;
         if (populated) {
-            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .start = 0, .length = 3 };
+            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .published_at = 1_700_000_000, .start = 0, .length = 3 };
             try action.values.items[0].key.set("key");
             @memcpy(action.values.bytes[0..3], "雪");
             action.values.length = 3;
@@ -2016,7 +2016,7 @@ fn publishedReplyExamples() !void {
     try model_list.writeProviders(&out.writer, model_catalog.shipped, &.{
         .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
         .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = ids } } },
-    });
+    }, model_list.unrefused);
     try out.writer.writeAll(protocol.model_list_reply.tail);
     try Case.check(schemas, "ModelListReply", out.written(), a);
 

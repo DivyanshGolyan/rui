@@ -82,6 +82,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     openapi_emitter.root_module.addImport("url", product.addUrl(b));
+    openapi_emitter.root_module.addImport("http1", product.addHttp1(b));
     openapi_emitter.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     openapi_emitter.root_module.addImport("transport_environment", product.addTransportEnvironment(b));
     _ = product.useOs(b, openapi_emitter.root_module);
@@ -113,7 +114,7 @@ pub fn build(b: *std.Build) void {
     const h2_test_step = b.step(h2_root.target, "Run the HTTP/2 client's own tests");
     const pg_test_step = b.step(pg_root.target, "Run the Postgres wire client's tests (live ones against RUI_TEST_PG_PORT)");
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
-        const h2 = product.addH2(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client);
+        const h2 = product.addH2(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client, product.addHttp1(b));
         h2.root_source_file = b.path(h2_root.source);
         const h2_tests = b.addTest(.{ .name = h2_root.name, .root_module = h2, .filters = test_filters });
         const run_h2_tests = ci.run(h2_tests);
@@ -240,14 +241,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     session_list_client.root_module.link_libc = true;
-    const read_client = b.createModule(.{
-        .root_source_file = b.path("src/client.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-    });
-    product.configurePosix(b, read_client);
-    read_client.addImport("url", product.addUrl(b));
-    read_client.addImport("mysql_limits", product.addMysqlLimits(b));
+    const read_client = product.addSettingsReader(b, "src/client.zig", target);
     session_list_client.root_module.addImport("rui_client", read_client);
     const session_list_integration = b.addSystemCommand(&.{"python3"});
     session_list_integration.addFileArg(b.path("tests/integration/session_list_integration.py"));
@@ -327,14 +321,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     preference_policy_actor.root_module.link_libc = true;
-    const preferences_module = b.createModule(.{
-        .root_source_file = b.path("src/preferences.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-    });
-    product.configurePosix(b, preferences_module);
-    preferences_module.addImport("url", product.addUrl(b));
-    preferences_module.addImport("mysql_limits", product.addMysqlLimits(b));
+    const preferences_module = product.addSettingsReader(b, "src/preferences.zig", target);
     preference_policy_actor.root_module.addImport("preferences", preferences_module);
     const preference_policy_integration = b.addSystemCommand(&.{"python3"});
     preference_policy_integration.addFileArg(b.path("tests/integration/preference_policy_integration.py"));

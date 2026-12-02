@@ -479,6 +479,66 @@ contains "$unknown_provider" '"code":"connection_unserved"'
 require_test 'rejected providers create no Session' "$(session_refs)" = "$before_provider"
 require_test 'rejected provider releases all request scratch' -z "$(find "$store/scratch" -name 'request-*.tmp' -print)"
 
+PYTHONPATH="$root/tests/integration" python3 - "$rui" "$store" "$records" "$root" <<'PYCOMPACTION'
+import json
+import pathlib
+import subprocess
+import sys
+from product_defaults import compaction_trigger
+
+binary, store, records, workspace = sys.argv[1:]
+model = "gpt-6.2-astra"
+old = str(compaction_trigger("codex", model))
+new = str(compaction_trigger("openai", model))
+assert old != new
+
+def command(*args):
+    result = subprocess.run([binary, *args], capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+def configure(key, *args):
+    return command("session", "configure", "--store", store, "--record", str(pathlib.Path(records) / (key + ".json")), "--key", key, *args)
+
+def saved(session):
+    return command("session", "inspect", "--store", store, "--session", session)["session"]
+
+for name, choice in (("default", None), ("equal", old), ("different", "12345")):
+    args = [] if choice is None else ["--compaction-trigger", choice]
+    created = configure("switch-" + name, "--workspace", workspace, "--connection", "codex", "--model", model, "--tools", "none", *args)
+    session = created["answer"]["session"]
+    assert saved(session)["compaction_trigger"] == (choice or old)
+    moved = configure("move-" + name, "--session", session, "--connection", "openai")
+    assert moved["answer"]["status"] == "accepted", moved
+    assert saved(session)["compaction_trigger"] == (new if choice is None else choice)
+    replay = command("request", "recover", "--store", store, "--record", str(pathlib.Path(records) / ("move-" + name + ".json")), "--kind", "configure")
+    assert replay["answer"]["replayed"]
+    assert saved(session)["compaction_trigger"] == (new if choice is None else choice)
+    configure("reset-" + name, "--session", session, "--compaction-trigger", "default")
+    assert saved(session)["compaction_trigger"] == new
+    configure("return-" + name, "--session", session, "--connection", "codex")
+    assert saved(session)["compaction_trigger"] == old
+    if choice is None:
+        refused = subprocess.run([binary, "session", "configure", "--store", store, "--record", str(pathlib.Path(records) / "wrong-wire.json"), "--key", "wrong-wire", "--session", session, "--connection", "chatgpt"], capture_output=True, text=True)
+        assert refused.returncode != 0 and json.loads(refused.stdout)["answer"]["code"] == "connection_wire_differs", refused.stdout
+        assert saved(session)["compaction_trigger"] == old
+        archived = command("session", "archive", "--store", store, "--record", str(pathlib.Path(records) / "compact-archive.json"), "--key", "compact-archive", "--session", session)
+        assert archived["answer"]["status"] == "accepted", archived
+        configure("archived-move", "--session", session, "--connection", "openai")
+        inspected = command("session", "inspect", "--store", store, "--session", session)
+        assert inspected["archive_state"] == "archived", inspected
+        assert inspected["session"]["compaction_trigger"] == new, inspected
+
+model_created = configure("model-different-default", "--workspace", workspace, "--connection", "openai", "--model", "gpt-6.1-sol", "--tools", "none")
+model_session = model_created["answer"]["session"]
+model_old = str(compaction_trigger("openai", "gpt-6.1-sol"))
+assert model_old != new
+assert saved(model_session)["compaction_trigger"] == model_old
+configure("model-different-update", "--session", model_session, "--model", model)
+model_after = saved(model_session)
+assert model_after["model"] == model
+assert model_after["compaction_trigger"] == model_old
+PYCOMPACTION
+
 binding=$($rui session configure --store "$store" --record "$records/binding.json" --key binding --workspace "$root" --connection codex --model gpt-6-sol)
 contains "$binding" '"revision":"1"'
 binding_session=$(printf '%s' "$binding" | session_id)

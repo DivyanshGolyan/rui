@@ -16,7 +16,7 @@ import threading
 import time
 
 import host_process
-from host_process import HostDiagnostics, PauseGate, PeerCensus, ReleaseGate, canonical_fixture_root, dispose_all, preserve_failure_metadata, retain_failure_state, stop_process, wait_for_execution_release
+from host_process import HostDiagnostics, PauseGate, PeerCensus, ReleaseGate, canonical_fixture_root, dispose_all, fixture_workspace, preserve_failure_metadata, retain_failure_state, stop_process, wait_for_execution_release
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 from model_fixture import (
     ROOT, RUI, MODEL_CONTEXT_PARTS, FailureEndpoint, ResponseSpec, SuccessEndpoint,
@@ -401,7 +401,7 @@ def compaction_cases(state, processes, endpoints, releases):
         wait_for(lambda: len(endpoint.requests) == 2, "overflow followed by explicit compaction")
         compaction = json.loads(endpoint.requests[1])
         assert history(compaction["input"])[-1] == {"type": "compaction_trigger"}, compaction
-        address = model_instructions(ROOT, "baseline", store=store, session=session, model="gpt-6-sol")
+        address = model_instructions(fixture_workspace(), "baseline", store=store, session=session, model="gpt-6-sol")
         assert [request_system_prompt(json.loads(request)) for request in endpoint.requests[:2]] == [address, address], endpoint.requests[:2]
         assert compaction["store"] is False and compaction["stream"] is True, compaction
         assert compaction["include"] == ["reasoning.encrypted_content"], compaction
@@ -489,7 +489,7 @@ def compaction_cases(state, processes, endpoints, releases):
     assert len(endpoint.requests) == 3, endpoint.requests
     assert user_texts(json.loads(endpoint.requests[1])) == ["first"]
     assert user_texts(json.loads(endpoint.requests[2])) == ["first", "apply only after compaction"]
-    address = model_instructions(ROOT, store=store, session=session, model="gpt-6-sol")
+    address = model_instructions(fixture_workspace(), store=store, session=session, model="gpt-6-sol")
     assert str(store) not in address and "雪" not in address, address
     assert [request_system_prompt(json.loads(request)) for request in endpoint.requests] == [address] * 3, endpoint.requests
     stop_host(host)
@@ -506,7 +506,7 @@ def compaction_cases(state, processes, endpoints, releases):
     outcome = wait_for(lambda: (value := observe(store, "irreducible")).get("result") and value, "irreducible overflow settlement")
     assert outcome["state"] == "failed" and outcome["result"]["code"] == "ResourceExceeded", outcome
     assert len(endpoint.requests) == 3, endpoint.requests
-    address = model_instructions(ROOT, store=store, session=session, model="gpt-6-sol")
+    address = model_instructions(fixture_workspace(), store=store, session=session, model="gpt-6-sol")
     assert [request_system_prompt(json.loads(request)) for request in endpoint.requests] == [address] * 3, endpoint.requests
     stop_host(host)
     processes.remove(host)
@@ -529,7 +529,7 @@ def compaction_cases(state, processes, endpoints, releases):
     report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
     assert report["actions"]["count"] == "0" and not forbidden_effect.exists(), report
     assert len(endpoint.requests) == 2, endpoint.requests
-    address = model_instructions(ROOT, store=store, session=session, model="gpt-6-sol")
+    address = model_instructions(fixture_workspace(), store=store, session=session, model="gpt-6-sol")
     assert [request_system_prompt(json.loads(request)) for request in endpoint.requests] == [address] * 2, endpoint.requests
     stop_host(host)
     processes.remove(host)
@@ -2107,9 +2107,9 @@ def main(mode="all", correlation_case="all"):
         second_request = json.loads(success_endpoint.requests[1])
         assert first_request["model"] == "gpt-6-sol", first_request
         assert request_system_prompt(first_request) == model_instructions(
-            ROOT, store=success_store, session=success_session, model="gpt-6-sol"), first_request
+            fixture_workspace(), store=success_store, session=success_session, model="gpt-6-sol"), first_request
         assert request_system_prompt(second_request) == model_instructions(
-            ROOT, store=success_store, session=success_session, model="gpt-6.1-sol"), second_request
+            fixture_workspace(), store=success_store, session=success_session, model="gpt-6.1-sol"), second_request
         assert history(first_request["input"]) == [
             {"role": "user", "content": [{"type": "input_text", "text": "first question"}]},
         ]
@@ -2227,7 +2227,7 @@ def main(mode="all", correlation_case="all"):
         assert retry_endpoint.request_times[2] - retry_endpoint.request_times[1] >= 0.90
         assert retry_endpoint.requests[0] == retry_endpoint.requests[1]
         assert retry_endpoint.requests[1] == retry_endpoint.requests[2]
-        assert request_system_prompt(json.loads(retry_endpoint.requests[0])) == model_instructions(ROOT, store=retry_store, session=retry_session, model="gpt-6-sol")
+        assert request_system_prompt(json.loads(retry_endpoint.requests[0])) == model_instructions(fixture_workspace(), store=retry_store, session=retry_session, model="gpt-6-sol")
         stop_host(retry_host)
         processes.remove(retry_host)
         database = sqlite3.connect(retry_store / "rui.sqlite3")
@@ -2511,7 +2511,7 @@ def main(mode="all", correlation_case="all"):
         assert continued_endpoint.requests[1] == continued_endpoint.requests[2]
         frozen_retry = json.loads(continued_endpoint.requests[2])
         assert request_system_prompt(frozen_retry) == model_instructions(
-            ROOT, "original instructions", store=continued_store, session=continued_retry_session, model="gpt-6-sol"
+            fixture_workspace(), "original instructions", store=continued_store, session=continued_retry_session, model="gpt-6-sol"
         ), frozen_retry
         expected_private = dict(continued_reasoning)
         expected_private.pop("created_by")
@@ -2776,7 +2776,7 @@ def main(mode="all", correlation_case="all"):
         pending_request = json.loads(pending_endpoint.requests[1])
         expected_pending_reasoning = dict(pending_reasoning)
         expected_pending_reasoning.pop("created_by")
-        assert request_system_prompt(pending_request) == model_instructions(ROOT, store=pending_store, session=pending_session, model="gpt-6-sol")
+        assert request_system_prompt(pending_request) == model_instructions(fixture_workspace(), store=pending_store, session=pending_session, model="gpt-6-sol")
         assert history(pending_request["input"]) == [
             {"role": "user", "content": [{"type": "input_text", "text": "before cutoff"}]},
             expected_pending_reasoning,
@@ -3630,7 +3630,7 @@ def main(mode="all", correlation_case="all"):
                 }
             },
         }
-        assert request_system_prompt(observed) == model_instructions(ROOT, "A", store=store, session=main_session, model="gpt-6-sol")
+        assert request_system_prompt(observed) == model_instructions(fixture_workspace(), "A", store=store, session=main_session, model="gpt-6-sol")
         observed.pop("instructions", None)
         observed["input"] = without_prose(request_history(observed["input"]))
         assert observed == expected, (observed, expected)
@@ -3648,7 +3648,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(offline)
 
         successor = json.loads(endpoint.requests[1])
-        assert request_system_prompt(successor) == model_instructions(ROOT, "A", store=store, session=main_session, model="gpt-6.1-sol")
+        assert request_system_prompt(successor) == model_instructions(fixture_workspace(), "A", store=store, session=main_session, model="gpt-6.1-sol")
         successor["input"] = without_prose(request_history(successor["input"]))
         later_input = expected["input"] + [
             {"role": "user", "content": [{"type": "input_text", "text": "later message"}]}
@@ -3662,7 +3662,7 @@ def main(mode="all", correlation_case="all"):
         processes.append(host)
         wait_for(lambda: len(endpoint.requests) == 3, "post-restart successor request")
         restarted = json.loads(endpoint.requests[2])
-        assert request_system_prompt(restarted) == model_instructions(ROOT, "A", store=store, session=main_session, model="gpt-6.1-sol")
+        assert request_system_prompt(restarted) == model_instructions(fixture_workspace(), "A", store=store, session=main_session, model="gpt-6.1-sol")
         restarted["input"] = without_prose(request_history(restarted["input"]))
         assert restarted["input"] == later_input + [
             {"role": "user", "content": [{"type": "input_text", "text": "after restart"}]}

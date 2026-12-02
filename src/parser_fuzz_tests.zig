@@ -1,5 +1,5 @@
 const std = @import("std");
-const Http1Parser = @import("http1/Parser.zig");
+const Http1Parser = @import("http1").Parser;
 const EventStream = @import("mcp/EventStream.zig");
 const reply = @import("mcp/reply.zig");
 const json = @import("codecs/json.zig");

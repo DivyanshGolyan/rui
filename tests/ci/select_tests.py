@@ -44,7 +44,7 @@ LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
 MODULES = {
-    "url": "src/url.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
+    "url": "src/url.zig", "http1": "src/http1/http1.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
     "test_poll": "src/testing/poll.zig", "h2": "src/h2/h2.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
     "mysql_connection": "src/store/wire/mysql_connection.zig", "preferences": "src/preferences.zig",
     "codex_credentials": "src/codex_credentials.zig", "AnswerRenderer": "src/AnswerRenderer.zig",
@@ -119,7 +119,7 @@ FIXTURES = {
     "pause-socket-test": ((I + "pause_socket_test.py", I + "pause_client.py"), ("src/pause_socket_fixture.zig",),
                           ("src/testing/pause.zig", "src/testing/pause_socket.zig")),
     "request-wait-integration": ((I + "request_wait_integration.py", I + "attached_creation_cases.py"), (),
-                                 (CALLER, "src/request_wait.zig", "src/server_host.zig", "src/cli_args.zig", "src/serve_grammar.zig",
+                                 (CALLER, "src/request_wait.zig", "src/command_wait.zig", "src/host_link.zig", "src/line_client.zig", "src/server_host.zig", "src/cli_args.zig", "src/serve_grammar.zig",
                                   "src/caller_error.zig", "src/caller_exit.zig")),
     "current-facts-integration": ((I + "current_facts_integration.py",), (), ()),
     "server-delivery-integration": ((I + "server_delivery_integration.py",), (), ()),

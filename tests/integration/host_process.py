@@ -62,6 +62,7 @@ import os_semantics
 import pathlib
 import re
 import select
+import shutil
 import selectors
 import socket
 import socketserver
@@ -483,6 +484,15 @@ def canonical_fixture_root(path):
     return pathlib.Path(path).resolve(strict=True)
 
 
+@functools.cache
+def fixture_workspace():
+    """The Workspace fixtures configure Sessions in: an empty directory outside the checkout, so a request a test states
+    never carries the checkout's AGENTS.md. Each test process makes its own on first use and removes it at exit."""
+    workspace = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-workspace-"))
+    atexit.register(shutil.rmtree, workspace, True)
+    return workspace
+
+
 def store_endpoint(store):
     digest = hashlib.sha256(str(pathlib.Path(store).resolve()).encode()).hexdigest()[:32]
     return pathlib.Path(f"/tmp/rui-{os.geteuid()}") / digest / "rui.sock"
@@ -616,9 +626,15 @@ class TestHTTPServer(http.server.ThreadingHTTPServer):
         super().serve_forever(poll_interval=poll_interval)
 
     h2_connections = 0
+    h2c = True
 
     def finish_request(self, request, client_address):
         if not isinstance(request, ssl.SSLSocket) and _opens_with_h2_preface(request):
+            if not self.h2c:
+                # Like a gateway: an HTTP/1 status line, since BaseHTTPRequestHandler sends a bare body for "HTTP/2.0".
+                request.recv(4096)
+                request.sendall(b"HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                return
             with _h2_connection_lock:
                 self.h2_connections += 1
             _H2Connection(self, request, client_address).serve()

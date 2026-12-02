@@ -20,7 +20,7 @@ The helper is `scripts/verify-rui`. Set `V=.claude/skills/verify-rui/scripts/ver
 
    If packages are missing, run `src/fetch_dependencies.sh` for the shared package directory and run each pinned worktree’s `src/fetch_screen_dependencies.sh` before building it. Keep its `screen-emulator/zig-pkg` local to that worktree: symlinking it elsewhere breaks relative generator paths in Zig.
 
-   The build refuses a dirty or mismatched checkout. Set `RUI_BUILD_JOBS` to a positive integer to control parallelism for both builds (default: available CPUs; use `1` on constrained containers). It runs `zig build -Doptimize=ReleaseSafe` and copies `zig-out/bin` to `~/.cache/verify-rui/builds/SHA/bin`. It then runs `zig build screen-emulator`, which installs the libghostty-vt that decodes committed frames into `~/.cache/verify-rui/builds/SHA/screen`. It also writes `manifest.json` with the SHA, tree and binary and library sha256 values. A cold build takes about 5 minutes on an M-series Mac, plus about 5 for libghostty-vt. A line saying `failed command: sh ./src/build_transport.sh` in the log is normal when rc=0. Use `build FULLSHA --no-screen` to skip libghostty-vt: the manifest records `screen_library: null`. The tap, tapped `term`, `wait` and `frames` refuse such builds with one line; direct untapped tmux terminals still work. A cached build without the library is rebuilt when a screen-enabled build is requested.
+   The build refuses a dirty or mismatched checkout. Set `RUI_BUILD_JOBS` to a positive integer to control parallelism for both builds (default: available CPUs; use `1` on constrained containers). It runs `zig build -Doptimize=ReleaseSafe` and copies `zig-out/bin` to `~/.cache/verify-rui/builds/SHA/bin`. A pinned build then deletes its checkout's `.zig-cache` and `zig-out` (about 0.8 GB), so many builds fit on one box; the checkout stays for recipes. It then runs `zig build screen-emulator`, which installs the libghostty-vt that decodes committed frames into `~/.cache/verify-rui/builds/SHA/screen`. It also writes `manifest.json` with the SHA, tree and binary and library sha256 values. A cold build takes about 5 minutes on an M-series Mac, plus about 5 for libghostty-vt. A line saying `failed command: sh ./src/build_transport.sh` in the log is normal when rc=0. Use `build FULLSHA --no-screen` to skip libghostty-vt: the manifest records `screen_library: null`. The tap, tapped `term`, `wait` and `frames` refuse such builds with one line; direct untapped tmux terminals still work. A cached build without the library is rebuilt when a screen-enabled build is requested.
 
 2. **New run, one per experiment.**
 
@@ -91,31 +91,30 @@ Runs each named state in `scripts/frames.json` on a plain PTY, with libghostty-v
 
 `--record` (or state `"record": true`) rebuilds first-size transitions from `frames-pty/STATE/output.{bin,jsonl}` after the run as an inline-PR GIF, plus optional MP4. Every state writes that timed byte log; replay stops at the first resize and sends no replies. Recordings use the same HTML renderer, deduplicate unchanged pictures, coalesce playback into 80 ms buckets (latest wins), bound frame delays to 60–1500 ms and hold the last frame for 2 s. Requires PNG rendering and ffmpeg; recordings refuse missing ffmpeg before allocating a run. The index displays GIFs when present.
 
-Prints `RUN/evidence/frames/` (or `--out`), with ordered `index.html`, `frames.json` results and failure captures. Cleans up unless `--keep`; PTYs always close. `expect`/`absent` apply to every size. These are L1 synthetic PTY layout/transition captures, not physical-input proof. See [scenario format and selection](features/frames.md), including mouse steps: emitted mouse bytes wait for changed committed cells; top-level `"repaint": false` declares an intentional no-op, and no emitted bytes skips the wait.
+Prints `RUN/evidence/frames/` (or `--out`), with ordered `index.html`, `frames.json` results and failure captures. Cleans up unless `--keep`; PTYs always close. `expect`/`absent` apply to every size unless the state's `expect_viewport` gives a size its own checks, which replace the state's for that size (model-refused-picker expects the full `refused earlier` note at 140x40 and the cut `refused` at 46x30). These are L1 synthetic PTY layout/transition captures, not physical-input proof. See [scenario format and selection](features/frames.md), including mouse steps: emitted mouse bytes wait for changed committed cells; top-level `"repaint": false` declares an intentional no-op, and no emitted bytes skips the wait.
 
 ## Prove a UI PR
 
-Set `HEAD` and `BASE` to full commit SHAs and select the changed screens' states from the [feature map](features/README.md).
-Build both revisions, then capture the same states at both sizes:
+Set `HEAD` to the PR head's full commit SHA and select the changed screens' states from the [feature map](features/README.md).
+A PR's screens show its head only: build that one revision and capture the states at both sizes (Divyansh, 2026-12-02: a before build doubled every capture and the reviewer reads the after screens).
 
 ```sh
 V=.claude/skills/verify-rui/scripts/verify-rui
 $V build "$HEAD" --pkg-dir "${ZIG_LOCAL_PKG_DIR:-$PWD/zig-pkg}"
-$V build "$BASE" --pkg-dir "${ZIG_LOCAL_PKG_DIR:-$PWD/zig-pkg}"
-$V frames "$HEAD" --before "$BASE" --only <states for the changed screens> --sizes 140x40,46x30 [--record]
-$V publish DIR --pr N
+$V frames "$HEAD" --only <states for the changed screens> --sizes 140x40,46x30 [--record]
+$V publish DIR --pr N --all
 ```
 
 Replace the angle-bracket placeholder with comma-separated state names, omit the brackets around optional `--record`, and use the printed frames directory for `DIR`.
 In this container, prefix builds with `zb` and set `RUI_BUILD_JOBS=2`; fetch dependencies as described in Launch and `.agents/setup` if needed.
-Comparison captures live in `before/` and `after/`; `index.html` and `pairs.json` list changed pairs first and mark identical committed cells `same`.
-Both comparison recipes come from their pinned revisions through one reader (`git show SHA:.claude/skills/verify-rui/scripts/frames.json`), including HEAD. Historical HEAD captures ignore the checkout’s newer or uncommitted recipe, and states added after HEAD are unknown. Explicit `--scenario FILE` uses that recipe on both builds. A selected state absent from BASE is `new` with only an after capture. A failure under BASE’s own recipe still fails the comparison.
+`--before BASE` remains for diagnosing a regression against an already-built revision; PRs do not need it. Comparison captures live in `before/` and `after/`; `index.html` and `pairs.json` list changed pairs first and mark identical committed cells `same`.
+A pinned capture's recipe, and both comparison recipes, come from their pinned revisions through one reader (`git show SHA:.claude/skills/verify-rui/scripts/frames.json`), including HEAD. Historical HEAD captures ignore the checkout’s newer or uncommitted recipe, and states added after HEAD are unknown. Explicit `--scenario FILE` uses that recipe on both builds. A selected state absent from BASE is `new` with only an after capture. A failure under BASE’s own recipe still fails the comparison.
 Both builds must already exist; ordinary `frames` without `--before` keeps its single-build flow.
-The publisher selects changed/new pairs by default (`--all` includes same pairs and `--states a,b` filters states).
+The publisher selects changed/new pairs by default, so an after-only capture needs `--all` to publish every state (`--states a,b` filters states).
 `publish DIR --pr N` checks that the captured head matches the PR head, pushes the selected media and manifests to `pr-screens`, and dispatches a workflow that posts the screens in a sticky comment. Captures for closed PRs are swept on close and on every publish. Selected media must total at most 20 MB. The command needs repository push access and permission to dispatch the workflow.
 Open the PR to obtain `N`, then publish the frames before marking it ready. See the [landing procedure](../../../docs/agents/landing.md#publish-and-merge) for screenshot preflight and recovery after late attachment.
-Show the before/after PNGs to the person who requested the work in your own conversation when possible.
-Admission accepts the GitHub Actions sticky screens comment when its head matches the PR head and it contains an image. It also accepts a body media line when, after leading whitespace, it starts with `![`, `<img` or `<video` and contains a `https://github.com/user-attachments/` URL outside fenced code and HTML comments. Inline-code examples, reference images, other image hosts, bare URLs and repository page links do not pass.
+Show the PNGs to the person who requested the work in your own conversation when possible.
+Admission accepts the GitHub Actions sticky screens comment when it contains an image and its head is the PR head, or an earlier head the PR head only extends with commits touching no file under `src/`; a push that changes only docs or files outside `src/` keeps its screens, but a test edited inside a `src/` file does not, so capture after the last Codex fix. It also accepts a body media line when, after leading whitespace, it starts with `![`, `<img` or `<video` and contains a `https://github.com/user-attachments/` URL outside fenced code and HTML comments. Inline-code examples, reference images, other image hosts, bare URLs and repository page links do not pass.
 A UI-path change that provably draws nothing different may instead carry a line `No screen change: <nonempty reason>`.
 Humans with browsers may also upload `github.com/user-attachments` images or videos.
 
@@ -160,10 +159,10 @@ For the full keys-only reference, open the overview and press End then Enter to 
 | Replay input | `$V replay "$RUN" SRC NEW [--from-run OTHER] [--skip-reports]` (re-feeds SRC's received bytes, with original gaps, into a new PTY) |
 | Physical terminal | `$V physical FULLSHA` (guided, auto-graded L4 session for a present human; `--smoke` launch check, `--rehearse` tooling check). `$V gui "$RUN" NAME --open` attaches Terminal.app to one tmux window by hand |
 
-`wait` matches committed frames only. A committed frame is the cells at a synchronized-update close, decoded by the repo's `tests/integration/terminal_screen.ScreenCapture`. Raw-byte markers are not evidence. Always pass `--after GEN` from the previous step, so the match is a new frame and not history. `--composer` additionally requires the cursor to sit on the `› ` prompt row, or on the overview's composer row.
+`wait` matches committed frames only. A committed frame is the cells at a synchronized-update close, decoded by the repo's `tests/integration/terminal_screen.ScreenCapture`. Raw-byte markers are not evidence. Always pass `--after GEN` from the previous step, so the match is a new frame and not history. `--composer` additionally requires the cursor to sit on a row of the composer box, in the chat or the overview's launch chat; `--marker` may then be left out to wait for the composer alone.
 
 Stable handles from the product:
-- `›`: the composer prompt.
+- The composer box: a top rule closing in `╮`, typing rows closing in `│`, and a bottom rule closing in `╯` that carries the footer (`+`, `|`, `+` in ASCII). Typing starts at the box's left edge, with no prompt. `terminal_screen.composer_box` finds it.
 - `Browsing · Esc returns`: an inspection or scrolled view.
 - `Effort`, `Permissions` and `Copy last answer`: natural-height chat info above visible feed, opened with Alt-I (`--keys M-i` or `--hex 1b69`) or a click on the chat’s own Session/model/effort line or `alt+i info`.
 - `alt+d details`: separate submission repair/identity page while an original is held unresolved or rejected (`--keys M-d` or `--hex 1b64`).
@@ -184,6 +183,7 @@ Fixture policy, chosen by the latest user text:
 - `parallel bash`: two Bash commands issued together that sleep 12 s and 20 s, so two calls run side by side.
 - `slow`: the answer streams for about 10 s.
 - `rate limit`: HTTP 429 with `Retry-After: 8` the first time that text arrives, then an echo. The Session retries for 8 s.
+- `model gone`: HTTP 404 with a `model_not_found` error the first time that text arrives, so the Turn fails as `Model not served` and the Host records a refusal for that connection and model. Later text echoes normally.
 - `invalid output`: a stream that is not JSON, so the Turn fails.
 - `compact rich answer`: a short markdown answer that fits a heading, inline code, a fenced block (including a blank and wrapped row), table and link in both frame sizes; used by `markdown`, `day-chat` and `no-color`.
 - `rich answer`: a markdown answer with a heading, list, code block, table and link, in both answer modes.

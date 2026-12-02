@@ -26,7 +26,37 @@ pub const Lease = struct {
         self.lock.close(io);
         self.owner.close();
     }
+
+    /// Digest that keys turn routing to this account and region.
+    pub fn routingOwner(self: *const Lease) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&.{@intFromBool(self.record.fedramp)});
+        hash.update(self.record.account_id.slice());
+        return hash.finalResult();
+    }
+
+    fn select(self: *const Lease, admission: Admission) !policy.Selection {
+        if (admission.fixture_endpoint) try policy.requireFixtureClient(&self.record);
+        return policy.select(&self.record, admission.synthetic, nowSeconds(admission.io), admission.claims);
+    }
+
+    fn launchCheck(self: *const Lease, admission: Admission) !void {
+        try policy.launchCheck(&self.record, admission.synthetic, nowSeconds(admission.io), admission.claims);
+    }
 };
+
+/// What the caller's source requires of a lease: its synthetic and fixture
+/// flags, the clock, and the claims scratch the policy checks use.
+pub const Admission = struct {
+    io: std.Io,
+    synthetic: bool,
+    fixture_endpoint: bool,
+    claims: *policy.ClaimScratch,
+};
+
+pub fn nowSeconds(clock_io: std.Io) i64 {
+    return @intCast(@divFloor(std.Io.Clock.Timestamp.now(clock_io, .real).raw.nanoseconds, std.time.ns_per_s));
+}
 
 pub fn leaseInto(path: []const u8, destination: *Lease, scratch: *Scratch) !void {
     destination.owner = try Owner.open(path);
@@ -37,6 +67,25 @@ pub fn leaseInto(path: []const u8, destination: *Lease, scratch: *Scratch) !void
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(&destination.record));
     try destination.owner.syncDirectory();
     try policy.requireReady(&destination.record);
+}
+
+/// Leases the record at `path` for a launch: selects it, refreshes it through
+/// `refresh(context, generation)` when the policy says a refresh is due, then
+/// launch-checks the refreshed record. On success `destination` holds the lease.
+pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, admission: Admission, context: anytype, refresh: anytype) !void {
+    try leaseInto(path, destination, scratch);
+    const selection = destination.select(admission) catch |err| {
+        destination.release();
+        return err;
+    };
+    if (selection == .refresh) {
+        const generation = destination.record.generation;
+        destination.release();
+        try refresh(context, generation);
+        try leaseInto(path, destination, scratch);
+    }
+    errdefer destination.release();
+    try destination.launchCheck(admission);
 }
 
 pub fn loadInto(path: []const u8, destination: *Record, scratch: *Scratch) !void {
@@ -465,6 +514,22 @@ test "only a refresh proven not sent restores ready and permits a later exchange
     defer rotated.release();
     try std.testing.expectEqual(@as(u64, 2), rotated.record.generation);
     try std.testing.expectEqualStrings("rotated", rotated.record.refresh_token.slice());
+}
+
+test "a lease's routing owner is the digest of its region flag and account" {
+    var scratch: Scratch = undefined;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(&tmp, "auth", &path_buffer);
+    var record = try testRecord("acct", 0);
+    try install(path, &record, null, &scratch);
+    var lease: Lease = undefined;
+    try leaseInto(path, &lease, &scratch);
+    defer lease.release();
+    var expected: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "589ee60337adcfaf3f1425cb24c89f50a31829e18c9bec0e0d91a59d857e31d0");
+    try std.testing.expectEqualSlices(u8, &expected, &lease.routingOwner());
 }
 
 test "a sign-out revokes the committed tokens under the lock, then leaves only the issued client" {

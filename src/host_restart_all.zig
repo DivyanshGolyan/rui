@@ -230,15 +230,5 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator) !void {
     const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
     var batch = restart(init, allocator, .{ .home = home }) catch |err| Batch{ .failure = err };
     defer batch.deinit(allocator);
-    var buffer: [2048]u8 = undefined;
-    var output = report.OptionalOutput.init(init.io, .stdout(), &buffer);
-    batch.write(&output.writer) catch |err| {
-        batch.result() catch |result_err| if (result_err == error.HostRestartUnconfirmed) return result_err;
-        return err;
-    };
-    output.writer.flush() catch |err| {
-        batch.result() catch |result_err| if (result_err == error.HostRestartUnconfirmed) return result_err;
-        return err;
-    };
-    try batch.result();
+    try batch.emitTo(init.io, .stdout());
 }

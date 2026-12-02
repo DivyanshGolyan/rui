@@ -9,6 +9,7 @@ const workspace_path = @import("../../workspace_path.zig");
 const provider_route = @import("../../provider_route.zig");
 const required_settings = @import("../../required_settings.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
+const saved_label = @import("../../saved_label.zig");
 const tool_name = @import("../../tool_name.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const cli_value = @import("../../cli_value.zig");
@@ -112,6 +113,11 @@ pub const CurrentConfiguration = struct {
     app_tool_set_id: ?u64 = null,
     app_lane: ?Bounded(session_id.bytes) = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
+
+    pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {
+        try checkSaved(self);
+        self.label = saved_label.labelWords(self.label);
+    }
 };
 
 pub const SessionFacts = struct {
@@ -477,6 +483,9 @@ pub const ConfigurationReads = struct {
     inherited: parent_settings.Row = undefined,
     parent_lane: Bounded(session_id.bytes) = .{},
     parent_found: store_access.Found = .missing,
+    compaction_choice: struct { row: compaction_choice.Row = undefined, found: store_access.Found = .missing } = .{},
+    compaction_choice_before: ?bool = null,
+    compaction_choice_after: ?bool = null,
     parent_checked: bool = false,
     parent_failure: ?ParentFailure = null,
     missing: ?required_settings.Missing = null,
@@ -569,6 +578,35 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .lane = lane,
         .app_tool_set_id = next.app_tool_set_id,
     });
+}
+
+const compaction_choice = rsql.Read(.{
+    .sql = "SELECT default_derived FROM session_compaction_choice WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { default_derived: bool },
+    .cardinality = .optional,
+});
+
+const insert_compaction_choice = rsql.Write(.{
+    .sql = "INSERT INTO session_compaction_choice(session_ref,default_derived) VALUES(@session(?1),?2)",
+    .Args = struct { session: rsql.SessionHead, default_derived: bool },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const update_compaction_choice = rsql.Write(.{
+    .sql = "UPDATE session_compaction_choice SET default_derived=?2 WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, default_derived: bool },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+fn writeCompactionChoice(a: anytype, head: rsql.SessionHead, before: ?bool, after: ?bool) void {
+    if (after == before) return;
+    const choice = after orelse unreachable;
+    if (before == null) {
+        a.write(insert_compaction_choice, .{ .session = head, .default_derived = choice });
+    } else {
+        a.write(update_compaction_choice, .{ .session = head, .default_derived = choice });
+    }
 }
 
 const update_session = rsql.Write(.{
@@ -724,7 +762,7 @@ fn selectLoaded(a: anytype, request: *const Request, reads: *ConfigurationReads)
     }
     if (v.loaded.count == v.tools.count) return finishValidation(request, reads);
     if (request.session.len == 0 or reads.configuration.tools.state == .value) {
-        reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded, reads.lane.set) orelse return error.CorruptStore;
+        reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded) orelse return error.CorruptStore;
         tool_set.lookupSelection(a, &reads.loaded_tools.?);
         return .{ .round = .loaded };
     }
@@ -824,6 +862,24 @@ test "a null or empty model is invalid and an omitted one is left to the missing
     try std.testing.expectEqual(configuration_admission.Rejection.invalid_model, modelRejection(&model).?);
     try model.value.set("model-a");
     try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), modelRejection(&model));
+}
+
+test "a saved configuration for a report reads its label as one line and fails without an instructions id" {
+    var current: CurrentConfiguration = .{
+        .workspace = .{ .len = 0 },
+        .model = .{ .len = 0 },
+        .instructions_id = 1,
+        .revision = 1,
+        .created_at = 1,
+        .workspace_key = 1,
+        .tool_set_id = 1,
+        .label = try Bounded(tool_presentation.max_label_bytes).from("two\nlines"),
+    };
+    try current.checkForReport();
+    try std.testing.expectEqualStrings("two lines", current.label.?.slice());
+
+    current.instructions_id = null;
+    try std.testing.expectError(error.CorruptStore, current.checkForReport());
 }
 
 const CreationCheck = union(enum) {
@@ -943,7 +999,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(request.tools.host_tool_set, declaration) else reads.lane.view(request.tools.host_tool_set);
     parentApps(reads);
     if (creating or configuration.tools.state == .value) {
-        reads.tools = tool_set.Selection.of(&reads.lane_tools, if (creating) configuration_defaults.creationTools(configuration.tools, configuration.model.value.slice(), @import("../../os/read_image_file.zig").available) else configuration.tools, reads.lane.set);
+        reads.tools = tool_set.Selection.of(&reads.lane_tools, if (creating) configuration_defaults.creationTools(configuration.tools, configuration.model.value.slice(), @import("../../os/read_image_file.zig").available) else configuration.tools);
         if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
     }
     reads.step = .{ .validating = undefined };
@@ -951,6 +1007,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     v.creation_provider = creation_provider;
     v.model = .{};
     v.model.read(a, if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice());
+    if (!creating) a.readInto(compaction_choice, .{ .session = request.session }, &reads.compaction_choice.row, &reads.compaction_choice.found);
     return .{ .round = .model };
 }
 
@@ -988,6 +1045,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         reads.switching = !provider.eql(existing.provider);
     }
     if (configuration.tools.state == .value) if (toolsRejection(&reads.lane_tools, request.served, provider, requestedNames(configuration))) |rejection| return .{ .rejected = rejection };
+    reads.compaction_choice_before = if (reads.compaction_choice.found == .found) reads.compaction_choice.row.default_derived else null;
     reads.defaults = configuration_defaults.resolve(v.model.facts(), .{
         .creating = creating,
         .parent = if (reads.inherits_parent) .{ .tools = reads.inherited.tools.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
@@ -999,6 +1057,8 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         .permission_mode = configuration.permission_mode,
         .reasoning_effort = configuration.reasoning_effort,
         .compaction_trigger = configuration.compaction_trigger,
+        .compaction_default_derived = reads.compaction_choice_before,
+        .switching = reads.switching,
         .preferences = preferences(request.configuration),
     });
     if (reads.defaults.parent_refusal) |failure| {
@@ -1010,6 +1070,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     reads.configuration.permission_mode = &reads.defaults.permission_mode;
     reads.configuration.reasoning_effort = &reads.defaults.reasoning_effort;
     reads.configuration.compaction_trigger = &reads.defaults.compaction_trigger;
+    reads.compaction_choice_after = reads.defaults.compaction_default_derived;
     if (configurationBeforeWorkspace(v.model.facts(), current_configuration, configuration)) |rejection| {
         return .{ .rejected = rejection };
     }
@@ -1053,6 +1114,8 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     };
 
     if (request.session.len == 0) if (request.initial_skills) |captured| if (captured.* == .unavailable) return .{ .rejected = .skills_unavailable };
+
+    if (!request.served.allowsModel(next.provider.slice(), next.model.slice())) return .{ .rejected = .model_not_allowed };
 
     reads.validated.content_actions = content_actions;
     return .{ .ready = &reads.validated };
@@ -1271,16 +1334,13 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         },
         .clear => next.output_schema_id = null,
     }
-    if (reads.apps.declaration != null) {
-        if (reads.tools) |*tools| tools.app_set = reads.apps.set_id orelse 0;
-        if (reads.loaded_tools) |*loaded| loaded.app_set = reads.apps.set_id orelse 0;
-    }
+    const app_set = if (reads.apps.declaration != null) reads.apps.set_id orelse 0 else reads.lane.set;
     if (creating or configuration.tools.state == .value) {
         const tools = &(reads.tools orelse return error.CorruptStore);
-        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id);
+        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, app_set);
     }
     if (reads.loaded_tools) |*loaded| {
-        next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id);
+        next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, app_set);
     } else if (creating or configuration.loaded_tools.state == .value or configuration.tools.state == .value) {
         next.loaded_tool_set_id = null;
     }
@@ -1307,6 +1367,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .label = if (next.label) |*label| label.slice() else null,
         .app_tool_set_id = next.app_tool_set_id,
     });
+    writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
     return .{ .accepted = applied };
 }
@@ -1327,6 +1388,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
+    writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
         reads.step.applying.catalog = appending;

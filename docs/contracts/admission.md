@@ -38,6 +38,9 @@ A named built-in connection is accepted even when this Host does not serve it; a
 A creation lacking a model, a Workspace (standalone) or an undefaultable connection is refused once as `missing_settings`, listing every missing one in the order model, workspace, connection ([#937](https://github.com/DivyanshGolyan/rui/issues/937)); the Store saves the list so a replay returns it.
 A Skills reload carrying any setting, preset or `require_model` is refused `settings_on_reload`.
 
+A connection's `models.allow` limits model selection on fresh configuration and Message admission. The Host refuses a disallowed selected model as `model_not_allowed`, including a model on an inherited connection or an already-bound Session. A committed answer replays unchanged after the Host policy changes.
+Existing configuration validation, including missing required settings and invalid Workspace, takes precedence over `model_not_allowed`. A preset supplies its model before this validation.
+
 A standalone creation carries the caller's Workspace even without Bash; a child inherits its parent's.
 Workspace is immutable after creation.
 Creation commits Session, baseline, Workspace bookkeeping, access scope and request answer atomically.
@@ -56,7 +59,7 @@ The wire format is the codec including its version: a browser ChatGPT sign-in (`
 The target must also run every provider-owned tool the Session holds (`provider_tool_missing`); `connection_unserved` and `connection_wire_differs` reject the whole update with no revision, and nothing falls back to another connection.
 An accepted switch is an ordinary revision with a `session_changed` row for `provider`.
 Replay keys opaque provider state on the connection, so another account's private state is never reused.
-A saved `compactAt` is kept across a switch; re-deriving it from the new connection's trigger is a follow-up.
+On a connection switch, a default-derived `compactAt` uses the destination connection and model default. An explicit `compactAt` stays unchanged, including when it equals the old default. An explicit reset restores default behavior.
 To use another wire format, create a new Session: V1 has no fork, history transfer or cross-provider handoff.
 
 A creating spec may name `parent`, a Session ID relation, never a revisioned setting (D178).

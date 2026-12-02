@@ -364,7 +364,8 @@ pub const FindTools = struct {
         const found = &t.facts.?;
         const configured_set = t.configured();
         const revision = t.answer.revision;
-        const selected_set = try tool_set.finishSelection(r, &t.later.selected, configured_set);
+        // A saved selection names no app lane.
+        const selected_set = try tool_set.finishSelection(r, &t.later.selected, configured_set, 0);
         r.write(update_loaded, .{ .session = found.session, .loaded = if (selected_set == configured_set) null else selected_set, .revision = revision });
         t.later = .{ .applied = .{
             .session = .{},

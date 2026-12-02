@@ -12,6 +12,7 @@ import time
 
 from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_process, wait_for, wait_for_execution_release
 from host_process import dispose_all
+from host_process import fixture_workspace
 
 
 RUI = pathlib.Path(sys.argv[1]).resolve()
@@ -376,7 +377,7 @@ class SuccessEndpoint(HeldReplies, TestHTTPServer):
 class ResponseSpec:
     def __init__(
         self, body, headers, status=200, *, retry_date_seconds=None,
-        chunk_delay=0, pacing_end=None,
+        chunk_delay=0, pacing_end=None, chunked=False,
     ):
         self.body = body
         self.headers = headers
@@ -384,6 +385,7 @@ class ResponseSpec:
         self.retry_date_seconds = retry_date_seconds
         self.chunk_delay = chunk_delay
         self.pacing_end = pacing_end
+        self.chunked = chunked
         self.body_finished_at = None
 
 
@@ -421,9 +423,13 @@ class SuccessHandler(http.server.BaseHTTPRequestHandler):
             if spec.retry_date_seconds is not None:
                 headers = dict(headers)
                 headers["Retry-After"] = email.utils.formatdate(time.time() + spec.retry_date_seconds, usegmt=True)
+        chunked = spec is not None and spec.chunked
         self.send_response(status)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(payload)))
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.send_header("Content-Length", str(len(payload)))
         header_items = headers.items() if hasattr(headers, "items") else headers
         for name, value in header_items:
             self.send_header(name, value)
@@ -440,8 +446,11 @@ class SuccessHandler(http.server.BaseHTTPRequestHandler):
                     spec.pacing_end.wait(spec.chunk_delay)
             fragmented = self.server.fragmented_bytes
             size = offsets[index % len(offsets)] if fragmented is None or cursor < fragmented else 16 * 1024
+            fragment = payload[cursor : cursor + size]
+            if chunked:
+                fragment = b"%x\r\n%s\r\n" % (len(fragment), fragment)
             try:
-                self.wfile.write(payload[cursor : cursor + size])
+                self.wfile.write(fragment)
                 self.wfile.flush()
             except OSError as error:
                 if not is_peer_disconnect(error):
@@ -449,6 +458,9 @@ class SuccessHandler(http.server.BaseHTTPRequestHandler):
                 break
             cursor += size
             index += 1
+        if chunked:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
         if spec is not None:
             spec.body_finished_at = time.monotonic()
         self.close_connection = True
@@ -584,7 +596,7 @@ def configure(state, store, key, session, model, schema=None, instructions=None)
         "--key",
         key,
         "--workspace",
-        ROOT,
+        fixture_workspace(),
         "--connection",
         "codex",
         "--model",
@@ -613,8 +625,9 @@ def configure(state, store, key, session, model, schema=None, instructions=None)
 
 
 def configure_lost_reply(
-    state, store, key, session, model, *, workspace=ROOT, tools=None, permission=None
+    state, store, key, session, model, *, workspace=None, tools=None, permission=None
 ):
+    workspace = fixture_workspace() if workspace is None else workspace
     arguments = [
         str(RUI),
         "session", "configure",

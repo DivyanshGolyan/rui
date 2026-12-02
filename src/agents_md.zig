@@ -1,0 +1,500 @@
+const std = @import("std");
+const repository = @import("repository.zig");
+const skills = @import("skills.zig");
+const store = @import("store.zig");
+const Allocator = std.mem.Allocator;
+
+pub const file_name = "AGENTS.md";
+pub const max_file_bytes = 64 * 1024;
+
+/// Oversized and non-UTF-8 files carry their size instead.
+pub const Text = union(enum) {
+    bytes: []const u8,
+    too_large: u64,
+    invalid_utf8: u64,
+};
+
+/// `path` is the canonical real path of the AGENTS.md file. `directory` is the
+/// canonical directory it sits in, which is the directory it governs.
+pub const File = struct {
+    path: []const u8,
+    directory: []const u8,
+    text: Text,
+};
+
+/// What one door reads before its transaction. Past either limit the remaining files wait for the next touch, as
+/// unreadable files do; both are checked between files, once one file is read, so every touch makes progress however
+/// long the work before the first file took.
+pub const Limits = struct {
+    bytes: usize = std.math.maxInt(usize),
+    deadline: ?std.Io.Clock.Timestamp = null,
+
+    fn reached(limits: Limits, io: std.Io, bytes: usize) bool {
+        if (bytes >= limits.bytes) return true;
+        const deadline = limits.deadline orelse return false;
+        return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= deadline.raw.nanoseconds;
+    }
+};
+
+/// What a Bash call's settlement reads: a slow disk delays the call's result by about the deadline plus one file.
+pub fn bashLimits(io: std.Io) Limits {
+    return .{ .bytes = 256 * 1024, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
+}
+
+/// The Store answers at most this many directories in one read, so a door with more asks in batches.
+const query_batch = 256;
+
+/// The AGENTS.md files governing `places`, or the Session's Workspace when null, that `session` has not captured. The
+/// Store answers for exactly the directories visited, so a captured file is never opened or charged to `limits`, and
+/// every visited directory is asked about, so a repeated touch reaches past what earlier touches captured. Null when the
+/// Session is gone.
+pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8, places: ?[]const []const u8, limits: Limits) !?[]const store.AgentsMdCandidate {
+    const query = try arena.create(store.Store.AgentsMdQuery);
+    query.* = .{};
+    const paths = places orelse paths: {
+        database.readAgentsMd(session, query) catch |err| switch (err) {
+            error.SessionNotFound => return null,
+            else => return err,
+        };
+        break :paths &.{try arena.dupe(u8, query.workspace.slice())};
+    };
+    const directories = try governingDirectories(arena, io, paths);
+    const batch_len = @min(directories.len, query_batch);
+    const digests = try arena.alloc([32]u8, batch_len);
+    const captured = try arena.alloc(store.Store.AgentsMdCaptured, batch_len);
+    var unseen: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    while (start < directories.len) : (start += batch_len) {
+        const batch = directories[start..@min(start + batch_len, directories.len)];
+        for (batch, digests[0..batch.len]) |directory, *digest| digest.* = store.agentsMdDigest(directory);
+        query.directories = digests[0..batch.len];
+        query.captured = captured[0..batch.len];
+        database.readAgentsMd(session, query) catch |err| switch (err) {
+            error.SessionNotFound => return null,
+            else => return err,
+        };
+        for (batch, 0..) |directory, index| if (!query.isCaptured(index)) try unseen.append(arena, directory);
+    }
+    return try read(arena, io, unseen.items, limits);
+}
+
+/// The AGENTS.md files governing `paths`, for a Session that has captured none.
+pub fn candidates(arena: Allocator, io: std.Io, paths: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
+    return read(arena, io, try governingDirectories(arena, io, paths), limits);
+}
+
+/// The directories whose AGENTS.md files govern `paths`, each chain repository root first, in path order, each directory
+/// once. A path naming a file counts as its directory, and one Rui cannot resolve is skipped.
+fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8) ![]const []const u8 {
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    var directories: std.ArrayList([]const u8) = .empty;
+    for (paths) |path| {
+        const chain_directories = chainDirectories(arena, io, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        for (chain_directories) |directory| {
+            if ((try visited.getOrPut(arena, directory)).found_existing) continue;
+            try directories.append(arena, directory);
+        }
+    }
+    return directories.items;
+}
+
+/// `directories`' AGENTS.md files as the model reads them, in order, until `limits` once the first is read. Allocates
+/// from `arena`, which the caller frees whole.
+fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
+    var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
+    var bytes: usize = 0;
+    for (directories) |directory| {
+        if (found.items.len > 0 and limits.reached(io, bytes)) break;
+        const file = try governing(arena, io, directory) orelse continue;
+        const text = try render(arena, file);
+        bytes += text.len;
+        try found.append(arena, .{ .directory = file.directory, .text = text });
+    }
+    return found.items;
+}
+
+/// The canonical directories whose AGENTS.md files govern `path`, repository root first. A path naming a file counts as
+/// the directory holding it.
+fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []const u8 {
+    const canonical = try repository.canonical(arena, io, path);
+    const stat = try std.Io.Dir.cwd().statFile(io, canonical, .{});
+    const directory = if (stat.kind == .directory) canonical else std.fs.path.dirname(canonical) orelse return &.{};
+    const root = try repository.root(arena, io, directory);
+    var directories: std.ArrayList([]const u8) = .empty;
+    var cursor: ?[]const u8 = directory;
+    while (cursor) |current| : (cursor = std.fs.path.dirname(current)) {
+        try directories.append(arena, current);
+        if (std.mem.eql(u8, current, root)) break;
+    }
+    std.mem.reverse([]const u8, directories.items);
+    return directories.items;
+}
+
+/// The file as the model reads it, in the wording Codex uses: a heading naming the directory the file governs, then the
+/// file's text inside INSTRUCTIONS tags. A file Rui would not load says so, with its size, and asks the model to read it.
+pub fn render(allocator: Allocator, file: File) ![]const u8 {
+    return switch (file.text) {
+        .bytes => |bytes| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\n{s}\n</INSTRUCTIONS>", .{ file.directory, bytes }),
+        .too_large => |size| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\nRui did not load {s}: it is {d} bytes, over the {d} byte limit. Read it with Bash before working in {s}.\n</INSTRUCTIONS>", .{ file.directory, file.path, size, max_file_bytes, file.directory }),
+        .invalid_utf8 => |size| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\nRui did not load {s}: its {d} bytes are not UTF-8 text. Read it with Bash before working in {s}.\n</INSTRUCTIONS>", .{ file.directory, file.path, size, file.directory }),
+    };
+}
+
+/// A directory whose AGENTS.md cannot be opened or read is skipped, not reported.
+fn governing(arena: Allocator, io: std.Io, directory: []const u8) !?File {
+    return readGoverning(arena, io, directory) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+}
+
+fn readGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?File {
+    const file_path = try std.fs.path.join(arena, &.{ directory, file_name });
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return null;
+    return .{ .path = try repository.canonical(arena, io, file_path), .directory = directory, .text = try readText(arena, io, file, stat.size) };
+}
+
+/// Size is checked before any read, so oversized files are never loaded.
+fn readText(allocator: Allocator, io: std.Io, file: std.Io.File, size: u64) !Text {
+    if (size > max_file_bytes) return .{ .too_large = size };
+    const bytes = skills.readSkillBytes(allocator, io, file, @intCast(size), null) catch |err| switch (err) {
+        error.InvalidUtf8 => return .{ .invalid_utf8 = size },
+        else => |other| return other,
+    };
+    return .{ .bytes = bytes };
+}
+
+/// The files governing `directory`, root first, as `candidates` reads them before rendering.
+fn chain(arena: Allocator, io: std.Io, directory: []const u8) ![]const File {
+    var files: std.ArrayList(File) = .empty;
+    for (try chainDirectories(arena, io, directory)) |each| {
+        if (try governing(arena, io, each)) |file| try files.append(arena, file);
+    }
+    return files.items;
+}
+
+fn writeFixture(dir: std.Io.Dir, path: []const u8, bytes: []const u8) !void {
+    const io = std.testing.io;
+    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
+    try dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+fn expectBytes(file: File, directory: []const u8, expected: []const u8) !void {
+    try std.testing.expectEqualStrings(directory, file.directory);
+    switch (file.text) {
+        .bytes => |bytes| try std.testing.expectEqualStrings(expected, bytes),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "agents md chain returns repository root first down to the workspace" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try skills.fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "root rules\n");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules\n");
+    try tmp.dir.createDirPath(io, "sub/deeper/workspace");
+    const workspace = try std.fs.path.join(allocator, &.{ root, "sub", "deeper", "workspace" });
+    defer allocator.free(workspace);
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, workspace);
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    const sub_directory = try std.fs.path.join(allocator, &.{ root, "sub" });
+    defer allocator.free(sub_directory);
+    try expectBytes(files[0], root, "root rules\n");
+    try expectBytes(files[1], sub_directory, "sub rules\n");
+}
+
+test "agents md chain without a repository is only the directory's own file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var parent = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    defer parent.close(io);
+    var random: [12]u8 = undefined;
+    io.random(&random);
+    const name = "rui-agents-md-".* ++ std.fmt.bytesToHex(random, .lower);
+    try parent.createDir(io, &name, .fromMode(0o700));
+    defer parent.deleteTree(io, &name) catch @panic("agents md fixture cleanup failed");
+    var dir = try parent.openDir(io, &name, .{});
+    defer dir.close(io);
+    const root = try skills.fixturePath(allocator, dir);
+    defer allocator.free(root);
+    const workspace = try std.fs.path.join(allocator, &.{ root, "workspace" });
+    defer allocator.free(workspace);
+    if (!std.mem.eql(u8, workspace, try repository.root(allocator, io, workspace))) return error.SkipZigTest;
+    try writeFixture(dir, "AGENTS.md", "ancestor rules\n");
+    try writeFixture(dir, "workspace/AGENTS.md", "workspace rules\n");
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, workspace);
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try expectBytes(files[0], workspace, "workspace rules\n");
+}
+
+test "agents md chain treats a .git file as the repository root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try skills.fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try writeFixture(tmp.dir, ".git", "gitdir: /elsewhere/worktrees/rui\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "root rules\n");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules\n");
+    const sub = try std.fs.path.join(allocator, &.{ root, "sub" });
+    defer allocator.free(sub);
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, sub);
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    try expectBytes(files[0], root, "root rules\n");
+    try expectBytes(files[1], sub, "sub rules\n");
+}
+
+test "agents md chain reports files over the size limit by size instead of bytes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try skills.fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    const oversized = try allocator.alloc(u8, max_file_bytes + 1);
+    defer allocator.free(oversized);
+    @memset(oversized, 'a');
+    try writeFixture(tmp.dir, "AGENTS.md", oversized);
+    const at_limit = try allocator.alloc(u8, max_file_bytes);
+    defer allocator.free(at_limit);
+    @memset(at_limit, 'b');
+    try writeFixture(tmp.dir, "sub/AGENTS.md", at_limit);
+    const sub = try std.fs.path.join(allocator, &.{ root, "sub" });
+    defer allocator.free(sub);
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, sub);
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    switch (files[0].text) {
+        .too_large => |size| try std.testing.expectEqual(@as(u64, max_file_bytes + 1), size),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, max_file_bytes), files[1].text.bytes.len);
+}
+
+test "agents md chain reports invalid UTF-8 by size instead of bytes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try skills.fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    const invalid = "bad \xff\n";
+    try writeFixture(tmp.dir, "AGENTS.md", invalid);
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, root);
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    switch (files[0].text) {
+        .invalid_utf8 => |size| try std.testing.expectEqual(@as(u64, invalid.len), size),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "agents md chain skips a directory named AGENTS.md" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try skills.fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try tmp.dir.createDirPath(io, "AGENTS.md");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules\n");
+    const sub = try std.fs.path.join(allocator, &.{ root, "sub" });
+    defer allocator.free(sub);
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, sub);
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try expectBytes(files[0], sub, "sub rules\n");
+}
+
+test "agents md chain reports a symlinked file at its canonical target path" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try skills.fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "external/GUIDE.md", "linked rules\n");
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.symLink(io, "../external/GUIDE.md", "sub/AGENTS.md", .{});
+    const sub = try std.fs.path.join(allocator, &.{ root, "sub" });
+    defer allocator.free(sub);
+    const target = try std.fs.path.join(allocator, &.{ root, "external", "GUIDE.md" });
+    defer allocator.free(target);
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, sub);
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try std.testing.expectEqualStrings(target, files[0].path);
+    try expectBytes(files[0], sub, "linked rules\n");
+}
+
+test "agents md chain stops at a nested repository root" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try skills.fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "outer rules\n");
+    try writeFixture(tmp.dir, "inner/.git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "inner/AGENTS.md", "inner rules\n");
+    try tmp.dir.createDirPath(io, "inner/work");
+    const inner = try std.fs.path.join(allocator, &.{ root, "inner" });
+    defer allocator.free(inner);
+    const workspace = try std.fs.path.join(allocator, &.{ root, "inner", "work" });
+    defer allocator.free(workspace);
+    var memory: std.heap.ArenaAllocator = .init(allocator);
+    defer memory.deinit();
+    const files = try chain(memory.allocator(), io, workspace);
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try expectBytes(files[0], inner, "inner rules\n");
+}
+
+test "agents md render wraps a file in Codex's wording and names a file it did not load" {
+    const allocator = std.testing.allocator;
+    const loaded = try render(allocator, .{ .path = "/repo/AGENTS.md", .directory = "/repo", .text = .{ .bytes = "Run the tests." } });
+    defer allocator.free(loaded);
+    try std.testing.expectEqualStrings("# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nRun the tests.\n</INSTRUCTIONS>", loaded);
+    const large = try render(allocator, .{ .path = "/repo/AGENTS.md", .directory = "/repo", .text = .{ .too_large = 70000 } });
+    defer allocator.free(large);
+    try std.testing.expect(std.mem.indexOf(u8, large, "70000") != null);
+}
+
+test "agents md candidates over touched paths: files count as their directory, shared roots once, missing skipped" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "root rules");
+    try writeFixture(tmp.dir, "a/AGENTS.md", "a rules");
+    try writeFixture(tmp.dir, "a/x.zig", "");
+    try writeFixture(tmp.dir, "b/AGENTS.md", "b rules");
+    try tmp.dir.createDirPath(io, "c");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const a = try std.fs.path.join(arena, &.{ root, "a" });
+    const b = try std.fs.path.join(arena, &.{ root, "b" });
+    const c = try std.fs.path.join(arena, &.{ root, "c" });
+    const paths: []const []const u8 = &.{ try std.fs.path.join(arena, &.{ a, "x.zig" }), try std.fs.path.join(arena, &.{ root, "missing" }), b, a, c };
+
+    const directories = try governingDirectories(arena, io, paths);
+    try std.testing.expectEqual(@as(usize, 4), directories.len);
+    for (directories, [_][]const u8{ root, a, b, c }) |directory, expected| try std.testing.expectEqualStrings(expected, directory);
+    const all = try candidates(arena, io, paths, .{});
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+    for (all, [_][]const u8{ root, a, b }) |candidate, directory| try std.testing.expectEqualStrings(directory, candidate.directory);
+    try std.testing.expect(std.mem.startsWith(u8, all[0].text, "# AGENTS.md instructions for "));
+}
+
+test "agents md candidates resolve .. after a symlinked directory where Bash does, not lexically" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, "w/.git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "w/target/AGENTS.md", "lexical rules");
+    try writeFixture(tmp.dir, "w/target/f", "");
+    try writeFixture(tmp.dir, "other/.git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "other/target/AGENTS.md", "real rules");
+    try writeFixture(tmp.dir, "other/target/f", "");
+    try tmp.dir.createDirPath(io, "other/sub");
+    try tmp.dir.symLink(io, "../other/sub", "w/link", .{});
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const place = try std.fs.path.join(arena, &.{ root, "w/link/../target/f" });
+    const found = try candidates(arena, io, &.{place}, .{});
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, "other/target" }), found[0].directory);
+}
+
+test "agents md reads take the first unseen file, then stop between files at the byte limit or the deadline, leaving the rest for the next touch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "root rules");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const sub = try std.fs.path.join(arena, &.{ root, "sub" });
+    const directories = try governingDirectories(arena, io, &.{sub});
+
+    const first = try read(arena, io, directories, .{ .bytes = 1 });
+    try std.testing.expectEqual(@as(usize, 1), first.len);
+    try std.testing.expectEqualStrings(root, first[0].directory);
+    const rest = try read(arena, io, directories[1..], .{ .bytes = 1 });
+    try std.testing.expectEqual(@as(usize, 1), rest.len);
+    try std.testing.expectEqualStrings(sub, rest[0].directory);
+
+    const passed = std.Io.Clock.Timestamp.now(io, .awake);
+    const late = try read(arena, io, directories, .{ .deadline = passed });
+    try std.testing.expectEqual(@as(usize, 1), late.len);
+    try std.testing.expectEqualStrings(root, late[0].directory);
+    try tmp.dir.createDirPath(io, "plain");
+    const plain = try std.fs.path.join(arena, &.{ root, "plain" });
+    const past_plain = try read(arena, io, &.{ plain, sub, root }, .{ .deadline = passed });
+    try std.testing.expectEqual(@as(usize, 1), past_plain.len);
+    try std.testing.expectEqualStrings(sub, past_plain[0].directory);
+}
+
+test "agents md unshown asks the Store about every directory a door visits, past one batch, from either door" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "root rules");
+    const levels = query_batch + 44;
+    const deep_relative = try arena.alloc(u8, levels * 2 - 1);
+    for (deep_relative, 0..) |*byte, index| byte.* = if (index % 2 == 0) 'd' else '/';
+    try writeFixture(tmp.dir, try std.fs.path.join(arena, &.{ deep_relative, "AGENTS.md" }), "deep rules");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const deep = try std.fs.path.join(arena, &.{ root, deep_relative });
+    try std.testing.expectEqual(@as(usize, levels + 1), (try governingDirectories(arena, io, &.{deep})).len);
+
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    var create = try store.testingCompleteConfiguration("agents-deep", "", deep, "model-a");
+    const session = (try database.configure(&create, .{})).accepted.session;
+    for ([_]?[]const []const u8{ &.{deep}, null }) |places| {
+        const found = (try unshown(arena, io, &database, session.slice(), places, .{})).?;
+        try std.testing.expectEqual(@as(usize, 2), found.len);
+        try std.testing.expectEqualStrings(root, found[0].directory);
+        try std.testing.expectEqualStrings(deep, found[1].directory);
+    }
+}

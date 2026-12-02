@@ -1301,7 +1301,7 @@ def saved_settings_served(root, env):
         assert started.returncode == 0, started.stderr
         configured = model_fixture.command(
             "session", "configure", "--store", tls_store, "--record", state / "tls-config.json", "--key", "tls-config",
-            "--workspace", model_fixture.ROOT, "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none")
+            "--workspace", model_fixture.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none")
         assert configured["answer"]["status"] == "accepted", configured
         tls_session = configured["answer"]["session"]
         model_fixture.message(state, tls_store, "tls-message", tls_session, "over-tls")
@@ -1745,7 +1745,7 @@ def main():
             output = bytearray()
             screen = ScreenCapture(COLUMNS, ROWS, reply=answers_to(master))
             until = time.monotonic() + COMMAND_TIMEOUT
-            while not all(marker in screen.completed for marker in ("+ New chat", "Settings")):
+            while not all(marker in screen.completed for marker in ("Chats  Archived", "Settings")):
                 remaining = until - time.monotonic()
                 assert remaining > 0 and select.select([master], [], [], remaining)[0], (screen.completed, output)
                 chunk = os.read(master, 65536)

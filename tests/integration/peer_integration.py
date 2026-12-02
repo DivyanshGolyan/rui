@@ -179,14 +179,14 @@ def allocated(response):
 def assistant_session_link_journey(installed, store, home, workspace, session_a, session_b, empty, missing, endpoint):
     from human_cli_fixture import keyed_frame, read_terminal, terminal_capture
     from terminal_process import terminal_process
-    from terminal_screen import chat_footer_shown
+    from terminal_screen import chat_footer_shown, footer_text
     env = {"PATH": os.environ["PATH"], "HOME": str(home)}
 
     def showing(frame, x, y):
         return chat_footer_shown(frame)
 
     def footer_of(frame):
-        return next(line.strip() for line in frame.split("\n") if line.startswith(" ‹ "))
+        return footer_text(frame)
 
     def pointer(frame, label, drag=False):
         rows = frame.split("\n")

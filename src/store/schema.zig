@@ -9,7 +9,7 @@ const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 102;
+pub const schema_version: u32 = 105;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -74,6 +74,9 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 100, .digest = 0x32472df44c110cb6 },
     .{ .schema_version = 101, .digest = 0xeec149791a5faa17 },
     .{ .schema_version = 102, .digest = 0xc54a184b57e67475 },
+    .{ .schema_version = 103, .digest = 0xc4f776e770b8e96e },
+    .{ .schema_version = 104, .digest = 0x232cede0e4d3ed62 },
+    .{ .schema_version = 105, .digest = 0x6bece6b59c54fab7 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1525,6 +1528,52 @@ pub const migrations = [_]Migration{
             "DEALLOCATE PREPARE rui_plain",
             "SET SESSION group_concat_max_len=@rui_plain_gcml",
             "SET @rui_plain=NULL,@rui_plain_gcml=NULL",
+        },
+    },
+    // AGENTS.md files a Session captured wait in agents_md_capture until the next assistant-response request projects each as a
+    // Conversation entry naming its capture (`source_capture_sequence`). Plain SQLite Stores check exact table SQL, so the column
+    // rebuilds conversation_entry.
+    .{
+        .from = 102,
+        .sqlite = &.{
+            "CREATE TABLE agents_md_capture(\n session_ref TEXT NOT NULL,\n sequence INTEGER NOT NULL,\n directory TEXT NOT NULL,\n directory_digest BLOB NOT NULL,\n content_id INTEGER NOT NULL,\n source_admission_id INTEGER NOT NULL,\n recorded_at INTEGER NOT NULL,\n PRIMARY KEY(session_ref,sequence)\n) STRICT, WITHOUT ROWID",
+            "CREATE INDEX agents_md_capture_directory ON agents_md_capture(session_ref,directory_digest)",
+            "ALTER TABLE conversation_entry RENAME TO conversation_entry_before_103",
+            "CREATE TABLE conversation_entry(\n session_ref TEXT NOT NULL,\n entry_ordinal INTEGER NOT NULL,\n session_position INTEGER NOT NULL,\n entry_kind INTEGER NOT NULL,\n turn_id INTEGER,\n source_admission_id INTEGER UNIQUE,\n source_kind INTEGER,\n source_revision INTEGER,\n source_catalog_position INTEGER,\n source_skill_admission_id INTEGER,\n source_skill_position INTEGER,\n source_operation_id INTEGER,\n source_item_ordinal INTEGER,\n content_id INTEGER NOT NULL,\n recorded_at INTEGER NOT NULL,\n source_capture_sequence INTEGER,\n PRIMARY KEY(session_ref,entry_ordinal),\n UNIQUE(session_ref,session_position),\n UNIQUE(session_ref,source_revision),\n UNIQUE(session_ref,source_catalog_position),\n UNIQUE(source_skill_admission_id,source_skill_position),\n UNIQUE(session_ref,source_capture_sequence)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,source_revision,source_catalog_position,source_skill_admission_id,source_skill_position,source_operation_id,source_item_ordinal,content_id,recorded_at) SELECT session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,source_revision,source_catalog_position,source_skill_admission_id,source_skill_position,source_operation_id,source_item_ordinal,content_id,recorded_at FROM conversation_entry_before_103",
+            "DROP TABLE conversation_entry_before_103",
+            "CREATE INDEX conversation_entry_activity_user ON conversation_entry(session_ref,entry_kind,source_kind,session_position)",
+            "CREATE INDEX conversation_entry_activity_assistant ON conversation_entry(session_ref,entry_kind,session_position)",
+            "CREATE INDEX conversation_entry_history ON conversation_entry(session_ref,session_position)",
+        },
+        .mysql = &.{
+            "CREATE TABLE agents_md_capture(\n session_ref VARCHAR(6) NOT NULL,\n sequence BIGINT NOT NULL,\n directory TEXT NOT NULL,\n directory_digest VARBINARY(32) NOT NULL,\n content_id BIGINT NOT NULL,\n source_admission_id BIGINT NOT NULL,\n recorded_at BIGINT NOT NULL,\n PRIMARY KEY(session_ref,sequence),\n KEY(content_id),\n KEY(source_admission_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "CREATE INDEX agents_md_capture_directory ON agents_md_capture(session_ref,directory_digest)",
+            "ALTER TABLE conversation_entry ADD COLUMN source_capture_sequence BIGINT AFTER recorded_at, ADD UNIQUE(session_ref,source_capture_sequence)",
+        },
+    },
+    // A capture belongs to its Session, not to the door that found it: a Bash call's capture has no Message to name, and
+    // nothing read source_admission_id. SQLite keeps exact table SQL, so the column's removal rebuilds the table.
+    .{
+        .from = 103,
+        .sqlite = &.{
+            "ALTER TABLE agents_md_capture RENAME TO agents_md_capture_before_104",
+            "CREATE TABLE agents_md_capture(\n session_ref TEXT NOT NULL,\n sequence INTEGER NOT NULL,\n directory TEXT NOT NULL,\n directory_digest BLOB NOT NULL,\n content_id INTEGER NOT NULL,\n recorded_at INTEGER NOT NULL,\n PRIMARY KEY(session_ref,sequence)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO agents_md_capture(session_ref,sequence,directory,directory_digest,content_id,recorded_at) SELECT session_ref,sequence,directory,directory_digest,content_id,recorded_at FROM agents_md_capture_before_104",
+            "DROP TABLE agents_md_capture_before_104",
+            "CREATE INDEX agents_md_capture_directory ON agents_md_capture(session_ref,directory_digest)",
+        },
+        .mysql = &.{
+            "ALTER TABLE agents_md_capture DROP COLUMN source_admission_id",
+        },
+    },
+    .{
+        .from = 104,
+        .sqlite = &.{
+            "CREATE TABLE session_compaction_choice(\n session_ref TEXT PRIMARY KEY NOT NULL,\n default_derived INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_compaction_choice(\n session_ref VARCHAR(6) NOT NULL,\n default_derived TINYINT NOT NULL,\n PRIMARY KEY(session_ref)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
 };
@@ -3691,13 +3740,21 @@ test "open admits a Store of either form and refuses a Store with another object
     }
 }
 
-test "schema 83 and 97 migrations rebuild canonical input tables" {
-    for (comptime objects(.sqlite)) |object| {
-        if (!std.mem.eql(u8, object.name, "message_admission") and !std.mem.eql(u8, object.name, "conversation_entry")) continue;
+test "schema 97 and 103 migrations rebuild canonical input tables" {
+    // message_admission last took its canonical form at 97 (the step from 96), when it dropped sender_position, and that
+    // step wrote the strict form. conversation_entry took its form at 103 (the step from 102), which writes the plain form
+    // SQLite has used since 100, when it gained source_capture_sequence.
+    const rebuilt = [_]struct { name: []const u8, step: u32, form: Form }{
+        .{ .name = "message_admission", .step = 96, .form = .strict },
+        .{ .name = "conversation_entry", .step = 102, .form = .plain },
+    };
+    inline for (rebuilt) |table| {
+        const object = for (comptime objectsIn(.sqlite, table.form)) |object| {
+            if (std.mem.eql(u8, object.name, table.name)) break object;
+        } else return error.MissingTable;
         var found = false;
-        // message_admission last took its canonical form at 97 (the step from 96), when it dropped sender_position.
-        const step = if (std.mem.eql(u8, object.name, "message_admission")) migrations[96 - migration_baseline] else migrations[82 - migration_baseline];
-        for (step.sqlite) |statement| found = found or std.mem.eql(u8, object.sql, statement);
+        for (migrations[table.step - migration_baseline].sqlite) |statement| found = found or std.mem.eql(u8, object.sql, statement);
+        if (!found) std.debug.print("the step from {d} does not create {s} as: {s}\n", .{ table.step, table.name, object.sql });
         try std.testing.expect(found);
     }
 }
@@ -4067,6 +4124,12 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
                 .foreign_key => object.name[0..std.mem.indexOfScalar(u8, object.name, '(').?],
                 .table => if (std.mem.indexOf(u8, object.sql, "CHECK(") != null or std.mem.indexOf(u8, object.sql, "FOREIGN KEY") != null) object.name else continue,
             };
+            // A table created after 101 is created plain by its own step.
+            var later = false;
+            for (migrations[101 - migration_baseline + 1 ..]) |step| for (step.mysql) |statement| {
+                later = later or std.mem.startsWith(u8, statement, "CREATE TABLE " ++ name ++ "(");
+            };
+            if (later) continue;
             var seen = false;
             for (result) |known| seen = seen or std.mem.eql(u8, known, name);
             if (!seen) result = result ++ .{name};
@@ -4075,7 +4138,7 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
     };
     const named = comptime blk: {
         var result: []const []const u8 = &.{};
-        for (migrations[migrations.len - 1].mysql) |statement| {
+        for (migrations[101 - migration_baseline].mysql) |statement| {
             const marker = "TABLE_NAME='";
             const start = std.mem.indexOf(u8, statement, marker) orelse continue;
             const rest = statement[start + marker.len ..];

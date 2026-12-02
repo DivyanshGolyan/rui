@@ -933,7 +933,7 @@ jobs:
           elif [ "$PROMOTION" = true ]; then
             options+=(--release-executable)
           fi
-          /usr/bin/time -l python3 -B tests/ci/build_artifact.py build "$TARGETS" --part all "${options[@]}"
+          /usr/bin/time -l python3 -B tests/ci/build_artifact.py build "$TARGETS" --part all ${options[@]+"${options[@]}"}
           sysctl vm.swapusage
       - name: Save reusable caches even after failure
         if: ${{ always() }}
@@ -1284,7 +1284,7 @@ jobs:
           elif [ -n "$RELEASE_VERSION" ]; then
             echo '::warning::Darwin archive unavailable. Compile the candidate for failure diagnosis.'
           fi
-          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" "${options[@]}"
+          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" ${options[@]+"${options[@]}"}
       - name: Configure the build runner before acceptance
         id: compile
         # Restore/rebuild can consume the job budget; do not cap this follow-up either.

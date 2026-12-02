@@ -56,8 +56,10 @@ pub const Matcher = struct {
         }
     }
 
-    pub fn finish(self: *Matcher) void {
+    /// Cuts any snippet still waiting for lookahead, then returns every hit found.
+    pub fn finishHits(self: *Matcher) []const Hit {
         for (0..self.count) |i| if (!self.done[i]) self.cut(i);
+        return self.hits[0..self.count];
     }
 
     const lookahead = 3;
@@ -100,9 +102,9 @@ test "word search every split and overlap" {
         m.init("aa");
         m.feed(data[0..split]);
         m.feed(data[split..]);
-        m.finish();
-        try std.testing.expectEqual(@as(usize, 3), m.count);
-        for (m.hits, 0..) |hit, i| {
+        const hits = m.finishHits();
+        try std.testing.expectEqual(@as(usize, 3), hits.len);
+        for (hits, 0..) |hit, i| {
             try std.testing.expectEqual(@as(usize, 3) + i, hit.raw_offset);
             try std.testing.expectEqualStrings(data, hit.snippet.slice());
         }
@@ -144,11 +146,11 @@ test "word search 20000 carry reference trials" {
         m.init(query[0..qlen]);
         i = 0;
         while (i < len) : (i += @min(chunk, len - i)) m.feed(data[i..@min(len, i + chunk)]);
-        m.finish();
-        try std.testing.expectEqual(count, m.count);
+        const hits1 = m.finishHits();
+        try std.testing.expectEqual(count, hits1.len);
         for (0..count) |j| {
-            try std.testing.expectEqual(expected[j], m.hits[j].raw_offset);
-            try std.testing.expect(std.unicode.utf8ValidateSlice(m.hits[j].snippet.slice()));
+            try std.testing.expectEqual(expected[j], hits1[j].raw_offset);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(hits1[j].snippet.slice()));
         }
     }
 }
@@ -166,9 +168,9 @@ test "word search UTF8 windows snippet boundaries and long queries" {
         m.init("xy");
         m.feed(data[0..split]);
         m.feed(data[split..]);
-        m.finish();
-        try std.testing.expectEqual(@as(usize, 1), m.count);
-        const hit = &m.hits[0];
+        const hits1 = m.finishHits();
+        try std.testing.expectEqual(@as(usize, 1), hits1.len);
+        const hit = &hits1[0];
         try std.testing.expect(std.unicode.utf8ValidateSlice(hit.snippet.slice()));
         try std.testing.expectEqualStrings("XY", hit.snippet.slice()[hit.offset..][0..hit.length]);
         try std.testing.expect(hit.snippet.len <= 160);
@@ -177,45 +179,45 @@ test "word search UTF8 windows snippet boundaries and long queries" {
     var m: Matcher = undefined;
     m.init(&query);
     for (&query) |*b| m.feed(b[0..1]);
-    m.finish();
-    try std.testing.expectEqual(@as(usize, 1), m.count);
-    try std.testing.expectEqual(@as(usize, 160), m.hits[0].length);
+    const hits2 = m.finishHits();
+    try std.testing.expectEqual(@as(usize, 1), hits2.len);
+    try std.testing.expectEqual(@as(usize, 160), hits2[0].length);
     m.init("x");
     m.feed("\xffx\xc3");
-    m.finish();
-    try std.testing.expectEqualStrings("?x?", m.hits[0].snippet.slice());
+    const hits3 = m.finishHits();
+    try std.testing.expectEqualStrings("?x?", hits3[0].snippet.slice());
 }
 
 test "word search shows a truncated sequence as ? and keeps the match" {
     var m: Matcher = undefined;
     m.init("x");
     m.feed("\xe2x");
-    m.finish();
-    try std.testing.expectEqual(@as(usize, 1), m.count);
-    try std.testing.expectEqualStrings("?x", m.hits[0].snippet.slice());
-    try std.testing.expectEqual(@as(usize, 1), m.hits[0].offset);
-    try std.testing.expectEqual(@as(usize, 1), m.hits[0].length);
+    const hits1 = m.finishHits();
+    try std.testing.expectEqual(@as(usize, 1), hits1.len);
+    try std.testing.expectEqualStrings("?x", hits1[0].snippet.slice());
+    try std.testing.expectEqual(@as(usize, 1), hits1[0].offset);
+    try std.testing.expectEqual(@as(usize, 1), hits1[0].length);
 }
 
 test "word search shows malformed continuation bytes at either snippet start" {
     var m: Matcher = undefined;
     m.init("x");
     m.feed("\x80x");
-    m.finish();
-    try std.testing.expectEqualStrings("?x", m.hits[0].snippet.slice());
-    try std.testing.expectEqual(@as(usize, 1), m.hits[0].offset);
+    const hits1 = m.finishHits();
+    try std.testing.expectEqualStrings("?x", hits1[0].snippet.slice());
+    try std.testing.expectEqual(@as(usize, 1), hits1[0].offset);
     var data: [60]u8 = @splat('a');
     data[10] = 0x80;
     data[50] = 'x';
     m.init("x");
     m.feed(&data);
-    m.finish();
-    try std.testing.expectEqual(@as(u8, '?'), m.hits[0].snippet.slice()[0]);
-    try std.testing.expectEqual(@as(usize, 40), m.hits[0].offset);
+    const hits2 = m.finishHits();
+    try std.testing.expectEqual(@as(u8, '?'), hits2[0].snippet.slice()[0]);
+    try std.testing.expectEqual(@as(usize, 40), hits2[0].offset);
     @memcpy(data[8..11], "\xe2\x82\xac");
     m.init("x");
     m.feed(&data);
-    m.finish();
-    try std.testing.expectEqual(@as(u8, 'a'), m.hits[0].snippet.slice()[0]);
-    try std.testing.expectEqual(@as(usize, 39), m.hits[0].offset);
+    const hits3 = m.finishHits();
+    try std.testing.expectEqual(@as(u8, 'a'), hits3[0].snippet.slice()[0]);
+    try std.testing.expectEqual(@as(usize, 39), hits3[0].offset);
 }
