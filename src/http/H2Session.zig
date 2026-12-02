@@ -301,6 +301,7 @@ pub fn setCallbacks(callbacks: *c.nghttp2_session_callbacks) void {
     c.nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks, onBeginHeaders);
     c.nghttp2_session_callbacks_set_on_header_callback2(callbacks, onHeader);
     c.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, onFrameRecv);
+    c.nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(callbacks, onInvalidFrameRecv);
     c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, onDataChunk);
     c.nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, onStreamClose);
 }
@@ -373,8 +374,7 @@ fn onHeader(
     const value = bytesOf(value_buffer.?);
     if (std.mem.eql(u8, name, ":status")) {
         self.head.status = http1.Parser.parseStatusCode(value) orelse {
-            self.releaseHead();
-            self.endOpen(record, .protocol_error);
+            self.rejectHead(record);
             return 0;
         };
         return 0;
@@ -408,6 +408,22 @@ fn bytesOf(buffer: *c.nghttp2_rcbuf) []const u8 {
     return vec.base[0..vec.len];
 }
 
+fn onInvalidFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, code: c_int, user_data: ?*anyopaque) callconv(.c) c_int {
+    if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
+    if (code != c.NGHTTP2_ERR_HTTP_HEADER and code != c.NGHTTP2_ERR_HTTP_MESSAGING) return 0;
+    const self = of(user_data);
+    const record = self.head.record orelse return 0;
+    if (record.route.open.stream_id != frame.*.hd.stream_id or record.flags.final_seen) return 0;
+    // nghttp2 already queued its protocol reset and ignores another reset on this stream.
+    self.rejectHead(record);
+    return 0;
+}
+
+fn rejectHead(self: *H2Session, record: *Record) void {
+    self.releaseHead();
+    self.endOpen(record, .protocol_error);
+}
+
 fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_data: ?*anyopaque) callconv(.c) c_int {
     const self = of(user_data);
     switch (frame.*.hd.type) {
@@ -439,12 +455,12 @@ fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
 }
 
 fn emitHead(self: *H2Session, record: *Record) void {
-    defer self.releaseHead();
     const status = self.head.status;
     if (status == 0 and !record.flags.final_seen) {
-        self.endOpen(record, .protocol_error);
+        self.rejectHead(record);
         return;
     }
+    defer self.releaseHead();
     const kind = record.apply(.{ .status = status }).head.?;
     const streams_port = self.env.streams;
     const refused = streams_port.head(streams_port.context, record, .{
