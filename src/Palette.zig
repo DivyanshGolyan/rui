@@ -7,6 +7,7 @@ const slash_menu = @import("slash_menu.zig");
 const overview = @import("overview_view.zig");
 const Self = @This();
 const Hover = @import("widgets/Hover.zig");
+const lit = @import("widgets/lit.zig");
 const widget_style = @import("widget_style.zig");
 const RowInset = @import("widgets/RowInset.zig");
 const description_gap = 2;
@@ -73,6 +74,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
 }
 
+/// The ink a row paints with: its style and the style of the characters a filter matched.
+const Ink = struct { style: vaxis.Style, matched: vaxis.Style };
+
 const Layout = struct {
     panel: Hover.Rect,
     content: Hover.Rect,
@@ -90,6 +94,15 @@ const Layout = struct {
         return .{ .row = self.content.row + @as(i17, @intCast(index)), .col = self.content.col, .width = self.content.width };
     }
 };
+
+/// The ink for a row's look (lit.row): the selection pair under the cursor, the hover tint when pointed, else the ground.
+fn rowInk(self: *const Self, look: lit.Look, selected: Ink) Ink {
+    return switch (look) {
+        .cursor => selected,
+        .hover => .{ .style = Hover.look(self.style, self.hover_style), .matched = Hover.look(self.matched, self.hover_style) },
+        .plain, .kept => .{ .style = self.style, .matched = self.matched },
+    };
+}
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
@@ -117,25 +130,22 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const selected_style = widget_style.of(self.caps, .{ .background = .selection });
     const selected_matched = widget_style.of(self.caps, .{ .bold = true, .background = .selection });
     for (list.shown()[first..][0..count], first..) |entry, index| {
-        const selected = index == shown.highlight;
-        var style = if (selected) selected_style else self.style;
         const rect = placed.row(index - first);
-        const hovered = !selected and self.on_select != null and self.hover.contains(rect);
-        if (hovered) style = Hover.look(style, self.hover_style);
+        // The highlight is the row Enter acts on; the composer keeps the keyboard, so it is never a kept cursor.
+        const look = lit.row(.{ .live = .{ .cursor = if (index == shown.highlight) .enter else .none, .hovered = self.on_select != null and self.hover.contains(rect) } });
+        const ink = self.rowInk(look, .{ .style = selected_style, .matched = selected_matched });
         const start = @as(usize, @intCast(rect.row)) * width + @as(usize, @intCast(rect.col));
-        if (selected or hovered) @memset(surface.buffer[start..][0..rect.width], .{ .style = style });
+        if (look == .cursor or look == .hover) @memset(surface.buffer[start..][0..rect.width], .{ .style = ink.style });
         const line = body.child(.{ .x_off = @intCast(bounds.start), .y_off = @intCast(index - first), .width = bounds.width(), .height = 1 });
-        var matched = if (selected) selected_matched else self.matched;
-        if (hovered) matched = Hover.look(matched, self.hover_style);
         const name_width = line.gwidth(entry.shown);
         const name = if (name_width <= bounds.width()) entry.shown else clipName(line, entry.shown);
-        printMarked(line, name, entry.matches.name, style, matched);
+        printMarked(line, name, entry.matches.name, ink.style, ink.matched);
         const column = @max(description_column, @as(usize, name_width) + description_gap);
         if (entry.description.len != 0 and column < bounds.width()) {
             const source_span: ?overview.ByteSpan = if (entry.matches.description) |mark| .{ .start = mark.start, .len = mark.len } else null;
             const fitted = try overview.fittedMarked(ctx.arena, self.caps, entry.description, bounds.width() - column, .head, source_span);
             const span: ?commands.Span = if (fitted.span) |mark| .{ .start = mark.start, .len = mark.len } else null;
-            printMarked(line.child(.{ .x_off = @intCast(column) }), fitted.piece.bytes, span, style, matched);
+            printMarked(line.child(.{ .x_off = @intCast(column) }), fitted.piece.bytes, span, ink.style, ink.matched);
         }
     }
     if (count < list.count and count < placed.content.height) {
@@ -293,6 +303,32 @@ test "Palette hover is transient and clicks activate only visible command rows" 
     _ = try palette.widget().draw(draw_ctx);
     try palette.widget().handleEvent(&ctx, .{ .mouse = press });
     try std.testing.expect(selected.index == null);
+}
+
+test "SUI-246 the command list lights rows by lit.row" {
+    const Select = struct {
+        fn select(_: *anyopaque, _: *vxfw.EventContext, _: commands.Shown.Pick) !void {}
+    };
+    var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 7, commands.conversation.listedForTests()) };
+    const shown = &menu.shown.?;
+    var palette: Self = .{ .menu = &menu, .shown = shown, .on_select = Select.select, .style = .{ .fg = .{ .index = 3 } } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // Four rows show three commands and the "more" line, so rows 0 to 2 are the live rows at every highlight below.
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} };
+    const selection = widget_style.of(palette.caps, .{ .background = .selection });
+    const tinted = Hover.look(palette.style, palette.hover_style);
+    for (0..3) |highlight| {
+        shown.highlight = highlight;
+        for ([_]?usize{ null, 0, 1, 2 }) |pointed| {
+            palette.hover.point = if (pointed) |row| .{ .col = 2, .row = @intCast(row) } else null;
+            const surface = try palette.widget().draw(ctx);
+            for (0..3) |row| {
+                const want = if (row == highlight) selection else if (pointed == row) tinted else palette.style;
+                try std.testing.expectEqual(want, surface.readCell(2, @intCast(row)).style);
+            }
+        }
+    }
 }
 
 test "Palette selection uses the shared ink wash for plain and matching cells in every skin and depth" {

@@ -1253,7 +1253,8 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-pub const Laid = struct { size: Size, sidebar_rule: ?u16 = null, host_line: bool = false };
+/// `card`: the list is drawn as the sidebar card, its tabs on the top edge and Settings on the bottom edge.
+pub const Laid = struct { size: Size, card: bool = false, host_line: bool = false };
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
@@ -1466,7 +1467,7 @@ pub const State = struct {
     default: ?Default = null,
 
     size: Size = .{},
-    sidebar_rule: ?u16 = null,
+    card: bool = false,
     startup: Startup = .{},
 
     host_line: bool = false,
@@ -2341,7 +2342,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         },
         .layout => |frame| {
             state.size = frame.size;
-            state.sidebar_rule = frame.sidebar_rule;
+            state.card = frame.card;
             state.host_line = frame.host_line;
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
@@ -3689,7 +3690,8 @@ pub const Layout = struct {
 pub fn layout(state: *const State) Layout {
     const height = state.size.height;
     if (height == 0 or state.size.width == 0) return .{};
-    const settings = state.sidebar_rule orelse (@import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height);
+    // The card's Settings row is its bottom edge; the whole overview keeps a rule above Settings on the input's top rule.
+    const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
     const top: u16 = @intCast(@min(topRows(state), settings));
     const footer_rows: u16 = @intFromBool(footerShown(state));
     const input = @max(top, settings -| (statusRows(state) + footer_rows));
@@ -3705,8 +3707,10 @@ fn statusRows(state: *const State) u16 {
     return @intCast(noticeRows(line.drawn(&drawn), state.size.width, .{}, &rows).len);
 }
 
+/// The band, then the tabs and the blank row under them; the whole overview also keeps a blank row above the tabs, which
+/// the card does not need because its tabs sit on its top edge.
 fn topRows(state: *const State) usize {
-    return @as(usize, @intFromBool(band(state) != null)) + 3;
+    return @as(usize, @intFromBool(band(state) != null)) + @as(usize, if (state.card) 2 else 3);
 }
 
 const Spans = struct {
@@ -4126,8 +4130,9 @@ pub fn listLength(state: *const State) usize {
     return Lines.count(state);
 }
 
-fn rowSelected(state: *const State, row: *const Row) bool {
-    const ref = Lines.namedSession(state) orelse return false;
+/// The open chat's name keeps the strong ink; the cursor alone never changes a name's ink (lit SUI-246).
+fn rowOpen(state: *const State, row: *const Row) bool {
+    const ref = state.conversing orelse return false;
     return std.mem.eql(u8, &ref, &row.reference);
 }
 
@@ -4230,8 +4235,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const show_age = age_cells != 0 and room > suffix_cells + age_cells and
         (age_room >= useful_title_cells or age_room >= built.measure(name));
     const name_room = if (show_age) age_room else room -| suffix_cells;
-    const selected = rowSelected(state, row);
-    const used = try built.put(start_name, name, name_room, .{ .colour = if (selected) .strong else .normal, .background = background, .dim = quiet });
+    const used = try built.put(start_name, name, name_room, .{ .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet });
     var suffix_at = start_name + used;
     for (suffixes) |suffix| {
         if (suffix.cells == 0) continue;
@@ -7290,7 +7294,7 @@ test "archive row marker survives a clipped name without overlapping the age" {
     state.rows.items[0].archive_state = .archived;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try expectRow((try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments, 40, &.{ .{ "A long archived Sess…", .strong }, .{ "· archived", .quiet }, .{ "now", .quiet } });
+    try expectRow((try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments, 40, &.{ .{ "A long archived Sess…", .normal }, .{ "· archived", .quiet }, .{ "now", .quiet } });
 }
 
 const window_test_page = 5;
@@ -8530,7 +8534,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         const first = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), width, caps, 0)).?;
         const name = try styleOf(first.segments, "Quiet row");
         try std.testing.expect(!name.bold);
-        try std.testing.expectEqual(if (selected) Colour.strong else Colour.normal, name.colour);
+        try std.testing.expectEqual(Colour.normal, name.colour);
         for (first.segments) |segment| try std.testing.expectEqual(quiet, segment.style.dim);
     };
     var empty = try opened(&.{session("newone", .{ .idle = ago(0) }, .{ .first = null })});
@@ -8550,7 +8554,7 @@ test "overview long name truncates while mark and state age remain visible" {
     try std.testing.expectEqualStrings("   abcdefghijklmnopqrstuvwxyzABCDE… now ", try segmentText(arena.allocator(), first));
     try testWalkTo(&state, true);
     const faded = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments;
-    try std.testing.expectEqual(Colour.strong, (try styleOf(faded, "abcdefghijklmnopqrstuvwxyzABCDE…")).colour);
+    try std.testing.expectEqual(Colour.normal, (try styleOf(faded, "abcdefghijklmnopqrstuvwxyzABCDE…")).colour);
 }
 
 test "overview Footer reserves the Upgrade cancellation key before clipping progress" {
@@ -9994,7 +9998,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
             const age_text = if (shown.spins) "" else shown.held orelse (Age{ .elapsed = listed.state.since() }).text(&buffer, state.now_ms);
             const expected = [_][]const u8{ prefix, age_text };
             try expectLine(first, width, if (age_text.len == 0) expected[0..1] else expected[0..]);
-            try std.testing.expectEqual(Colour.strong, (try styleOf(first, "A useful Session name")).colour);
+            try std.testing.expectEqual(Colour.normal, (try styleOf(first, "A useful Session name")).colour);
             try std.testing.expect(!(try styleOf(first, "A useful Session name")).bold);
             const first_text = try segmentText(arena.allocator(), first);
             try std.testing.expect(std.mem.startsWith(u8, first_text, " "));
@@ -11208,7 +11212,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                         try std.testing.expectEqual(entry.listed.pin_order == null, alternate.pin.pinned);
                         try std.testing.expectEqual(Lines.spins(&state, index, caps), row.spins);
                         const name = if (entry.listed.first == null) "New chat" else entry.listed.label.?;
-                        try std.testing.expectEqual(if (D.same(named_ref, entry.listed.reference)) Colour.strong else Colour.normal, (try styleOf(row.segments, name)).colour);
+                        try std.testing.expectEqual(if (D.same(conversing, entry.listed.reference)) Colour.strong else Colour.normal, (try styleOf(row.segments, name)).colour);
                         try std.testing.expect(!(try styleOf(row.segments, name)).bold);
                         const text = try segmentText(arena.allocator(), row.segments);
                         const marker = if (caps.unicode) " · archived" else " . archived";
@@ -11273,7 +11277,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         try std.testing.expect(state.cursor.selected == .new_session);
     };
     try D.checkBoundaries();
-    try std.testing.expectEqual(@as(u64, 0x5944239e8486dfec), bytes_and_styles);
+    try std.testing.expectEqual(@as(u64, 0x94f271db42f900a0), bytes_and_styles);
 }
 
 fn projectionArchivedFullWalkCase() !void {
@@ -11522,25 +11526,27 @@ test "SUI-5 stop_intent" {
 
 test "a layout event decides the reserved rows and a later one replaces them whole" {
     const default_rule = @import("draft_layout.zig").fixedBottom(30, 0, .overview).rule orelse 30;
-    const Case = struct { width: u16, rule: ?u16, host: bool };
+    const Case = struct { width: u16, card: bool, host: bool };
     var state = try opened(&.{});
     defer state.deinit();
     const revision = state.presentation_revision;
     for ([_]Case{
-        .{ .width = 0, .rule = null, .host = false },
-        .{ .width = 80, .rule = null, .host = false },
-        .{ .width = 80, .rule = null, .host = true },
-        .{ .width = 80, .rule = 22, .host = false },
-        .{ .width = 80, .rule = 26, .host = true },
-        .{ .width = 80, .rule = null, .host = false },
+        .{ .width = 0, .card = false, .host = false },
+        .{ .width = 80, .card = false, .host = false },
+        .{ .width = 80, .card = false, .host = true },
+        .{ .width = 80, .card = true, .host = false },
+        .{ .width = 80, .card = true, .host = true },
+        .{ .width = 80, .card = false, .host = false },
     }) |case| {
-        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .sidebar_rule = case.rule, .host_line = case.host } }));
+        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .card = case.card, .host_line = case.host } }));
         const rows = layout(&state);
         if (case.width == 0) {
             try std.testing.expectEqual(Layout{}, rows);
             continue;
         }
-        try std.testing.expectEqual(case.rule orelse default_rule, rows.settings.start);
+        // The card's Settings is its bottom edge, one row; the whole overview's starts at the rule above it.
+        try std.testing.expectEqual(if (case.card) @as(u16, 29) else default_rule, rows.settings.start);
+        try std.testing.expectEqual(if (case.card) @as(u16, 2) else 3, rows.top);
         try std.testing.expectEqual(@as(u16, 30), rows.settings.end);
         try std.testing.expectEqual(@intFromBool(case.host), rows.host.len());
     }

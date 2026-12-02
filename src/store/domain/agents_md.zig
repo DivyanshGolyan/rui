@@ -36,14 +36,64 @@ pub const workspace = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Whether the Session captured a directory: the writer's check for one candidate, and the Host's pre-filter before it
-/// opens a file. PR 1 captures a directory once; PR 3 widens this to "its text changed".
+/// Whether the Session captured a directory: the touch doors' pre-filter before they open a file.
 pub const captured = rsql.Read(.{
     .sql = "SELECT 1 AS captured FROM agents_md_capture c WHERE c.session_ref=?1 AND c.directory_digest=?2 LIMIT 1",
     .Args = struct { session: []const u8, directory_digest: [32]u8 },
     .Row = struct { captured: bool },
     .cardinality = .optional,
 });
+
+/// Whether a directory's latest capture holds a candidate's text: the writer's check for one candidate.
+const holds = rsql.Read(.{
+    .sql = "SELECT (body.digest=?3 AND body.byte_length=?4) AS same FROM agents_md_capture c JOIN content body ON body.content_id=c.content_id " ++
+        "WHERE c.session_ref=?1 AND c.directory_digest=?2 ORDER BY c.sequence DESC LIMIT 1",
+    .Args = struct { session: []const u8, directory_digest: [32]u8, digest: [32]u8, length: u64 },
+    .Row = struct { same: bool },
+    .cardinality = .optional,
+});
+
+/// Each captured directory's latest capture, oldest first, with its text's digest and length: what a reload re-reads
+/// and compares.
+pub const latest = rsql.Read(.{
+    .sql = "SELECT c.directory, body.digest, body.byte_length FROM agents_md_capture c JOIN content body ON body.content_id=c.content_id " ++
+        "WHERE c.session_ref=?1 AND c.sequence=(SELECT max(x.sequence) FROM agents_md_capture x WHERE x.session_ref=c.session_ref AND x.directory_digest=c.directory_digest) " ++
+        "ORDER BY c.sequence",
+    .Args = struct { session: []const u8 },
+    .Row = struct { directory: Bounded(workspace_path.max_bytes), digest: [32]u8, byte_length: u64 },
+    .cardinality = .each,
+});
+
+/// A captured directory's latest text, as a reload compares it: its digest and length.
+pub const Latest = struct {
+    directory: []const u8,
+    digest: [32]u8,
+    length: u64,
+
+    pub fn holds(capture: *const Latest, text: []const u8) bool {
+        return capture.length == text.len and std.mem.eql(u8, &capture.digest, &content_string.digest(text));
+    }
+};
+
+/// Collects `latest` rows into `arena`.
+pub const LatestList = struct {
+    arena: std.mem.Allocator,
+    decoded: latest.Row = undefined,
+    items: std.ArrayList(Latest) = .empty,
+    failed: bool = false,
+
+    pub fn visit(list: *LatestList, row: *const latest.Row) bool {
+        const directory = list.arena.dupe(u8, row.directory.slice()) catch {
+            list.failed = true;
+            return false;
+        };
+        list.items.append(list.arena, .{ .directory = directory, .digest = row.digest, .length = row.byte_length }) catch {
+            list.failed = true;
+            return false;
+        };
+        return true;
+    }
+};
 
 const insert_capture = rsql.Write(.{
     .sql = "INSERT INTO agents_md_capture(session_ref,sequence,directory,directory_digest,content_id,recorded_at) " ++
@@ -58,7 +108,7 @@ pub const Saving = struct {
     candidates: []const Candidate = &.{},
     session: rsql.SessionHead = undefined,
     next: u32 = 0,
-    found: captured.Result = null,
+    found: holds.Result = null,
     body: content.Import = undefined,
 
     pub fn of(session: *const rsql.SessionHead, candidates: []const Candidate) Saving {
@@ -74,7 +124,7 @@ pub const Saving = struct {
         const candidate = &saving.candidates[saving.next];
         saving.body = .ofBytes(candidate.text, false);
         content.lookup(a, &saving.body);
-        a.read(captured, .{ .session = &saving.session.ref, .directory_digest = candidate.digest() }, &saving.found);
+        a.read(holds, .{ .session = &saving.session.ref, .directory_digest = candidate.digest(), .digest = saving.body.digest, .length = saving.body.length }, &saving.found);
         return true;
     }
 
@@ -88,9 +138,11 @@ pub const Saving = struct {
     }
 };
 
-/// The one rule for whether a candidate is new to its Session: PR 1 captures a directory once.
-fn admits(found: captured.Result) bool {
-    return found == null;
+/// The one rule for whether a candidate is new to its Session: its directory has no capture, or the latest one holds
+/// other text, so a reload appends a replacement and a door repeating the shown text appends nothing.
+fn admits(found: holds.Result) bool {
+    const capture = found orelse return true;
+    return !capture.same;
 }
 
 fn projectedSql(comptime session: []const u8) []const u8 {

@@ -41,6 +41,7 @@ test {
     _ = @import("AppScreen.zig");
     _ = @import("PermissionCard.zig");
     _ = @import("widget_style.zig");
+    _ = @import("card_box.zig");
     _ = @import("InputArea.zig");
     _ = @import("GroupedList.zig");
     _ = @import("GroupedList_press_tests.zig");
