@@ -621,14 +621,10 @@ pub const HistoricalReader = struct {
         return (try self.view.ask(.{ .content = .{ .reader = self, .start = absolute, .destination = bytes } })).content;
     }
 
-    fn readHeld(self: *HistoricalReader, a: *ReadAccess, start: u64, bytes: []u8) !usize {
-        try self.window.readHeld(a, start, bytes);
-        if (self.reference.text_start != null) {
-            const text = &self.view.output_parts.?.text.?;
-            std.debug.assert(start == text.check.position);
-            if (!text.check.absorb(.{ .length = text.length, .digest = text.digest }, start, bytes)) return error.CorruptStore;
-        }
-        return bytes.len;
+    fn textWitness(self: *HistoricalReader) ?content_domain.DigestWitness {
+        if (self.reference.text_start == null) return null;
+        const text = &self.view.output_parts.?.text.?;
+        return .{ .check = &text.check, .reference = .{ .length = text.length, .digest = text.digest } };
     }
 
     pub fn close(self: *HistoricalReader) void {
@@ -1019,19 +1015,9 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, seal });
             break :answer .record_seal;
         },
-        .content => |content| .{ .content = try self.queue().run(readHistoricalContentHeld, .{ self, content.reader, content.start, content.destination }) },
+        .content => |content| .{ .content = try @call(.never_inline, content_domain.readPrepared, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
         .corrupt => return store_core.fence(self, error.CorruptStore),
     };
-}
-
-fn readHistoricalContentHeld(self: *Store, reader: *HistoricalReader, start: u64, bytes: []u8) !usize {
-    const entry = try store_core.enter(self, .none);
-    defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    const count = try entry.finish(Ordinary.none, reader.readHeld(&access, start, bytes));
-    if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(count, .monotonic);
-    return count;
 }
 
 fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {

@@ -320,7 +320,7 @@ test "content prefetch follows read intent and strict logical or encoded extent 
     }
 }
 
- test "empty canonical content receives its digest verdict without source reads" {
+test "empty canonical content receives its digest verdict without source reads" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;

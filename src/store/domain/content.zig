@@ -329,20 +329,39 @@ pub fn contentIdOf(a: anytype, reference: ContentReference, private: bool) !i64 
     return @intCast(row.content_id.get());
 }
 
+pub const DigestWitness = struct {
+    check: *DigestCheck,
+    reference: ContentReference,
+
+    fn verify(self: DigestWitness, start: u64, bytes: []const u8) error{CorruptStore}!void {
+        std.debug.assert(start == self.check.position);
+        if (!self.check.absorb(self.reference, start, bytes)) return error.CorruptStore;
+    }
+};
+
 fn readContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8) !usize {
     const wanted = try window.fills(start, destination);
     window.prepareRead(start, wanted);
-    try self.queue().run(readOwnedContentHeld, .{ self, window, start, destination[0..wanted] });
-    if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(wanted, .monotonic);
-    return wanted;
+    return readPrepared(self, window, start, destination[0..wanted], null);
 }
 
-fn readOwnedContentHeld(self: *Store, window: *ContentWindow, start: u64, destination: []u8) !void {
+pub fn readPrepared(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
+    try self.queue().run(readOwnedContentHeld, .{ self, window, start, destination, witness });
+    if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(destination.len, .monotonic);
+    return destination.len;
+}
+
+fn readOwnedContentHeld(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !void {
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();
-    try entry.finish(Ordinary.none, window.readHeld(&a, start, destination));
+    try entry.finish(Ordinary.none, readWithWitness(window, &a, start, destination, witness));
+}
+
+fn readWithWitness(window: *ContentWindow, access: *Access(.read, error{}), start: u64, destination: []u8, witness: ?DigestWitness) !void {
+    try window.readHeld(access, start, destination);
+    if (witness) |check| try check.verify(start, destination);
 }
 
 fn readWindow(a: anytype, window: *ContentWindow, start: u64, destination: []u8) !void {
