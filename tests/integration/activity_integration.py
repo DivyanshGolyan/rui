@@ -187,7 +187,7 @@ def main():
             assert queued_again == queued, ("queued snapshot", queued, queued_again)
             results = [r for r in complete if kind(r) == "tool_result"]
             assert len(results) == len(CALLS) and len({r["position"] for r in results}) == 1
-            assert [int(r["ordinal"]) for r in results] == list(range(1, 19))
+            assert [int(r["ordinal"]) for r in results] == list(range(1, len(CALLS) + 1))
             projected = page(store)
             assert projected["page"]["aggregates"]["call_activity"]["total"] == str(len(CALLS)), projected
             while True:

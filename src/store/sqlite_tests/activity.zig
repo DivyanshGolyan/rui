@@ -542,7 +542,7 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
     };
 }
 
-test "activity carries the newest sixteen calls across many Operations, ascending" {
+test "activity carries the newest window of calls across many Operations, ascending" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -567,8 +567,8 @@ test "activity carries the newest sixteen calls across many Operations, ascendin
     // Calls at or before the page's last item are presented in the page, so the total is the calls accepted after `as_of`.
     const awaiting = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE acceptance_position>?1", .{page.aggregates.?.as_of});
     try std.testing.expectEqual(awaiting, call_activity.total);
-    try std.testing.expect(call_activity.total > 16);
-    try std.testing.expectEqual(@as(usize, 16), call_activity.count);
+    try std.testing.expect(call_activity.total > protocol.CallActivity.max_entries);
+    try std.testing.expectEqual(@as(usize, protocol.CallActivity.max_entries), call_activity.count);
     const newest = operations.len - call_activity.count;
     for (call_activity.entries, 0..) |entry, index| {
         try std.testing.expectEqual(operations[newest + index], entry.operation);
