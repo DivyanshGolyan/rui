@@ -524,20 +524,26 @@ pub const Store = struct {
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        if (self.isFenced()) return error.StoreFenced;
+        if (settleForObservation(self) != .durable) return error.StoreFenced;
+    }
+
+    fn settleForObservation(self: *Store) Queue.Settlement {
+        // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
+        if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         self.engine.settle(&owned.synced_version) catch |err| {
             stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
             _ = @errorName(fence(self, err));
-            return error.StoreFenced;
+            return .failed;
         };
         const generation = self.commitGeneration();
-        if (generation == self.settledGeneration()) return;
+        if (generation == self.settledGeneration()) return .durable;
         // Serialize publication with a new line choosing its starting cursor and joining the waker.
         self.lockChanges();
         owned.settled_generation.store(generation, .release);
         self.unlockChanges();
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
+        return .durable;
     }
 
     pub fn queue(self: *Store) *Queue {
@@ -2491,10 +2497,9 @@ fn clearTouchOracleForTesting(self: *Store) void {
     }
 }
 
-fn settleBatch(context: *anyopaque) bool {
+fn settleBatch(context: *anyopaque) Queue.Settlement {
     const self: *Store = @ptrCast(@alignCast(context));
-    self.settle() catch return false;
-    return true;
+    return self.settleForObservation();
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {

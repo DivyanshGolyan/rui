@@ -11,6 +11,8 @@ pub const Queue = struct {
     deferring: std.atomic.Value(std.Thread.Id) = .init(0),
     batch: Batch,
 
+    pub const Settlement = enum { durable, committed_but_fenced, failed };
+
     pub const Batch = struct {
         context: *anyopaque,
         start: *const fn (*anyopaque) void,
@@ -18,7 +20,7 @@ pub const Queue = struct {
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
-        settle: *const fn (*anyopaque) bool,
+        settle: *const fn (*anyopaque) Settlement,
     };
 
     pub const Job = struct {
@@ -45,7 +47,7 @@ pub const Queue = struct {
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
-        if (!self.defers() and !self.batch.settle(self.batch.context)) return error.StoreFenced;
+        if (!self.defers() and self.batch.settle(self.batch.context) != .durable) return error.StoreFenced;
         return @call(.auto, body, args);
     }
 
@@ -135,7 +137,7 @@ pub const Queue = struct {
                     while (at) |job| : (at = job.next) job.run.?(job);
                     ok = self.batch.finish(self.batch.context);
                 }
-                if (ok and observed) ok = self.batch.settle(self.batch.context);
+                if (ok and observed) ok = self.batch.settle(self.batch.context) != .failed;
                 observed = false;
                 if (first and own != null) committed = ok;
                 first = false;
@@ -368,7 +370,7 @@ const Batches = struct {
     rerun: u32 = 0,
     closes: bool = false,
     settles: u32 = 0,
-    fail_settle: bool = false,
+    settlement: Queue.Settlement = .durable,
 
     var ignored: Batches = .{};
     const none: Queue.Batch = hooks(&ignored);
@@ -377,10 +379,10 @@ const Batches = struct {
         return .{ .context = self, .start = start, .finish = finish, .closed = closed, .arm = arm, .recover = recover, .settle = settle };
     }
 
-    fn settle(context: *anyopaque) bool {
+    fn settle(context: *anyopaque) Queue.Settlement {
         const self: *Batches = @ptrCast(@alignCast(context));
         self.settles += 1;
-        return !self.fail_settle;
+        return self.settlement;
     }
 
     fn closed(context: *anyopaque) bool {
@@ -518,7 +520,7 @@ test "commits settle once someone outside the deferring thread hears them, and a
     joined.join();
     try std.testing.expectEqual(@as(u32, 3), batches.settles);
 
-    batches.fail_settle = true;
+    batches.settlement = .failed;
     try queue.write(Probe.note, .{ &probe, 'd' });
     try std.testing.expectEqual(@as(u32, 3), batches.settles);
     const lost = try std.Thread.spawn(.{}, Probe.lose, .{ &probe, &queue });
@@ -531,4 +533,14 @@ test "commits settle once someone outside the deferring thread hears them, and a
     lost_read.join();
     try std.testing.expect(probe.lost);
     try std.testing.expectEqualStrings("aroohjde", probe.logged());
+}
+
+test "a committed write keeps its answer when a post-commit read fenced the Store" {
+    var batches: Batches = .{ .settlement = .committed_but_fenced };
+    var queue: Queue = .init(std.testing.io, batches.hooks());
+    queue.opened();
+    var probe: Probe = .{ .io = std.testing.io };
+    try queue.write(Probe.note, .{ &probe, 'w' });
+    try std.testing.expectError(error.StoreFenced, queue.run(Probe.note, .{ &probe, 'r' }));
+    try std.testing.expectEqualStrings("w", probe.logged());
 }
