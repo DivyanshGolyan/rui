@@ -2,12 +2,15 @@ const std = @import("std");
 const openssl = @import("tls_client").c;
 const policy = @import("policy.zig");
 const H2Session = @import("H2Session.zig");
+const H1Session = @import("H1Session.zig");
 const dial_policy = @import("dial_policy.zig");
 const Record = @import("Stream.zig");
 const Origin = @import("Origin.zig");
 const Resolver = @import("Resolver.zig");
 const tls = @import("tls.zig");
 const proxy = @import("proxy.zig");
+
+const Session = union(policy.Protocol) { h2: H2Session, http1: H1Session };
 const sec_trust = @import("sec_trust.zig");
 const socket_os = @import("os").socket;
 const Env = @import("Env.zig");
@@ -35,7 +38,7 @@ tunnel_answer: proxy.Answer,
 uses_lookup: bool,
 address_index: u8,
 verification: if (sec_trust.enabled) ?*sec_trust.Job else void,
-session: ?H2Session,
+session: ?Session,
 setup_deadline_ns: u64,
 last_inbound_ns: u64,
 ping_sent_ns: ?u64,
@@ -76,12 +79,20 @@ pub fn hasSession(self: *const Connection) bool {
     return self.session != null;
 }
 
+pub fn pings(self: *const Connection) bool {
+    return if (self.session) |session| std.meta.activeTag(session) == .h2 else false;
+}
+
 pub fn inFlight(self: *const Connection) u32 {
-    return if (self.session) |*session| session.inFlight() else 0;
+    return if (self.session) |*session| switch (session.*) {
+        inline else => |*s| s.inFlight(),
+    } else 0;
 }
 
 pub fn maxStreams(self: *const Connection) u32 {
-    return if (self.session) |*session| session.maxStreams() else 0;
+    return if (self.session) |*session| switch (session.*) {
+        inline else => |*s| s.maxStreams(),
+    } else 0;
 }
 
 pub fn settingUp(self: *const Connection) bool {
@@ -138,7 +149,9 @@ fn pollEvents(self: *const Connection) ?i16 {
         .tunneling => if (self.tunnel_sent < self.tunnel_request_len) std.c.POLL.OUT else std.c.POLL.IN,
         .handshaking => if (self.wire.wants_write) std.c.POLL.OUT else std.c.POLL.IN,
         .awaiting_settings, .ready, .draining => blk: {
-            const write = self.wire.wants_write or (&self.session.?).wantsWrite();
+            const write = self.wire.wants_write or switch ((&self.session.?).*) {
+                inline else => |*s| s.wantsWrite(),
+            };
             break :blk if (write) std.c.POLL.IN | std.c.POLL.OUT else std.c.POLL.IN;
         },
     };
@@ -295,7 +308,7 @@ fn connected(self: *Connection) ?Failure {
     self.next_attempt_ns = 0;
     self.stopUsingLookup();
     const origin = self.originOf();
-    if (origin.scheme == .http) return self.startSession();
+    if (origin.scheme == .http) return self.startSession(.{ .h2 = .{} });
     if (origin.via != null) return self.startTunnel();
     return self.startTls();
 }
@@ -390,19 +403,26 @@ fn finishVerification(self: *Connection) ?Failure {
 }
 
 fn startTrustedSession(self: *Connection) ?Failure {
-    if (!tls.choseH2(self.wire.ssl.?)) return .{ .setup = .h2_refused };
-    return self.startSession();
+    return switch (tls.negotiated(self.wire.ssl.?)) {
+        .h2 => self.startSession(.{ .h2 = .{} }),
+        .http1 => self.startSession(.{ .http1 = .{} }),
+    };
 }
 
-fn startSession(self: *Connection) ?Failure {
-    self.session = .{};
+fn startSession(self: *Connection, session: Session) ?Failure {
+    const before = self.mark();
+    self.session = session;
     self.advance(.await_settings);
-    return self.apply((&self.session.?).start(self.env, &self.wire));
+    return self.apply(before, switch ((&self.session.?).*) {
+        inline else => |*s| s.start(self.env, &self.wire),
+    });
 }
 
 pub fn submit(self: *Connection, record: *Record, origin: *const Origin, path: []const u8) ?i32 {
     std.debug.assert(self.hasRoom());
-    return (&self.session.?).submit(record, origin, path);
+    return switch ((&self.session.?).*) {
+        inline else => |*s| s.submit(record, origin, path),
+    };
 }
 
 pub fn adopt(self: *Connection, record: *Record, stream_id: i32) void {
@@ -412,41 +432,59 @@ pub fn adopt(self: *Connection, record: *Record, stream_id: i32) void {
 }
 
 pub fn detach(self: *Connection, record: *Record) void {
-    (&self.session.?).detach(record);
+    const before = self.mark();
+    _ = self.apply(before, switch ((&self.session.?).*) {
+        inline else => |*s| s.detach(record),
+    });
 }
 
 pub fn ping(self: *Connection, time: u64) void {
-    if ((&self.session.?).ping()) self.ping_sent_ns = time;
+    const sent = switch ((&self.session.?).*) {
+        inline else => |*s| s.ping(),
+    };
+    if (sent) self.ping_sent_ns = time;
 }
 
 pub fn readReady(self: *Connection) ?Failure {
     self.read_capped = false;
     if (!self.hasSession() or (self.revents == 0 and !self.tlsPending())) return null;
-    const report = (&self.session.?).receive(&self.wire);
+    const before = self.mark();
+    const report = switch ((&self.session.?).*) {
+        inline else => |*s| s.receive(&self.wire),
+    };
     self.read_capped = report.outcome == .capped;
-    return self.apply(report);
+    return self.apply(before, report);
+}
+
+const Mark = struct { in_flight: u32, received: u64 };
+
+fn mark(self: *const Connection) Mark {
+    return .{ .in_flight = self.inFlight(), .received = self.wire.received };
 }
 
 /// The one place that turns what the session read into Connection state.
-fn apply(self: *Connection, report: H2Session.Report) ?Failure {
+fn apply(self: *Connection, before: Mark, report: Env.Report) ?Failure {
     const time = self.env.clock.now();
-    if (report.inbound) {
+    if (self.wire.received != before.received) {
         self.last_inbound_ns = time;
         self.ping_sent_ns = null;
     }
     if (report.settings) |streams| self.originOf().learned_max_streams = streams;
     const was = self.state;
-    self.state = lifecycle.afterReport(was, .{ .settings = report.settings != null, .drain = report.goaway });
+    self.state = lifecycle.afterReport(was, .{ .settings = report.settings != null, .drain = report.drain });
     if (was == .awaiting_settings and self.state != .awaiting_settings) {
         self.idle_since_ns = time;
         self.last_inbound_ns = time;
     }
-    if (report.went_idle) self.idle_since_ns = time;
+    if (before.in_flight > 0 and self.inFlight() == 0) self.idle_since_ns = time;
     return if (report.failure) |cause| self.failure(cause) else null;
 }
 
 pub fn send(self: *Connection) ?Failure {
-    return self.apply((&self.session.?).send(&self.wire));
+    const before = self.mark();
+    return self.apply(before, switch ((&self.session.?).*) {
+        inline else => |*s| s.send(&self.wire),
+    });
 }
 
 fn failure(self: *const Connection, cause: policy.Cause) ?Failure {
@@ -458,7 +496,9 @@ fn failure(self: *const Connection, cause: policy.Cause) ?Failure {
 }
 
 pub fn lost(self: *const Connection, cause: policy.Cause) Lost {
-    if (self.session) |*session| return session.lostWith(cause);
+    if (self.session) |*session| return switch (session.*) {
+        inline else => |*s| s.lostWith(cause),
+    };
     return .{ .cause = cause, .goaway_last_stream_id = null };
 }
 
@@ -469,7 +509,10 @@ pub fn retire(self: *Connection) void {
 
 pub fn close(self: *Connection, mode: enum { goaway, abrupt }) void {
     if (self.session) |*session| {
-        session.close(&self.wire, mode == .goaway and (self.state == .ready or self.state == .draining));
+        const goaway = mode == .goaway and (self.state == .ready or self.state == .draining);
+        switch (session.*) {
+            inline else => |*s| s.close(&self.wire, goaway),
+        }
     }
     if (self.wire.ssl) |ssl| openssl.SSL_free(ssl);
     self.stopUsingLookup();

@@ -20,11 +20,34 @@ pub const Head = struct {
     fields: []const u8,
 
     pub fn field(self: Head, name: []const u8) ?[]const u8 {
-        var lines = FieldLines{ .rest = self.fields };
+        var lines = self.fieldLines();
         while (lines.next()) |line| {
             if (std.ascii.eqlIgnoreCase(line.name, name)) return line.value;
         }
         return null;
+    }
+
+    pub fn fieldLines(self: Head) FieldLines {
+        return .{ .rest = self.fields };
+    }
+
+    /// Whether the connection may carry another exchange after this response:
+    /// its framing ends at a known length, and it does not ask to close.
+    pub fn reusable(self: Head) bool {
+        const state = framing(self) catch return false;
+        switch (state) {
+            .until_close => return false,
+            else => {},
+        }
+        var lines = self.fieldLines();
+        while (lines.next()) |line| {
+            if (!std.ascii.eqlIgnoreCase(line.name, "Connection")) continue;
+            var tokens = std.mem.tokenizeScalar(u8, line.value, ',');
+            while (tokens.next()) |raw| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, raw, " \t"), "close")) return false;
+            }
+        }
+        return true;
     }
 };
 
@@ -194,12 +217,12 @@ fn statusLine(line: []const u8) Error!u16 {
     return status;
 }
 
-const FieldLine = struct { name: []const u8, value: []const u8 };
+pub const FieldLine = struct { name: []const u8, value: []const u8 };
 
-const FieldLines = struct {
+pub const FieldLines = struct {
     rest: []const u8,
 
-    fn next(self: *FieldLines) ?FieldLine {
+    pub fn next(self: *FieldLines) ?FieldLine {
         return self.nextChecked() catch unreachable;
     }
 
@@ -585,4 +608,20 @@ test "EXR-106 the parser moves through every state x transition as its framing r
             try std.testing.expectError(want_error, got);
         }
     }
+}
+
+test "a response head is reusable only when framed and not closing" {
+    const Row = struct { status: u16, fields: []const u8, want: bool };
+    const rows = [_]Row{
+        .{ .status = 200, .fields = "Content-Length: 5\r\n", .want = true },
+        .{ .status = 200, .fields = "Transfer-Encoding: chunked\r\n", .want = true },
+        .{ .status = 204, .fields = "", .want = true },
+        .{ .status = 200, .fields = "Content-Length: 5\r\nConnection: keep-alive\r\n", .want = true },
+        .{ .status = 200, .fields = "Content-Length: 5\r\nConnection: close\r\n", .want = false },
+        .{ .status = 200, .fields = "Content-Length: 5\r\nConnection: TE, Close\r\n", .want = false },
+        .{ .status = 200, .fields = "", .want = false },
+        .{ .status = 304, .fields = "Content-Length: 5\r\n", .want = false },
+        .{ .status = 200, .fields = "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", .want = false },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.want, (Head{ .status = row.status, .fields = row.fields }).reusable());
 }

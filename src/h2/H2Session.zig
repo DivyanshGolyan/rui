@@ -26,21 +26,9 @@ received_any: bool = false,
 protocol_failure: bool = false,
 local_failure: bool = false,
 /// What the callbacks saw since the last `finish`.
-facts: Report = .{},
+facts: Env.Report = .{},
 
-pub const Outcome = enum { drained, capped };
-
-/// What one `receive` or `send` observed, for the caller to apply.
-pub const Report = struct {
-    outcome: Outcome = .drained,
-    failure: ?policy.Cause = null,
-    inbound: bool = false,
-    settings: ?u32 = null,
-    goaway: bool = false,
-    went_idle: bool = false,
-};
-
-pub fn start(self: *H2Session, env: *const Env, wire: *Wire) Report {
+pub fn start(self: *H2Session, env: *const Env, wire: *Wire) Env.Report {
     self.env = env;
     var session: ?*c.nghttp2_session = null;
     if (c.nghttp2_session_client_new3(&session, self.env.callbacks, self, self.env.session_options, null) != 0)
@@ -56,7 +44,7 @@ pub fn start(self: *H2Session, env: *const Env, wire: *Wire) Report {
     return self.send(wire);
 }
 
-pub fn receive(self: *H2Session, wire: *Wire) Report {
+pub fn receive(self: *H2Session, wire: *Wire) Env.Report {
     const buffer = &self.env.scratch.read_buffer;
     var total: usize = 0;
     while (total < h2.read_allowance_bytes) {
@@ -65,7 +53,6 @@ pub fn receive(self: *H2Session, wire: *Wire) Report {
             .again => return self.finish(.drained, null),
             .closed => return self.finish(.drained, .connection_lost),
         };
-        self.facts.inbound = true;
         if (!self.received_any and wire.ssl == null) {
             self.received_any = true;
             // An HTTP/1 server answers the preface with a status line; an
@@ -85,7 +72,7 @@ pub fn receive(self: *H2Session, wire: *Wire) Report {
     return self.finish(.capped, null);
 }
 
-pub fn send(self: *H2Session, wire: *Wire) Report {
+pub fn send(self: *H2Session, wire: *Wire) Env.Report {
     if (self.local_failure) return self.finish(.drained, .local_failure);
     while (true) {
         if (self.unsent.len == 0) {
@@ -106,7 +93,7 @@ pub fn send(self: *H2Session, wire: *Wire) Report {
     return self.finish(.drained, null);
 }
 
-fn finish(self: *H2Session, outcome: Outcome, failure: ?policy.Cause) Report {
+fn finish(self: *H2Session, outcome: Env.Outcome, failure: ?policy.Cause) Env.Report {
     var report = self.facts;
     self.facts = .{};
     report.outcome = outcome;
@@ -226,17 +213,18 @@ fn nv(name: []const u8, value: []const u8, flags: u8) c.nghttp2_nv {
     };
 }
 
-pub fn detach(self: *H2Session, record: *Record) void {
+pub fn detach(self: *H2Session, record: *Record) Env.Report {
     const stream_id = record.route.open.stream_id;
     if (stream_id != self.closing_stream_id) {
         self.check(c.nghttp2_submit_rst_stream(self.session, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_CANCEL));
     }
     _ = c.nghttp2_session_set_stream_user_data(self.session, stream_id, null);
     if (self.head.record == record) self.head.record = null;
+    return .{};
 }
 
 pub fn endOpen(self: *H2Session, record: *Record, cause: policy.Cause) void {
-    self.detach(record);
+    _ = self.detach(record);
     self.settle(record, .{ .end = cause });
 }
 
@@ -425,7 +413,7 @@ fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
         c.NGHTTP2_GOAWAY => {
             // nghttp2 closes the streams above `last_stream_id` as
             // REFUSED_STREAM; those at or below it run to their end.
-            self.facts.goaway = true;
+            self.facts.drain = true;
             self.goaway_last_stream_id = @intCast(frame.*.goaway.last_stream_id);
             if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) self.violate();
         },
@@ -447,19 +435,13 @@ fn emitHead(self: *H2Session, record: *Record) void {
     defer self.releaseHead();
     const status = self.head.status;
     const kind = record.apply(.{ .status = status }).head.?;
-    if (kind == .final) {
-        for (self.head.fields.items) |field| {
-            if (std.mem.eql(u8, field.name, "content-encoding") and !policy.identityOnly(field.value))
-                return self.endOpen(record, .encoded_response);
-        }
-    }
     const streams_port = self.env.streams;
-    const verdict = streams_port.head(streams_port.context, record, .{
+    const refused = streams_port.head(streams_port.context, record, .{
         .kind = kind,
         .status = if (kind == .trailers) 0 else status,
         .fields = self.head.fields.items,
     });
-    if (verdict == .refuse) self.endOpen(record, .rejected_headers);
+    if (refused) |cause| self.endOpen(record, cause);
 }
 
 fn onDataChunk(_: ?*c.nghttp2_session, _: u8, stream_id: i32, data: [*c]const u8, length: usize, user_data: ?*anyopaque) callconv(.c) c_int {
@@ -476,7 +458,6 @@ fn onDataChunk(_: ?*c.nghttp2_session, _: u8, stream_id: i32, data: [*c]const u8
 fn onStreamClose(_: ?*c.nghttp2_session, stream_id: i32, error_code: u32, user_data: ?*anyopaque) callconv(.c) c_int {
     const self = of(user_data);
     self.in_flight -= 1;
-    if (self.in_flight == 0) self.facts.went_idle = true;
     const closing = self.recordOf(stream_id) orelse return 0;
     self.closing_stream_id = stream_id;
     defer self.closing_stream_id = 0;

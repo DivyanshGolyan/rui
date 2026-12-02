@@ -22,10 +22,22 @@ pub const Scratch = struct {
 
 pub const Streams = struct {
     context: *anyopaque,
-    head: *const fn (context: *anyopaque, record: *Record, head: h2.Head) h2.Verdict,
+    /// Null when the head is accepted, else the cause that ends the stream.
+    head: *const fn (context: *anyopaque, record: *Record, head: h2.Head) ?policy.Cause,
     deliver: *const fn (context: *anyopaque, record: *Record, iovecs: []std.posix.iovec_const, total: usize) ?policy.Cause,
     retireBody: *const fn (context: *anyopaque, record: *Record) void,
     settle: *const fn (context: *anyopaque, record: *Record, settle: policy.Settle) void,
+};
+
+pub const Outcome = enum { drained, capped };
+
+/// What one session `receive`, `send` or `detach` observed, for Connection to apply.
+pub const Report = struct {
+    outcome: Outcome = .drained,
+    failure: ?policy.Cause = null,
+    settings: ?u32 = null,
+    /// Take no new streams on this connection.
+    drain: bool = false,
 };
 
 allocator: std.mem.Allocator,
