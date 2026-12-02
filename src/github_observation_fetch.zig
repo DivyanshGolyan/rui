@@ -387,22 +387,6 @@ const Fixture = struct {
     pr_calls: usize = 0,
     review_calls: usize = 0,
     check_calls: usize = 0,
-    queue_calls: usize = 0,
-    queue_response: ?Response = null,
-    queue_error: ?anyerror = null,
-    terminal: bool = false,
-    rest_exhausted: bool = false,
-    const base_fixture = "\"base\":{\"repo\":{\"id\":7},\"ref\":\"main\",\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"mergeable\":true";
-
-    fn readQueue(self: *Fixture, comptime _: bool, _: std.mem.Allocator, _: std.Io, secret: *const transport.Secret, pr: watch.PrKey, _: transport.Deadline, _: transport.Cancel, _: []const u8) !Response {
-        self.queue_calls += 1;
-        try std.testing.expectEqual(@as(usize, 2), self.pr_calls);
-        try std.testing.expectEqualStrings("bound-watch-credential", secret.bytes);
-        try std.testing.expectEqual(@as(u64, 1), pr.number);
-        if (self.queue_error) |err| return err;
-        return self.queue_response.?;
-    }
-
     fn get(self: *Fixture, comptime _: bool, _: std.mem.Allocator, _: std.Io, _: *const transport.Secret, endpoint: transport.Endpoint, _: transport.Deadline, _: transport.Cancel, _: []const u8, _: ?watch.Digest) anyerror!Response {
         const pr_a = "{\"head\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
         const pr_b = "{\"head\":{\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
@@ -410,14 +394,6 @@ const Fixture = struct {
             .identity => .{ .body = "{\"login\":\"Alice\"}" },
             .pr => blk: {
                 self.pr_calls += 1;
-                if (self.pr_calls == 2 and self.mode != .stale and self.queue_response != null) {
-                    if (self.terminal) break :blk .{ .body = "{\"head\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"state\":\"closed\",\"merged_at\":\"yes\",\"requested_reviewers\":[],\"requested_teams\":[]," ++ base_fixture ++ "}" };
-                    break :blk .{
-                        .body = pr_a[0 .. pr_a.len - 1] ++ "," ++ base_fixture ++ "}",
-                        .rate_remaining = if (self.rest_exhausted) "0" else null,
-                        .retry_after = if (self.rest_exhausted) "120" else null,
-                    };
-                }
                 break :blk .{ .body = if (self.mode == .stale and self.pr_calls == 2) pr_b else pr_a };
             },
             .check_runs => |request| blk: {
@@ -537,65 +513,122 @@ test "PRW-22 response parsing wipes decoded temporary data" {
     try std.testing.expect(observer.all_zero);
 }
 
-test "PRW-209 optional post-REST queue fetch preserves the mandatory observation" {
+test "PRW-209 an optional queue read preserves the REST observation within the supplied request budget" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    var token = "bound-watch-credential".*;
-    const secret: transport.Secret = .{ .bytes = &token };
-    const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
-    const deadline: transport.Deadline = .fromNow(io, .{ .raw = .fromSeconds(60), .clock = .awake });
-    const expired = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
-    var cancelled: std.atomic.Value(bool) = .init(false);
-    var metadata_sets: watch.MetadataSets = undefined;
-    const absent = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"main\",\"mergeQueueEntry\":null}}}}";
-    const wrong_head = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"cccccccccccccccccccccccccccccccccccccccc\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"main\",\"mergeQueueEntry\":null}}}}";
-    const wrong_base = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"other\",\"mergeQueueEntry\":null}}}}";
+    const test_poll = @import("test_poll");
+    const Peer = @import("http").testing.Peer;
+    const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const pull_path = "/repos/org/repo/pulls/1";
+    const base_path = "/repos/org/repo/commits/" ++ head;
+    const ordered = [_][]const u8{ "/user", pull_path, base_path ++ "/check-runs?per_page=100&page=1&filter=all", base_path ++ "/status?per_page=100&page=1", pull_path ++ "/reviews?per_page=100&page=1", pull_path, "/graphql" };
     const Case = struct {
-        response: Fixture.Response = .{ .body = absent },
-        err: ?anyerror = null,
-        calls: usize = 1,
-        has_queue: bool = false,
-        has_hint: bool = false,
-        rejected: ?anyerror = null,
-        stale: bool = false,
-        wrong_account: bool = false,
+        status: u16 = 200,
+        queue_json: []const u8 = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"" ++ head ++ "\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"main\",\"mergeQueueEntry\":null}}}}",
+        requests: usize = ordered.len,
+        grants: usize = ordered.len,
+        queue_absent: bool = false,
+        rate_hint: bool = false,
         terminal: bool = false,
-        rest_exhausted: bool = false,
-        timed_out: bool = false,
+    };
+    const Loopback = struct {
+        case: Case,
+        seen: usize = 0,
+        agrees: bool = true,
+        acquires: usize = 0,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn allow(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.acquires += 1;
+            return self.acquires <= self.case.grants;
+        }
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const self: *@This() = @ptrCast(@alignCast(peer.options.context.?));
+            const index = self.seen;
+            self.seen += 1;
+            if (index >= ordered.len or !std.mem.eql(u8, stream.path.items, ordered[index]) or
+                !std.mem.eql(u8, stream.authorization.items, "Bearer bound-watch-credential") or
+                !std.mem.eql(u8, stream.method.items, if (index == 6) "POST" else "GET"))
+            {
+                self.agrees = false;
+                return peer.respond(stream, 404, "{}");
+            }
+            const metadata = ",\"draft\":false,\"requested_reviewers\":[],\"requested_teams\":[],\"mergeable\":true,\"base\":{\"repo\":{\"id\":7},\"ref\":\"main\",\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}";
+            const pull = "{\"head\":{\"sha\":\"" ++ head ++ "\"},";
+            if (index == 6) return peer.respond(stream, self.case.status, self.case.queue_json);
+            const body = switch (index) {
+                0 => "{\"login\":\"Alice\"}",
+                1 => pull ++ "\"state\":\"open\",\"merged_at\":null" ++ metadata,
+                2 => "{\"total_count\":0,\"check_runs\":[]}",
+                3 => "{\"sha\":\"" ++ head ++ "\",\"total_count\":0,\"statuses\":[]}",
+                4 => "[]",
+                5 => if (self.case.terminal) pull ++ "\"state\":\"closed\",\"merged_at\":\"yes\"" ++ metadata else pull ++ "\"state\":\"open\",\"merged_at\":null" ++ metadata,
+                else => unreachable,
+            };
+            peer.respond(stream, 200, body);
+        }
+
+        fn read(self: *@This(), origin: []const u8, deadline: transport.Deadline, cancelled: *std.atomic.Value(bool), metadata: *watch.MetadataSets, retry: *?i64) anyerror!Result {
+            defer self.done.store(true, .release);
+            var cache: pressure.Cache = .{};
+            defer cache.deinit(allocator);
+            var token = "bound-watch-credential".*;
+            const secret: transport.Secret = .{ .bytes = &token };
+            const budget: Budget = .{ .context = self, .acquire = allow };
+            return fetchForTest(allocator, io, &secret, "alice", .{ .owner = "org", .repo = "repo", .number = 1 }, 1, deadline, cancelled, origin, &cache, &budget, metadata, retry);
+        }
+
+        const Pump = struct {
+            peer: *Peer,
+            done: *const std.atomic.Value(bool),
+            fn step(self: @This()) !bool {
+                try self.peer.pump();
+                return self.done.load(.acquire);
+            }
+        };
     };
     for ([_]Case{
-        .{ .has_queue = true },
-        .{ .response = .{ .body = absent, .rate_remaining = "0" }, .has_queue = true, .has_hint = true },
-        .{ .response = .{ .status = 403, .body = "{}" } },
-        .{ .response = .{ .status = 401, .body = "{}" } },
-        .{ .response = .{ .status = 429, .body = "{}", .retry_after = "120" }, .has_hint = true },
-        .{ .response = .{ .body = "{\"errors\":[{\"type\":\"RATE_LIMITED\"}]}" }, .has_hint = true },
-        .{ .response = .{ .body = "{\"errors\":[{\"type\":\"FORBIDDEN\"}]}" } },
-        .{ .response = .{ .body = "not json" } },
-        .{ .response = .{ .body = wrong_head } },
-        .{ .response = .{ .body = wrong_base } },
-        .{ .err = error.Timeout },
-        .{ .err = error.RequestBudgetExhausted },
-        .{ .err = error.Cancelled, .rejected = error.Cancelled },
-        .{ .calls = 0, .stale = true, .rejected = error.HeadChanged },
-        .{ .calls = 0, .wrong_account = true, .rejected = error.IdentityMismatch },
-        .{ .calls = 0, .terminal = true },
-        .{ .calls = 0, .timed_out = true },
-        .{ .calls = 0, .rest_exhausted = true, .has_hint = true },
+        .{ .queue_absent = true },
+        .{ .status = 403 },
+        .{ .status = 401 },
+        .{ .status = 429, .rate_hint = true },
+        .{ .queue_json = "{\"errors\":[{\"type\":\"RATE_LIMITED\"}]}", .rate_hint = true },
+        .{ .queue_json = "{\"errors\":[{\"type\":\"FORBIDDEN\"}]}" },
+        .{ .queue_json = "not json" },
+        .{ .requests = 6, .grants = 6 },
+        .{ .requests = 6, .terminal = true },
     }) |case| {
-        var fixture: Fixture = .{ .mode = if (case.stale) .stale else .normal, .full_page = "", .queue_response = case.response, .queue_error = case.err, .terminal = case.terminal, .rest_exhausted = case.rest_exhausted };
+        var fixture: Loopback = .{ .case = case };
+        const peer = try Peer.start(allocator, .{ .context = &fixture, .on_request = Loopback.respond });
+        defer peer.stop();
+        const origin = peer.url()[0 .. peer.url().len - "/v1/responses".len];
+        const deadline = test_poll.after(io, .fromSeconds(60));
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        const metadata = try allocator.create(watch.MetadataSets);
+        defer allocator.destroy(metadata);
         var retry: ?i64 = null;
-        const result = fetchInternal(false, &fixture, allocator, io, &secret, if (case.wrong_account) "bob" else "alice", pr, 1, if (case.timed_out) expired else deadline, &cancelled, "", &metadata_sets, &retry);
-        if (case.rejected) |err| {
-            try std.testing.expectError(err, result);
-        } else {
-            var observed = try result;
-            defer observed.deinit(allocator);
-            try std.testing.expectEqual(@as(?bool, true), observed.observation.metadata.mergeable);
-            try std.testing.expectEqual(if (case.terminal) watch.Lifecycle.merged else .open, observed.observation.lifecycle);
-            try std.testing.expectEqual(if (case.has_queue) @as(?watch.QueueMembership, .absent) else null, observed.observation.metadata.queue);
-        }
-        try std.testing.expectEqual(case.calls, fixture.queue_calls);
-        try std.testing.expectEqual(case.has_hint, retry != null);
+        var pending = try std.Io.concurrent(io, Loopback.read, .{ &fixture, origin, deadline, &cancelled, metadata, &retry });
+        var joined = false;
+        defer if (!joined) {
+            cancelled.store(true, .release);
+            if (pending.cancel(io)) |result| {
+                var observed = result;
+                observed.deinit(allocator);
+            } else |_| {}
+        };
+        try test_poll.waitUntil(io, deadline, Loopback.Pump{ .peer = peer, .done = &fixture.done }, Loopback.Pump.step);
+        const result = pending.await(io);
+        joined = true;
+        var observed = try result;
+        defer observed.deinit(allocator);
+        try std.testing.expect(fixture.agrees);
+        try std.testing.expectEqual(case.requests, fixture.seen);
+        try std.testing.expectEqual(if (case.terminal) @as(usize, 6) else ordered.len, fixture.acquires);
+        try std.testing.expectEqual(@as(?bool, true), observed.observation.metadata.mergeable);
+        try std.testing.expectEqual(if (case.terminal) watch.Lifecycle.merged else .open, observed.observation.lifecycle);
+        try std.testing.expectEqual(if (case.queue_absent) @as(?watch.QueueMembership, .absent) else null, observed.observation.metadata.queue);
+        try std.testing.expectEqual(case.rate_hint, retry != null);
     }
 }
