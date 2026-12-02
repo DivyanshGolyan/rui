@@ -334,16 +334,21 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     test_step.dependOn(&run_os_tests.step);
     native_step.dependOn(&run_os_tests.step);
 
-    // The HTTP/1.1 wire grammar is a module of its own for the same reason;
-    // its tests ran with the logic cores before it became one.
-    const run_http1_tests = ci.run(b.addTest(.{
-        .name = "unit-http1",
-        .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
-        .root_module = product.addHttp1Root(b, target),
-    }));
-    run_http1_tests.has_side_effects = true;
-    logic_test_step.dependOn(&run_http1_tests.step);
-    logic_only_step.dependOn(&run_http1_tests.step);
+    // Value modules shared with other build modules are modules of their own,
+    // so no other root runs their tests either; they run with the logic cores.
+    for ([_]struct { []const u8, *std.Build.Module }{
+        .{ "unit-http1", product.addHttp1Root(b, target) },
+        .{ "unit-url", product.addUrlRoot(b, target) },
+    }) |entry| {
+        const run_value_tests = ci.run(b.addTest(.{
+            .name = entry[0],
+            .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
+            .root_module = entry[1],
+        }));
+        run_value_tests.has_side_effects = true;
+        logic_test_step.dependOn(&run_value_tests.step);
+        logic_only_step.dependOn(&run_value_tests.step);
+    }
 
     for ([_]struct { []const u8, *std.Build.Step }{
         .{ root(.native).target, native_step },
