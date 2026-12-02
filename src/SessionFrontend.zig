@@ -3241,14 +3241,16 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failure.?) {
 }
 
 /// When the next scan is due. A read host_link owes is due at once. While host_link reads this
-/// chat it paces the polls, so only a scan asked for now (`poll_at` 0) goes on the chat's own;
+/// chat it paces the polls, so only a scan asked for now (`poll_at` 0) or the rest of an
+/// unfinished catch-up goes on the chat's own;
 /// when no Overview links the chat, or the link cannot read (dialing, held, a lost Host), the
 /// chat polls on its own schedule.
 fn scanDueNs(self: *const Self) i96 {
     const pacing: overview_view.ChatReads = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
     return switch (pacing) {
         .owed => 0,
-        .linked => if (self.poll_at == 0) 0 else std.math.maxInt(i96),
+        // A catch-up sweep the last scan left unfinished keeps its own pace: host_link has nothing new to say.
+        .linked => if (self.poll_at == 0 or self.live.scan.catchup != null) self.poll_at else std.math.maxInt(i96),
         .own => self.poll_at,
     };
 }
@@ -8242,6 +8244,12 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expect(link.last.read);
     try fixture.page(.scan, &.{}, true, true);
     try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expectEqual(@as(i96, std.math.maxInt(i96)), self.feedState().scan_due_ns);
+    // A scan that left a catch-up unfinished keeps sweeping on the chat's own pace.
+    self.live.scan.catchup = .{ .end = 40, .novelty_after = null };
+    try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
+    try std.testing.expect(self.poll_at < std.math.maxInt(i96));
+    self.live.scan.catchup = null;
     // When host_link stops reading (dialing, held, a lost Host), the chat's own poll is due again.
     link.reads = false;
     try std.testing.expect(self.feedState().scan_due_ns < std.math.maxInt(i96));

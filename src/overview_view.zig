@@ -1455,8 +1455,9 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
-    /// The read host_link owes the open chat, until a scan of it starts.
-    chat_owed: ?host_link.Ticket = null,
+    /// The read host_link owes a chat it watches, until a scan of it starts; only the chat it was
+    /// issued for may take it.
+    chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
 
@@ -1633,8 +1634,7 @@ pub const State = struct {
                     effects.add(.{ .list = list });
                     self.askModels(effects, .refresh);
                 },
-                // Only the open chat is watched, so the read is its own.
-                .chat => self.chat_owed = read.ticket,
+                .chat => |chat| self.chat_owed = .{ .chat = chat, .ticket = read.ticket },
                 .command => unreachable,
             },
             .read_host => |ticket| effects.add(.{ .read_host = ticket }),
@@ -1655,7 +1655,7 @@ pub const State = struct {
     /// link that cannot read: dialing, held, a lost Host) the chat polls on its own.
     pub fn chatReads(self: *const State) ChatReads {
         if (self.left or self.conversing == null) return .own;
-        if (self.chat_owed != null) return .owed;
+        if (self.owedRead() != null) return .owed;
         return if (host_link.reads(&self.link)) .linked else .own;
     }
 
@@ -1663,7 +1663,16 @@ pub const State = struct {
     /// `chat_read`. A scan that started earlier read too early, so it carries none.
     pub fn takeChatRead(self: *State) ?host_link.Ticket {
         defer self.chat_owed = null;
-        return self.chat_owed;
+        return self.owedRead();
+    }
+
+    /// The owed read, if it was issued for the chat open now; one for a chat since closed or
+    /// left is no one's.
+    fn owedRead(self: *const State) ?host_link.Ticket {
+        if (self.left) return null;
+        const owed = self.chat_owed orelse return null;
+        const open = self.conversing orelse return null;
+        return if (std.mem.eql(u8, &owed.chat, &open)) owed.ticket else null;
     }
 
     fn started(self: *State, event: StartupEvent) void {
@@ -6641,6 +6650,20 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
         try std.testing.expectEqual(ChatReads.own, state.chatReads());
         try std.testing.expect(state.takeChatRead() == null);
     }
+    // A read owed to one chat is no other's: opening another before its scan starts drops it,
+    // and the new chat waits for its own.
+    _ = try step(&state, .{ .conversation = ref });
+    _ = try step(&state, .{ .tick = start + 5000 });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    _ = try step(&state, .{ .conversation = "d5e5f5".* });
+    try std.testing.expectEqual(ChatReads.linked, state.chatReads());
+    try std.testing.expect(state.takeChatRead() == null);
+    _ = try step(&state, .{ .tick = start + 5000 });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    // Leaving the Overview drops it too.
+    _ = try step(&state, .leave);
+    try std.testing.expectEqual(ChatReads.own, state.chatReads());
+    try std.testing.expect(state.takeChatRead() == null);
 }
 
 test "the overview says when it next needs a tick" {
