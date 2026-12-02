@@ -10,6 +10,7 @@ const failure_class = @import("failure_class.zig");
 const state_marks = @import("marks.zig");
 const say_text = @import("testing/say_text.zig");
 const keymap = @import("keymap.zig");
+const lit = @import("widgets/lit.zig");
 const model_capability = @import("model_capability.zig");
 const model_picker = @import("model_picker.zig");
 const model_picker_view = @import("model_picker_view.zig");
@@ -4259,12 +4260,17 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
         const active = state.archive == tab[2];
         const focused = state.cursor.selected == tab[1];
         const target = drop != null and std.meta.eql(drop.?, tab[3]);
+        const look = lit.control(.{ .cursor = focused, .active = active, .drop = if (!target) .none else if (dropping) .armed else .near });
         try built.pad(start, .{});
         const cells = try built.put(start, tab[0], width -| 1 -| start, .{
-            .colour = if (active or focused or target) .strong else .quiet,
-            .bold = active or (target and dropping),
-            .underline = focused,
-            .background = if (!target) .ground else if (dropping) .selection else .hover,
+            .colour = if (look.emphasis) .strong else .quiet,
+            .bold = look.emphasis,
+            .underline = look.underline,
+            .background = switch (look.tint) {
+                .none => .ground,
+                .hover => .hover,
+                .selection => .selection,
+            },
         });
         if (cells > 0) {
             regions[region_count] = .{ .start = @intCast(start), .end = @intCast(start + cells), .target = tab[3] };
@@ -4280,7 +4286,8 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const new_at = width -| 2;
     if (new_at >= taken + gap) {
         try built.pad(new_at, .{});
-        _ = try built.put(new_at, "+", 1, .{ .colour = .ink, .underline = state.cursor.selected == .new_session });
+        const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
+        _ = try built.put(new_at, "+", 1, .{ .colour = .ink, .underline = plus.underline });
         regions[region_count] = .{ .start = @intCast(new_at), .end = @intCast(new_at + 1), .target = .new_session };
         region_count += 1;
     }
@@ -7212,7 +7219,9 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  . drop here") != null);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
         try std.testing.expectEqual(if (over_target) Background.selection else Background.hover, shaded.background);
-        try std.testing.expectEqual(Colour.strong, shaded.colour);
+        // The open filter's tab is emphasis; a drop target is emphasis only while the pointer holds it there.
+        const shaded_is_open = state.archive == (if (archived_row) ArchiveFilter.active else ArchiveFilter.archived);
+        try std.testing.expectEqual(if (over_target or shaded_is_open) Colour.strong else Colour.quiet, shaded.colour);
         const other = try styleOf(tabs, if (archived_row) "Archived" else "Chats");
         try std.testing.expectEqual(Background.ground, other.background);
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
@@ -7241,8 +7250,8 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
         try std.testing.expectEqual(cursor == .sessions, chats.underline);
         try std.testing.expectEqual(cursor == .archived, archived.underline);
         try std.testing.expectEqual(cursor == .new_session, plus.underline);
-        try std.testing.expectEqual(if (filter == .active or cursor == .sessions) Colour.strong else Colour.quiet, chats.colour);
-        try std.testing.expectEqual(if (filter == .archived or cursor == .archived) Colour.strong else Colour.quiet, archived.colour);
+        try std.testing.expectEqual(if (filter == .active) Colour.strong else Colour.quiet, chats.colour);
+        try std.testing.expectEqual(if (filter == .archived) Colour.strong else Colour.quiet, archived.colour);
         try std.testing.expectEqual(Colour.ink, plus.colour);
         try std.testing.expect(!plus.bold);
     };
