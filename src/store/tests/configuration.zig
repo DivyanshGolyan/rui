@@ -1,5 +1,7 @@
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
+const stderr = @import("../../stderr.zig");
 const connection = @import("../../connection.zig");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
@@ -177,7 +179,7 @@ test "configure refuses a tool name the tool set lacks and a provider tool its p
             var storage: store_core.Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            try storage.saveHostToolSet(&.{ .records = &records, .digests = &digests });
+            try opening.saveHostToolSet(&storage, &.{ .records = &records, .digests = &digests });
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const Case = struct { names: []const []const u8, expected: ?protocol.ConfigurationRejection };
@@ -888,7 +890,7 @@ test "loaded tools select saved records even after the Host tool set changes or 
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             const original: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
-            try storage.saveHostToolSet(&original);
+            try opening.saveHostToolSet(&storage, &original);
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var create = try completeConfiguration("loaded-records-create", "", workspace, "model-a");
@@ -905,7 +907,7 @@ test "loaded tools select saved records even after the Host tool set changes or 
             var changed_digests = digests;
             changed_digests[1] = tool_defs.recordDigest(&changed_records[1]);
             const changed: tool_defs.HostToolSet = .{ .records = &changed_records, .digests = &changed_digests };
-            try storage.saveHostToolSet(&changed);
+            try opening.saveHostToolSet(&storage, &changed);
             var update: wire_request.ConfigureCommand = .{};
             try update.key.set("loaded-records-reworded");
             update.session = first;
@@ -923,7 +925,7 @@ test "loaded tools select saved records even after the Host tool set changes or 
             var removed_digests: [removed_records.len][32]u8 = undefined;
             for (&removed_records, &removed_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             const removed: tool_defs.HostToolSet = .{ .records = &removed_records, .digests = &removed_digests };
-            try storage.saveHostToolSet(&removed);
+            try opening.saveHostToolSet(&storage, &removed);
             try update.key.set("loaded-records-removed");
             update.session = second;
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
@@ -1719,4 +1721,54 @@ test "configuration enforces selected connection model policy and replays its an
             try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, child_reply.rejected.code);
         }
     }.run);
+}
+
+test "Store failure diagnostics retain stage and error without changing replies or cleanup" {
+    const FailedBatch = struct {
+        fn run(storage: *Store, accepted: configuration_domain.AcceptedConfiguration) configuration_domain.ConfigureReply {
+            storage.batch = .lost;
+            return .{ .accepted = accepted };
+        }
+    };
+    for ([_]bool{ false, true }) |suppressed| {
+        for ([_]enum { configure, batch }{ .configure, .batch }) |stage| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var command = try completeConfiguration("diagnostic-fixture", "", workspace, "model-a");
+            const accepted = if (stage == .batch) (try storage.configure(&command, .{})).accepted else null;
+            const output = try tmp.dir.createFile(std.testing.io, "diagnostic", .{ .read = true });
+            defer output.close(std.testing.io);
+            const saved = std.c.dup(2);
+            if (saved < 0) return error.SystemResources;
+            defer _ = std.c.close(saved);
+            if (std.c.dup2(output.handle, 2) < 0) return error.SystemResources;
+            defer std.debug.assert(std.c.dup2(saved, 2) >= 0);
+            if (suppressed) try std.testing.expect(stderr.tryAcquire());
+            defer if (suppressed) stderr.release();
+
+            const reply = switch (stage) {
+                .configure => try storage.configure(&command, .{ .before_commit = true }),
+                .batch => storage.queue().write(FailedBatch.run, .{ &storage, accepted.? }),
+            };
+            try std.testing.expect(reply == .infrastructure_failure);
+            try std.testing.expect(storage.isFenced());
+            try std.testing.expectEqual(.none, storage.batch);
+            try std.testing.expect(!storage.savepoint);
+            try std.testing.expectEqual(@as(usize, 0), storage.identities().admitted_len);
+            try std.testing.expectEqual(@as(u64, 0), storage.identities().second);
+            try std.testing.expect(!storage.engine.inTransaction());
+            var bytes: [256]u8 = undefined;
+            const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);
+            const expected = if (suppressed) "" else switch (stage) {
+                .configure => "rui: Store configure transition failed: InjectedCommitFailure\n",
+                .batch => "rui: Store batch commit failed: CanonicalRollbackFailed\n",
+            };
+            try std.testing.expectEqualStrings(expected, bytes[0..count]);
+        }
+    }
 }

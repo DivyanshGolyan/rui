@@ -111,7 +111,7 @@ test "MCP offer projection covers identity changes removals additions and name n
                     testing.sortHostToolRecords(missing[0 .. missing.len - 1]);
                     var digests: [missing.len - 1][32]u8 = undefined;
                     const absent = hostToolSet(missing[0 .. missing.len - 1], &digests);
-                    try storage.saveHostToolSet(&absent);
+                    try store.opening.saveHostToolSet(&storage, &absent);
                     try testing.submitTestMessage(&storage, &tmp, "refresh-missing", "refresh-missing", session.slice(), "missing");
                     const missing_call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     try std.testing.expect(!try member(&storage, session.slice(), "fetch_a"));
@@ -125,7 +125,7 @@ test "MCP offer projection covers identity changes removals additions and name n
                 testing.sortHostToolRecords(after_rows[0..count]);
                 var after_digests: [after_rows.len][32]u8 = undefined;
                 const after = hostToolSet(after_rows[0..count], after_digests[0..count]);
-                try storage.saveHostToolSet(&after);
+                try store.opening.saveHostToolSet(&storage, &after);
                 const old_count = try revisions(&storage, session.slice());
                 try testing.submitTestMessage(&storage, &tmp, "refresh-next", "refresh-next", session.slice(), "next");
                 if (scenario == .mixed and !engine.rerun) {
@@ -207,7 +207,7 @@ test "MCP intent removal return crosses explicit equal and changed tools and loa
                 testing.sortHostToolRecords(missing_rows[0 .. missing_rows.len - 1]);
                 var missing_digests: [missing_rows.len - 1][32]u8 = undefined;
                 const missing = hostToolSet(missing_rows[0 .. missing_rows.len - 1], &missing_digests);
-                try storage.saveHostToolSet(&missing);
+                try store.opening.saveHostToolSet(&storage, &missing);
                 try testing.submitTestMessage(&storage, &tmp, "intent-missing", "intent-missing", session.slice(), "missing");
                 const absent = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_a"));
@@ -289,7 +289,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 testing.sortHostToolRecords(missing_rows[0 .. missing_rows.len - 1]);
                 var missing_digests: [missing_rows.len - 1][32]u8 = undefined;
                 const missing = hostToolSet(missing_rows[0 .. missing_rows.len - 1], &missing_digests);
-                try storage.saveHostToolSet(&missing);
+                try store.opening.saveHostToolSet(&storage, &missing);
                 try testing.submitTestMessage(&storage, &tmp, "parent-intent-task", "parent-intent-task", parent.slice(), "create a child");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expect(!try member(&storage, parent.slice(), "fetch_a"));
@@ -345,7 +345,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 try std.testing.expectEqual(!subset, try member(&storage, child.slice(), "fetch_b"));
                 try done(&storage, &tmp, first);
 
-                try storage.saveHostToolSet(&tools.built_in_tool_set);
+                try store.opening.saveHostToolSet(&storage, &tools.built_in_tool_set);
                 try testing.submitTestMessage(&storage, &tmp, "child-intent-missing", "child-intent-missing", child.slice(), "b is missing");
                 const absent = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expect(!try member(&storage, child.slice(), "fetch_b"));
@@ -401,7 +401,7 @@ test "MCP find_tools expands loaded intent without losing or inventing unavailab
                 testing.sortHostToolRecords(missing_rows[0 .. missing_rows.len - 1]);
                 var missing_digests: [missing_rows.len - 1][32]u8 = undefined;
                 const missing = hostToolSet(missing_rows[0 .. missing_rows.len - 1], &missing_digests);
-                try storage.saveHostToolSet(&missing);
+                try store.opening.saveHostToolSet(&storage, &missing);
                 try testing.submitTestMessage(&storage, &tmp, "load-intent-start", "load-intent-start", session.slice(), "find");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try store.settleCallsForTesting(&storage, &tmp, model, "load-intent-call", &.{.{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"fetch_b\\\"}", .decoded_arguments = "{\"words\":\"fetch_b\"}" }});
@@ -414,7 +414,7 @@ test "MCP find_tools expands loaded intent without losing or inventing unavailab
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_a"));
                 try std.testing.expect(try member(&storage, session.slice(), "fetch_b"));
                 try done(&storage, &tmp, continuation);
-                try storage.saveHostToolSet(&full);
+                try store.opening.saveHostToolSet(&storage, &full);
                 try testing.submitTestMessage(&storage, &tmp, "load-intent-return", "load-intent-return", session.slice(), "return");
                 const returned = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expectEqual(a_loaded, try member(&storage, session.slice(), "fetch_a"));

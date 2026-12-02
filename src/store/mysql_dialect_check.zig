@@ -1352,7 +1352,7 @@ test "schema 70 MySQL migration updates the saved wire label and preserves ordin
     const config = (try rootConfig()).?;
     for (0..2) |_| {
         var storage: @import("Store.zig").Store = undefined;
-        try storage.openTarget(io, .{ .mysql = .{
+        try store_testing.openMysqlTarget(&storage, io, .{ .mysql = .{
             .address = .{ .unix_socket = config.socket },
             .user = "root",
             .password = config.password,

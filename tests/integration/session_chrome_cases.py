@@ -419,6 +419,9 @@ def stopped_local_input_case():
 
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/activity-page", hold_activity)
             try:
+                # The chat reads only when its Session changes, so one more queued Message starts the held read.
+                run(chrome.home, "session", "send", "--store", chrome.store, "--session", session,
+                    input="OLDER-20 " + "x" * 2200)
                 fixture.wait_for(read_started.is_set, "gated Activity response", timeout=8)
                 chrome.frame(master, b"LOCAL-EXCLUDED-UNIQUE\r", lambda screen:
                     "LOCAL-EXCLUDED-UNIQUE" in bubble_texts(master) and composing(screen, ""))
