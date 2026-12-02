@@ -790,8 +790,11 @@ def configure_refresh_case():
                         captured.wait(3)
                         probes.append((probe, captured.is_set(), chrome.frame(master, b"", lambda frame: True, timeout=5)))
                     print("DIAG probes", repr(probes)[-400:], flush=True)
-                    sampled = subprocess.run(["sample", str(caller.pid), "3"], capture_output=True, text=True, timeout=60)
-                    print("DIAG sample", sampled.returncode, sampled.stdout[-30000:], sampled.stderr[-2000:], flush=True)
+                    children = subprocess.run(["pgrep", "-P", str(caller.pid)], capture_output=True, text=True).stdout.split()
+                    for pid in [str(caller.pid), *children]:
+                        sampled = subprocess.run(["sample", pid, "3"], capture_output=True, text=True, timeout=60)
+                        graph = sampled.stdout.split("Binary Images:", 1)[0]
+                        print("DIAG sample", pid, sampled.returncode, graph[:60000], sampled.stderr[-1000:], flush=True)
                     print("DIAG proxy exchanges", len(proxy.exchanges), [record for record, _ in proxy.exchanges][:5], "lines", len(proxy.lines), flush=True)
                     raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
                 expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
