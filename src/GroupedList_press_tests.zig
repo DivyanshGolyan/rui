@@ -83,7 +83,7 @@ test "GroupedList press domain preserves every target and region boundary across
         const second = targets[(index + 3) % targets.len];
         var regions = [_]GroupedList.Region{
             .{ .start = 4, .end = 9, .target = first },
-            .{ .start = 12, .end = 17, .target = second, .selected = true },
+            .{ .start = 12, .end = 17, .target = second },
         };
         var rows = [_]GroupedList.Row{.{ .segments = &.{.{ .text = "click targets", .style = .{} }}, .target = primary, .alternate_target = alternate, .regions = &regions }};
         const source: []const GroupedList.Row = &rows;

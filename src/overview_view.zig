@@ -4022,7 +4022,7 @@ pub const Line = struct {
     spins: bool = false,
 };
 
-pub const Region = struct { start: u16, end: u16, target: Target, selected: bool = false };
+pub const Region = struct { start: u16, end: u16, target: Target };
 
 pub const Lines = struct {
     const Entry = union(enum) { gap, row: usize, empty };
@@ -4263,10 +4263,11 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
         const cells = try built.put(start, tab[0], width -| 1 -| start, .{
             .colour = if (active or focused or target) .strong else .quiet,
             .bold = active or (target and dropping),
+            .underline = focused,
             .background = if (!target) .ground else if (dropping) .selection else .hover,
         });
         if (cells > 0) {
-            regions[region_count] = .{ .start = @intCast(start), .end = @intCast(start + cells), .target = tab[3], .selected = focused };
+            regions[region_count] = .{ .start = @intCast(start), .end = @intCast(start + cells), .target = tab[3] };
             region_count += 1;
         }
     }
@@ -4279,8 +4280,8 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const new_at = width -| 2;
     if (new_at >= taken + gap) {
         try built.pad(new_at, .{});
-        _ = try built.put(new_at, "+", 1, .{ .colour = .ink });
-        regions[region_count] = .{ .start = @intCast(new_at), .end = @intCast(new_at + 1), .target = .new_session, .selected = state.cursor.selected == .new_session };
+        _ = try built.put(new_at, "+", 1, .{ .colour = .ink, .underline = state.cursor.selected == .new_session });
+        regions[region_count] = .{ .start = @intCast(new_at), .end = @intCast(new_at + 1), .target = .new_session };
         region_count += 1;
     }
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) };
@@ -7218,6 +7219,32 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
         const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps)).segments);
         try std.testing.expect(std.mem.indexOf(u8, after, "drop here") == null);
+    };
+}
+
+test "the tab row marks the keyboard cursor with an underline, never a shade, over every cursor and filter" {
+    const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
+    for ([_]ArchiveFilter{ .active, .archived, .all }) |filter| for ([_]Selection{ .sessions, .archived, .new_session, .settings, .{ .session = "aaaaaa".* } }) |cursor| {
+        var state = try opened(&.{a});
+        defer state.deinit();
+        state.archive = filter;
+        state.cursor.selected = cursor;
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const tabs = (try controls(arena.allocator(), &state, 38, .{})).segments;
+        for (tabs) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
+        const chats = try styleOf(tabs, "Chats");
+        const archived = try styleOf(tabs, "Archived");
+        const plus = try styleOf(tabs, "+");
+        try std.testing.expectEqual(filter == .active, chats.bold);
+        try std.testing.expectEqual(filter == .archived, archived.bold);
+        try std.testing.expectEqual(cursor == .sessions, chats.underline);
+        try std.testing.expectEqual(cursor == .archived, archived.underline);
+        try std.testing.expectEqual(cursor == .new_session, plus.underline);
+        try std.testing.expectEqual(if (filter == .active or cursor == .sessions) Colour.strong else Colour.quiet, chats.colour);
+        try std.testing.expectEqual(if (filter == .archived or cursor == .archived) Colour.strong else Colour.quiet, archived.colour);
+        try std.testing.expectEqual(Colour.ink, plus.colour);
+        try std.testing.expect(!plus.bold);
     };
 }
 

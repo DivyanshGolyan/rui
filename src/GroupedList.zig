@@ -10,7 +10,7 @@ const RowInset = @import("widgets/RowInset.zig");
 
 pub const Segment = overview_view.Segment;
 pub const Target = overview_view.Target;
-pub const Region = struct { start: u16, end: u16, target: Target, selected: bool = false };
+pub const Region = struct { start: u16, end: u16, target: Target };
 pub const Row = struct {
     segments: []const Segment,
     heading: bool = false,
@@ -105,7 +105,7 @@ const Frame = struct {
         };
         const regions = try arena.alloc(List.Region, built.regions.len);
         for (built.regions, regions) |region, *dest| {
-            dest.* = .{ .start = region.start +| RowInset.left, .end = region.end +| RowInset.left, .target = region.target, .selected = region.selected };
+            dest.* = .{ .start = region.start +| RowInset.left, .end = region.end +| RowInset.left, .target = region.target };
         }
         const lines = try arena.dupe(List.Line, &.{segments});
         return .{ .lines = lines, .target = built.target, .alternate_target = built.alternate_target, .regions = regions };
