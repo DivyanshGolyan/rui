@@ -1492,7 +1492,7 @@ fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void 
     try std.testing.expect(wake.isSet());
 }
 
-fn sh109_each_commit_notifies_the_subscriber_once(case: *store_testing.Case) !void {
+fn sh109_settlement_notifies_the_subscriber_once(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1509,12 +1509,10 @@ fn sh109_each_commit_notifies_the_subscriber_once(case: *store_testing.Case) !vo
     var subscriber: store_core.CommitSubscriber = .{ .context = &counter, .notify = Counter.notify };
     storage.commitSubscriber().store(&subscriber, .release);
     defer storage.commitSubscriber().store(null, .release);
-    const generation = storage.commit_generation.load(.acquire);
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expectEqual(@as(usize, 0), counter.count);
     _ = try configureTestSession(&storage, "subscriber-config");
-    try std.testing.expect(counter.count >= 1);
-    try std.testing.expectEqual(storage.commit_generation.load(.acquire) - generation, counter.count);
+    try std.testing.expectEqual(@as(usize, 1), counter.count);
 }
 
 fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
@@ -2801,7 +2799,7 @@ test "SH-109 every Session whose rows changed is named as touched, and only a ch
             try sh109_an_access_that_touches_a_fifth_session(case);
             try sh109_the_touch_oracle_names_a_session_whose(case);
             try sh109_an_entry_point_that_changed_rows_sets(case);
-            try sh109_each_commit_notifies_the_subscriber_once(case);
+            try sh109_settlement_notifies_the_subscriber_once(case);
             if (case.engine == .mysql and !case.rerun) try sh109_store_mysql_touch_oracle_observes_and_clears();
         }
     }.run);

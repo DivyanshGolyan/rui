@@ -41,13 +41,12 @@ pub const Queue = struct {
         self.release();
     }
 
-    pub noinline fn run(self: *Queue, comptime body: anytype, args: anytype) Answer(body) {
+    pub noinline fn run(self: *Queue, comptime body: anytype, args: anytype) ReadAnswer(body) {
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
-        const answer = @call(.auto, body, args);
-        if (!self.defers()) _ = self.batch.settle(self.batch.context);
-        return answer;
+        if (!self.defers() and !self.batch.settle(self.batch.context)) return error.StoreFenced;
+        return @call(.auto, body, args);
     }
 
     pub noinline fn write(self: *Queue, comptime body: anytype, args: anytype) Answer(body) {
@@ -251,6 +250,11 @@ pub const Queue = struct {
         return true;
     }
 
+    fn ReadAnswer(comptime body: anytype) type {
+        const answer = @typeInfo(Answer(body)).error_union;
+        return (answer.error_set || error{StoreFenced})!answer.payload;
+    }
+
     fn Answer(comptime body: anytype) type {
         return @typeInfo(@TypeOf(body)).@"fn".return_type.?;
     }
@@ -293,6 +297,13 @@ const Probe = struct {
 
     fn lose(self: *Probe, queue: *Queue) void {
         queue.write(note, .{ self, 'e' }) catch |err| switch (err) {
+            error.StoreFenced => self.lost = true,
+            else => unreachable,
+        };
+    }
+
+    fn loseRead(self: *Probe, queue: *Queue) void {
+        queue.run(note, .{ self, 'q' }) catch |err| switch (err) {
             error.StoreFenced => self.lost = true,
             else => unreachable,
         };
@@ -512,6 +523,12 @@ test "commits settle once someone outside the deferring thread hears them, and a
     try std.testing.expectEqual(@as(u32, 3), batches.settles);
     const lost = try std.Thread.spawn(.{}, Probe.lose, .{ &probe, &queue });
     lost.join();
+    try std.testing.expect(probe.lost);
+    try std.testing.expectEqualStrings("aroohjde", probe.logged());
+
+    probe.lost = false;
+    const lost_read = try std.Thread.spawn(.{}, Probe.loseRead, .{ &probe, &queue });
+    lost_read.join();
     try std.testing.expect(probe.lost);
     try std.testing.expectEqualStrings("aroohjde", probe.logged());
 }

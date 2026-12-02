@@ -1091,7 +1091,7 @@ test "Store target MySQL owns admitted identity routes and neutral diagnostics" 
     const id = storage.engine.mysql.state.store_id;
     try std.testing.expectEqualStrings(&id, storage.storeId());
     try std.testing.expect(validStoreId(storage.storeId()));
-    const diagnostic = storage.diagnostic();
+    const diagnostic = try storage.diagnostic();
     try std.testing.expect(diagnostic == .mysql);
     try std.testing.expectEqualStrings(diagnostic.mysql.doublewrite.slice(), storage.admissionDiagnostic().doublewrite.?);
     try std.testing.expect(storage.hostTools().set_id != 0);

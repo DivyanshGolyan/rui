@@ -959,6 +959,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
+                run.shared.store.settleForLines() catch |err| {
+                    run.shared.lifecycle.fenceDispatch("live line settlement", err);
+                    break;
+                };
                 if (heap_release.due(slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
                 const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
                 const kind_ms: u32 = switch (kind) {

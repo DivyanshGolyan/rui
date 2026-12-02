@@ -43,7 +43,7 @@ test "Store target owns SQLite identity routes and neutral diagnostics" {
     try std.testing.expectEqual(.sqlite, storage.kind());
     try std.testing.expectEqualStrings(expected.slice(), storage.storeId());
     try std.testing.expect(storage.admissionDiagnostic().doublewrite == null);
-    const diagnostic = storage.diagnostic();
+    const diagnostic = try storage.diagnostic();
     try std.testing.expect(diagnostic == .sqlite);
     try std.testing.expectEqualStrings("wal", diagnostic.sqlite.journal_mode.?.slice());
     try std.testing.expect(storage.hostTools().set_id != 0);
@@ -169,7 +169,7 @@ test "production Store applies finite durable SQLite settings" {
     try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_ATTACHED, -1));
     try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_WORKER_THREADS, -1));
 
-    const diagnostic = storage.diagnostic().sqlite;
+    const diagnostic = (try storage.diagnostic()).sqlite;
     try std.testing.expectEqual(@as(?u64, sqlite_heap_bytes), diagnostic.hard_heap_limit_bytes);
     try std.testing.expectEqual(@as(?u64, 4096), diagnostic.page_size_bytes);
     try std.testing.expectEqual(@as(?i64, -1024), diagnostic.cache_size_setting);
@@ -288,7 +288,7 @@ test "measurement Store can disable cache spill without changing other limits" {
     );
     defer storage.close() catch unreachable;
 
-    const diagnostic = storage.diagnostic().sqlite;
+    const diagnostic = (try storage.diagnostic()).sqlite;
     try std.testing.expectEqual(@as(?i64, 0), diagnostic.cache_spill_threshold);
     try std.testing.expectEqual(@as(?u64, sqlite_heap_bytes), diagnostic.hard_heap_limit_bytes);
     try std.testing.expectEqual(@as(?i64, -1024), diagnostic.cache_size_setting);
@@ -308,7 +308,7 @@ test "measurement Store can force a smaller SQLite cache without changing produc
     var storage: Store = undefined;
     try storage.openTarget(std.testing.io, .{ .sqlite = database }, root, .{ .cache_kib = 32 });
     defer storage.close() catch unreachable;
-    try std.testing.expectEqual(@as(?i64, -32), storage.diagnostic().sqlite.cache_size_setting);
+    try std.testing.expectEqual(@as(?i64, -32), (try storage.diagnostic()).sqlite.cache_size_setting);
     var refused: Store = undefined;
 
     try std.testing.expectError(
