@@ -45,7 +45,7 @@ fn record(ring: *change_ring.Ring, generation: u64, session: []const u8) void {
 fn wakeIntake(pool: *intake.Pool, ring: *const change_ring.Ring) void {
     pool.rearm();
     pool.capture(ring);
-    pool.onWake();
+    pool.onWake(ring.newest);
 }
 
 const head_bytes = 512;
