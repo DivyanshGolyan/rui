@@ -5638,10 +5638,9 @@
       ],
       "expect": [
         "Batch job",
-        "\u2193",
-        "more",
         "Settings"
       ],
+      "expect_regex": ["\u2193 [1-9][0-9]* (?:more|needs you)"],
       "absent": [
         "\u2191",
         "\u2193 0 more",
