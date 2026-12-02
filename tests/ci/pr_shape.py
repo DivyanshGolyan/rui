@@ -102,6 +102,35 @@ def goal_present(body):
     return False
 
 
+# GitHub closes a PR or issue on merge when a closing keyword, an optional colon and whitespace precede a reference.
+CLOSING = re.compile(
+    r"(?<!\w)(?P<keyword>close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?P<colon>:?)\s+"
+    r"(?P<ref>[\w.-]+/[\w.-]+#[0-9]+|#[0-9]+|https?://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)(?![\w/])",
+    re.IGNORECASE)
+
+
+def closing_reference(body) -> str | None:
+    """The first closing reference in the visible body that is not the goal line's leading `Fixes #N`."""
+    text = "\n".join(visible_lines(body or ""))
+    for match in CLOSING.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        leads_goal = (match.start() == line_start and match["keyword"] == "Fixes" and not match["colon"]
+                      and GOAL_LINE.match(text[line_start:]))
+        if not leads_goal:
+            return match[0]
+    return None
+
+
+def closing_refusal(body) -> str | None:
+    if (found := closing_reference(body)) is None:
+        return None
+    return (f"'{' '.join(found.split())}' is a closing reference: GitHub would close that issue or PR on merge. "
+            "Reword it without the closing word (for example \"#2723's job failed before this change\"), "
+            "or move the issue into a 'Fixes #N <how this change finishes the issue>' goal line. "
+            "Body edits do not re-trigger the check; re-run the failed jobs of this run after editing the body; "
+            "no push needed.")
+
+
 def refusal(changed_paths, body, *, base=None) -> str | None:
     if not goal_present(body):
         return ("Add a visible line 'Fixes #123 <how this change finishes the issue>' or "
@@ -109,6 +138,8 @@ def refusal(changed_paths, body, *, base=None) -> str | None:
                 "with at least three explanation words, "
                 "or 'No issue: <reason>' to the PR body. Body edits do not re-trigger the check; "
                 "re-run the failed jobs of this run after editing the body; no push needed.")
+    if reason := closing_refusal(body):
+        return reason
     if any(path.startswith("src/") for path in changed_paths) and not summary_sketch(body):
         return ("PRs changing src/ need a nonempty fenced sketch in ## Summary "
                 "(CODING_STANDARDS.md#shape-before-code). Add a fenced sketch under ## Summary in the PR body, "
