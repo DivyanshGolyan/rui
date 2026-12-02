@@ -1829,6 +1829,38 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
     };
 }
 
+const Shown = struct { row: u16, col: u16, text: []const u8 };
+const Check = struct {
+    /// Every row but `shown.row` is drawn as before; that row shows `shown.text` quiet at `shown.col` and is blank elsewhere.
+    fn frame(before: vxfw.Surface, after: vxfw.Surface, shown: ?Shown, quiet: vaxis.Style) !void {
+        const w = before.size.width;
+        for (0..before.size.height) |row| {
+            const reveal = if (shown) |s| s.row == row else false;
+            if (!reveal) {
+                for (0..w) |col| try std.testing.expectEqualDeep(before.readCell(@intCast(col), @intCast(row)), after.readCell(@intCast(col), @intCast(row)));
+                continue;
+            }
+            var col: u16 = 0;
+            var graphemes = std.unicode.Utf8View.initUnchecked(shown.?.text).iterator();
+            while (col < w) : (col += 1) {
+                const cell = after.readCell(col, @intCast(row));
+                if (col >= shown.?.col) if (graphemes.nextCodepointSlice()) |expected| {
+                    try std.testing.expectEqualStrings(expected, cell.char.grapheme);
+                    try std.testing.expectEqual(quiet.fg, cell.style.fg);
+                    continue;
+                };
+                try std.testing.expectEqualDeep(before.readCell(col, @intCast(row)), cell);
+            }
+        }
+    }
+};
+
+/// Sends a plain left click at (col, row) to the view as the terminal reports it: a press, then a release.
+fn clickCell(view: *Self, ctx: *vxfw.EventContext, buffer: *[32]u8, col: u16, row: u16) !void {
+    try quoteReport(view, ctx, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}M", .{ col + 1, row + 1 }));
+    try quoteReport(view, ctx, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}m", .{ col + 1, row + 1 }));
+}
+
 test "FeedView reveals a clicked message's time and copy mark in the blank row below it without moving any row" {
     const T = @import("TerminalText.zig");
     // Hand-computed from ConversationViewport.box: "hello there" is 11 cells, so its bubble's text ends 2 cells inside the
@@ -1876,48 +1908,17 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         const answer_gap = answer_row.? + 1;
         try std.testing.expectEqual(bubble_gap + 1, answer_row.?);
         try std.testing.expectEqual(answer_gap + 1, next_row.?);
-        const Shown = struct { row: u16, col: u16, text: []const u8 };
-        const Check = struct {
-            /// Every row but `shown.row` is drawn as before; that row shows `shown.text` quiet at `shown.col` and is blank elsewhere.
-            fn frame(before: vxfw.Surface, after: vxfw.Surface, shown: ?Shown, quiet: vaxis.Style) !void {
-                const w = before.size.width;
-                for (0..before.size.height) |row| {
-                    const reveal = if (shown) |s| s.row == row else false;
-                    if (!reveal) {
-                        for (0..w) |col| try std.testing.expectEqualDeep(before.readCell(@intCast(col), @intCast(row)), after.readCell(@intCast(col), @intCast(row)));
-                        continue;
-                    }
-                    var col: u16 = 0;
-                    var graphemes = std.unicode.Utf8View.initUnchecked(shown.?.text).iterator();
-                    while (col < w) : (col += 1) {
-                        const cell = after.readCell(col, @intCast(row));
-                        if (col >= shown.?.col) if (graphemes.nextCodepointSlice()) |expected| {
-                            try std.testing.expectEqualStrings(expected, cell.char.grapheme);
-                            try std.testing.expectEqual(quiet.fg, cell.style.fg);
-                            continue;
-                        };
-                        try std.testing.expectEqualDeep(before.readCell(col, @intCast(row)), cell);
-                    }
-                }
-            }
-        };
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
         var report: [32]u8 = undefined;
-        const click = struct {
-            fn at(v: *Self, c: *vxfw.EventContext, buffer: *[32]u8, col: u16, row: u16) !void {
-                try quoteReport(v, c, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}M", .{ col + 1, row + 1 }));
-                try quoteReport(v, c, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}m", .{ col + 1, row + 1 }));
-            }
-        }.at;
 
         // A click on the bubble reveals its time and copy mark under it.
-        try click(&view, &ctx, &report, text_x + 3, bubble_row.?);
+        try clickCell(&view, &ctx, &report, text_x + 3, bubble_row.?);
         const mark_col = text_end - 1;
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
 
         // A click on the mark copies exactly the message's text once and confirms with ✓ until the deadline.
-        try click(&view, &ctx, &report, mark_col, bubble_gap);
+        try clickCell(&view, &ctx, &report, mark_col, bubble_gap);
         try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
         for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("hello there", command.copy_to_clipboard);
         var ticks: usize = 0;
@@ -1933,30 +1934,30 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
 
         // A click on the same message hides the reveal.
-        try click(&view, &ctx, &report, text_x, bubble_row.?);
+        try clickCell(&view, &ctx, &report, text_x, bubble_row.?);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
 
         // A click on the bubble, then on the answer, moves the reveal to the answer's left edge; its mark copies the answer.
-        try click(&view, &ctx, &report, text_x, bubble_row.?);
-        try click(&view, &ctx, &report, 2, answer_row.?);
+        try clickCell(&view, &ctx, &report, text_x, bubble_row.?);
+        try clickCell(&view, &ctx, &report, 2, answer_row.?);
         var answer_text: [16]u8 = undefined;
         const answer_reveal = try std.fmt.bufPrint(&answer_text, "{s}  ⧉", .{answer_time});
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = answer_gap, .col = 0, .text = answer_reveal }, view.look.quiet);
         ctx.cmds.clearRetainingCapacity();
-        try click(&view, &ctx, &report, 7, answer_gap);
+        try clickCell(&view, &ctx, &report, 7, answer_gap);
         try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
         for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("answer words", command.copy_to_clipboard);
 
         // A click anywhere else hides it, and so does a click on the blank row away from the mark.
-        try click(&view, &ctx, &report, 0, next_row.?);
+        try clickCell(&view, &ctx, &report, 0, next_row.?);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
-        try click(&view, &ctx, &report, 2, answer_row.?);
-        try click(&view, &ctx, &report, 2, answer_gap);
+        try clickCell(&view, &ctx, &report, 2, answer_row.?);
+        try clickCell(&view, &ctx, &report, 2, answer_gap);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
     };
 }
 
-test "FeedView reveal draws in the gap above the activity tail and nowhere when no blank row is below the message" {
+test "FeedView reveal draws in the blank row under the last message, with or without an activity tail" {
     const T = @import("TerminalText.zig");
     for ([_]bool{ false, true }) |working| {
         const window = try testWindow();
@@ -1979,19 +1980,81 @@ test "FeedView reveal draws in the gap above the activity tail and nowhere when 
         var row: u16 = 0;
         while (!std.mem.eql(u8, testCell(initial, row, 39), "h")) row += 1;
         var report: [32]u8 = undefined;
-        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;40;{d}M", .{row + 1}));
-        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;40;{d}m", .{row + 1}));
+        try clickCell(&view, &ctx, &report, 39, row);
         try std.testing.expect(view.reveal == .shown);
         const frame = try testFrame(&view, alloc, 46, 8);
-        // The gap above the tail is the row under the lower cap; without a tail no blank row follows, so nothing is drawn.
+        // The blank row under the lower cap is the gap the feed ends with; the reveal draws there and nothing else changes.
+        // With a tail, the tail starts one row below that gap.
         for (0..frame.size.height) |r| for (0..46) |col| {
-            const drawn = frame.readCell(@intCast(col), @intCast(r));
-            if (working and r == row + 2 and col >= 44 - 8) continue;
-            try std.testing.expectEqualDeep(initial.readCell(@intCast(col), @intCast(r)), drawn);
+            if (r == row + 2 and col >= 44 - 8) continue;
+            try std.testing.expectEqualDeep(initial.readCell(@intCast(col), @intCast(r)), frame.readCell(@intCast(col), @intCast(r)));
         };
-        if (working) for ("09:05  ", 36..) |byte, col| try std.testing.expectEqual(byte, testCell(frame, row + 2, col)[0]);
-        if (working) try std.testing.expectEqualStrings("⧉", testCell(frame, row + 2, 43));
-        try std.testing.expectEqual(working, view.drawn.reveal != null);
+        for ("09:05  ", 36..) |byte, col| try std.testing.expectEqual(byte, testCell(frame, row + 2, col)[0]);
+        try std.testing.expectEqualStrings("⧉", testCell(frame, row + 2, 43));
+        // The tail is a child surface: it starts one row below the gap, so it is not in the frame's buffer.
+        try std.testing.expectEqual(@as(usize, if (working) 1 else 0), frame.children.len);
+        if (working) try std.testing.expectEqual(@as(i17, row) + 3, frame.children[0].origin.row);
+        try std.testing.expect(view.drawn.reveal != null);
+    }
+}
+
+test "FeedView reveals the latest answer or sent message in the blank row under it, with or without an activity tail" {
+    const T = @import("TerminalText.zig");
+    const stamp: u64 = 1_800_000_000;
+    var clock_buffer: [5]u8 = undefined;
+    const answer_time = View.clock(stamp, &clock_buffer).?;
+    for ([_]bool{ true, false }) |latest_answer| {
+        for ([_]bool{ false, true }) |working| {
+            const window = try testWindow();
+            defer std.testing.allocator.destroy(window);
+            var sent: viewport.Sized(256, true) = .{};
+            try sent.append(T.user_message_on ++ View.Mark.sidenote ++ "14:20" ++ View.Mark.reset ++ T.body_on ++ "hello there" ++ T.body_off ++ "\n" ++ T.user_message_off);
+            try sent.prepare();
+            var answer: viewport.Sized(256, true) = .{};
+            try answer.append(T.body_on ++ "answer words\n" ++ T.body_off);
+            try answer.prepare();
+            // The latest message is the answer after a sent message, or the sent message after an answer.
+            if (latest_answer) try window.append(&.{
+                .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
+                .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&answer), .at = stamp },
+            }) else try window.append(&.{
+                .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&answer), .at = stamp },
+                .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&sent) },
+            });
+            const activity: vxfw.Text = .{ .text = "Thinking" };
+            var anchor: Feed = .{};
+            var fixture: RetryClicks = .{};
+            var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+            view.present(.{ .caps = .{ .width = .unicode }, .tail = if (working) activity.widget() else null });
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const initial = try testFrame(&view, alloc, 46, 12);
+            // The message's text row: an answer's line starts at column 0; a sent bubble's text ends 2 cells inside column 46.
+            var text_row: u16 = 0;
+            if (latest_answer) {
+                while (!std.mem.eql(u8, testCell(initial, text_row, 0), "a")) text_row += 1;
+            } else {
+                while (!std.mem.eql(u8, testCell(initial, text_row, 33), "h")) text_row += 1;
+            }
+            // The blank row the reveal shows in: one below an answer's line, two below a bubble's text (past its lower cap).
+            const gap_row: u16 = if (latest_answer) text_row + 1 else text_row + 2;
+            for (0..46) |col| try std.testing.expectEqualStrings(" ", testCell(initial, gap_row, col));
+            try std.testing.expectEqual(@as(usize, if (working) 1 else 0), initial.children.len);
+            if (working) try std.testing.expectEqual(@as(i17, gap_row) + 1, initial.children[0].origin.row);
+            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+            var report: [32]u8 = undefined;
+            var answer_text: [16]u8 = undefined;
+            if (latest_answer) {
+                try clickCell(&view, &ctx, &report, 2, text_row);
+                const shown: Shown = .{ .row = gap_row, .col = 0, .text = try std.fmt.bufPrint(&answer_text, "{s}  ⧉", .{answer_time}) };
+                try Check.frame(initial, try testFrame(&view, alloc, 46, 12), shown, view.look.quiet);
+            } else {
+                try clickCell(&view, &ctx, &report, 36, text_row);
+                try Check.frame(initial, try testFrame(&view, alloc, 46, 12), .{ .row = gap_row, .col = 36, .text = "14:20  ⧉" }, view.look.quiet);
+            }
+            try std.testing.expect(view.drawn.reveal != null);
+        }
     }
 }
 
@@ -2093,11 +2156,12 @@ fn quoteIntentWitness() !void {
         input.init();
         _ = input.append("leftRIGHT");
         input.editors[input.active].setCursor(4);
-        _ = try testFrame(&view, arena.allocator(), 16, 3);
+        // The answer's blank row under it is the fourth row; a 3-row frame would bottom-anchor past the first line.
+        _ = try testFrame(&view, arena.allocator(), 16, 4);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<8;4;3M" else "\x1b[<8;1;1M");
         try std.testing.expect(view.selection.?.purpose == .quote);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<32;1;1M" else "\x1b[<32;4;3M");
-        _ = try testFrame(&view, arena.allocator(), 16, 3);
+        _ = try testFrame(&view, arena.allocator(), 16, 4);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<0;1;1m" else "\x1b[<0;4;3m");
         try std.testing.expectEqualStrings("left\n> 雪e\u{301}\n>\n> last\nRIGHT", input.composition().bytes);
         try std.testing.expectEqual(null, input.submitted);
@@ -2189,7 +2253,8 @@ fn wrappedQuoteWitness() !void {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 4, 8, 16, 46, 140 }) |width| {
         input.init();
-        var height: u16 = 0;
+        // The answer's blank row under it is one row past its entry lines.
+        var height: u16 = 1;
         for (window.heights(.{ .width = width, .method = .unicode })) |entry| for (entry.lines) |rows| {
             height += @intCast(rows);
         };
@@ -2230,18 +2295,19 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         view.present(.{ .caps = .{ .width = .unicode }, .message_note = note });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const first = try testFrame(&view, arena.allocator(), width, 6);
+        const first = try testFrame(&view, arena.allocator(), width, 7);
         try std.testing.expectEqualStrings("o", testCell(first, 3, x));
         // The note line is plain, so it is untinted and starts at column 0; its two leading spaces put the N at x 2 (feed_window.zig NoteLine).
         try std.testing.expectEqualStrings("N", testCell(first, 5, 2));
         try std.testing.expectEqual(@as(usize, 1), window.count);
-        try std.testing.expectEqual(@as(u32, 0), window.tail_rows);
+        // The sent message is the last entry, so the feed's one blank row under it is the only tail row.
+        try std.testing.expectEqual(@as(u32, 1), window.tail_rows);
         try std.testing.expectEqualStrings(original, window.document.text());
-        const repeated = try testFrame(&view, arena.allocator(), width, 6);
+        const repeated = try testFrame(&view, arena.allocator(), width, 7);
         try std.testing.expectEqualDeep(first.buffer, repeated.buffer);
         note.key = @splat('B');
         view.present(.{ .caps = .{ .width = .unicode }, .message_note = note });
-        const other = try testFrame(&view, arena.allocator(), width, 6);
+        const other = try testFrame(&view, arena.allocator(), width, 7);
         try std.testing.expectEqualStrings("o", testCell(other, 4, x));
         try std.testing.expectEqualStrings(original, window.document.text());
     }
@@ -2278,7 +2344,8 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
         const user_band: vaxis.Color = .{ .rgb = .{ 0x1f, 0x26, 0x3d } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const frame = try testFrame(&view, arena.allocator(), width, 10);
+        // The feed's blank row under the long bubble makes 12 rows at 140 columns; a 10-row frame would bottom-anchor past the short bubble's text.
+        const frame = try testFrame(&view, arena.allocator(), width, 12);
         var first: ?u16 = null;
         var second: ?u16 = null;
         for (0..frame.size.height) |row| {
@@ -2332,7 +2399,9 @@ fn activityGap() !void {
         defer arena.deinit();
         const frame = try testFrame(&view, arena.allocator(), width, 8);
         const gap: u32 = if (kind == 0) 1 else 0;
-        try std.testing.expectEqual(gap + @as(u32, if (kind == 2) 0 else 1), window.tail_rows);
+        // A last sent message keeps its blank row under it with or without a tail (kind 2 has none).
+        const end_gap: u32 = if (kind == 0 or kind == 2) 1 else 0;
+        try std.testing.expectEqual(end_gap + @as(u32, if (kind == 2) 0 else 1), window.tail_rows);
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);

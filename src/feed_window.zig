@@ -369,11 +369,10 @@ pub const Window = struct {
         };
     }
 
-    /// Reserves the tail's rows: a gap after a user message when the tail has height, then the tail's height.
-    /// Returns the gap so the caller can place the tail below it.
+    /// Reserves the tail's rows: one blank row under a last sent message or answer, then the tail's height.
+    /// Returns the gap so the caller can place the tail below it; the reveal draws in that row.
     pub fn placeTail(self: *Window, height: u16) u1 {
-        const last = if (self.count == 0) null else self.entries[self.count - 1];
-        const gap: u1 = if (last) |entry| @intFromBool(height != 0 and self.document.endsUserMessage(entry.offset + entry.length)) else 0;
+        const gap: u1 = if (self.count != 0 and self.sayingKind(self.entries[self.count - 1]) != null) 1 else 0;
         self.tail_rows = @as(u32, gap) + height;
         return gap;
     }
@@ -472,11 +471,17 @@ pub const Window = struct {
         return null;
     }
 
+    /// The kind of message the stored entry holds, if it is a sent message or an answer: the one test that `said` and
+    /// the blank row under the last message (`placeTail`) both use.
+    fn sayingKind(self: *const Window, entry: Stored) ?viewport.Said {
+        if (entry.length == 0) return null;
+        return self.document.saidAt(entry.offset);
+    }
+
     /// The message the entry `key` holds, if it is a sent message or an answer.
     pub fn said(self: *const Window, key: Key) ?Said {
         const entry = self.entries[self.indexOf(key) orelse return null];
-        if (entry.length == 0) return null;
-        const kind = self.document.saidAt(entry.offset) orelse return null;
+        const kind = self.sayingKind(entry) orelse return null;
         var to = entry.offset + entry.length;
         while (to > entry.offset and self.document.bytes[to - 1] == '\n') to -= 1;
         var time: ?[5]u8 = null;
@@ -1200,24 +1205,37 @@ test "feed_window showTool leaves the open state unchanged when the text does no
     try testing.expectEqualStrings("tool\n", window.text(.{ .position = 30 }).bytes);
 }
 
-test "feed_window placeTail reserves a gap only after a user message" {
+test "feed_window placeTail puts one blank row under a last sent message or answer, at every tail height" {
     const terminal = @import("TerminalText.zig");
-    var user: viewport.Sized(128, true) = .{};
-    try user.append(terminal.user_message_on ++ "hello\n" ++ terminal.user_message_off);
-    try user.prepare();
-    var window: Window = .{};
-    try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&user) }});
-    try testing.expectEqual(@as(u1, 1), window.placeTail(1));
-    const entries = window.layoutEntries(test_layout);
-    try testing.expectEqual(@as(usize, 2), entries.len);
-    try testing.expectEqualDeep(tail_key, entries[1].key);
-    try testing.expectEqualSlices(u32, &.{2}, entries[1].lines);
-    var assistant: Window = .{};
-    try assistant.append(&.{testEntry(10, "assistant\n")});
-    try testing.expectEqual(@as(u1, 0), assistant.placeTail(1));
-    try testing.expectEqualSlices(u32, &.{1}, assistant.layoutEntries(test_layout)[1].lines);
-    try testing.expectEqual(@as(u1, 0), window.placeTail(0));
-    try testing.expectEqual(@as(usize, 1), window.layoutEntries(test_layout).len);
+    var sent: viewport.Sized(128, true) = .{};
+    try sent.append(terminal.user_message_on ++ "hello\n" ++ terminal.user_message_off);
+    try sent.prepare();
+    var answer: viewport.Sized(128, true) = .{};
+    try answer.append(terminal.body_on ++ "answer\n" ++ terminal.body_off);
+    try answer.prepare();
+    const Last = enum { none, sent, answer, other };
+    for (std.enums.values(Last)) |last| {
+        for ([_]u16{ 0, 1, 3 }) |height| {
+            var window: Window = .{};
+            switch (last) {
+                .none => {},
+                .sent => try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&sent) }}),
+                .answer => try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&answer) }}),
+                .other => try window.append(&.{testEntry(10, "tool\n")}),
+            }
+            const gap: u1 = if (last == .sent or last == .answer) 1 else 0;
+            try testing.expectEqual(gap, window.placeTail(height));
+            try testing.expectEqual(@as(u32, gap) + height, window.tail_rows);
+            const entries = window.layoutEntries(test_layout);
+            if (gap + height == 0) {
+                try testing.expectEqual(window.count, entries.len);
+            } else {
+                try testing.expectEqual(window.count + 1, entries.len);
+                try testing.expectEqualDeep(tail_key, entries[window.count].key);
+                try testing.expectEqualSlices(u32, &.{@as(u32, gap) + height}, entries[window.count].lines);
+            }
+        }
+    }
 }
 
 test "feed_window topOf and visibleFrom round-trip a scroll point through the entries" {

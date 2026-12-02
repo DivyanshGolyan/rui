@@ -817,10 +817,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return if (stop > start) self.bytes[start..stop] else null;
         }
 
-        pub fn endsUserMessage(self: *const Self, end: usize) bool {
-            return styled and end != 0 and end <= self.length and self.styles[end - 1] & user_end_bit != 0;
-        }
-
         pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {
             if (@import("builtin").is_test) measured_lines += 1;
             var screen: vaxis.Screen = undefined;
