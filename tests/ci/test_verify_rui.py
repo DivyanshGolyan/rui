@@ -1934,10 +1934,15 @@ while True:
                 self.assertEqual(leftovers(), [], "a fresh pinned build drops its scratch")
                 self.assertTrue(source.exists())
 
-                # A later --upgrade request on the cached build compiles its actor in the kept checkout.
+                # A later --upgrade request on the cached build compiles its actor in the recorded checkout, even when
+                # it names another clean checkout of the same commit, and that recorded checkout is the one cleaned.
+                other = root / "other"
+                subprocess.check_call(["git", "clone", "-q", str(source), str(other)])
                 args.upgrade = True
+                args.source = str(other)
                 build(args)
                 manifest = json.loads(manifest_path.read_text())
+                self.assertEqual(manifest["source"], str(source))
                 self.assertTrue(Path(manifest["upgrade_actor"]["binary"]).exists())
                 self.assertEqual(leftovers(), [], "a cached --upgrade build drops the scratch its actor compile made")
 

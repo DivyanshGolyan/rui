@@ -265,8 +265,11 @@ def cmd_build(args):
         # build directory; the pinned checkout's compile cache and outputs (about 0.8 GB per commit) only fill the
         # disk. The checkout stays, because recipes are read from it. A current-checkout build is the person's own.
         if not here:
+            # The recorded source is the checkout every compile for this build ran in, the first build and any later
+            # upgrade actor alike, even when this call named another clean checkout of the same commit.
+            compiled_in = pathlib.Path(record["source"])
             for scratch in (".zig-cache", "zig-out"):
-                shutil.rmtree(source / scratch, ignore_errors=True)
+                shutil.rmtree(compiled_in / scratch, ignore_errors=True)
         manifest.write_text(json.dumps(record, indent=1) + "\n")
         print(json.dumps(record, indent=1))
 
