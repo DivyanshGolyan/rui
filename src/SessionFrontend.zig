@@ -4460,6 +4460,21 @@ fn finishReader(held: *HeldFrontend, ctx: *vxfw.EventContext, worker: Task.Run) 
     try held.deliver(ctx, .tick);
 }
 
+/// Settles, on a scratch context, every read the last settle launched, so the next tick finds no worker result.
+fn settleFollowUps(held: *HeldFrontend) !void {
+    var scratch = held.context();
+    var settled: usize = 0;
+    while (held.self.reader.thread != null) : (settled += 1) {
+        if (settled == 8) return error.TestUnexpectedResult;
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.reader, struct {
+            fn done(reader: *Task) bool {
+                return reader.completed();
+            }
+        }.done);
+        try held.deliver(&scratch, .tick);
+    }
+}
+
 test "SUI-232 a Session frame is requested exactly when input was handled or a worker result reached the screen" {
     const Pointer = @import("testing/app_events.zig");
     const Row = enum {
@@ -4553,6 +4568,8 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
             .idle_worker => {
                 armActivityRead(held);
                 try finishReader(held, &ctx, RowWorkers.ok);
+                // The settle tick launches the next feed read on a real thread; settle it, so the measured tick is idle.
+                try settleFollowUps(held);
                 ctx.redraw = false;
                 try held.deliver(&ctx, .tick);
             },
