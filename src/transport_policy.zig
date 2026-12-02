@@ -9,7 +9,6 @@ pub const Disposition = enum {
     permanent_transport,
     tls_verification_failure,
     invalid_headers,
-    unsupported_http_version,
 
     pub fn answered(self: Disposition) bool {
         return switch (self) {
@@ -101,7 +100,6 @@ pub const Cause = enum {
     body_failed,
     rejected_headers,
     encoded_response,
-    h2_refused,
     untrusted_peer,
     proxy_auth_required,
     proxy_refused,
@@ -135,7 +133,6 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
         .complete => return .{ .transport_finished = try answered(finished) },
         .rejected_headers => if (finished.headers_local_failure) .permanent_transport else .invalid_headers,
         .encoded_response => .invalid_headers,
-        .h2_refused => .unsupported_http_version,
         .untrusted_peer => .tls_verification_failure,
         .proxy_auth_required, .proxy_refused => .permanent_transport,
         .proxy_failed,
@@ -152,7 +149,6 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
         => .temporary_connection,
         .local_failure => .permanent_transport,
     };
-    if (disposition == .unsupported_http_version) return .{ .transport_finished = .{ .disposition = disposition } };
     return .{ .transport_finished = .{
         .disposition = disposition,
         .retry_after_ms = finished.retry_after_ms,
@@ -373,13 +369,6 @@ test "local capture and request failures come before transport evidence" {
     try std.testing.expectEqual(TransferOutcome{ .response_capture_failed = .scratch_exhausted }, try outcome(.{ .cause = .sink_refused, .status = 200 }));
     try std.testing.expectEqual(TransferOutcome{ .response_capture_failed = .write_failed }, try outcome(.{ .cause = .sink_failed, .status = 200 }));
     try std.testing.expectEqual(TransferOutcome.request_source_failed, try outcome(.{ .cause = .body_failed, .status = null }));
-}
-
-test "a peer that does not speak HTTP/2 is refused without a retry constraint" {
-    try std.testing.expectEqual(
-        TransferOutcome{ .transport_finished = .{ .disposition = .unsupported_http_version } },
-        try outcome(.{ .cause = .h2_refused, .status = null, .retry_after_ms = 3_000 }),
-    );
 }
 
 test "HTTP status classes and their Retry-After constraints" {

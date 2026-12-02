@@ -16,43 +16,43 @@ import host_process
 
 class NavigationTests(unittest.TestCase):
     @staticmethod
-    def check(screen, first, browsing, feed_rows):
+    def scenarios():
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
-            from scenarios import assert_navigation_history
-        assert_navigation_history(screen, first, browsing, feed_rows)
+            import scenarios
+        return scenarios
 
-    @staticmethod
-    def screen(first, count, chip="↓"):
-        return "\n".join([f"History line {n:03d}" for n in range(first, first + count)]
-                         + [chip, *composer_drawing(80, [""], "‹ fixture")])
+    def check(self, screen, top, browsing, feed_rows):
+        self.scenarios().assert_navigation_history(screen, top, browsing, feed_rows)
+
+    def screen(self, top, count, chip="↓"):
+        feed = self.scenarios().HISTORY_FEED
+        return "\n".join(feed[top:top + count] + [chip, *composer_drawing(80, [""], "‹ fixture")])
 
     def test_continuous_feed_ranges_and_reserved_chip(self):
         for feed_rows in (8, 18, 19, 27):
-            live_first = 101 - feed_rows
-            self.check(self.screen(live_first, feed_rows - 1, "TD4 history end\n"), live_first, False, feed_rows)
+            live_top = len(self.scenarios().HISTORY_FEED) - feed_rows
+            self.check(self.screen(live_top, feed_rows, ""), live_top, False, feed_rows)
             for back in (1, 3, feed_rows // 2, 2 * (feed_rows // 2)):
-                first = live_first - back
-                with self.subTest(feed_rows=feed_rows, first=first):
-                    self.check(self.screen(first, feed_rows), first, True, feed_rows)
-                    for actual, count in ((first, feed_rows + 1), (first, feed_rows - 1),
-                                          (first - 1, feed_rows), (first + 1, feed_rows)):
+                top = live_top - back
+                with self.subTest(feed_rows=feed_rows, top=top):
+                    self.check(self.screen(top, feed_rows), top, True, feed_rows)
+                    for actual, count in ((top, feed_rows + 1), (top, feed_rows - 1),
+                                          (top - 1, feed_rows), (top + 1, feed_rows)):
                         with self.assertRaisesRegex(AssertionError, "navigation (history anchor/distance|feed capacity changed)"):
-                            self.check(self.screen(actual, count), first, True, feed_rows)
+                            self.check(self.screen(actual, count), top, True, feed_rows)
             for chip in ("", "↓ 1 new"):
                 with self.assertRaisesRegex(AssertionError, "navigation marker"):
-                    self.check(self.screen(live_first - 1, feed_rows, chip), live_first - 1, True, feed_rows)
+                    self.check(self.screen(live_top - 1, feed_rows, chip), live_top - 1, True, feed_rows)
 
     def test_capacity_comes_from_composer_not_history_count(self):
-        with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
-            from scenarios import navigation_rows, navigation_first
+        scenarios = self.scenarios()
         for rows in (8, 18, 19, 27):
             screen = self.screen(0, rows)
-            self.assertEqual(navigation_rows(screen.replace("History line", "Other output")), rows)
-            live_first = 101 - rows
-            self.assertEqual(navigation_first(live_first, rows, {"pages": 2, "lines": 1}),
-                             live_first - 2 * (rows // 2) - 1)
+            self.assertEqual(scenarios.navigation_rows(screen.replace("History line", "Other output")), rows)
+            self.assertEqual(scenarios.navigation_top(rows, {"pages": 2, "lines": 1}),
+                             len(scenarios.HISTORY_FEED) - rows - 2 * (rows // 2) - 1)
             with self.assertRaisesRegex(AssertionError, "navigation composer"):
-                navigation_rows(screen.replace("─", " "))
+                scenarios.navigation_rows(screen.replace("─", " "))
 
     def test_chrome_geometry_comes_from_input_rules_with_one_footer(self):
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):

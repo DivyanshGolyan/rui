@@ -168,8 +168,8 @@ def flat_list():
             screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), "New Session opens chat")
             listed = back_to_overview(screen, *peers_by_label)
             lines = listed.split("\n")
-            # Nesting is indent only: no guide glyph, the mark keeps its column and the name moves in two cells.
-            assert all(re.match(r"   [^│╰] {3}peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
+            # Nesting is indent only: no guide glyph, and the mark moves in two cells with its name.
+            assert all(re.match(r"     [^│╰] peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
             label = max(peers_by_label, key=lambda peer: row_of(listed, peer))
             click_label(screen, listed, label)
             screen.wait(lambda frame: conversation_of(screen, label)(frame) and "peer done" in frame,

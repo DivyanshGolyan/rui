@@ -234,6 +234,10 @@ def recovery(fixture, row):
 
 
 HISTORY_LINES = 100
+# The navigation chat's feed, row by row: the answer's history lines, its last line, then the blank row under the last
+# answer where a click reveals its time (#2730). A view is a window of feed_rows consecutive rows of it.
+HISTORY_FEED = [f"History line {number:03d}" for number in range(HISTORY_LINES)] + ["TD4 history end", ""]
+NAVIGATION_MARKER = re.compile(r"↓( \d+ new)?\s*$")
 
 
 def navigation_rows(screen):
@@ -242,21 +246,26 @@ def navigation_rows(screen):
     return box.top - 1
 
 
-def navigation_first(live_first, feed_rows, back):
-    return live_first - back["pages"] * max(1, feed_rows // 2) - back["lines"]
+def navigation_top(feed_rows, back):
+    """The feed row at the top of the view, `back` pages and lines above the live view."""
+    return len(HISTORY_FEED) - feed_rows - back["pages"] * max(1, feed_rows // 2) - back["lines"]
 
 
-def assert_navigation_history(screen, first, browsing, feed_rows):
+def navigation_browsing(screen):
+    return any(NAVIGATION_MARKER.search(line) for line in screen.splitlines())
+
+
+def assert_navigation_history(screen, top, browsing, feed_rows):
     assert navigation_rows(screen) == feed_rows, ("navigation feed capacity changed", screen)
-    count = feed_rows if browsing else feed_rows - 1
-    expected = [f"History line {number:03d}" for number in range(first, min(first + count, HISTORY_LINES))]
+    window = HISTORY_FEED[top:top + feed_rows]
+    expected = [line for line in window if line.startswith("History line")]
     lines = screen.splitlines()
     actual = [found.group(0) for found in (re.match(r"History line \d{3}", line.strip()) for line in lines) if found]
     assert actual == expected, ("navigation history anchor/distance", actual, expected)
-    marked = [number for number, line in enumerate(lines) if re.search(r"↓( \d+ new)?\s*$", line)]
+    marked = [number for number, line in enumerate(lines) if NAVIGATION_MARKER.search(line)]
     assert len(marked) == (1 if browsing else 0), ("navigation marker", marked)
-    assert not browsing or (lines[marked[0]].strip() == "↓" and expected[-1] in lines[marked[0] - 1]), \
-        ("navigation marker row", lines[marked[0]], lines[marked[0] - 1], expected[-1])
+    assert not browsing or (lines[marked[0]].strip() == "↓" and window[-1] in lines[marked[0] - 1]), \
+        ("navigation marker row", lines[marked[0]], lines[marked[0] - 1], window[-1])
 
 
 def chat_info_ready(tty, folder):
@@ -288,10 +297,10 @@ def navigation(fixture, row):
     tty.draft("", 0)
     captures = set((fixture.home / ".config/rui/requests").glob("*.json"))
     feed_rows = navigation_rows(tty.screen.completed)
-    live_first = HISTORY_LINES + 1 - feed_rows
+    live_top = navigation_top(feed_rows, {"pages": 0, "lines": 0})
 
     def scrolled_back():
-        return "TD4 history end" not in tty.screen.completed
+        return navigation_browsing(tty.screen.completed)
 
     def history(first, browsing):
         tty.send(b"~")
@@ -300,25 +309,25 @@ def navigation(fixture, row):
         assert_navigation_history(tty.screen.completed, first, browsing, feed_rows)
         tty.send(b"\x15")
         tty.draft("", 0)
-    history(live_first, False)
+    history(live_top, False)
     generation = tty.screen.generation
     chunks(tty, row["chunks"])
     if row.get("chat_info"):
         chat_info_ready(tty, fixture.root.name)
     else:
         tty.wait(scrolled_back, label="navigation moved feed anchor", after=generation)
-        history(navigation_first(live_first, feed_rows, row["back"]), True)
+        history(navigation_top(feed_rows, row["back"]), True)
         for step in row.get("middle", []):
             generation = tty.screen.generation
             chunks(tty, step["chunks"])
             if not step.get("still"):
                 tty.wait(scrolled_back, label="navigation intermediate movement", after=generation)
-            history(navigation_first(live_first, feed_rows, step["back"]), True)
+            history(navigation_top(feed_rows, step["back"]), True)
     generation = tty.screen.generation
     chunks(tty, row["return_chunks"])
     tty.wait(lambda: not scrolled_back() and tty.screen.draft("", 0),
              label="navigation returned to live empty composer", after=generation)
-    history(live_first, False)
+    history(live_top, False)
     tty.marker("TD4 history end")
     assert_submitted(fixture.endpoint.requests, ["seed history"])
     assert set((fixture.home / ".config/rui/requests").glob("*.json")) == captures, "navigation captured intent"

@@ -38,11 +38,12 @@ def ui_paths(graph):
 
 @cache
 def revision_ui_paths(revision):
-    from select_tests import Graph
+    from select_tests import SELECTOR, Graph
 
-    archive = subprocess.check_output(["git", "archive", revision, "src", "tests/integration"])
+    archive = subprocess.check_output(["git", "archive", revision, "src", "tests"])
     with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
-        sources = {entry.name: tree.extractfile(entry).read() for entry in tree if entry.isfile()}
+        sources = {entry.name: tree.extractfile(entry).read() for entry in tree if entry.isfile()
+                   and entry.name.startswith(("src/", "tests/integration/", SELECTOR))}
     return ui_paths(Graph(sources, lambda name: sources[name].decode()))
 
 
@@ -167,7 +168,7 @@ def screens_required(changed_paths, *, base=None, graph=None) -> bool:
 def screen_refusal(body) -> str | None:
     if not screen_evidence(body):
         return ("UI PRs need a visible user-attachments image/video line or a line 'No screen change: <reason>'. "
-                "Run verify-rui frames HEAD --before BASE, then verify-rui publish DIR --pr PR (gh 2.104.0+ and a classic PAT or gh OAuth token with push access). Editing the PR body reruns a failed screen preflight in plan, or admission when plan passed.")
+                "Run verify-rui frames HEAD, then verify-rui publish DIR --pr PR --all (gh 2.104.0+ and a classic PAT or gh OAuth token with push access). Editing the PR body reruns a failed screen preflight in plan, or admission when plan passed.")
     return None
 
 

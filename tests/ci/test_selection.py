@@ -902,18 +902,18 @@ class SelectionTest(unittest.TestCase):
                 self.assertNotIn("check", select([path], "review", AVAILABLE)["targets"])
 
     def test_http2_client_selects_its_own_tests(self):
-        for path in ("src/h2/Engine.zig", "src/h2/policy.zig"):
+        for path in ("src/http/Engine.zig", "src/http/policy.zig"):
             with self.subTest(path=path):
                 targets = select([path], "review", AVAILABLE)["targets"]
-                self.assertIn("test-h2", targets)
+                self.assertIn("test-http", targets)
                 self.assertNotIn("check", targets)
-        self.assertIn("test-logic", select(["src/h2/policy.zig"], "review", AVAILABLE)["targets"])
+        self.assertIn("test-logic", select(["src/http/policy.zig"], "review", AVAILABLE)["targets"])
 
     def test_postgres_wire_client_selects_its_own_tests_and_shared_trust_reaches_them(self):
         self.assertEqual(select(["src/store/wire/pg.zig"], "review", AVAILABLE)["targets"], ["deep-modules", "test-pg"])
         shared = set(select(["src/tls_client/tls_client.zig"], "review", AVAILABLE)["targets"])
-        self.assertTrue({"test-h2", "test-pg", "mysql-wire-integration"} <= shared)
-        for path in ("src/h2/tls.zig", "src/h2/Engine.zig", "src/h2/Connection.zig", "src/h2/Stream.zig"):
+        self.assertTrue({"test-http", "test-pg", "mysql-wire-integration"} <= shared)
+        for path in ("src/http/tls.zig", "src/http/Engine.zig", "src/http/Connection.zig", "src/http/Stream.zig"):
             with self.subTest(path=path):
                 self.assertNotIn("test-pg", select([path], "review", AVAILABLE)["targets"])
 
@@ -2503,7 +2503,8 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "host_allocator_test.py release", "settings_integration.py release",
         }
         outputs = {}
-        for part in ("all", "execution", "parallel-execution", "callers", "parallel"):
+        for part in ("all", "execution", "parallel-execution", "parallel-execution-batch",
+                     "parallel-execution-exclusive", "callers", "parallel"):
             result, lines = self.run_part(part)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(lines), len(set(lines)), lines)
@@ -2519,6 +2520,9 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         }
         self.assertEqual(outputs["parallel"], parallel_expected | {"native "})
         self.assertEqual(outputs["parallel-execution"], outputs["execution"])
+        exclusive = {"admission_integration.sh release", "peer_integration.py release"}
+        self.assertEqual(outputs["parallel-execution-exclusive"], exclusive)
+        self.assertEqual(outputs["parallel-execution-batch"], outputs["execution"] - exclusive)
         self.assertEqual(outputs["execution"] & outputs["callers"], set())
         self.assertEqual(outputs["execution"] | outputs["callers"], parallel_expected)
         self.assertIn("dispatch_integration.py release", outputs["execution"])
@@ -2698,7 +2702,7 @@ class LinkedDependencySelectionTest(unittest.TestCase):
         result = self.manifest_change(before, after)
         for root in ("test-store", "test-native"):
             self.assertIn(root, result["fast_targets"])
-        self.assertNotIn("test-h2", result["fast_targets"])
+        self.assertNotIn("test-http", result["fast_targets"])
         self.assertNotIn("Unclassified path: full PR set and the full check", result["reasons"])
         self.assertIn("Dependency: the build targets that link a changed build.zig.zon package", result["reasons"])
 
@@ -2716,7 +2720,7 @@ class LinkedDependencySelectionTest(unittest.TestCase):
         result = self.manifest_change(MANIFEST, bumped)
         self.assertIn("test-store", result["fast_targets"])
         self.assertIn("test-native", result["fast_targets"])
-        self.assertNotIn("test-h2", result["fast_targets"])
+        self.assertNotIn("test-http", result["fast_targets"])
         self.assertIn("0.2.5", yaml["url"])
 
     def test_each_package_selects_exactly_the_targets_its_link_set_names(self):

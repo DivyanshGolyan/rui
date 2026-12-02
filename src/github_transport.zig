@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2");
+const http = @import("http");
 const watch = @import("github_pr_watch.zig");
 const descriptor = @import("github_pr_watch_descriptor.zig");
 const secrets = @import("secret_value.zig");
@@ -262,7 +262,7 @@ const Receiver = struct {
     allocator: std.mem.Allocator,
     response: *Response,
     failed: bool = false,
-    pub fn observe(self: *Receiver, _: *h2.Stream, event: h2.Event) h2.Verdict {
+    pub fn observe(self: *Receiver, _: *http.Stream, event: http.Event) http.Verdict {
         switch (event) {
             .head => |head| if (head.kind == .final) {
                 self.response.status = head.status;
@@ -287,7 +287,7 @@ const Receiver = struct {
 };
 
 pub fn get(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel) !Response {
-    return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, "https://api.github.com", h2.proxyFromEnvironment());
+    return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, "https://api.github.com", http.proxyFromEnvironment());
 }
 
 pub const getForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) getLoopback else {};
@@ -297,7 +297,7 @@ fn getLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, 
     return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, origin, null);
 }
 
-fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?h2.Proxy) !Response {
+fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
     try check(io, deadline, cancel);
     const suffix = try path(allocator, endpoint);
     defer allocator.free(suffix);
@@ -309,11 +309,11 @@ fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoi
     }
     var response: Response = .{ .status = 0, .body = try allocator.alloc(u8, max_body) };
     errdefer response.deinit(allocator);
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(allocator, io, .{ .stream_capacity = 1, .inactivity_ns = 30 * std.time.ns_per_s, .connect_timeout_ns = 10 * std.time.ns_per_s, .proxy = proxy });
     defer client.deinit();
     const target = try client.addEndpoint(url);
-    var fields: [5]h2.Field = undefined;
+    var fields: [5]http.Field = undefined;
     fields[0] = .{ .name = "authorization", .value = auth, .sensitive = true };
     fields[1] = .{ .name = "accept", .value = "application/vnd.github+json" };
     fields[2] = .{ .name = "user-agent", .value = "rui-pr-watcher" };
@@ -325,7 +325,7 @@ fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoi
         fields[count] = .{ .name = "if-none-match", .value = value };
         count += 1;
     }
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     try client.prepare(&stream, .{ .endpoint = target, .method = .get, .fields = fields[0..count], .body = .{ .bytes = "" }, .sink = .{ .buffer = response.body } });
     defer {
         client.cancel(&stream);

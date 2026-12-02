@@ -9,6 +9,13 @@ pub fn main(init: std.process.Init) !void {
         try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&buffer, "activity page={d} cursor={d} bytes (fixed owned values)\n", .{ @sizeOf(client.protocol_reply.ActivityPage), @sizeOf(client.protocol_reply.ActivityCursor) }));
         return;
     }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "limits")) {
+        const Facts = @FieldType(client.protocol_reply.ActivityPage, "facts");
+        const CallActivity = @FieldType(@typeInfo(@FieldType(Facts, "aggregates")).optional.child, "call_activity");
+        var buffer: [64]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&buffer, "{d}\n", .{CallActivity.max_entries}));
+        return;
+    }
     const requests: client.Requests = .{ .io = init.io };
     if (args.len == 8 and std.mem.eql(u8, args[1], "page")) {
         const reply = try requests.activityPage(args[2], args[3], .{
