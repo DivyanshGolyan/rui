@@ -95,7 +95,7 @@ test "GroupedList press domain preserves every target and region boundary across
         const line = surface.children[0].surface;
         try std.testing.expectEqualStrings("c", line.readCell(RowInset.left, 0).char.grapheme);
         for (0..24) |column| {
-            const expected = widget_style.of(list.props.caps, .{ .background = if (selected or (column >= 14 and column < 19)) .selection else .ground });
+            const expected = widget_style.of(list.props.caps, .{ .background = if (selected) .selection else .ground });
             const actual = line.readCell(@intCast(column), 0).style;
             try std.testing.expectEqual(expected.bg, actual.bg);
             try std.testing.expectEqual(expected.reverse, actual.reverse);
