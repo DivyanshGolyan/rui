@@ -1254,7 +1254,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     self.drawn.hits = hits.items;
     if (!focused_visible) self.drawn.focused = null;
-    return Dialog.lay(ctx, self.widget(), look, child, size);
+    return Dialog.lay(ctx, self.widget(), look, child, size, .{});
 }
 
 fn palette(self: *const Self) Dialog.Look {
