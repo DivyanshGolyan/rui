@@ -337,6 +337,13 @@ pub fn addUrl(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/url.zig") });
 }
 
+pub fn addUrlRoot(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = addUrl(b);
+    module.resolved_target = target;
+    module.optimize = .ReleaseSafe;
+    return module;
+}
+
 pub fn addHttp1(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/http1/http1.zig") });
 }
