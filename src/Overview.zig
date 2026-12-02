@@ -2691,7 +2691,6 @@ test "SUI-40 pinned Session separator is ground and inert" {
     overview.state.rows.items[overview.state.order.items[0]].label = try @import("bounded.zig").Bounded(view.max_label_bytes).from("Pinned test Session");
     overview.caps = .{};
     const ground = @import("widget_style.zig").of(overview.caps, .{}).bg;
-    const highlight = @import("widget_style.zig").of(overview.caps, .{ .background = .selection }).bg;
     const first: view.Selection = .{ .session = overview.state.rows.items[overview.state.order.items[0]].reference };
     for ([_]view.Selection{ .new_session, first }) |selection| for ([_]u16{ 46, 140 }) |width| {
         errdefer std.debug.print("selection={s}, width={d}\n", .{ @tagName(selection), width });
@@ -2703,7 +2702,9 @@ test "SUI-40 pinned Session separator is ground and inert" {
             if (std.mem.indexOf(u8, try shown.line(@intCast(row)), "Pinned test Session") != null) break @intCast(row);
         } else return error.PinnedSessionNotDrawn;
         const new_mark = try newChatMark(&shown, 30);
-        try std.testing.expectEqual(selection == .new_session, std.meta.eql(highlight, shown.screen.readCell(new_mark.col, new_mark.row).?.style.bg));
+        const mark = shown.screen.readCell(new_mark.col, new_mark.row).?.style;
+        try std.testing.expectEqual(ground, mark.bg);
+        try std.testing.expectEqual(selection == .new_session, mark.ul_style == .single);
         try std.testing.expect((try shown.line(pinned_row + 2)).len != 0);
         for ([_]u16{ new_mark.row + 1, pinned_row + 1 }) |row| {
             for (0..width) |col| {

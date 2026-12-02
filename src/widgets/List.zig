@@ -12,7 +12,6 @@ pub fn List(comptime Target: type) type {
             start: u16,
             end: u16,
             target: Target,
-            selected: bool = false,
             tint_start: ?u16 = null,
             tint_end: ?u16 = null,
         };
@@ -218,20 +217,9 @@ pub fn List(comptime Target: type) type {
                 }
                 if (self.hovered) |range| if (self.hover_style) |hover| for (0..surface.size.height) |y| {
                     for (range.start..range.end) |x| {
-                        const focused = for (row.regions) |region| {
-                            if (region.selected and x >= (region.tint_start orelse region.start) and x < (region.tint_end orelse region.end)) break true;
-                        } else false;
-                        if (!focused) {
-                            const cell = &surface.buffer[y * surface.size.width + x];
-                            cell.style = hovering(cell.style, hover);
-                        }
-                    }
-                };
-                for (row.regions) |region| if (region.selected and (region.tint_start orelse region.start) < surface.size.width) {
-                    for (0..surface.size.height) |y| for ((region.tint_start orelse region.start)..@min(region.tint_end orelse region.end, surface.size.width)) |x| {
                         const cell = &surface.buffer[y * surface.size.width + x];
-                        cell.style = selection(cell.style, self.selection_style);
-                    };
+                        cell.style = hovering(cell.style, hover);
+                    }
                 };
                 return surface;
             }
@@ -247,6 +235,8 @@ pub fn List(comptime Target: type) type {
 
         fn hovering(style: vaxis.Style, hover: vaxis.Style) vaxis.Style {
             var result = Hover.look(style, hover);
+            // A pointer shades a region but does not erase an underline the region already draws (the keyboard cursor's mark).
+            if (style.ul_style == .single) result.ul_style = .single;
             result.dim = false;
             return result;
         }
@@ -1314,12 +1304,10 @@ test "List markers never acquire whole-row hover or press targets" {
     }
 }
 
-test "List selected regions retain focus while other regions hover and whitespace stays inert" {
+test "List regions hover and press while whitespace stays inert" {
     const ranges = [_]TestRegion{ .{ .start = 1, .end = 4, .target = 11 }, .{ .start = 7, .end = 10, .target = 22 } };
-    for ([_]u16{ 0, 1, 2, 4, 7, 9, 10, 20 }) |width| for ([_]?usize{ null, 0, 1 }) |focus| for ([_]i16{ -1, 0, 1, 3, 4, 6, 7, 9, 10, 19, 20 }) |pointer| {
-        var regions = ranges;
-        for (&regions, 0..) |*region, index| region.selected = focus == index;
-        const rows: []const TestRow = &.{.{ .lines = &.{&.{.{ .text = " one   two", .style = .{ .fg = .{ .index = 3 } } }}}, .regions = &regions }};
+    for ([_]u16{ 0, 1, 2, 4, 7, 9, 10, 20 }) |width| for ([_]i16{ -1, 0, 1, 3, 4, 6, 7, 9, 10, 19, 20 }) |pointer| {
+        const rows: []const TestRow = &.{.{ .lines = &.{&.{.{ .text = " one   two", .style = .{ .fg = .{ .index = 3 } } }}}, .regions = &ranges }};
         var pressed: Testing.Pressed = .{};
         var list: TestList = .{ .rows = .of(&rows), .selection_style = .{ .bg = .{ .index = 2 } }, .hover_style = .{ .bg = .{ .index = 5 } }, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1337,9 +1325,8 @@ test "List selected regions retain focus while other regions hover and whitespac
         if (hovered != null) try std.testing.expectEqual(vaxis.Mouse.Shape.pointer, events.cmds.items[events.cmds.items.len - 1].set_mouse_shape);
         const shown = try list.widget().draw(draw_ctx);
         if (width != 0) for (0..width) |x| {
-            const selected = if (focus) |index| x >= ranges[index].start and x < ranges[index].end else false;
             const under = if (hovered) |index| x >= ranges[index].start and x < ranges[index].end else false;
-            try std.testing.expectEqual(if (selected) list.selection_style.bg else if (under) list.hover_style.bg else list.base_style.bg, shown.children[0].surface.readCell(@intCast(x), 0).style.bg);
+            try std.testing.expectEqual(if (under) list.hover_style.bg else list.base_style.bg, shown.children[0].surface.readCell(@intCast(x), 0).style.bg);
         };
         events.redraw = false;
         events.cmds.clearRetainingCapacity();

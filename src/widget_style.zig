@@ -165,7 +165,7 @@ pub fn colours(caps: Caps) viewport.Colours {
 }
 
 pub fn of(caps: Caps, role: view.Style) vaxis.Style {
-    var style: vaxis.Style = .{ .bold = role.bold, .reverse = role.reverse, .dim = role.dim };
+    var style: vaxis.Style = .{ .bold = role.bold, .reverse = role.reverse, .dim = role.dim, .ul_style = if (role.underline) .single else .off };
     if (caps.depth == .none) {
         style.bold = role.bold or role.background == .band;
         style.reverse = role.reverse or role.background == .band or role.background == .selection;
@@ -243,6 +243,20 @@ test "widget styles resolve theme colours and preserve NO_COLOR" {
             try std.testing.expectEqual(dim, plain.dim);
             try std.testing.expectEqual(if (background == .hover) vaxis.Style.Underline.single else .off, plain.ul_style);
         };
+    };
+}
+
+test "underline is its own look at every depth, separate from hover and selection" {
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| for (std.enums.values(view.Background)) |background| {
+        const caps: Caps = .{ .depth = depth };
+        const plain = of(caps, .{ .background = background });
+        const underlined = of(caps, .{ .background = background, .underline = true });
+        try std.testing.expectEqual(vaxis.Style.Underline.single, underlined.ul_style);
+        try std.testing.expectEqual(plain.fg, underlined.fg);
+        try std.testing.expectEqual(plain.bg, underlined.bg);
+        try std.testing.expectEqual(plain.reverse, underlined.reverse);
+        try std.testing.expectEqual(plain.bold, underlined.bold);
+        try std.testing.expectEqual(if (depth == .none and background == .hover) vaxis.Style.Underline.single else .off, plain.ul_style);
     };
 }
 
