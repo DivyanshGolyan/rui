@@ -10,7 +10,7 @@ pub const Budget = struct { context: *anyopaque, acquire: *const fn (*anyopaque)
 
 pub const Result = struct {
     observation: watch.Observation,
-    checks: []watch.Check,
+    checks: []watch.ObservedCheck,
     reviews: []watch.Review,
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
         allocator.free(self.checks);
@@ -123,7 +123,7 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     var first_json = try json(&wiping, &first_response);
     defer first_json.deinit();
     const first = try parse.pull(first_json.value);
-    const check_buffer = try allocator.alloc(watch.Check, 2 * watch.observation_page_limit * watch.observation_page_size);
+    const check_buffer = try allocator.alloc(watch.ObservedCheck, 2 * watch.observation_page_limit * watch.observation_page_size);
     errdefer allocator.free(check_buffer);
     const review_buffer = try allocator.alloc(watch.Review, watch.observation_page_limit * watch.observation_page_size);
     errdefer allocator.free(review_buffer);
@@ -145,7 +145,8 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
         .head_after = last.head,
         .lifecycle = last.lifecycle,
         .checks = check_buffer[0..checks.len],
-        .checks_coverage = if (runs_complete and statuses_complete) .complete else .partial,
+        .runs_coverage = if (runs_complete) .complete else .partial,
+        .statuses_coverage = if (statuses_complete) .complete else .partial,
         .reviews = review_buffer[0..reviews.len],
         .reviews_coverage = if (reviews_complete) .complete else .partial,
         .review_requested = last.review_requested,
@@ -188,7 +189,7 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
         switch (kind) {
             .runs, .statuses => for (checks.items[checks_before..checks.len], checks_before..) |item, i| {
                 for (checks.items[0..i]) |previous| {
-                    if (item.source == previous.source and item.id == previous.id) return false;
+                    if (std.meta.activeTag(item.data) == std.meta.activeTag(previous.data) and item.id == previous.id) return false;
                 }
             },
             .reviews => for (reviews.items[reviews_before..reviews.len], reviews_before..) |item, i| {
@@ -397,13 +398,12 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         var retry: ?i64 = null;
         var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &retry);
         defer result.deinit(allocator);
-        const reduced = try watch.reduce(null, result.observation);
-        if (mode == .normal) {
-            try std.testing.expectEqual(watch.Coverage.complete, reduced.coverage);
-        } else {
-            try std.testing.expectEqual(watch.Coverage.partial, reduced.coverage);
-            if (mode == .partial or mode == .checks_limit or mode == .oversized_page) try std.testing.expectEqual(watch.Checks.incomplete, reduced.snapshot.checks) else try std.testing.expectEqual(watch.Reviews.incomplete, reduced.snapshot.reviews);
-        }
+        const runs_coverage: watch.Coverage = if (mode == .checks_limit or mode == .oversized_page) .partial else .complete;
+        const statuses_coverage: watch.Coverage = if (mode == .partial) .partial else .complete;
+        const reviews_coverage: watch.Coverage = if (mode == .pages or mode == .redirected) .partial else .complete;
+        try std.testing.expectEqual(runs_coverage, result.observation.runs_coverage);
+        try std.testing.expectEqual(statuses_coverage, result.observation.statuses_coverage);
+        try std.testing.expectEqual(reviews_coverage, result.observation.reviews_coverage);
         if (mode == .pages) try std.testing.expectEqual(@as(usize, 10), fixture.review_calls);
         if (mode == .checks_limit) try std.testing.expectEqual(@as(usize, watch.observation_page_limit), fixture.check_calls);
         if (mode == .oversized_page) try std.testing.expectEqual(@as(usize, 1), fixture.check_calls);
