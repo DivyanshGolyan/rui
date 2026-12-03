@@ -42,7 +42,6 @@ const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 const usage_fetch = @import("usage_fetch.zig");
 const UsageAsks = @import("UsageAsks.zig");
-const ConnectionAccounts = @import("ConnectionAccounts.zig");
 const model_refusals = @import("model_refusals.zig");
 const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
@@ -187,7 +186,6 @@ pub const Shared = struct {
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
     usage_asks: *UsageAsks,
-    accounts: *ConnectionAccounts,
     environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
     github_environment: ?*const std.process.Environ.Map = null,
@@ -565,7 +563,6 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
             .model_lists = &host.model_lists,
             .usage = &host.usage,
             .usage_asks = &host.usage_asks,
-            .accounts = &host.accounts,
             .environments = host.environments,
             .allowance_diagnostic = &host.allowance_diagnostic,
         };
@@ -770,6 +767,7 @@ const ListingWork = struct {
     generation: ?u64 = null,
     // The owner epoch a usage read was sent under, so its reading is admitted only while that sign-in still owns the name.
     usage_epoch: u64 = 0,
+    usage_account: provider.AccountEmail = .{},
     auth: enum { none, waiting, requested } = .none,
 };
 
@@ -1497,13 +1495,13 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     };
     if (usageRead(run.settings.providers, kind)) |found| {
         work.usage_epoch = run.turn_states.bind(found.name, found.served.credential.routingOwner(lease));
+        work.usage_account = provider.AccountEmail.of(if (lease) |held| held.accountEmail() else "");
     }
-    if (lease) |held| if (run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind)) |found| {
-        run.shared.accounts.observe(found.name, held.accountEmail());
-    };
-    const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usageRead(run.settings.providers, kind) != null) usage_fetch.max_response_bytes else model_list.max_response_bytes;
-    work.response = try pages.mapZeroed(u8, response_limit);
-    try reactor.startListing(kind, &work.fetch, request_fields, work.response.?);
+    const usage_read = usageRead(run.settings.providers, kind) != null;
+    const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usage_read) usage_fetch.max_response_bytes else model_list.max_response_bytes;
+    // A usage read's mapping also holds its parse scratch, past the part the response may fill.
+    work.response = try pages.mapZeroed(u8, response_limit + @as(usize, if (usage_read) usage_fetch.parse_scratch_bytes else 0));
+    try reactor.startListing(kind, &work.fetch, request_fields, work.response.?[0..response_limit]);
 }
 
 fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, err: anyerror) void {
@@ -1520,17 +1518,18 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, error.ListingRefused);
     const body = work.response.?[0..@intCast(stream.responseLength())];
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
-    if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, body);
+    if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, work.usage_account, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);
     saveCatalogAnswer(run.shared.store, work, stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
 }
 
 /// A usage read's windows are admitted exactly as a model call's usage headers are, under the epoch it was sent with.
-fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, body: []const u8) void {
-    const windows = usage_fetch.parse(body);
+fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
+    const windows = usage_fetch.parse(body, scratch);
     run.shared.usage.record(.{
         .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")),
         .provider = name,
         .epoch = epoch,
+        .account = account,
         .status = 200,
         .observed_at = std.Io.Clock.real.now(run.shared.io).toSeconds(),
         .seen = @intCast(std.Io.Clock.awake.now(run.shared.io).nanoseconds),
@@ -2781,7 +2780,6 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
-    if (lease) |held| run.shared.accounts.observe(request.provider, held.accountEmail());
     moveSlot(run, slot, .provider, .{
         .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
         .rejection = served.credential.rejection(lease),
@@ -2790,6 +2788,7 @@ fn launchPreparedRequest(
     active.transfer.start(reactor, request, binding, .{
         .fields = headers.fields(),
         .observe_allowance = served.credential.signIn() != null,
+        .account = if (lease) |held| held.accountEmail() else "",
         .timing = run.custody.modelTiming(token) catch unreachable,
         .credential = headers.takeCredential(),
         .routing = .{ .turn_id = binding.turn_id, .owner = served.credential.routingOwner(lease) },

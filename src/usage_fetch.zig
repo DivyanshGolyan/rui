@@ -7,6 +7,8 @@ const protocol = @import("protocol.zig");
 /// Long enough that an open Settings screen, which reads the Host every five seconds, asks ChatGPT about once a minute.
 pub const refresh_seconds = 60;
 pub const max_response_bytes = 64 * 1024;
+/// What `parse` may allocate for a body of `max_response_bytes`; the caller owns it, so no frame holds it.
+pub const parse_scratch_bytes = max_response_bytes * 2;
 
 const responses_suffix = "/codex/responses";
 const usage_path = "/wham/usage";
@@ -53,9 +55,8 @@ pub const Windows = struct { primary: ?protocol.UsageWindow = null, secondary: ?
 /// The two windows of the plan's main limit, in the units the response headers use (used percent, minutes, reset time
 /// in Unix seconds). As with a header, a window lacking a valid used percent or length is left out, and a reset time
 /// that is not a positive number is dropped.
-pub fn parse(body: []const u8) Windows {
-    var buffer: [max_response_bytes * 2]u8 = undefined;
-    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+pub fn parse(body: []const u8, scratch: *[parse_scratch_bytes]u8) Windows {
+    var fixed: std.heap.FixedBufferAllocator = .init(scratch);
     const parsed = std.json.parseFromSliceLeaky(Body, fixed.allocator(), body, .{ .ignore_unknown_fields = true }) catch return .{};
     const limit = parsed.rate_limit orelse return .{};
     return .{ .primary = windowOf(limit.primary_window), .secondary = windowOf(limit.secondary_window) };
@@ -80,6 +81,8 @@ test "USG-1 a device-code endpoint's usage URL sits beside it, and no other endp
     try std.testing.expect(url(&tiny, "https://chatgpt.com/backend-api/codex/responses") == null);
 }
 
+var test_scratch: [parse_scratch_bytes]u8 = undefined;
+
 test "USG-2 the usage body's main limit becomes the same windows the response headers carry" {
     const body =
         \\{"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,
@@ -90,16 +93,16 @@ test "USG-2 the usage body's main limit becomes the same windows the response he
     try std.testing.expectEqualDeep(Windows{
         .primary = .{ .used_percent = 2, .minutes = 300, .reset_at = 1800017820 },
         .secondary = .{ .used_percent = 0, .minutes = 10080, .reset_at = 1800604000 },
-    }, parse(body));
+    }, parse(body, &test_scratch));
 }
 
 test "USG-3 a usage body without a readable main limit yields no windows, and a window without a valid share or length is left out" {
     const empty: Windows = .{};
     for ([_][]const u8{ "", "{", "[]", "{}", "{\"rate_limit\":null}", "{\"rate_limit\":{\"primary_window\":null,\"secondary_window\":null}}", "{\"rate_limit\":\"x\"}" }) |body| {
-        try std.testing.expectEqualDeep(empty, parse(body));
+        try std.testing.expectEqualDeep(empty, parse(body, &test_scratch));
     }
-    try std.testing.expectEqualDeep(empty, parse("{\"rate_limit\":{\"primary_window\":{\"used_percent\":-1,\"limit_window_seconds\":90},\"secondary_window\":{\"used_percent\":3,\"limit_window_seconds\":0}}}"));
-    try std.testing.expectEqualDeep(Windows{ .primary = .{ .used_percent = 3, .minutes = 2, .reset_at = null } }, parse("{\"rate_limit\":{\"primary_window\":{\"used_percent\":3,\"limit_window_seconds\":90,\"reset_at\":0}}}"));
+    try std.testing.expectEqualDeep(empty, parse("{\"rate_limit\":{\"primary_window\":{\"used_percent\":-1,\"limit_window_seconds\":90},\"secondary_window\":{\"used_percent\":3,\"limit_window_seconds\":0}}}", &test_scratch));
+    try std.testing.expectEqualDeep(Windows{ .primary = .{ .used_percent = 3, .minutes = 2, .reset_at = null } }, parse("{\"rate_limit\":{\"primary_window\":{\"used_percent\":3,\"limit_window_seconds\":90,\"reset_at\":0}}}", &test_scratch));
 }
 
 test "USG-4 an ask is due at most once a minute, and a reading is stale when missing, a minute old or from the future" {

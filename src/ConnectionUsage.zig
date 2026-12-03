@@ -19,7 +19,10 @@ latest: connection_names.NameArray(Kept) = .{},
 // Refusals share this mutex because a refusal is read against the epoch `latest` holds.
 refusals: model_refusals = .{},
 
-const Kept = struct { reading: ?Reading = null, seen: i64 = 0, epoch: u64 };
+const Kept = struct { reading: ?Reading = null, seen: i64 = 0, epoch: u64, account: provider.AccountEmail = .{} };
+
+/// A connection's reading and the account it was read for, taken together so neither is shown beside the other's peer.
+pub const Fact = struct { reading: ?Reading = null, account: provider.AccountEmail = .{} };
 
 pub fn init(io: std.Io) Self {
     return .{ .io = io };
@@ -53,14 +56,26 @@ pub fn begin(self: *Self, name: connection.Name, epoch: u64) void {
 
 pub fn record(self: *Self, observation: provider.AllowanceObservation) void {
     const reading = readingOf(observation);
-    if (!any(reading)) return;
+    const named = observation.account.slice() != null;
+    if (!any(reading) and !named) return;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    if (self.latest.find(observation.provider)) |kept| {
-        if (kept.epoch != observation.epoch) return;
-        if (kept.reading != null and kept.seen > observation.seen) return;
+    var kept: Kept = self.latest.get(observation.provider) orelse .{ .epoch = observation.epoch };
+    if (kept.epoch != observation.epoch) return;
+    // An account is named by the epoch's owner, so any observation under it names the same one.
+    if (named) kept.account = observation.account;
+    if (any(reading) and (kept.reading == null or kept.seen <= observation.seen)) {
+        kept.reading = reading;
+        kept.seen = observation.seen;
     }
-    self.latest.set(observation.provider, .{ .reading = reading, .seen = observation.seen, .epoch = observation.epoch }) catch {};
+    self.latest.set(observation.provider, kept) catch {};
+}
+
+pub fn fact(self: *Self, name: connection.Name) Fact {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const kept = self.latest.get(name) orelse return .{};
+    return .{ .reading = kept.reading, .account = kept.account };
 }
 
 pub fn get(self: *Self, name: connection.Name) ?Reading {
@@ -153,6 +168,42 @@ test "CM-71 a connection's reading belongs to its owner epoch: a new epoch drops
     usage.record(first);
     try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
     try std.testing.expectEqual(@as(?Reading, null), usage.get(connection.Name.parse("home").?));
+}
+
+test "ACC-1 a connection's account and reading are one fact of its owner epoch: a new owner shows neither until its own observation, and a late observation from the old owner adds nothing" {
+    var usage: Self = .init(std.testing.io);
+    const week: provider.AllowanceWindow = .{ .used = .{ .value = 40 }, .minutes = .{ .value = 10080 } };
+    const work = connection.Name.parse("work").?;
+    try std.testing.expectEqual(@as(?[]const u8, null), usage.fact(work).account.slice());
+    var ada = observed("work", 10, 10, week, .{});
+    ada.epoch = 1;
+    ada.account = .of("ada@example.com");
+    usage.begin(work, 1);
+    usage.record(ada);
+    try std.testing.expectEqualStrings("ada@example.com", usage.fact(work).account.slice().?);
+    try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
+    // An observation without windows still names the account; one without either changes nothing.
+    var named_only = observed("work", 12, 12, .{}, .{});
+    named_only.epoch = 1;
+    named_only.account = .of("ada@example.com");
+    usage.record(named_only);
+    try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
+    usage.begin(work, 2);
+    try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
+    ada.seen = 30;
+    usage.record(ada);
+    try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
+    var bob = observed("work", 20, 20, .{}, .{});
+    bob.epoch = 2;
+    bob.account = .of("bob@example.com");
+    usage.record(bob);
+    const fact_b = usage.fact(work);
+    try std.testing.expectEqualStrings("bob@example.com", fact_b.account.slice().?);
+    try std.testing.expectEqual(@as(?Reading, null), fact_b.reading);
+    // An email the wire cannot carry plainly is never kept.
+    var quoted = bob;
+    quoted.account = .of("bob\"x@example.com");
+    try std.testing.expectEqual(@as(?[]const u8, null), quoted.account.slice());
 }
 
 test "MRF-7 a refused model is read at the connection's latest begun epoch: a newer epoch ends it, a stale attempt cannot refuse under it, and a success clears it" {

@@ -30,7 +30,6 @@ pub const Fixture = struct {
     model_lists: ModelLists = .{},
     usage: @import("ConnectionUsage.zig") = .init(std.testing.io),
     usage_asks: @import("UsageAsks.zig") = .{},
-    accounts: @import("ConnectionAccounts.zig") = .init(std.testing.io),
     bash_facts: environment.HostFacts = bash.default_facts,
     environments: ?*SessionEnvironments = null,
     mcp_servers: @import("mcp/servers.zig").Servers = .{},

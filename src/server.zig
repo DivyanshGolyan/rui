@@ -1332,7 +1332,6 @@ fn serveOpened(
     defer model_lists.deinit();
     var usage: ConnectionUsage = .init(io);
     var usage_asks: @import("UsageAsks.zig") = .{};
-    var accounts: @import("ConnectionAccounts.zig") = .init(io);
     const replies_shared: server_replies.Shared = .{
         .io = io,
         .allocator = allocator,
@@ -1344,7 +1343,6 @@ fn serveOpened(
         .model_lists = &model_lists,
         .usage = &usage,
         .usage_asks = &usage_asks,
-        .accounts = &accounts,
         .scratch_used = &scratch_used,
         .environments = environments,
     };
@@ -1381,7 +1379,6 @@ fn serveOpened(
         .model_lists = &model_lists,
         .usage = &usage,
         .usage_asks = &usage_asks,
-        .accounts = &accounts,
         .environments = environments,
         .allowance_diagnostic = &allowance_diagnostic,
         .github_environment = github_environment,

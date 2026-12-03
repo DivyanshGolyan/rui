@@ -164,7 +164,6 @@ test {
     _ = @import("providers.zig");
     _ = @import("turn_states.zig");
     _ = @import("UsageAsks.zig");
-    _ = @import("ConnectionAccounts.zig");
     _ = @import("preferences.zig");
     _ = @import("codecs_tests.zig");
     _ = @import("output_decode.zig");
