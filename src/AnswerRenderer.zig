@@ -1028,20 +1028,23 @@ fn showText(self: *Renderer, target: ?Target) !void {
     self.releaseHeld(.end);
     if (target) |link| try self.openTarget(link) else try self.setLabelStyle(.image);
     _ = self.inline_state.step(.{ .literal_byte = ' ' }, "");
-    try self.showLabel(self.held[text_start..text_end]);
+    try self.showLabel(self.held[text_start..text_end], target == null);
     try self.finishLabel(')');
 }
 
-fn showLabel(self: *Renderer, bytes: []const u8) !void {
+fn showLabel(self: *Renderer, bytes: []const u8, in_alt: bool) !void {
     var index: usize = 0;
     while (index < bytes.len) {
         const byte = bytes[index];
-        if (byte == '!' and try self.applyInline(.{ .label_neighbor = .bang }) == .image) {
-            if (MarkdownLink.imageAt(bytes[index..])) |image| {
-                _ = self.inline_state.step(.{ .reset_context = bytes[index + 1] }, "");
-                try self.showLabel(image.alt);
+        const image = byte == '!';
+        if ((image or (in_alt and byte == '[')) and
+            try self.applyInline(.{ .label_neighbor = if (image) .bang else .bracket }) == .label_opener)
+        {
+            if (MarkdownLink.inlineAt(bytes[index..], image)) |nested| {
+                _ = self.inline_state.step(.{ .reset_context = '[' }, "");
+                try self.showLabel(nested.label, in_alt or image);
                 _ = try self.applyInline(.{ .label_neighbor = .alt_end });
-                index += image.end;
+                index += nested.end;
                 _ = self.inline_state.step(.{ .reset_context = bytes[index - 1] }, "");
                 continue;
             }
@@ -1117,7 +1120,7 @@ fn setBit(bits: *[span_limit / 8]u8, index: usize, value: bool) void {
     if (value) bits[index / 8] |= mask else bits[index / 8] &= ~mask;
 }
 
-const InlineContinuation = enum { handled, prose, image };
+const InlineContinuation = enum { handled, prose, label_opener };
 
 fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || error{NoSpaceLeft})!InlineContinuation {
     const byte = if (input == .byte) input.byte.value else 0;
@@ -1126,7 +1129,7 @@ fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || err
         switch (next.effect) {
             .done => return .handled,
             .prose => return .prose,
-            .image => return .image,
+            .label_opener => return .label_opener,
             .text => try self.safe(byte),
             .append => {
                 self.span[self.span_len] = byte;
@@ -2289,6 +2292,30 @@ test "nested image alt sees its source brackets within a link label" {
     try expectSplitRendering("[![_x_](/i)y](/p)", link ++ italic ++ "x" ++ underline ++ "y" ++ close);
     try expectSplitRendering("[p![_x_](/i)](/p)", link ++ "p" ++ italic ++ "x" ++ underline ++ close);
     try expectSplitRendering("[_p ![X](/i) q_](/p)", link ++ italic ++ "p X q" ++ underline ++ close);
+}
+
+test "links inside image alt render their labels without opening targets" {
+    const link = TerminalText.link_open ++ "file:///outer" ++ TerminalText.link_end ++ "\x1b[4m";
+    const close = "\x1b[0m" ++ TerminalText.link_close;
+    try expectSplitRendering("![a [b](/p)](/i)", "a b");
+    try expectSplitRendering("[![a [b](/p)](/i)](/outer)", link ++ "a b" ++ close);
+    try expectSplitRendering("![a `[b](/p)`](/i)", "a \x1b[94m[b](/p)\x1b[0m");
+    try expectSplitRendering("![a [b](bad title) [c](/q)](/i)", "a [b](bad title) c");
+    try expectSplitRendering("![a \\[b\\](/p) [c](/q)](/i)", "a \\[b\\](/p) c");
+    try expectRendered("![a [b](/p)](/i)", "a b");
+    try expectRendered("[![a [b](/p)](/i)](/outer)", comptime linked("file:///outer", "a b"));
+    try expectRendered("[![x](/i) [b](/p)](/outer)", "[x " ++ comptime linked("file:///p", "b") ++ "](" ++ linked("file:///outer", "/outer") ++ ")");
+    const prefix = "![a [b](/p)";
+    const suffix = "](/i)";
+    const padding = @as([fence_limit + 1 - prefix.len - suffix.len]u8, @splat('x'));
+    try expectRendered(prefix ++ padding ++ suffix, "a b" ++ padding);
+    const outer = prefix ++ padding ++ "x" ++ suffix ++ " [ok](/end)";
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var renderer: Renderer = .{ .out = &output.writer };
+    for (outer) |byte| try renderer.feed(&.{byte});
+    try renderer.finish();
+    try std.testing.expect(std.mem.endsWith(u8, output.written(), " " ++ comptime linked("file:///end", "ok")));
 }
 
 test "line end recovers links exposed by unmatched code then emphasis" {

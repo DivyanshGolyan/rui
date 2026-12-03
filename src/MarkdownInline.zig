@@ -35,7 +35,7 @@ pub const Input = union(enum) {
 };
 
 const Boundary = enum { prose, label };
-const LabelNeighbor = enum(u8) { bang = '!', alt_end = ']' };
+const LabelNeighbor = enum(u8) { bang = '!', bracket = '[', alt_end = ']' };
 const Byte = struct { value: u8, literal_ticks: bool };
 const Code = struct { start: usize, width: usize };
 const Replay = struct { end_of_opener: usize, emit_prefix: bool };
@@ -43,7 +43,7 @@ const Replay = struct { end_of_opener: usize, emit_prefix: bool };
 pub const Effect = union(enum) {
     done,
     prose,
-    image,
+    label_opener,
     text,
     append,
     overflow,
@@ -74,9 +74,9 @@ pub fn step(self: *Inline, input: Input, span: []const u8) Step {
         },
         .label_neighbor => |neighbor| {
             if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
-            if (neighbor == .bang and (self.escape_next or self.ticks.active())) return .{ .effect = .done };
+            if (neighbor != .alt_end and (self.escape_next or self.ticks.active())) return .{ .effect = .done };
             if (self.closeEmphasisBefore(@backingInt(neighbor))) |effect| return .{ .effect = effect, .again = true };
-            if (neighbor == .bang) return .{ .effect = .image };
+            if (neighbor != .alt_end) return .{ .effect = .label_opener };
             if (self.run == .emphasis) self.run.emphasis.closer = 0;
         },
         .span_end => |boundary| return self.endSpan(boundary, span),
@@ -274,7 +274,7 @@ test "the byte following a delimiter can render a span before link or image pars
     var state: Inline = .{};
     try expectBytes(&state, "_a\\_b_", .append);
     try std.testing.expectEqualDeep(Step{ .effect = .{ .render_emphasis = 1 }, .again = true }, state.step(.{ .label_neighbor = .bang }, "_a\\_b_"));
-    try std.testing.expectEqualDeep(Step{ .effect = .image }, state.step(.{ .label_neighbor = .bang }, ""));
+    try std.testing.expectEqualDeep(Step{ .effect = .label_opener }, state.step(.{ .label_neighbor = .bang }, ""));
 
     const slash: Input = .{ .byte = .{ .value = '\\', .literal_ticks = false } };
     try std.testing.expectEqualDeep(Step{ .effect = .text }, state.step(slash, ""));

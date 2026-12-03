@@ -36,7 +36,7 @@ pub const Label = struct {
                 .complete => {
                     const nested = self.nested_open;
                     self.nested_open = .none;
-                    return if (nested == .link and !image) .reject else .hold;
+                    return if (nested == .link and !image and self.image_levels == 0) .reject else .hold;
                 },
                 .reject => {
                     self.nested_open = .none;
@@ -73,6 +73,7 @@ pub const Label = struct {
                 self.depth -= 1;
                 const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
                 self.nested_close = if (self.image_levels & bit == 0) .link else .image;
+                self.image_levels &= ~bit;
             },
             '(' => if (nested_close != .none) {
                 self.nested_open = nested_close;
@@ -167,14 +168,15 @@ pub const Destination = struct {
     }
 };
 
-const Image = struct { alt: []const u8, end: usize };
+const InlineLink = struct { label: []const u8, end: usize };
 
-pub fn imageAt(bytes: []const u8) ?Image {
-    if (!std.mem.startsWith(u8, bytes, "![")) return null;
+pub fn inlineAt(bytes: []const u8, image: bool) ?InlineLink {
+    const start: usize = if (image) 2 else 1;
+    if (!std.mem.startsWith(u8, bytes, if (image) "![" else "[")) return null;
     var label: Label = .{};
-    for (bytes[2..], 2..) |byte, offset| {
+    for (bytes[start..], start..) |byte, offset| {
         if (byte == '`') label.useCodeLookahead(bytes[offset..]);
-        switch (label.push(@intCast(offset), byte, true)) {
+        switch (label.push(@intCast(offset), byte, image)) {
             .hold => {},
             .reject => return null,
             .complete => {
@@ -183,7 +185,7 @@ pub fn imageAt(bytes: []const u8) ?Image {
                 for (bytes[offset + 2 ..], offset + 2..) |part, index| switch (destination.push(@intCast(index), part)) {
                     .hold => {},
                     .reject => return null,
-                    .complete => return .{ .alt = bytes[2..offset], .end = index + 1 },
+                    .complete => return .{ .label = bytes[start..offset], .end = index + 1 },
                 };
                 return null;
             },
