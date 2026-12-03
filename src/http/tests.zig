@@ -765,9 +765,7 @@ test "an overdue pending stream ends before it is sent, even with room on a warm
 }
 
 test "a read cap defers expiry only for streams on that connection" {
-    // Interleaved small frames put bytes for every busy stream in the first capped read, so once the frozen clock is past
-    // the limit no later read, capped or drained, can find a busy stream overdue.
-    const harness = try Harness.create(.{ .peer = .{ .on_request = hold, .data_chunk_bytes = 4 * 1024, .interleave = true }, .inactivity_ns = 100 * ns_per_ms, .io = TestClock.start() });
+    const harness = try Harness.create(.{ .peer = .{ .on_request = hold }, .inactivity_ns = 100 * ns_per_ms, .io = TestClock.start() });
     defer harness.destroy();
     const quiet = try Peer.start(std.testing.allocator, .{ .on_request = hold });
     defer quiet.stop();
@@ -804,9 +802,26 @@ test "a read cap defers expiry only for streams on that connection" {
     try harness.client.drive(&harness.receiver);
     try std.testing.expectEqual(@as(usize, 1), harness.client.finishedCount());
     try std.testing.expectEqual(http.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&silent));
-    for (&busy) |*stream| try std.testing.expect(stream.responseLength() > 0);
-    while ((os.socket.unreadBytes(busy_socket) orelse return error.Unexpected) > 0) try harness.client.drive(&harness.receiver);
+    // The peer sends one 16 KiB frame per stream in turn, so a 64 KiB read reaches four of the five: the fifth is overdue,
+    // got no bytes, and outlived that read only because the read was capped.
+    const starved = for (&busy) |*stream| {
+        if (stream.responseLength() == 0) break stream;
+    } else return error.TestUnexpectedResult;
+    // Its first frame follows the fourth frame's tail in the socket. With the frozen clock it is still overdue, so the next
+    // read must carry that frame: wait until a frame's worth is queued instead of leaving it to socket scheduling.
+    const Frame = struct {
+        fn queued(socket: std.posix.fd_t) !bool {
+            const bytes = os.socket.unreadBytes(socket) orelse return error.Unexpected;
+            return bytes >= 17 * 1024;
+        }
+    };
+    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!try Frame.queued(busy_socket)) {
+        if (std.Io.Clock.awake.now(std.testing.io).nanoseconds > deadline) return error.Timeout;
+        try harness.peer.pump();
+    }
     try harness.client.drive(&harness.receiver);
+    try std.testing.expect(starved.responseLength() > 0);
     try std.testing.expectEqual(@as(usize, 0), harness.client.finishedCount());
 
     try harness.runUntilFinished(5);
