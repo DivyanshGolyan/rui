@@ -30,7 +30,12 @@ class FailureArtifactsTest(unittest.TestCase):
             for name in ("rui.sqlite3", "credentials.json", "payload.log", "tokens.stdout",
                          "observation-failure-07.json", "observation-failure-.json"):
                 (state / name).write_text("private")
+            (state / "upgrade-summary.json").write_text("fixture evidence")
+            (state / "case" / "upgrade-summary.json").write_text("private")
             (state / "escape.log").symlink_to(state / "credentials.json")
+            for private in ("home", ".hidden"):
+                (state / private).mkdir()
+                (state / private / "probe.log").write_text("private")
             (state / "store").mkdir()
             (state / "store" / "probe.log").write_text("private")
             self.assertEqual(self.retain(state, None), f"retained canonical failure state: {state}\n")
@@ -38,7 +43,8 @@ class FailureArtifactsTest(unittest.TestCase):
             self.retain(state, destination)
             copied, = destination.iterdir()
             self.assertEqual(sorted(path.relative_to(copied).as_posix() for path in copied.rglob("*") if path.is_file()),
-                             ["case/observation-failure-17.json", "case/probe.log", "case/pty-failure.json"])
+                             ["case/observation-failure-17.json", "case/probe.log", "case/pty-failure.json",
+                              "upgrade-summary.json"])
             self.assertTrue(all(path.read_text() == "fixture evidence" for path in copied.rglob("*") if path.is_file()))
             (state / "case" / "probe.log").write_text("changed")
             self.retain(state, destination)
@@ -67,6 +73,10 @@ class FailureArtifactsTest(unittest.TestCase):
             for name, data in (("a", b"1234"), ("b", b"12345"), ("c", b"1234"), ("d", b"1")):
                 (state / name).mkdir(parents=True)
                 (state / name / "probe.log").write_bytes(data)
+            upgrade = root / "upgrade"
+            (upgrade / "store").mkdir(parents=True)
+            (upgrade / "store" / "rui.sqlite3-wal").write_bytes(b"private")
+            (upgrade / "upgrade-summary.json").write_text("fixture evidence")
             destination = root / "artifacts"
             destination.mkdir()
             barrier, walk = threading.Barrier(17), os.walk
@@ -74,15 +84,16 @@ class FailureArtifactsTest(unittest.TestCase):
                 barrier.wait(timeout=60)
                 return walk(*args, **kwargs)
             errors = []
-            def copy():
+            def copy(source):
                 try:
-                    host_process.copy_failure_diagnostics(state, destination)
+                    host_process.copy_failure_diagnostics(source, destination)
                 except BaseException as error:
                     errors.append(error)
                     barrier.abort()
 
             with patch.object(host_process.os, "walk", gated_walk):
-                workers = [threading.Thread(target=copy) for _ in range(17)]
+                workers = [threading.Thread(target=copy, args=(source,))
+                           for source in [state] * 9 + [upgrade] * 8]
                 started = []
                 try:
                     for worker in workers:
@@ -100,7 +111,8 @@ class FailureArtifactsTest(unittest.TestCase):
             slots = list(destination.iterdir())
             self.assertEqual(len(slots), 16, "job-wide root cap")
             copied = [path for path in destination.rglob("*") if path.is_file()]
-            self.assertEqual(len(copied), 16 * 4)
+            self.assertIn(len(copied), (9 * 4 + 7, 8 * 4 + 8))
+            self.assertEqual({path.name for path in copied}, {"probe.log", "upgrade-summary.json"})
             self.assertLessEqual(len(copied), 128)
             self.assertLessEqual(sum(path.stat().st_size for path in copied), 16 * 1024 * 1024)
             with patch.multiple(host_process, MAX_RETAINED_BYTES_PER_ROOT=8, MAX_RETAINED_FILES_PER_ROOT=2):
@@ -138,6 +150,10 @@ class FailureArtifactsTest(unittest.TestCase):
                 workflow = Path(".github/workflows", name).read_text()
                 roots = re.findall(r'RUI_FAILURE_ARTIFACTS(?:: \$\{\{ runner\.temp \}\}|="\$RUNNER_TEMP)/rui-failure-artifacts', workflow)
                 self.assertEqual(len(roots), parts)
+                if name == "previous-release-upgrade.yml":
+                    self.assertEqual(workflow.count("uses: actions/upload-artifact@"), 1)
+                    self.assertNotIn("include-hidden-files", workflow)
+                    self.assertNotIn("RUI_UPGRADE_FAILURES", workflow)
                 blocks = workflow.split("      - name: Retain bounded failed-fixture diagnostics\n")[1:]
                 self.assertEqual(len(blocks), parts)
                 for block in blocks:

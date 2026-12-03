@@ -214,12 +214,12 @@ jobs:
               src/Installation.zig src/installation_path.zig; then
             STOPPED_RELEASE="$RUI_UNDER_TEST"
           fi
-          python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/rui-upgrade-data" \
+          python3 -B tests/ci/steps.py \
             'startup=env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"} zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}' \
-            'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
-            'running-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
-            'plain-start-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
-            'previous-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} ${PREVIOUS_SOURCE_BUILD:+--previous-source-build "$PREVIOUS_SOURCE_BUILD"} "$RUNNER_TEMP/previous-release" .'
+            'current-upgrade=python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
+            'running-upgrade=python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
+            'plain-start-upgrade=python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
+            'previous-upgrade=python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} ${PREVIOUS_SOURCE_BUILD:+--previous-source-build "$PREVIOUS_SOURCE_BUILD"} "$RUNNER_TEMP/previous-release" .'
       - name: Run the selected macOS upgrade lifecycle suite
         if: ${{ !cancelled() && inputs.native-lifecycle && runner.os == 'macOS' && steps.release.outcome == 'success' }}
         env:
@@ -238,15 +238,6 @@ jobs:
         with:
           name: startup-failure-${{ matrix.os }}
           path: ${{ runner.temp }}/rui-failure-artifacts
-          retention-days: 3
-          if-no-files-found: ignore
-      - name: Retain failed synthetic Stores and Host diagnostics
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: upgrade-failure-${{ matrix.os }}
-          path: ${{ runner.temp }}/rui-upgrade-data/**/store/**
-          include-hidden-files: true
           retention-days: 3
           if-no-files-found: ignore
       - name: Name the promotion suspects of each failed step

@@ -407,6 +407,7 @@ def assert_caller_error(stderr, context, code, not_sent=True):
     assert text.startswith(context) and text.endswith(ending) and text.count("\n") == 1, (context, code, text)
 
 
+UPGRADE_SUMMARY_NAME = "upgrade-summary.json"
 MAX_RETAINED_ROOTS = 16
 MAX_RETAINED_FILES_PER_ROOT = 8
 MAX_RETAINED_BYTES_PER_ROOT = 1024 * 1024
@@ -441,7 +442,8 @@ def copy_failure_diagnostics(state, destination):
             name.startswith(".") or any(word in name.lower() for word in _PRIVATE_WORDS)
             or (pathlib.Path(directory) / name).is_symlink()))
         for name in sorted(names):
-            if not _labelled_diagnostic(name):
+            is_upgrade_summary = name == UPGRADE_SUMMARY_NAME and pathlib.Path(directory) == state
+            if not (is_upgrade_summary or _labelled_diagnostic(name)):
                 continue
             if files >= MAX_RETAINED_FILES_PER_ROOT:
                 return
