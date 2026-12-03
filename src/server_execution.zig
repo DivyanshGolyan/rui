@@ -770,6 +770,7 @@ const ListingWork = struct {
     generation: ?u64 = null,
     // The owner epoch a usage read was sent under, so its reading is admitted only while that sign-in still owns the name.
     usage_epoch: u64 = 0,
+    usage_account: provider.AccountEmail = .{},
     auth: enum { none, waiting, requested } = .none,
 };
 
@@ -1498,6 +1499,7 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     };
     if (usageRead(run.settings.providers, kind)) |found| {
         work.usage_epoch = reactor.bindOwner(found.name, found.served.credential.routingOwner(lease));
+        work.usage_account = provider.AccountEmail.of(if (lease) |held| held.accountEmail() else "");
     }
     const usage_read = usageRead(run.settings.providers, kind) != null;
     const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usage_read) usage_fetch.max_response_bytes else model_list.max_response_bytes;
@@ -1520,17 +1522,18 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, error.ListingRefused);
     const body = work.response.?[0..@intCast(stream.responseLength())];
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
-    if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);
+    if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, work.usage_account, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);
     saveCatalogAnswer(run.shared.store, work, stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
 }
 
 /// A usage read's windows are admitted exactly as a model call's usage headers are, under the epoch it was sent with.
-fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
+fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
     const windows = usage_fetch.parse(body, scratch);
     run.shared.usage.record(.{
         .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")),
         .provider = name,
         .epoch = epoch,
+        .account = account,
         .status = 200,
         .observed_at = std.Io.Clock.real.now(run.shared.io).toSeconds(),
         .seen = @intCast(std.Io.Clock.awake.now(run.shared.io).nanoseconds),
@@ -2790,6 +2793,7 @@ fn launchPreparedRequest(
     active.transfer.start(reactor, request, binding, .{
         .fields = headers.fields(),
         .observe_allowance = served.credential.signIn() != null,
+        .account = if (lease) |held| held.accountEmail() else "",
         .timing = run.custody.modelTiming(token) catch unreachable,
         .credential = headers.takeCredential(),
         .routing = .{ .turn_id = binding.turn_id, .owner = served.credential.routingOwner(lease) },

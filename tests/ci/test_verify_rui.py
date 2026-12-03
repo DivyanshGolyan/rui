@@ -264,7 +264,7 @@ class VerifyRuiTest(unittest.TestCase):
                                 "wait_request": lambda *_args: None}
                 with patch.dict(new.__globals__, replacements), patch.object(run_type, "rui_cmd", rui_cmd), \
                         patch.object(run_type, "own"), patch("subprocess.Popen", fixture), \
-                        patch.dict(sys.modules, {"codex_integration": types.SimpleNamespace(credentials=lambda _path: None)}), \
+                        patch.dict(sys.modules, {"codex_integration": types.SimpleNamespace(credentials=lambda _path, id_token=None: None, EMAIL_ID="email-id-token")}), \
                         patch.object(sys, "argv", sys.argv[:]), patch.object(sys, "path", sys.path[:]), \
                         contextlib.redirect_stdout(io.StringIO()):
                     new(args)
