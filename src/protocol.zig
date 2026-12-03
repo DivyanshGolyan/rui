@@ -2867,9 +2867,11 @@ pub const model_list_reply = struct {
     }
 };
 pub const ModelRefreshStatus = enum { accepted, pending, succeeded, failed, superseded, unknown, stale_instance };
+/// Why a connection's model list could not be read; `none` unless the status is `failed`.
+pub const ModelRefreshCause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
 pub const model_refresh_reply = struct {
     pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":";
-    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\"}" };
+    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\",\"cause\":\"", Hole{ .tag = ModelRefreshCause }, "\"}" };
     pub fn maxBytes(facts: []const @import("model_catalog.zig").Entry) usize {
         return head.len + model_list.providersBytes(facts) + shapeBytes(tail);
     }

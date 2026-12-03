@@ -1519,7 +1519,11 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     defer endListing(run, reactor, kind, work);
     const stream = &reactor.finishedListing(kind).?.stream;
     if (stream.end().?.cause != .complete) return listingFailed(run, kind, work.generation, error.ListingTransportFailed);
-    if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, error.ListingRefused);
+    if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, switch (stream.status().?) {
+        401, 403 => error.ListingUnauthorized,
+        404 => error.ListingNotFound,
+        else => error.ListingRefused,
+    });
     const body = work.response.?[0..@intCast(stream.responseLength())];
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
     if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, work.usage_account, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);

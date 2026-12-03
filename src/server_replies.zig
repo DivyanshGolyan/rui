@@ -792,6 +792,38 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     }
 }
 
+test "a refresh observation names why a connection's model list could not be read, and only then" {
+    const io = std.testing.io;
+    const providers_module = @import("providers.zig");
+    const protocol_reply = @import("protocol_reply.zig");
+    const work = connection.Name.parse("work").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } }, .list = .openai });
+    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    defer lists.deinit();
+    var usage: ConnectionUsage = .init(io);
+    const instance: protocol.InstanceId = @splat(0xab);
+    var bytes: [8192]u8 = undefined;
+    const Case = struct { result: anyerror![]const u8, status: protocol.ModelRefreshStatus, cause: protocol.ModelRefreshCause };
+    const cases = [_]Case{
+        .{ .result = error.ListingUnauthorized, .status = .failed, .cause = .unauthorized },
+        .{ .result = error.ListingNotFound, .status = .failed, .cause = .not_found },
+        .{ .result = "{\"data\":[{\"id\":\"m\"}]}", .status = .succeeded, .cause = .none },
+    };
+    for (cases) |case| {
+        const generation = lists.request(work).?;
+        try std.testing.expectEqual(generation, lists.startRefresh(work).?);
+        lists.publishGeneration(work, generation, case.result);
+        var request: @FieldType(wire_request.Request, "model_list") = .{ .mode = .observe, .connection = work, .instance = instance, .generation = generation };
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelRefresh(.{ .writer = &out }, &lists, &usage, instance, &request, generation, &.{});
+        var reply = try protocol_reply.modelRefresh(std.testing.allocator, out.buffered(), .{ .instance = instance, .generation = generation });
+        defer reply.menu.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.status, reply.status);
+        try std.testing.expectEqual(case.cause, reply.cause);
+    }
+}
+
 test "preset overlay retains or replaces the whole preferences object" {
     var base: wire_request.Configuration = .{ .preferences = .{} };
     base.preferences.?.reasoning_effort.state = .value;
@@ -868,6 +900,7 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *Connect
     const writer = out.writer;
     writer.writeAll(protocol.model_refresh_reply.head) catch return error.BufferTooLarge;
     var status: []const u8 = "accepted";
+    var cause: protocol.ModelRefreshCause = .none;
     if (request.mode == .observe) {
         if (!std.mem.eql(u8, &request.instance.?, &instance_id)) {
             status = "stale_instance";
@@ -875,11 +908,12 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *Connect
         } else {
             const result = lists.render(writer, facts, usage, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
             status = @tagName(result);
+            if (result == .failed) cause = result.failed;
             if (result != .succeeded and result != .failed) writer.writeAll("[]") catch return error.BufferTooLarge;
         }
     } else writer.writeAll("[]") catch return error.BufferTooLarge;
     const instance = std.fmt.bytesToHex(instance_id, .lower);
-    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\"}}", .{ &instance, generation, status }) catch return error.BufferTooLarge;
+    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ &instance, generation, status, @tagName(cause) }) catch return error.BufferTooLarge;
 }
 
 fn renderActionValueReceipt(out: protocol.JsonOut, receipt: anytype) !void {

@@ -8026,6 +8026,17 @@
                   "unknown",
                   "stale_instance"
                 ]
+              },
+              "cause": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "no_answer",
+                  "unauthorized",
+                  "not_found",
+                  "refused",
+                  "unreadable"
+                ]
               }
             },
             "required": [
@@ -8034,7 +8045,8 @@
               "connections",
               "instance",
               "generation",
-              "status"
+              "status",
+              "cause"
             ],
             "additionalProperties": false
           }

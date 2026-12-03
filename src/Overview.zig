@@ -5287,7 +5287,7 @@ test "pending model discovery yields to queued Session work and list reads" {
             requests += 1;
             if (job != .refresh) return error.TestUnexpectedResult;
             if (job.refresh == .observe and (Seen.now.stops == 0 or Seen.now.archives == 0 or Seen.now.lists == 0)) overtook = true;
-            return .{ .refresh = .{ .ticket = .{ .instance = @splat(1), .generation = 1 }, .status = .pending, .menu = .{} } };
+            return .{ .refresh = .{ .ticket = .{ .instance = @splat(1), .generation = 1 }, .status = .pending, .cause = .none, .menu = .{} } };
         }
     };
     var ops = fake_operations;
@@ -5321,7 +5321,7 @@ test "new account moves supersede pending refreshes and expiry preserves the las
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
             requests += 1;
             if (job != .refresh or job.refresh != .begin) return error.TestUnexpectedResult;
-            return .{ .refresh = .{ .ticket = .{ .instance = @splat(1), .generation = requests }, .status = .pending, .menu = .{} } };
+            return .{ .refresh = .{ .ticket = .{ .instance = @splat(1), .generation = requests }, .status = .pending, .cause = .none, .menu = .{} } };
         }
     };
     var ops = fake_operations;
@@ -5362,9 +5362,9 @@ test "model refresh worker installs a successful reply" {
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
             if (job != .refresh) return error.TestUnexpectedResult;
             const ticket: client.ModelRefreshTicket = .{ .instance = @splat(1), .generation = 4 };
-            if (job.refresh == .begin) return .{ .refresh = .{ .ticket = ticket, .status = .pending, .menu = .{} } };
+            if (job.refresh == .begin) return .{ .refresh = .{ .ticket = ticket, .status = .pending, .cause = .none, .menu = .{} } };
             if (!std.mem.eql(u8, &job.refresh.observe.ticket.instance, &ticket.instance) or job.refresh.observe.ticket.generation != ticket.generation) return error.TestUnexpectedResult;
-            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
+            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
         }
     };
     var ops = fake_operations;

@@ -1905,6 +1905,8 @@ export interface components {
             generation: components["schemas"]["Decimal"];
             /** @enum {string} */
             status: "accepted" | "pending" | "succeeded" | "failed" | "superseded" | "unknown" | "stale_instance";
+            /** @enum {string} */
+            cause: "none" | "no_answer" | "unauthorized" | "not_found" | "refused" | "unreadable";
         };
         ModelListRequest: {
             /** @constant */
