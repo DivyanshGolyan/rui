@@ -132,6 +132,13 @@ pub fn present(self: *Self, props: Props) void {
     self.props = props;
     self.look = .of(props.caps);
     self.size = .{};
+    self.retireFrame();
+}
+
+/// Drawn targets borrow the frame arena. Only a subsequent feed draw can publish them again.
+pub fn retireFrame(self: *Self) void {
+    self.drawn = .{};
+    self.hover.targets = &.{};
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {

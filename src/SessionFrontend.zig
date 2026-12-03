@@ -410,6 +410,12 @@ fn cancelPointerSelection(raw: *anyopaque) void {
     _ = self.cancelSelections();
 }
 
+fn hiddenFrame(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.app_content.retireFrame();
+    _ = self.app_content.cancelSelection();
+}
+
 fn focusChanged(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     _ = self.cancelSelections();
@@ -449,7 +455,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_hooks = hooks;
     self.notice = hooks.notice;
     self.app_input.bottom = &hooks.root.bottom;
-    hooks.root.session_focus = .{ .context = self, .changed = focusChanged, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } };
+    hooks.root.session_focus = .{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } };
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
@@ -9683,6 +9689,71 @@ test "Ctrl-R and click submit the displayed Session retry offer and preserve the
         try std.testing.expectEqualDeep(before, self.input.snapshot());
         try std.testing.expect(self.submission.messageKey() == null);
     };
+}
+
+test "Ctrl-R after the retry hint leaves the Session or root frame only recovers an original" {
+    const Cover = enum { message, settings, sign_in, overview, held_frame };
+    const Hold = struct {
+        fn held(_: *anyopaque, _: u16) bool {
+            return true;
+        }
+    };
+    for (std.enums.values(Cover)) |cover| {
+        errdefer std.debug.print("cover={s}\n", .{@tagName(cover)});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        if (cover == .overview) held.size.width = 140;
+        try held.screen.feed.append(&.{.{ .key = .{ .position = 3 }, .ended_turn = 7, .text = .{ .bytes = "× Provider unreachable\n" } }});
+        self.live.work.turn = 7;
+        self.live.work.actions.retry_offer = 91;
+        try held.keys("keep this draft");
+        const feed = try held.shownThroughRoot();
+        if (std.mem.indexOf(u8, feed, "ctrl+r retries") == null) return error.RetryHintMissing;
+
+        var ctx = held.context();
+        switch (cover) {
+            .message => {
+                const file = try held.tmp.dir.createFile(std.testing.io, "message", .{ .read = true });
+                defer file.close(std.testing.io);
+                try file.writeStreamingAll(std.testing.io, "Expanded message\n");
+                try held.screen.showMessage(std.testing.io, file);
+            },
+            .settings => try held.root.openSettings(&ctx),
+            .sign_in => {
+                held.root.sign_in = empty_app_text.widget();
+                try held.root.openSignIn(&ctx);
+            },
+            .overview => {
+                try std.testing.expect(try held.root.focusList(&ctx));
+                held.size.width = 46;
+            },
+            .held_frame => held.root.presentation_hold = .{ .context = held, .held = Hold.held },
+        }
+        const shown = try held.shownThroughRoot();
+        if (cover == .message and std.mem.indexOf(u8, shown, "Expanded message") == null) return error.ExpandedMessageMissing;
+        try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r retries") == null);
+        // Input may return to the Session before a fresh feed has drawn.
+        switch (cover) {
+            .message => {},
+            .settings => try held.root.showMain(&ctx),
+            .sign_in => try held.root.closeSignIn(&ctx),
+            .overview => try held.root.focusChat(&ctx),
+            .held_frame => held.root.presentation_hold = null,
+        }
+        try held.keys("\x12");
+        try std.testing.expectEqual(@as(?Submission.Intent, null), self.submission.intent);
+        try std.testing.expectEqualStrings("keep this draft", self.input.composition().bytes);
+        if (cover == .message) try held.screen.leaveMessage();
+        try held.frame();
+        try std.testing.expectEqual(@as(?u64, 91), self.app_content.drawnRetryOffer());
+        self.submission.intent = .{ .session_retry = 47 };
+        self.submission.key = @splat('K');
+        self.submission.state = .unconfirmed;
+        try held.keys("\x12");
+        try std.testing.expectEqualDeep(Submission.Intent{ .session_retry = 47 }, self.submission.intent.?);
+        try std.testing.expectEqual(@as([36]u8, @splat('K')), self.submission.retry);
+    }
 }
 
 test "a stale Session retry refreshes the chat and releases the draft for sending" {
