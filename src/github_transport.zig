@@ -215,32 +215,29 @@ pub const Endpoint = union(enum) {
     reviews: struct { pr: watch.PrKey, page: u8 },
     check_runs: struct { pr: watch.PrKey, head: watch.Digest, page: u8 },
     status: struct { pr: watch.PrKey, head: watch.Digest, page: u8 },
+
+    pub const PathBuffer = [256]u8;
+
+    /// Returns a fixed-origin API path borrowing the caller's buffer.
+    pub fn path(endpoint: Endpoint, buffer: *PathBuffer) ![]const u8 {
+        if (endpoint == .identity) return "/user";
+        const pr: watch.PrKey = switch (endpoint) {
+            .identity => unreachable,
+            .pr => |p| p,
+            .reviews => |v| v.pr,
+            .check_runs => |v| v.pr,
+            .status => |v| v.pr,
+        };
+        try workflow_requests.validatePr(pr);
+        return switch (endpoint) {
+            .identity => unreachable,
+            .pr => std.fmt.bufPrint(buffer, "/repos/{s}/{s}/pulls/{d}", .{ pr.owner, pr.repo, pr.number }),
+            .reviews => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/pulls/{d}/reviews?per_page={d}&page={d}", .{ pr.owner, pr.repo, pr.number, watch.observation_page_size, v.page }),
+            .check_runs => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
+            .status => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/commits/{s}/status?per_page={d}&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
+        };
+    }
 };
-
-fn path(allocator: std.mem.Allocator, endpoint: Endpoint) ![]u8 {
-    if (endpoint == .identity) return allocator.dupe(u8, "/user");
-    const pr: watch.PrKey = switch (endpoint) {
-        .identity => unreachable,
-        .pr => |p| p,
-        .reviews => |v| v.pr,
-        .check_runs => |v| v.pr,
-        .status => |v| v.pr,
-    };
-    try validatePr(allocator, pr);
-    return switch (endpoint) {
-        .identity => unreachable,
-        .pr => std.fmt.allocPrint(allocator, "/repos/{s}/{s}/pulls/{d}", .{ pr.owner, pr.repo, pr.number }),
-        .reviews => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/pulls/{d}/reviews?per_page={d}&page={d}", .{ pr.owner, pr.repo, pr.number, watch.observation_page_size, v.page }),
-        .check_runs => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
-        .status => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/status?per_page={d}&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
-    };
-}
-
-fn validatePr(allocator: std.mem.Allocator, pr: watch.PrKey) !void {
-    const canonical = try std.fmt.allocPrint(allocator, "https://github.com/{s}/{s}/pull/{d}", .{ pr.owner, pr.repo, pr.number });
-    defer allocator.free(canonical);
-    _ = watch.parseUrl(canonical) catch return error.InvalidTarget;
-}
 
 const merge_queue_query =
     \\query PullRequestMergeQueue($owner: String!, $repo: String!, $number: Int!) {
@@ -257,7 +254,7 @@ const merge_queue_query =
 
 fn mergeQueueBody(allocator: std.mem.Allocator, pr: watch.PrKey) ![]u8 {
     const number = std.math.cast(i32, pr.number) orelse return error.InvalidTarget;
-    try validatePr(allocator, pr);
+    try workflow_requests.validatePr(pr);
     return std.json.Stringify.valueAlloc(allocator, .{
         .query = merge_queue_query,
         .variables = .{ .owner = pr.owner, .repo = pr.repo, .number = number },
@@ -327,14 +324,15 @@ fn getLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, 
 
 fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
     try check(io, deadline, cancel);
-    const suffix = try path(allocator, endpoint);
-    defer allocator.free(suffix);
+    var buffer: Endpoint.PathBuffer = undefined;
+    const suffix = try endpoint.path(&buffer);
     return send(allocator, io, secret, origin, suffix, .{ .get = etag }, deadline, cancel, proxy);
 }
 
 pub const GraphqlRequest = union(enum) {
     merge_queue: watch.PrKey,
     discussion: @import("github_discussion_request.zig").Request,
+    workflow_rollup: struct { pr: watch.PrKey, rollup: workflow_requests.Rollup },
 };
 
 pub fn readGraphql(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, request: GraphqlRequest, deadline: Deadline, cancel: Cancel) !Response {
@@ -353,8 +351,10 @@ fn readGraphqlAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret
     const body = switch (request) {
         .merge_queue => |pr| try mergeQueueBody(allocator, pr),
         .discussion => |query| try query.body(allocator),
+        .workflow_rollup => |query| try query.rollup.body(allocator, query.pr),
     };
-    defer allocator.free(body);
+    defer secrets.wipeAndFree(allocator, body, .fromByteUnits(1), @returnAddress());
+    if (request == .workflow_rollup and secret.bytes.len != 0 and std.mem.indexOf(u8, body, secret.bytes) != null) return error.InvalidResponse;
     return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, proxy);
 }
 
@@ -362,6 +362,26 @@ pub const readMergeQueueForTest = if (@import("builtin").is_test or @import("bui
 
 fn readMergeQueueLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
     return readGraphqlLoopback(allocator, io, secret, .{ .merge_queue = pr }, deadline, cancel, origin);
+}
+
+const workflow_requests = @import("github_workflow_requests.zig");
+
+pub fn readWorkflow(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, read: workflow_requests.Rest, deadline: Deadline, cancel: Cancel) !Response {
+    return readWorkflowAt(allocator, io, secret, pr, read, deadline, cancel, github_origin, http.proxyFromEnvironment());
+}
+
+pub const readWorkflowForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) readWorkflowLoopback else {};
+fn readWorkflowLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, read: workflow_requests.Rest, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
+    try @import("github_watch_origin.zig").validateLoopback(origin);
+    return readWorkflowAt(allocator, io, secret, pr, read, deadline, cancel, origin, null);
+}
+
+fn readWorkflowAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, read: workflow_requests.Rest, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
+    try check(io, deadline, cancel);
+    const payload = try read.path(allocator, pr);
+    defer secrets.wipeAndFree(allocator, payload, .fromByteUnits(1), @returnAddress());
+    if (secret.bytes.len != 0 and std.mem.indexOf(u8, payload, secret.bytes) != null) return error.InvalidResponse;
+    return send(allocator, io, secret, origin, payload, .{ .get = null }, deadline, cancel, proxy);
 }
 
 const Request = union(enum) {
@@ -438,18 +458,15 @@ fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin:
 }
 
 test "PRW-9 paths are fixed and reject unvalidated targets" {
-    const a = std.testing.allocator;
+    var buffer: Endpoint.PathBuffer = undefined;
     const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 42 };
-    const target = try path(a, .{ .reviews = .{ .pr = pr, .page = 2 } });
-    defer a.free(target);
+    const target = try (Endpoint{ .reviews = .{ .pr = pr, .page = 2 } }).path(&buffer);
     try std.testing.expectEqualStrings("/repos/org/repo/pulls/42/reviews?per_page=100&page=2", target);
-    try std.testing.expectError(error.InvalidTarget, path(a, .{ .pr = .{ .owner = "org/other", .repo = "repo", .number = 1 } }));
-    try std.testing.expectError(error.InvalidPage, path(a, .{ .reviews = .{ .pr = pr, .page = 0 } }));
-    const status_path = try path(a, .{ .status = .{ .pr = pr, .head = @splat(0xab), .page = 1 } });
-    defer a.free(status_path);
+    try std.testing.expectError(error.InvalidTarget, (Endpoint{ .pr = .{ .owner = "org/other", .repo = "repo", .number = 1 } }).path(&buffer));
+    try std.testing.expectError(error.InvalidPage, (Endpoint{ .reviews = .{ .pr = pr, .page = 0 } }).path(&buffer));
+    const status_path = try (Endpoint{ .status = .{ .pr = pr, .head = @splat(0xab), .page = 1 } }).path(&buffer);
     try std.testing.expectEqualStrings("/repos/org/repo/commits/abababababababababababababababababababab/status?per_page=100&page=1", status_path);
-    const checks_path = try path(a, .{ .check_runs = .{ .pr = pr, .head = @splat(0xab), .page = 2 } });
-    defer a.free(checks_path);
+    const checks_path = try (Endpoint{ .check_runs = .{ .pr = pr, .head = @splat(0xab), .page = 2 } }).path(&buffer);
     try std.testing.expectEqualStrings("/repos/org/repo/commits/abababababababababababababababababababab/check-runs?per_page=100&page=2&filter=all", checks_path);
 }
 

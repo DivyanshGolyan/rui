@@ -20,12 +20,21 @@ pub const Budget = struct {
         const self: *Budget = @ptrCast(@alignCast(context));
         return self.acquire();
     }
+    pub fn acquireOptionalOpaque(context: *anyopaque) bool {
+        const self: *Budget = @ptrCast(@alignCast(context));
+        return self.acquireWithReserve(8);
+    }
+
     pub fn acquire(self: *Budget) bool {
+        return self.acquireWithReserve(0);
+    }
+
+    fn acquireWithReserve(self: *Budget, reserve: i64) bool {
         const now: i64 = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
         var next = self.next_ns.load(.monotonic);
         while (true) {
             const base = @max(next, now -| (burst - 1) * self.interval);
-            if (base > now) return false;
+            if (base > now -| reserve * self.interval) return false;
             const updated = base +| self.interval;
             if (self.next_ns.cmpxchgWeak(next, updated, .monotonic, .monotonic)) |observed| {
                 next = observed;

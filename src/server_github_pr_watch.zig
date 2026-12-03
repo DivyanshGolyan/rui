@@ -50,9 +50,9 @@ const Worker = struct {
     origin: if (test_hooks) ?[]const u8 else void,
     budget: fetch.Budget,
     cache: pressure.Cache = .{},
-    graphql_backoff: fetch.GraphqlBackoff = .{},
+    graphql_backoff: fetch.SourceBackoff = .{},
     metadata_sets: watch.MetadataSets = undefined,
-    discussion_schedule: fetch.DiscussionSchedule = .{},
+    optional: fetch.OptionalState = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     cancelled: bool = false,
@@ -193,9 +193,9 @@ const Worker = struct {
         const deadline = self.stepDeadline();
         const discussion_window: fetch.DiscussionWindow = if (self.watch_state.hasDiscussionObservation()) .include_terminal else .open_only;
         if (comptime test_hooks) if (self.origin) |origin| {
-            return fetch.fetchForTest(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, origin, &self.cache, &self.budget, &self.metadata_sets, &self.discussion_schedule, discussion_window, &self.graphql_backoff, retry_at);
+            return fetch.fetchForTest(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, origin, &self.cache, &self.budget, &self.metadata_sets, &self.optional, discussion_window, self.watch_state.attemptBaseline(), &self.graphql_backoff, retry_at);
         };
-        return fetch.fetch(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, &self.cache, &self.budget, &self.metadata_sets, &self.discussion_schedule, discussion_window, &self.graphql_backoff, retry_at);
+        return fetch.fetch(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, &self.cache, &self.budget, &self.metadata_sets, &self.optional, discussion_window, self.watch_state.attemptBaseline(), &self.graphql_backoff, retry_at);
     }
 
     fn stepDeadline(self: *const Worker) std.Io.Clock.Timestamp {
@@ -293,8 +293,9 @@ const Active = struct {
             .account = arguments.account,
             .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(limit_ms)), .clock = .awake }),
             .origin = setup.origin,
-            .budget = .{ .context = setup.budget, .acquire = pressure.Budget.acquireOpaque },
+            .budget = .{ .context = setup.budget, .acquire = pressure.Budget.acquireOpaque, .acquireOptional = pressure.Budget.acquireOptionalOpaque },
         };
+        self.worker.optional.init();
         self.worker.watch_state = .init(self.worker.allocator, setup.limits.pacing, self.action());
         switch (self.attempt.launch(.effect, now, self, spawn)) {
             .started => {},
