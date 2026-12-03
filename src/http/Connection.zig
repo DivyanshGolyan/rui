@@ -308,7 +308,7 @@ fn connected(self: *Connection) ?Failure {
     self.next_attempt_ns = 0;
     self.stopUsingLookup();
     const origin = self.originOf();
-    if (origin.scheme == .http) return self.startSession(if (origin.cleartextProtocol() == .http1) .{ .http1 = .{} } else .{ .h2 = .{} });
+    if (origin.scheme == .http) return self.startAdmittedProtocol(origin.cleartextProtocol());
     if (origin.via != null) return self.startTunnel();
     return self.startTls();
 }
@@ -403,7 +403,12 @@ fn finishVerification(self: *Connection) ?Failure {
 }
 
 fn startTrustedSession(self: *Connection) ?Failure {
-    return switch (tls.negotiated(self.wire.ssl.?)) {
+    return self.startAdmittedProtocol(tls.negotiated(self.wire.ssl.?));
+}
+
+fn startAdmittedProtocol(self: *Connection, protocol: policy.Protocol) ?Failure {
+    if (self.env.protocol_requirement == .h2_required and protocol != .h2) return .{ .setup = .protocol_error };
+    return switch (protocol) {
         .h2 => self.startSession(.{ .h2 = .{} }),
         .http1 => self.startSession(.{ .http1 = .{} }),
     };
@@ -471,8 +476,9 @@ fn apply(self: *Connection, before: Mark, report: Env.Report) ?Failure {
     }
     if (report.learned) |fact| {
         self.originOf().learn(fact);
-        // A cleartext peer that answered the h2c preface in HTTP/1 is spoken to over HTTP/1.1 from now on.
-        if (std.meta.activeTag(fact) == .http1 and std.meta.activeTag(self.session.?) == .h2) return .redial;
+        if (std.meta.activeTag(fact) == .http1 and std.meta.activeTag(self.session.?) == .h2) {
+            return if (self.env.protocol_requirement == .h2_required) .{ .setup = .protocol_error } else .redial;
+        }
     }
     const was = self.state;
     self.state = lifecycle.afterReport(was, .{ .settings = report.learned != null, .drain = report.drain });
