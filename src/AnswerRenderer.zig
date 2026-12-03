@@ -375,10 +375,7 @@ fn flushTable(self: *Renderer) !void {
     const bytes = storage[0..length];
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     const header = lines.next().?;
-    if (!tableSeparator(header, lines.next() orelse "")) {
-        try self.applyBlock(self.block.step(.table_rejected), "");
-        return self.replayProse(bytes);
-    }
+    if (!tableSeparator(header, lines.next() orelse "")) return self.replayProse(bytes);
     try self.applyBlock(self.block.step(.table_boundary), "");
 
     var widths: [fence_limit]u16 = @splat(0);
@@ -2307,9 +2304,21 @@ test "rejected pipe lookahead uses the same paragraph bound as ordinary prose" {
     }
 }
 
+test "rejected pipe lines preserve quote and list continuations at every split" {
+    for ([_][]const u8{ "> item", "- item" }, [_][]const u8{ "> item", "\x1b[1m-\x1b[0m item" }) |start, rendered| {
+        const suffix = "\n|ordinary prose\n  ===";
+        const input = try std.mem.concat(std.testing.allocator, u8, &.{ start, suffix });
+        defer std.testing.allocator.free(input);
+        const expected = try std.mem.concat(std.testing.allocator, u8, &.{ rendered, suffix });
+        defer std.testing.allocator.free(expected);
+        try expectSplitRendering(input, expected);
+    }
+}
+
 test "a confirmed table keeps its full bound following a retained paragraph" {
     const formatted_head = "\x1b[90m  \x1b[0m\x1b[90mh\x1b[0m\n";
     try expectSplitRendering("before\n| h |\n| --- |", "before\n" ++ formatted_head);
+    try expectSplitRendering("- item\n| h |\n| --- |\nTitle\n===", "\x1b[1m-\x1b[0m item\n" ++ formatted_head ++ "\x1b[1mTitle\x1b[0m");
     try expectSplitRendering("before\n| h |\n| --- |\n| cell |\nTitle\n===", "before\n" ++ formatted_head ++ "  cell\n\x1b[1mTitle\x1b[0m");
 
     const head = "| h |\n| --- |\n| ";

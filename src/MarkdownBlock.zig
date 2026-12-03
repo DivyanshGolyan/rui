@@ -52,7 +52,6 @@ pub const Input = union(enum) {
     prefix: struct { bytes: []const u8, end: PrefixEnd },
     body: u8,
     table_boundary,
-    table_rejected,
     table_needs_space,
     eof,
 };
@@ -117,9 +116,9 @@ pub fn step(self: *Block, input: Input) Effect {
             }
             return .{ .action = .prose };
         },
-        .table_boundary, .table_rejected => {
+        .table_boundary => {
             self.container = null;
-            return if (input == .table_boundary) self.paragraph.step(.{ .settle = .none }) else .{ .action = .none };
+            return self.paragraph.step(.{ .settle = .none });
         },
         .table_needs_space => return self.paragraph.step(.{ .overflow = .none }),
         .eof => return self.paragraph.step(.{ .settle = .none }),
@@ -354,16 +353,14 @@ test "a container survives indented continuations and releases only after a real
     }
 }
 
-test "table handoffs commit a paragraph only for a confirmed table or exhausted space" {
-    for ([_]Input{ .table_rejected, .table_boundary, .table_needs_space }) |handoff| {
+test "a table boundary clears the paragraph and exhausted table space preserves overflow" {
+    for ([_]Input{ .table_boundary, .table_needs_space }) |handoff| {
         var block: Block = .{};
         _ = testPrefix(&block, "Title", .line_end);
         _ = block.step(.{ .body = '\n' });
         try std.testing.expectEqual(@as(u16, 6), block.tableOffset());
-        try std.testing.expectEqualDeep(Effect{ .commit_len = if (handoff == .table_rejected) 0 else 6, .action = .none }, block.step(handoff));
-        if (handoff == .table_needs_space) _ = block.step(.table_rejected);
+        try std.testing.expectEqualDeep(Effect{ .commit_len = 6, .action = .none }, block.step(handoff));
         const expected: Effect = switch (handoff) {
-            .table_rejected => .{ .commit_len = 5, .action = .setext },
             .table_boundary => .{ .action = .thematic_break },
             .table_needs_space => .{ .action = .{ .literal = .slice } },
             else => unreachable,
