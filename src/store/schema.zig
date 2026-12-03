@@ -3113,12 +3113,13 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
     }
 }
 
-/// Today's canonical SQLite `core_command` as an older step wrote it: its kind range, and no
-/// `missing_settings` column (format 89).
-fn historicalCoreCommand(allocator: std.mem.Allocator, sql: []const u8, kind: []const u8) ![]u8 {
-    const ranged = try std.mem.replaceOwned(u8, allocator, sql, "kind BETWEEN 1 AND 9", kind);
-    defer allocator.free(ranged);
-    return std.mem.replaceOwned(u8, allocator, ranged, ",\n missing_settings INTEGER CHECK(missing_settings IS NULL AND code<>'missing_settings' OR missing_settings IS NOT NULL AND code='missing_settings' AND missing_settings BETWEEN 1 AND 7)", "");
+/// Formats 75 and 76 retained the baseline command table and extended only its kind range.
+fn historicalCoreCommand(comptime max_kind: []const u8) []const u8 {
+    const create = "CREATE TABLE core_command(";
+    const body = std.mem.cut(u8, @embedFile("migration_baseline.sqlite.sql"), create).?[1];
+    const statement = std.mem.cutScalar(u8, body, ';').?[0];
+    const before, const after = std.mem.cut(u8, statement, "kind BETWEEN 1 AND 5").?;
+    return create ++ before ++ "kind BETWEEN 1 AND " ++ max_kind ++ after;
 }
 
 test "schema 76 migration creates canonical promotion objects on SQLite and MySQL" {
@@ -3131,12 +3132,11 @@ test "schema 76 migration creates canonical promotion objects on SQLite and MySQ
         for (statements) |statement| {
             if (!std.mem.startsWith(u8, statement, "CREATE ")) continue;
             for (expected) |object| {
-                const historical = if (dialect == .sqlite and std.mem.eql(u8, object.name, "core_command"))
-                    try historicalCoreCommand(std.testing.allocator, object.sql, "kind BETWEEN 1 AND 8")
+                const sql = if (dialect == .sqlite and std.mem.eql(u8, object.name, "core_command"))
+                    comptime historicalCoreCommand("8")
                 else
-                    null;
-                defer if (historical) |text| std.testing.allocator.free(text);
-                if (std.mem.eql(u8, historical orelse object.sql, statement)) {
+                    object.sql;
+                if (std.mem.eql(u8, sql, statement)) {
                     matched += 1;
                     break;
                 }
@@ -3161,12 +3161,11 @@ test "schema 75 migration creates canonical pin objects on SQLite and MySQL" {
         for (statements) |statement| {
             if (!std.mem.startsWith(u8, statement, "CREATE ")) continue;
             for (expected) |object| {
-                const historical = if (dialect == .sqlite and std.mem.eql(u8, object.name, "core_command"))
-                    try historicalCoreCommand(std.testing.allocator, object.sql, "kind BETWEEN 1 AND 7")
+                const sql = if (dialect == .sqlite and std.mem.eql(u8, object.name, "core_command"))
+                    comptime historicalCoreCommand("7")
                 else
-                    null;
-                defer if (historical) |text| std.testing.allocator.free(text);
-                if (std.mem.eql(u8, historical orelse object.sql, statement)) {
+                    object.sql;
+                if (std.mem.eql(u8, sql, statement)) {
                     matched += 1;
                     break;
                 }
