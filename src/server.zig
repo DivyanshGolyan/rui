@@ -195,8 +195,9 @@ const Intake = struct {
         {
             self.store.lockChanges();
             defer self.store.unlockChanges();
-            try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, exchange.header.line_use, nowNs(self.facts.io) / std.time.ns_per_ms, self.store.changes.newest);
+            try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, exchange.header.line_use, nowNs(self.facts.io) / std.time.ns_per_ms, self.store.settledGeneration());
         }
+        if (self.store.settledGeneration() != self.store.commitGeneration()) self.lifecycle.wakeDispatch();
         exchange.fd = -1;
         exchange.apply(.upgraded);
     }
@@ -732,9 +733,10 @@ const Intake = struct {
         if (self.lines.count == 0) return;
         if (woke) {
             self.store.lockChanges();
+            const settled = self.store.settledGeneration();
             self.lines.capture(self.store.changes);
             self.store.unlockChanges();
-            self.lines.onWake();
+            self.lines.onWake(settled);
         }
         const line_ms: u64 = nowNs(self.facts.io) / std.time.ns_per_ms;
         if (self.store.isFenced()) self.lines.failAll(.store_failed, line_ms) else if (self.lifecycle.stopping()) self.lines.failAll(.host_stopping, line_ms);
@@ -1904,7 +1906,40 @@ fn sendRequest(fd: c_int, buffer: []u8, instance: []const u8, frame: []const u8)
     try std.testing.expectEqual(bytes.len, @as(usize, @intCast(std.c.write(fd, bytes.ptr, bytes.len))));
 }
 
-test "a line upgrades on the Host, takes its leftover watch, hears each commit through the Store, and fails with the Host or the Store" {
+const LineDispatchWait = struct {
+    threaded: std.Io.Threaded = .init_single_threaded,
+    intake: *Intake,
+    service_result: anyerror!void = {},
+
+    fn run(host: *Fixture, state: *execution_owner.Execution, intake: *Intake) !void {
+        var wait: LineDispatchWait = .{ .intake = intake };
+        const base_io = wait.threaded.io();
+        var vtable = base_io.vtable.*;
+        vtable.futexWait = futexWait;
+        const lifecycle_io = host.lifecycle.io;
+        host.lifecycle.io = .{ .userdata = base_io.userdata, .vtable = &vtable };
+        defer host.lifecycle.io = lifecycle_io;
+        var settings = server_execution.testing_parts.settingsOf(host);
+        settings.catalog_url = ""; // Keep the execution turn free of catalog network work.
+        executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
+        return wait.service_result;
+    }
+
+    fn futexWait(userdata: ?*anyopaque, word: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+        const self: *LineDispatchWait = @fieldParentPtr("threaded", threaded);
+        const lifecycle = self.intake.lifecycle;
+        if (word != @as(*const u32, @ptrCast(lifecycle.childExitWake().event))) {
+            return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
+        }
+        // Observe the wire before dispatch could block or run another turn.
+        self.service_result = passLines(self.intake, 0);
+        _ = lifecycle.advance(.ending);
+        return error.Canceled;
+    }
+};
+
+test "a line upgrades on the Host, takes its leftover watch, hears settled changes, and fails with the Host or the Store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -1915,15 +1950,20 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     defer storage.close() catch unreachable;
     storage.instance = @splat(0xab);
 
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .instance = @splat(0xab), .intake_capacity = descriptor_capacity.minimum_intake };
+    var lease: platform.StoreLease = .{ .io = std.testing.io, .paths = .{}, .store_dir = tmp.dir, .lock_file = null };
+    try lease.paths.store_identity.set(root);
+    try lease.paths.scratch.set(root);
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage, .instance = @splat(0xab), .intake_capacity = descriptor_capacity.minimum_intake };
     var host_parts: TestParts = undefined;
-    host_parts.attach(&host, undefined);
-    var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     const wake = try linePair();
     defer for (wake) |fd| {
         _ = std.c.close(fd);
     };
+    host_parts.attachWithWake(&host, &lease, wake[1]);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 0 }, &.{});
+    host.retention = &retention;
     var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
     intake.wake = wake;
@@ -1937,7 +1977,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
 
-    const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair() };
+    const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair(), try linePair(), try linePair() };
     defer for (pairs) |pair| {
         _ = std.c.close(pair[1]);
     };
@@ -1960,14 +2000,46 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
 
     configure.key.set("line-host-second") catch unreachable;
     const second = (try storage.configure(&configure, .{})).accepted.session;
-    try std.testing.expectEqual(@as(usize, 1), drainPeer(wake[0], &wake_bytes).len);
-    try std.testing.expectEqual(@as(isize, 1), std.c.write(wake[1], "x", 1));
-    const walks_before_commit = intake.lines.captures;
-    try passLines(&intake, 0);
-    try std.testing.expectEqual(walks_before_commit + 1, intake.lines.captures);
-    const changed = drainPeer(pairs[0][1], &sink);
-    try std.testing.expect(std.mem.indexOf(u8, changed, "{\"type\":\"changed\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, changed, second.slice()) != null);
+    const pending_sessions = pending: {
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        configure.key.set("line-host-third") catch unreachable;
+        const third = (try storage.configure(&configure, .{})).accepted.session;
+        configure.key.set("line-host-fourth") catch unreachable;
+        const fourth = (try storage.configure(&configure, .{})).accepted.session;
+
+        // The already-queued wake sees both the settled write and the pending writes in the ring.
+        const walks_before_commit = intake.lines.captures;
+        try passLines(&intake, 0);
+        try std.testing.expectEqual(walks_before_commit + 1, intake.lines.captures);
+        const changed = drainPeer(pairs[0][1], &sink);
+        try std.testing.expect(std.mem.indexOf(u8, changed, "{\"type\":\"changed\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, changed, second.slice()) != null);
+        try std.testing.expect(std.mem.indexOf(u8, changed, third.slice()) == null);
+        try std.testing.expect(std.mem.indexOf(u8, changed, fourth.slice()) == null);
+
+        // A new line must start at the same settled cursor before the pending batch settles.
+        try sendRequest(pairs[4][1], &request, line_test_instance, watch_all);
+        try intake.accept(pairs[4][0]);
+        const late = intake.exchanges.items[intake.exchanges.items.len - 1];
+        late.read() catch |err| late.fail(err);
+        try passLines(&intake, 0);
+        const late_open = drainPeer(pairs[4][1], &sink);
+        try std.testing.expect(std.mem.startsWith(u8, late_open, "HTTP/1.1 101"));
+        try std.testing.expect(std.mem.indexOf(u8, late_open, "{\"type\":\"changed\"") == null);
+
+        break :pending [2]@TypeOf(second){ third, fourth };
+    };
+
+    try LineDispatchWait.run(&host, &execution_state, &intake);
+    for ([_]c_int{ pairs[0][1], pairs[4][1] }) |peer| {
+        const settled = drainPeer(peer, &sink);
+        try std.testing.expect(std.mem.indexOf(u8, settled, "{\"type\":\"changed\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, settled, second.slice()) == null);
+        for (pending_sessions) |session| {
+            try std.testing.expect(std.mem.indexOf(u8, settled, session.slice()) != null);
+        }
+    }
 
     try passLines(&intake, 0);
     try std.testing.expectEqual(@as(usize, 0), drainPeer(pairs[0][1], &sink).len);
@@ -1978,27 +2050,54 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
 
     try sendRequest(pairs[1][1], &request, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "");
     try intake.accept(pairs[1][0]);
-    intake.exchanges.items[1].read() catch |err| intake.exchanges.items[1].fail(err);
-    try finishReply(intake.exchanges.items[1]);
+    const mismatch = intake.exchanges.items[intake.exchanges.items.len - 1];
+    mismatch.read() catch |err| mismatch.fail(err);
+    try finishReply(mismatch);
     try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[1][1], &sink), "HTTP/1.1 409"));
-    try std.testing.expectEqual(@as(usize, 1), intake.lines.count);
+    try std.testing.expectEqual(@as(usize, 2), intake.lines.count);
 
     _ = host.lifecycle.advance(.stopping);
     try sendRequest(pairs[2][1], &request, line_test_instance, "");
     try intake.accept(pairs[2][0]);
-    intake.exchanges.items[2].read() catch |err| intake.exchanges.items[2].fail(err);
-    try finishReply(intake.exchanges.items[2]);
+    const stopping = intake.exchanges.items[intake.exchanges.items.len - 1];
+    stopping.read() catch |err| stopping.fail(err);
+    try finishReply(stopping);
     try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[2][1], &sink), "HTTP/1.1 503"));
     try passLines(&intake, 0);
     try std.testing.expect(std.mem.indexOf(u8, drainPeer(pairs[0][1], &sink), "{\"type\":\"failed\",\"code\":\"host_stopping\"}") != null);
     try std.testing.expectEqual(@as(usize, 0), intake.lines.count);
 
-    host_parts.attach(&host, undefined);
-    storage.fenced.store(true, .release);
+    host_parts.attachWithWake(&host, &lease, wake[1]);
+    try sendRequest(pairs[5][1], &request, line_test_instance, watch_all);
+    try intake.accept(pairs[5][0]);
+    const watching_failure = intake.exchanges.items[intake.exchanges.items.len - 1];
+    watching_failure.read() catch |err| watching_failure.fail(err);
+    try passLines(&intake, 0);
+    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[5][1], &sink), "HTTP/1.1 101"));
+    const pending = pending: {
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        configure.key.set("line-host-sync-failure") catch unreachable;
+        break :pending (try storage.configure(&configure, .{})).accepted.session;
+    };
+    {
+        var fault: store_module.testing.TestingWalSyncFault = undefined;
+        try fault.arm(&storage);
+        defer fault.disarm();
+        try LineDispatchWait.run(&host, &execution_state, &intake);
+    }
+    var wake_poll = [_]std.posix.pollfd{.{ .fd = wake[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&wake_poll, wake_poll.len, 0));
+    try std.testing.expect(wake_poll[0].revents & std.posix.POLL.IN != 0);
+    try passLines(&intake, 0);
+    const failed = drainPeer(pairs[5][1], &sink);
+    try std.testing.expect(std.mem.indexOf(u8, failed, "{\"type\":\"failed\",\"code\":\"store_failed\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failed, pending.slice()) == null);
     try sendRequest(pairs[3][1], &request, line_test_instance, "");
     try intake.accept(pairs[3][0]);
-    intake.exchanges.items[3].read() catch |err| intake.exchanges.items[3].fail(err);
-    try finishReply(intake.exchanges.items[3]);
+    const fenced = intake.exchanges.items[intake.exchanges.items.len - 1];
+    fenced.read() catch |err| fenced.fail(err);
+    try finishReply(fenced);
     const refused = drainPeer(pairs[3][1], &sink);
     try std.testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 500"));
     try std.testing.expect(std.mem.indexOf(u8, refused, "canonical_store_failure") != null);

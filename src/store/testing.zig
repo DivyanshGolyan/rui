@@ -710,6 +710,34 @@ pub const sqlite_only = struct {
     }
 };
 
+/// Override only this Store's WAL sync, leaving the normal SQLite commit path intact.
+pub const TestingWalSyncFault = struct {
+    const c = sqlite.c;
+
+    wal: *c.sqlite3_file,
+    original: [*c]const c.sqlite3_io_methods,
+    methods: c.sqlite3_io_methods,
+
+    pub fn arm(self: *TestingWalSyncFault, storage: *Store) !void {
+        var file: ?*c.sqlite3_file = null;
+        const result = c.sqlite3_file_control(storage.sqliteDatabase(), "main", c.SQLITE_FCNTL_JOURNAL_POINTER, @ptrCast(&file));
+        try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), result);
+        const wal = file orelse return error.MissingTestWal;
+        if (wal.pMethods == null) return error.MissingTestWal;
+        self.* = .{ .wal = wal, .original = wal.pMethods, .methods = wal.pMethods.* };
+        self.methods.xSync = failSync;
+        wal.pMethods = &self.methods;
+    }
+
+    pub fn disarm(self: *TestingWalSyncFault) void {
+        self.wal.pMethods = self.original;
+    }
+
+    fn failSync(_: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
+        return c.SQLITE_IOERR_FSYNC;
+    }
+};
+
 pub const TestingStatementFault = struct {
     const c = sqlite.c;
 

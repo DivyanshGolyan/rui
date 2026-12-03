@@ -124,8 +124,10 @@ pub const Store = struct {
     }
 
     pub fn notModified(self: *const Store, since: change_ring.Token) bool {
-        return !self.isFenced() and std.mem.eql(u8, &since.instance, &self.instance) and
-            since.generation == self.commit_generation.load(.acquire);
+        // Only a settled generation can answer without the queue.
+        return std.mem.eql(u8, &since.instance, &self.instance) and
+            since.generation == self.settledGeneration() and
+            since.generation == self.commitGeneration() and !self.isFenced();
     }
 
     pub fn inspectSessionForTesting(self: *Store, session_ref: []const u8) !SessionObservation {
@@ -410,11 +412,12 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, access.readRaw(content_id, start, window));
     }
 
-    pub fn diagnostic(self: *Store) Diagnostic {
+    pub fn diagnostic(self: *Store) error{StoreFenced}!Diagnostic {
         return self.queue().run(diagnosticHeld, .{self});
     }
 
-    fn diagnosticHeld(self: *Store) Diagnostic {
+    fn diagnosticHeld(self: *Store) error{StoreFenced}!Diagnostic {
+        if (self.isFenced()) return error.StoreFenced;
         return self.engine.diagnostic();
     }
 
@@ -478,15 +481,43 @@ pub const Store = struct {
         self.changes.record(generation, touched);
         self.unlockChanges();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
-        if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
+    }
+
+    pub fn settledGeneration(self: *const Store) u64 {
+        const owned: *const OutOfLine = @fieldParentPtr("ring", self.changes);
+        return owned.settled_generation.load(.acquire);
+    }
+
+    /// The execution loop calls this before waiting. One settle covers the commits of the turn.
+    pub fn settleForLines(self: *Store) error{StoreFenced}!void {
+        const subscriber = self.commitSubscriber().load(.acquire) orelse return;
+        const has_lines = subscriber.has_lines orelse return;
+        if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
+        try self.queue().callHeld(settle, .{self});
+        self.queue().release();
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        self.engine.settle(&@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).synced_version) catch |err| {
+        if (settleForObservation(self) != .durable) return error.StoreFenced;
+    }
+
+    fn settleForObservation(self: *Store) Queue.Settlement {
+        // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
+        if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        self.engine.settle(&owned.synced_version) catch |err| {
             stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
             _ = @errorName(fence(self, err));
-            return error.StoreFenced;
+            return .failed;
         };
+        const generation = self.commitGeneration();
+        if (generation == self.settledGeneration()) return .durable;
+        // Serialize publication with a new line choosing its starting cursor and joining the waker.
+        self.lockChanges();
+        owned.settled_generation.store(generation, .release);
+        self.unlockChanges();
+        if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
+        return .durable;
     }
 
     pub fn queue(self: *Store) *Queue {
@@ -2000,6 +2031,7 @@ comptime {
 pub const CommitSubscriber = struct {
     context: *anyopaque,
     notify: *const fn (context: *anyopaque) void,
+    has_lines: ?*const fn (context: *anyopaque) bool = null,
 };
 
 const OutOfLine = struct {
@@ -2015,6 +2047,7 @@ const OutOfLine = struct {
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     changes_lock: std.Io.Mutex,
     synced_version: u32,
+    settled_generation: std.atomic.Value(u64),
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
     scratch: Scratch align(scratch_align),
@@ -2043,6 +2076,7 @@ fn createRing() error{OutOfMemory}!*change_ring.Ring {
     owned.commit_subscriber = .init(null);
     owned.changes_lock = .init;
     owned.synced_version = 0;
+    owned.settled_generation = .init(0);
     owned.served = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     const ring: *change_ring.Ring = &owned.ring;
@@ -2447,10 +2481,9 @@ fn clearTouchOracleForTesting(self: *Store) void {
     }
 }
 
-fn settleBatch(context: *anyopaque) bool {
+fn settleBatch(context: *anyopaque) Queue.Settlement {
     const self: *Store = @ptrCast(@alignCast(context));
-    self.settle() catch return false;
-    return true;
+    return self.settleForObservation();
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {

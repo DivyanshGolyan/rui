@@ -1060,7 +1060,7 @@ test "Store target MySQL owns admitted identity routes and neutral diagnostics" 
     const id = storage.engine.mysql.state.store_id;
     try std.testing.expectEqualStrings(&id, storage.storeId());
     try std.testing.expect(validStoreId(storage.storeId()));
-    const diagnostic = storage.diagnostic();
+    const diagnostic = try storage.diagnostic();
     try std.testing.expect(diagnostic == .mysql);
     try std.testing.expectEqualStrings(diagnostic.mysql.doublewrite.slice(), storage.admissionDiagnostic().doublewrite.?);
     try std.testing.expect(storage.hostTools().set_id != 0);
@@ -1570,6 +1570,8 @@ test "store.mysql live a carried survey whose read fails fences as the Host's ow
     try storage.queue().write(insertHeld, .{ &storage, 9000950 });
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(generation + 1, storage.commitGeneration());
+    try std.testing.expectEqual(generation, storage.settledGeneration());
+    try std.testing.expectError(error.StoreFenced, storage.diagnostic());
     try rawExec(&storage, "RENAME TABLE session_stop_owed_gone TO session_stop_owed");
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000950", .{}));
 }

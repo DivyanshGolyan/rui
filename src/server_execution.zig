@@ -547,8 +547,8 @@ fn moveSlot(
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
-const testing_parts = if (@import("builtin").is_test) struct {
-    fn sharedOf(host: *Fixture) Shared {
+pub const testing_parts = if (@import("builtin").is_test) struct {
+    pub fn sharedOf(host: *Fixture) Shared {
         return .{
             .io = host.io,
             .allocator = host.allocator,
@@ -564,7 +564,7 @@ const testing_parts = if (@import("builtin").is_test) struct {
         };
     }
 
-    fn settingsOf(host: *const Fixture) Settings {
+    pub fn settingsOf(host: *const Fixture) Settings {
         return .{
             .limits = host.limits,
             .providers = host.providers,
@@ -959,6 +959,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
+                run.shared.store.settleForLines() catch |err| {
+                    run.shared.lifecycle.fenceDispatch("live line settlement", err);
+                    break;
+                };
                 if (heap_release.due(slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
                 const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
                 const kind_ms: u32 = switch (kind) {

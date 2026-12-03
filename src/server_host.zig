@@ -1033,7 +1033,7 @@ pub const Probes = struct {
     noinline fn writeSqliteDiagnosticTrace(self: *Probes, store: *store_module.Store, subject: []const u8) void {
         var publication = self.beginObservation("sqlite_diagnostic", subject);
         defer if (publication) |*value| value.finish();
-        switch (store.diagnostic()) {
+        switch (store.diagnostic() catch return) {
             .sqlite => |*value| self.renderSqliteDiagnosticTrace(subject, value, &publication),
             .mysql => {},
         }

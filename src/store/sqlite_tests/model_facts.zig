@@ -44,7 +44,7 @@ test "model catalog save releases its pager working set before leaving the queue
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     _ = sqlite.c.sqlite3_db_release_memory(storage.sqliteDatabase());
-    const baseline_cache = storage.diagnostic().sqlite.cache_used_bytes.?;
+    const baseline_cache = (try storage.diagnostic()).sqlite.cache_used_bytes.?;
     const catalog = @import("../../model_catalog.zig");
     var ids: [1024][64]u8 = undefined;
     var facts: [ids.len]catalog.Entry = undefined;
@@ -54,9 +54,9 @@ test "model catalog save releases its pager working set before leaving the queue
         fact.* = .{ .id = id, .context_window = 123, .efforts = .{}, .openai_listed = true };
     }
     try storage.saveModelFacts(&facts, "\"one\"");
-    try std.testing.expectEqual(baseline_cache, storage.diagnostic().sqlite.cache_used_bytes.?);
+    try std.testing.expectEqual(baseline_cache, (try storage.diagnostic()).sqlite.cache_used_bytes.?);
     try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(facts[999].id)).?.context_window);
     try storage.saveModelFacts(&facts, "\"two\"");
-    try std.testing.expectEqual(baseline_cache, storage.diagnostic().sqlite.cache_used_bytes.?);
+    try std.testing.expectEqual(baseline_cache, (try storage.diagnostic()).sqlite.cache_used_bytes.?);
     try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
 }

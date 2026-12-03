@@ -199,9 +199,10 @@ test "SUI-58 host_retry_work_version" {
             storage.io.vtable = &after;
             try std.testing.expectEqual(@as(usize, 0), commits.count);
             const crossing = try storage.publishRetryCrossings(due - 1, due);
-            try std.testing.expectEqual(@as(usize, 1), commits.count);
+            try std.testing.expectEqual(@as(usize, 0), commits.count);
             try std.testing.expectEqual(baseline.generation + 1, crossing.generation);
             const delta = try TestingListing.read(&storage, &tmp, .{ .since = full.since });
+            try std.testing.expectEqual(@as(usize, 1), commits.count);
             try std.testing.expectEqual(protocol.ListDelta.changed, delta.delta);
             try delta.expectReferences(&.{session.slice()[0..change_ring.id_bytes].*});
             var after_row = try testingListRow(&storage, &tmp, session.slice());
@@ -318,7 +319,15 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 try std.testing.expect(restarted.next.?.since == null and restarted.next.?.after != 0);
                 try std.testing.expectEqual(storage.commit_generation.load(.acquire), restarted.since.generation);
             }
-            const now: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) };
+            {
+                const deferral = storage.queue().deferOnThisThread();
+                defer deferral.end();
+                _ = try Change.configure(&storage, &commands, &ids[0], workspace);
+            }
+            const now: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
+            try std.testing.expect(!storage.notModified(now));
+            const settled = try TestingListing.read(&storage, &tmp, scope);
+            try std.testing.expectEqualDeep(now, settled.since);
             try std.testing.expect(storage.notModified(now));
             try std.testing.expectEqual(error.SqliteExecFailed, store_core.fence(&storage, error.SqliteExecFailed));
             try std.testing.expect(!storage.notModified(now));
