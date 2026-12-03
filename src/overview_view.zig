@@ -4246,7 +4246,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         .held => |word| word,
     };
     const title_floor: usize = 24;
-    const useful_title_cells: usize = 3;
+    const min_title_with_suffix: usize = 3;
     const mark_and_gap: usize = 2;
     const inset: usize = 1;
     const row_width: usize = width;
@@ -4297,14 +4297,14 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     };
     var suffix_cells: usize = 0;
     for (&suffixes) |*suffix| {
-        if (suffix.cells > room -| useful_title_cells -| suffix_cells) suffix.cells = 0;
+        if (suffix.cells > room -| min_title_with_suffix -| suffix_cells) suffix.cells = 0;
         suffix_cells += suffix.cells;
     }
+    const title_room = room - suffix_cells;
+    const required_title = @min(title_room, title_floor, built.measure(name));
     const age_cells = built.measure(age);
-    const age_room = room -| (suffix_cells + age_cells + 1);
-    const show_age = age_cells != 0 and room > suffix_cells + age_cells and
-        (age_room >= useful_title_cells or age_room >= built.measure(name));
-    const name_room = if (show_age) age_room else room -| suffix_cells;
+    const show_age = age_cells != 0 and title_room >= required_title + age_cells + 1;
+    const name_room = if (show_age) title_room - age_cells - 1 else title_room;
     const used = try built.put(start_name, name, name_room, .{ .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet });
     var suffix_at = start_name + used;
     for (suffixes) |suffix| {
@@ -5286,22 +5286,28 @@ test "SUI-169 a decision waiting on a Session that is not in an approval state c
 }
 
 fn creatorAttentionCase() !void {
+    const name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     var state = try opened(&.{
-        session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Parent", .subtree_state_change_at = test_now_s - 1, .descendant_count = 2, .descendant_needs_you_count = 1 }),
+        session("a1b2c3", .{ .working = ago(5) }, .{ .label = name, .subtree_state_change_at = test_now_s - 1, .descendant_count = 2, .descendant_needs_you_count = 1 }),
         session("b4n8wd", .{ .approval = ago(1) }, .{ .label = "Question", .creator = "a1b2c3".* }),
         session("c3d4e5", .{ .failed = .{ .since = test_now_s - 2, .code = .{}, .resets_at = null } }, .{ .label = "Failure", .creator = "a1b2c3".* }),
     });
     defer state.deinit();
     state.cursor.selected = .{ .session = "a1b2c3".* };
-    _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
-    const index = lookup(state.by_reference.items, "a1b2c3".*).?;
-    try std.testing.expectEqual(@as(u64, 2), state.nodes.items[index].descendants);
-    try std.testing.expectEqual(@as(u64, 1), state.nodes.items[index].attention);
+    _ = try press(&state, .collapse_tree);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const text = try segmentText(arena.allocator(), try rowSegments(arena.allocator(), &state, 0, 46, .{}, 0));
-    try std.testing.expect(std.mem.indexOf(u8, text, "▸ 2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "· 1 ?") != null);
+    for ([_]struct { width: u16, title_end: []const u8, badges: []const u8, working: bool }{
+        .{ .width = 35, .title_end = "0…", .badges = "▸2·1?", .working = false },
+        .{ .width = 45, .title_end = "3…", .badges = " ▸ 2 · 1 ?", .working = false },
+        .{ .width = 46, .title_end = "W…", .badges = " ▸ 2 · 1 ?", .working = true },
+    }) |case| {
+        const line = (try Lines.at(arena.allocator(), &state, 0, case.width, .{ .depth = .none }, 0)).?;
+        const text = try segmentText(arena.allocator(), line.segments);
+        const title_end = try std.fmt.allocPrint(arena.allocator(), "{s}{s}", .{ case.title_end, case.badges });
+        try std.testing.expect(std.mem.indexOf(u8, text, title_end) != null);
+        try std.testing.expectEqual(case.working, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), " working"));
+    }
 }
 
 fn creatorPinsCase() !void {
@@ -7435,7 +7441,19 @@ test "archive row marker survives a clipped name without overlapping the age" {
     state.rows.items[0].archive_state = .archived;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try expectRow((try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments, 40, &.{ .{ "A long archived Sess…", .normal }, .{ "· archived", .quiet }, .{ "now", .quiet } });
+    const Case = struct { width: u16, title: []const u8, age: bool };
+    for ([_]Case{
+        .{ .width = 40, .title = "A long archived Session …", .age = false },
+        .{ .width = 42, .title = "A long archived Session na…", .age = false },
+        .{ .width = 43, .title = "A long archived Session…", .age = true },
+    }) |case| {
+        const segments = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), case.width, .{}, 0)).?.segments;
+        if (case.age) {
+            try expectRow(segments, case.width, &.{ .{ case.title, .normal }, .{ "· archived", .quiet }, .{ "now", .quiet } });
+        } else {
+            try expectRow(segments, case.width, &.{ .{ case.title, .normal }, .{ "· archived", .quiet } });
+        }
+    }
 }
 
 const window_test_page = 5;
@@ -11023,7 +11041,7 @@ fn creatorWidthCase() !void {
             try std.testing.expect(std.mem.startsWith(u8, text[badge_at.?..], expected_badges));
         }
         if (width <= 8) try std.testing.expect(std.mem.indexOfScalar(u8, text, '?') == null);
-        if (width >= 30) try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), age.text));
+        try std.testing.expectEqual(width == 36 or width >= 46, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), age.text));
         const minimum_title: usize = switch (width) {
             5, 8 => 2,
             30 => 18,
@@ -11098,7 +11116,12 @@ fn creatorActivityWidthCase() !void {
                     try std.testing.expect(row.spins);
                     try std.testing.expect(!std.mem.endsWith(u8, trimmed_row, " working"));
                 } else {
-                    try std.testing.expect(std.mem.endsWith(u8, trimmed_row, age_text));
+                    const room = size.width - expected_col - 1;
+                    const title_cells = @min(room, 24, gwidth.gwidth(name, .unicode));
+                    const show_age = room >= title_cells + age_text.len + 1;
+                    try std.testing.expectEqual(show_age, std.mem.endsWith(u8, trimmed_row, age_text));
+                    const shown_title = if (show_age) std.mem.trimEnd(u8, trimmed_row[name_start .. trimmed_row.len - age_text.len], " ") else trimmed_row[name_start..];
+                    try std.testing.expect(gwidth.gwidth(shown_title, .unicode) >= title_cells);
                 }
                 if (size.width >= 29 and std.mem.eql(u8, name, "Leaf café")) {
                     const shown = if (use_unicode) name else "Leaf caf?";
@@ -11111,19 +11134,19 @@ fn creatorActivityWidthCase() !void {
 
 fn creatorSidebarCase() !void {
     const name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    for ([_]bool{ false, true }) |use_unicode| for ([_]u16{ 36, 37, 38 }) |width| {
+    for ([_]bool{ false, true }) |use_unicode| for ([_]u16{ 35, 36, 37, 38 }) |width| {
         var state = try opened(&.{session("a1b2c3", .{ .finished = ago(999 * 86400) }, .{ .label = name, .descendant_count = 2, .descendant_needs_you_count = 1 })});
         defer state.deinit();
         state.cursor.selected = .{ .session = "a1b2c3".* };
-        _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
+        _ = try press(&state, .collapse_tree);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const line = (try Lines.at(arena.allocator(), &state, 0, width, .{ .unicode = use_unicode }, 0)).?;
         const text = try segmentText(arena.allocator(), line.segments);
+        const truncation = if (width == 35) (if (use_unicode) "0…▸2·1?" else "0.>2.1?") else (if (use_unicode) "W…▸2·1?" else "W.>2.1?");
         try std.testing.expect(std.mem.indexOf(u8, text, name[0..23]) != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (use_unicode) "W…" else "W.") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (use_unicode) "▸2·1?" else ">2.1?") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "999d") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, truncation) != null);
+        try std.testing.expectEqual(width != 35, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), " 999d"));
     };
 }
 
