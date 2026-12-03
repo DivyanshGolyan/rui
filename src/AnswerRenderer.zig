@@ -781,7 +781,7 @@ fn linkByte(self: *Renderer, byte: u8) !void {
         },
         .angle_target => switch (byte) {
             '>' => self.moveLink(.close_angle),
-            else => if (byte < ' ' or byte == 0x7f or byte == '<' or byte == '[') return self.dropLink(byte),
+            else => if (byte < ' ' or byte == 0x7f or byte == '<') return self.dropLink(byte),
         },
         .angle_closed => {
             if (byte != ')') return self.dropLink(byte);
@@ -1730,6 +1730,11 @@ test "content_link_render SUI-26 link targets and labels" {
     {
         const long = "https://" ++ @as([TerminalText.max_link_bytes]u8, @splat('a'));
         try expectRendered(long ++ " ok", long ++ " ok");
+        const angle_label = @as([fence_limit - "[](</tmp/ok>".len]u8, @splat('a'));
+        const after = " " ++ comptime linked("file:///tmp/next", "next");
+        try expectRendered("[" ++ angle_label ++ "](</tmp/ok>) [next](/tmp/next)", comptime linked("file:///tmp/ok", &angle_label) ++ after);
+        const overflow = "[" ++ angle_label ++ "b](</tmp/ok>)";
+        try expectRendered(overflow ++ " [next](/tmp/next)", overflow ++ after);
         const text = @as([fence_limit - "[](https://x)".len + 1]u8, @splat('a'));
         try expectRendered("[" ++ text ++ "](https://x)", comptime linked("https://x", &text));
         try expectRendered("[" ++ text ++ "a](https://x)", "[" ++ text ++ "a](" ++ comptime linked("https://x", "https://x") ++ ")");
@@ -1815,6 +1820,7 @@ test "content_link_render SUI-26 link targets and labels" {
             .{ .input = "[here](~/é(a):2), [web](https://x) /tmp/z;", .home = "/home/test", .output = comptime linked("file:///home/test/%C3%A9%28a%29", "here") ++ ", " ++ linked("https://x", "web") ++ " " ++ linked("file:///tmp/z", "/tmp/z") ++ ";" },
             .{ .input = "[x](/tmp/a:12:3) [y](/tmp/a:abc)", .home = "", .output = comptime linked("file:///tmp/a", "x") ++ " " ++ linked("file:///tmp/a%3Aabc", "y") },
             .{ .input = "[design sketch](</tmp/Session retry.md>)", .home = "", .output = comptime linked("file:///tmp/Session%20retry.md", "design sketch") },
+            .{ .input = "[note](</tmp/My [draft].md>)", .home = "", .output = comptime linked("file:///tmp/My%20%5Bdraft%5D.md", "note") },
             .{ .input = "[x](<~/a (b):12:3>)", .home = "/home/test", .output = comptime linked("file:///home/test/a%20%28b%29", "x") },
             .{ .input = "[x](<//host/a>) [y](<./a>)", .home = "", .output = "[x](<//host/a>) [y](<./a>)" },
             .{ .input = "[x](</tmp/a b> title) [ok](/tmp/ok)", .home = "", .output = "[x](</tmp/a b> title) " ++ comptime linked("file:///tmp/ok", "ok") },
