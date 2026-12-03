@@ -9,7 +9,7 @@ import type { components } from "./wire.ts";
 
 export interface Link {
 	readonly follows?: Follows;
-	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer>;
+	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer>;
 }
 
 type Schemas = components["schemas"];

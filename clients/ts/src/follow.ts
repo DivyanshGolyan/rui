@@ -12,7 +12,7 @@ export interface LineControl {
 	watch(sessions: readonly string[]): void;
 }
 
-export type PageReader = (session: string, request: PageRequest) => Promise<Reply>;
+export type PageReader = (session: string, request: PageRequest, signal: AbortSignal) => Promise<Reply>;
 
 export interface Cursor {
 	position: string;
@@ -40,16 +40,16 @@ export class Follows {
 			this.#sessions.set(session, follow);
 		}
 		const watcher = new Watcher(cursor, kinds, follow);
-		follow.watchers.add(watcher);
+		follow.add(watcher);
 		if (added) this.#line.watch([...this.#sessions.keys()]);
 		else follow.drive();
 		return watcher;
 	}
 
-	leave(watcher: Watcher): void {
+	leave(watcher: Watcher, reason?: unknown): void {
 		const follow = watcher.follow;
-		if (!follow.watchers.delete(watcher)) return;
-		watcher.release();
+		if (!follow.remove(watcher)) return;
+		watcher.release(reason);
 		if (follow.watchers.size === 0 && this.#sessions.get(follow.session) === follow) {
 			this.#sessions.delete(follow.session);
 			this.#line.watch([...this.#sessions.keys()]);
@@ -64,14 +64,6 @@ export class Follows {
 		for (const follow of this.#sessions.values()) follow.nudge();
 	}
 
-	failFollow(follow: SessionFollow, error: Error): void {
-		if (this.#sessions.get(follow.session) === follow) {
-			this.#sessions.delete(follow.session);
-			this.#line.watch([...this.#sessions.keys()]);
-		}
-		follow.failWatchers(error);
-	}
-
 	fail(error: Error): void {
 		const all = [...this.#sessions.values()];
 		this.#sessions.clear();
@@ -84,11 +76,18 @@ export class Follows {
 	}
 }
 
+interface PageGroup {
+	key: string;
+	stamp: number;
+	members: Set<Watcher>;
+	controller: AbortController;
+}
+
 class SessionFollow {
 	readonly session: string;
 	readonly watchers = new Set<Watcher>();
 	readonly #follows: Follows;
-	#reading = false;
+	#group: PageGroup | undefined;
 	#nudges = 0;
 
 	constructor(session: string, follows: Follows) {
@@ -102,29 +101,45 @@ class SessionFollow {
 		this.drive();
 	}
 
-	drive(): void {
-		if (this.#reading) return;
-		this.#reading = true;
-		void this.#run();
+	add(watcher: Watcher): void {
+		this.watchers.add(watcher);
+		const group = this.#group;
+		if (group && !group.controller.signal.aborted && group.stamp === this.#nudges && watcher.key === group.key) {
+			group.members.add(watcher);
+		}
 	}
 
-	async #run(): Promise<void> {
+	remove(watcher: Watcher): boolean {
+		const group = this.#group;
+		if (group?.members.delete(watcher) && group.members.size === 0) group.controller.abort();
+		return this.watchers.delete(watcher);
+	}
+
+	drive(): void {
+		if (this.#group) return;
+		const next = this.#nextDue();
+		if (next) void this.#run(next);
+	}
+
+	async #run(next: Watcher): Promise<void> {
+		const request = next.request;
+		const key = JSON.stringify(request);
+		const group: PageGroup = {
+			key, stamp: this.#nudges,
+			members: new Set([...this.watchers].filter((watcher) => watcher.due && !watcher.hasPages && watcher.key === key)),
+			controller: new AbortController(),
+		};
+		this.#group = group;
 		try {
-			for (let next = this.#nextDue(); next !== undefined; next = this.#nextDue()) {
-				const key = next.key;
-				const stamp = this.#nudges;
-				const page = await this.#follows.read(this.session, next.request);
-				const settled = stamp === this.#nudges;
-				for (const watcher of this.watchers) {
-					if (watcher.due && watcher.isWaitingAt(key)) watcher.deliver(page, settled);
-				}
-			}
+			const page = await this.#follows.read(this.session, request, group.controller.signal);
+			for (const watcher of group.members) watcher.deliver(page, group.stamp === this.#nudges);
 		} catch (error) {
-			this.#reading = false;
-			this.#follows.failFollow(this, error instanceof Error ? error : new Error(String(error)));
-			return;
+			const failure = error instanceof Error ? error : new Error(String(error));
+			for (const watcher of group.members) this.#follows.leave(watcher, failure);
+		} finally {
+			this.#group = undefined;
+			this.drive();
 		}
-		this.#reading = false;
 	}
 
 	#nextDue(): Watcher | undefined {
@@ -135,7 +150,9 @@ class SessionFollow {
 	failWatchers(error: Error): void {
 		const watchers = [...this.watchers];
 		this.watchers.clear();
-		for (const watcher of watchers) watcher.fail(error);
+		for (const watcher of watchers) watcher.release(error);
+		this.#group?.members.clear();
+		this.#group?.controller.abort(error);
 	}
 }
 
@@ -147,7 +164,7 @@ export class Watcher {
 	readonly follow: SessionFollow;
 	due = true;
 	readonly #pages: Page[] = [];
-	#error: Error | undefined;
+	readonly #lifetime = new AbortController();
 	#wake: (() => void) | undefined;
 
 	constructor(cursor: Cursor, kinds: readonly FeedKind[], follow: SessionFollow) {
@@ -167,11 +184,11 @@ export class Watcher {
 	}
 
 	get key(): string {
-		return JSON.stringify([this.position, this.ordinal, this.since, this.kinds]);
+		return JSON.stringify(this.request);
 	}
 
-	isWaitingAt(key: string): boolean {
-		return this.key === key && !this.hasPages;
+	get signal(): AbortSignal {
+		return this.#lifetime.signal;
 	}
 
 	deliver(page: Reply, settled: boolean): void {
@@ -196,35 +213,22 @@ export class Watcher {
 		this.#notify();
 	}
 
-	fail(error: Error): void {
-		this.#error = error;
-		this.#notify();
-	}
-
-	async take(signal: AbortSignal | undefined): Promise<Page | undefined> {
+	async take(): Promise<Page> {
 		for (;;) {
-			if (this.#error) throw this.#error;
+			this.signal.throwIfAborted();
 			const page = this.#pages.shift();
 			if (page !== undefined) {
 				if (this.due) this.follow.drive();
 				return page;
 			}
-			if (signal?.aborted) return undefined;
-			await new Promise<void>((resolve) => {
-				const wake = () => {
-					signal?.removeEventListener("abort", wake);
-					this.#wake = undefined;
-					resolve();
-				};
-				this.#wake = wake;
-				signal?.addEventListener("abort", wake, { once: true });
-			});
+			await new Promise<void>((resolve) => { this.#wake = resolve; });
 		}
 	}
 
-	release(): void {
+	release(reason?: unknown): void {
 		this.#pages.length = 0;
 		this.due = false;
+		this.#lifetime.abort(reason);
 		this.#notify();
 	}
 

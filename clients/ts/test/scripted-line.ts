@@ -10,7 +10,7 @@ export function scriptedLink(exchange: Exchange) {
 		lines.push([...sessions]);
 		for (const session of sessions) follows.nudge(session);
 	} };
-	const follows: Follows = new Follows((session, request) => readPage({ exchange }, session, request), line);
+	const follows: Follows = new Follows((session, request, signal) => readPage({ exchange }, session, request, signal), line);
 	const link: Link = { exchange, follows };
 	return {
 		link,

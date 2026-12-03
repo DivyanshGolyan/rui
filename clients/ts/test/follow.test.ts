@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { listActivity } from "../src/feed.ts";
-import { RuiUnavailableError } from "../src/errors.ts";
-import { Session } from "../src/sessions.ts";
+import { RuiRequestError, RuiUnavailableError } from "../src/errors.ts";
+import { Session, type Link } from "../src/sessions.ts";
 import { fakeFeed, nextKeys, scriptedLink, settle } from "./scripted-line.ts";
 
 test("TS-14 a commit to a watched Session gives exactly its new rows, in order and without duplicates", { timeout: 5000 }, async () => {
@@ -273,5 +273,64 @@ test("TS-14 a nudge that finds no change keeps the cursor and moves only the tok
 	} finally {
 		controller.abort();
 		await watch.return(undefined);
+	}
+});
+
+test("TS-14 abort withdraws a watcher even while its iterator is paused on a yielded row", { timeout: 5_000 }, async () => {
+	const feed = fakeFeed();
+	feed.append("k7m2qx", "a", "b");
+	const line = scriptedLink(feed.exchange);
+	const controller = new AbortController();
+	const watch = new Session(line.link, "k7m2qx").watch({ signal: controller.signal });
+	assert.deepEqual(await nextKeys(watch, 1), ["a"]);
+	controller.abort();
+	assert.deepEqual(line.lines.at(-1), []);
+	assert.equal((await watch.next()).done, true);
+});
+
+test("TS-14 a refused page ends only the enrolled requests at the same Session cursor", { timeout: 5_000 }, async () => {
+	const feed = fakeFeed(["k7m2qx", "09azvw"]);
+	feed.append("09azvw", "other-session");
+	let release = () => {};
+	const gate = new Promise<void>((resolve) => { release = resolve; });
+	let entered = (_signal: AbortSignal | undefined) => {};
+	const refusedRead = new Promise<AbortSignal | undefined>((resolve) => { entered = resolve; });
+	const refusal = new RuiRequestError("activity_unavailable", "InvalidCursor");
+	let refused = 0;
+	const exchange: Link["exchange"] = async (path, build, _environment, _limits, signal) => {
+		const body = JSON.parse(build("store"));
+		if (body.kinds.length > 0) return feed.exchange(path, build);
+		if (++refused === 1) {
+			entered(signal);
+			await gate;
+		}
+		throw refusal;
+	};
+	const line = scriptedLink(exchange);
+	const session = new Session(line.link, "k7m2qx");
+	const controller = new AbortController();
+	const owner = session.watch({ kinds: [] });
+	const peer = session.watch({ kinds: [] });
+	const leaving = session.watch({ kinds: [], signal: controller.signal });
+	const first = assert.rejects(owner.next(), (error) => error === refusal);
+	const second = assert.rejects(peer.next(), (error) => error === refusal);
+	const leavingNext = leaving.next();
+	const other = new Session(line.link, "09azvw").watch();
+	try {
+		const active = await refusedRead;
+		controller.abort();
+		assert.equal((await leavingNext).done, true);
+		line.changed("k7m2qx");
+		const late = session.watch({ kinds: [] });
+		const lateRefusal = assert.rejects(late.next(), (error) => error === refusal);
+		assert.deepEqual(await nextKeys(other, 1), ["other-session"]);
+		const activeWhileShared = active?.aborted === false;
+		release();
+		await Promise.all([first, second, lateRefusal]);
+		assert.equal(refused, 2, "a post-nudge join starts its own request");
+		assert.ok(activeWhileShared, "other cohort members still own the request after a withdrawal");
+	} finally {
+		release();
+		await other.return(undefined);
 	}
 });

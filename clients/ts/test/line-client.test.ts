@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { RuiRequestError, type Rui } from "../src/index.ts";
+import { RuiRequestError, type Rui, type Session } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import { nextKeys } from "./scripted-line.ts";
-import { emptyPage, failureOf, info, openScriptedLine } from "./scripted-host.ts";
+import { emptyPage, failureOf, info, openScriptedLine, type Step } from "./scripted-host.ts";
 
 const SESSION = "k7m2qx";
 
@@ -122,4 +122,67 @@ test("TS-14 the line's frames drive the reads of the watchers", { timeout: 60_00
 			await close();
 		}
 	});
+});
+
+test("TS-14 abort completes Activity iteration and closes held sockets", { timeout: 30_000 }, async (t) => {
+	const reply = (body: string): Step => ({ kind: "reply", status: 200, body });
+	const hold: Step = { kind: "hold", status: 200, body: "pending", partial: true, receipt: "activity" };
+	const value = { bytes: "2", sha256: "f".repeat(64) };
+	const text = { type: "text", ...value };
+	const parts = { type: "parts", ...value, owner: { message: "1" } };
+	const page = (content: typeof text | typeof parts) => JSON.stringify({
+		...JSON.parse(pageOf([[1, "unused"]])),
+		items: [{ position: "1", ordinal: "0", at: "1", value: { user: { content } } }],
+	});
+	const manifest = JSON.stringify({ value: parts, parts: [{ type: "text", ordinal: "0", ...value }] });
+	const watch = (session: Session, signal: AbortSignal) => session.watch({ signal });
+	const list = (session: Session, signal: AbortSignal) => session.listActivity({ signal });
+	const search = (session: Session, signal: AbortSignal) => session.searchActivity("hello", { signal });
+	const cases = [
+		{ name: "watch page", open: watch, steps: [hold] },
+		{ name: "watch inline text", open: watch, steps: [reply(page(text)), hold] },
+		{ name: "watch parts manifest", open: watch, steps: [reply(page(parts)), hold] },
+		{ name: "watch text part", open: watch, steps: [reply(page(parts)), reply(manifest), hold] },
+		{ name: "finite Activity page", open: list, steps: [hold] },
+		{ name: "finite Activity text", open: list, steps: [reply(page(text)), hold] },
+		{ name: "finite Activity search", open: search, steps: [hold] },
+	];
+	for (const { name, open, steps } of cases) await t.test(name, async (caseTest) => {
+		const { rui, close, receipt } = await openScriptedLine([[]], steps);
+		const controller = new AbortController();
+		try {
+			const iterator = open(rui.getSession(SESSION), controller.signal);
+			const parked = failureOf(iterator.next().then((next) => assert.deepEqual(next, { done: true, value: undefined })));
+			await receipt("activity", "held", AbortSignal.any([caseTest.signal, AbortSignal.timeout(3_000)]));
+			controller.abort();
+			await assert.doesNotReject(receipt("activity", "closed", AbortSignal.any([caseTest.signal, AbortSignal.timeout(1_000)])),
+				"aborting must close the held Activity socket");
+			assert.equal(await parked, undefined);
+			assert.ok(Buffer.isBuffer(await info(rui)));
+		} finally {
+			controller.abort();
+			await close();
+		}
+	});
+});
+
+test("TS-14 a Host page refusal leaves healthy watches of the same Session running", { timeout: 5_000 }, async () => {
+	const refusal = JSON.stringify({ version: WIRE_VERSION, type: "activity_unavailable", code: "InvalidCursor" });
+	const { rui, close } = await openScriptedLine([[]], [
+		{ kind: "reply", status: 409, body: refusal },
+		{ kind: "reply", status: 200, body: pageOf([[1, "healthy"]]) },
+	]);
+	const controller = new AbortController();
+	try {
+		const session = rui.getSession(SESSION);
+		const refused = failureOf(session.watch({ kinds: [], signal: controller.signal }).next());
+		const healthy = Promise.allSettled([nextKeys(session.watch({ signal: controller.signal }), 1)]);
+		const error = await refused;
+		assert.ok(error instanceof RuiRequestError);
+		assert.equal(error.code, "InvalidCursor");
+		assert.deepEqual(await healthy, [{ status: "fulfilled", value: ["healthy"] }]);
+	} finally {
+		controller.abort();
+		await close();
+	}
 });
