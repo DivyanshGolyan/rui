@@ -1592,7 +1592,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             answer.init(sink, home, colour, destination);
             try content(reads, scratch, item, .{ .text = assistant.content }, &answer);
             try answer.finish();
-            try Text.writeBody(sink, "\n");
+            if (assistant.content.length != 0) try Text.writeBody(sink, "\n");
         },
         .tool_result => |result| {
             if (fold == .open) {

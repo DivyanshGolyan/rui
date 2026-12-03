@@ -6,6 +6,22 @@
   ],
   "states": [
     {
+      "name": "empty-answer-after-tools",
+      "note": "A completed zero-byte answer takes no row after the closed tool group",
+      "open": "Check empty answer spacing",
+      "cast": [
+        {
+          "label": "Check empty answer spacing",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["Run the tool demonstration with an empty answer."]
+        }
+      ],
+      "steps": [],
+      "expect": ["✓ 3 steps", "2 failed"],
+      "expect_next": {"✓ 3 steps": "╭"}
+    },
+    {
       "name": "send-optimistic-night",
       "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; capture before the admission deadline with an empty composer",
       "theme": "night",
