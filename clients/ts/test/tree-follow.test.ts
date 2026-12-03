@@ -2,81 +2,67 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Session } from "../src/sessions.ts";
-import { scriptedLink, settle } from "./scripted-line.ts";
+import { activityPage, gatedPages } from "./scripted-line.ts";
 
-test("follow crosses attached tree work after the root Turn ended and yields a forwarded approval", { timeout: 5000 }, async () => {
-	let pages = 0;
-	const controller = new AbortController();
-	const line = scriptedLink(async (path) => {
-		assert.equal(path, "/v1/activity-page");
-		pages++;
-		return Buffer.from(JSON.stringify({
-			delta: "full", since: String(pages), end: String(pages), more: false,
-			queued: { count: "0" },
-			work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: "working", since: "1" }, turn: "1", operation: "1", first_action: null },
-			items: pages === 1 ? [{ position: "1", ordinal: "0", at: "1", value: { turn_ended: { session: "r00t00", turn: "1", ending: "done", content: null } } }]
-				: pages === 2 ? []
-				: [{ position: "2", ordinal: "0", at: "2", value: { approval_requested: { session: "ch1ld1", action: "2", operation: "2", call_ordinal: "0", description: "Fetch page", tool: "fetch_page", server: "docs" } } }],
-		}));
-	});
-	const watch = new Session(line.link, "r00t00").watch({ signal: controller.signal });
-	try {
-		assert.equal((await watch.next()).value?.kind, "turn_ended");
-		const approval = watch.next();
-		await settle();
-		line.changed("r00t00");
-		await settle();
-		assert.equal(pages, 2, "an empty commit page is read and yields nothing");
-		line.changed("r00t00");
-		const value = (await approval).value;
-		assert.equal(value?.kind, "approval_requested");
-		if (value?.kind === "approval_requested") assert.equal(value.sessionId, "ch1ld1");
-		assert.equal(pages, 3);
-	} finally {
-		controller.abort();
-		await watch.return(undefined);
-	}
-});
+const ROOT = "r00t00";
+const CHILD = "ch1ld1";
 
-test("follow crosses an ending-publication gap and the owed Message's next Turn", { timeout: 5000 }, async () => {
-	let pages = 0;
-	const controller = new AbortController();
-	const line = scriptedLink(async (path) => {
-		assert.equal(path, "/v1/activity-page");
-		pages++;
-		const session = pages === 3 ? "ch1ld1" : "r00t00";
-		const turn = pages < 3 ? "1" : pages === 3 ? "2" : "3";
-		return Buffer.from(JSON.stringify({
-			delta: "full", since: String(pages), end: String(pages), more: false,
-			queued: { count: "0" },
-			work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: pages < 5 ? "working" : "finished", since: "1" }, turn: pages < 4 ? "1" : "3", operation: null, first_action: null },
-			items: pages === 2 || pages === 4 ? [] : [{ position: String(pages), ordinal: "0", at: "1", value: { turn_ended: { session, turn, ending: "done", content: null } } }],
-		}));
+function ending(position: string, session: string, turn: string): ReturnType<typeof activityPage>["items"][number] {
+	return {
+		position, ordinal: "0", at: position,
+		value: { turn_ended: { session, turn, operation: turn, ending: "done", code: "done", content: null, report: null } },
+	};
+}
+
+test("following a tree delivers descendant and root work across empty commit pages", { timeout: 5000 }, async (t) => {
+	const approval = {
+		position: "3", ordinal: "0", at: "3",
+		value: { approval_requested: { session: CHILD, action: "2", operation: "2", call_ordinal: "0", description: "Fetch page", tool: "fetch_page", server: "docs" } },
+	};
+	const cases = [
+		{ name: "forwarded approval after the root ends", updates: [
+			{ row: approval, expected: { kind: "approval_requested", session: CHILD } },
+		] },
+		{ name: "child ending before the owed root Turn", updates: [
+			{ row: ending("3", CHILD, "2"), expected: { kind: "turn_ended", session: CHILD, turn: "2" } },
+			{ row: ending("5", ROOT, "3"), expected: { kind: "turn_ended", session: ROOT, turn: "3" } },
+		] },
+	];
+	for (const { name, updates } of cases) await t.test(name, async (caseTest) => {
+		const controller = new AbortController();
+		const line = gatedPages(caseTest.signal);
+		const watch = new Session(line.link, ROOT).watch({ signal: controller.signal });
+		try {
+			const first = watch.next();
+			line.changed(ROOT);
+			(await line.nextPage()).reply(activityPage("1", [ending("1", ROOT, "1")]));
+			const rootEnding = (await first).value;
+			assert.equal(rootEnding?.kind, "turn_ended");
+			assert.equal(rootEnding.turn, "1");
+			let position = 1;
+			for (const { row, expected } of updates) {
+				const pending = watch.next();
+				line.changed(ROOT);
+				const empty = await line.nextPage();
+				assert.equal(empty.body.session, ROOT);
+				assert.equal(empty.body.position, String(position));
+				line.changed(ROOT);
+				empty.reply(activityPage(String(++position), []));
+				const committed = await line.nextPage();
+				assert.equal(committed.body.position, String(position));
+				committed.reply(activityPage(String(++position), [row]));
+				const value = (await pending).value;
+				assert.equal(value?.kind, expected.kind);
+				if (value?.kind === "turn_ended" || value?.kind === "approval_requested") assert.equal(value.sessionId, expected.session);
+				if ("turn" in expected) {
+					assert.equal(value?.kind, "turn_ended");
+					assert.equal(value.turn, expected.turn);
+				}
+			}
+			assert.equal(line.reads.length, 1 + updates.length * 2);
+		} finally {
+			controller.abort();
+			await watch.return(undefined);
+		}
 	});
-	const watch = new Session(line.link, "r00t00").watch({ signal: controller.signal });
-	try {
-		const first = (await watch.next()).value;
-		assert.equal(first?.kind, "turn_ended");
-		if (first?.kind === "turn_ended") assert.equal(first.turn, "1");
-		const ending = watch.next();
-		await settle();
-		line.changed("r00t00");
-		await settle();
-		line.changed("r00t00");
-		const endingValue = (await ending).value;
-		assert.equal(endingValue?.kind, "turn_ended");
-		if (endingValue?.kind === "turn_ended") assert.equal(endingValue.sessionId, "ch1ld1");
-		const next = watch.next();
-		await settle();
-		line.changed("r00t00");
-		await settle();
-		line.changed("r00t00");
-		const nextValue = (await next).value;
-		assert.equal(nextValue?.kind, "turn_ended");
-		if (nextValue?.kind === "turn_ended") assert.equal(nextValue.turn, "3");
-		assert.equal(pages, 5, "each commit is one read; an idle tree between them makes none");
-	} finally {
-		controller.abort();
-		await watch.return(undefined);
-	}
 });

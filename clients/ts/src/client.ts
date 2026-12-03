@@ -108,7 +108,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	#line: Line | undefined;
 	#lineSessions: readonly string[] = [];
 	#silentCloses = 0;
-	#opening = false;
+	#opening: AbortController | undefined;
 	readonly #lineHandler: LineHandler = {
 		frame: (frame) => this.#lineFrame(frame),
 		closed: (line, error) => this.#lineClosed(line, error),
@@ -332,7 +332,10 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		this.#lineSessions = sessions;
 		if (sessions.length === 0) {
 			const line = this.#line;
+			const opening = this.#opening;
 			this.#line = undefined;
+			this.#opening = undefined;
+			opening?.abort();
 			line?.close();
 			return;
 		}
@@ -342,31 +345,35 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 
 	#openLine(): void {
 		if (this.#opening) return;
-		this.#opening = true;
-		this.#connectLine()
-			.catch((error: unknown) => this.follows.fail(error instanceof Error ? error : new RuiUnavailableError(String(error))))
+		const opening = new AbortController();
+		this.#opening = opening;
+		this.#connectLine(opening.signal)
+			.catch((error: unknown) => {
+				if (!opening.signal.aborted) this.follows.fail(error instanceof Error ? error : new RuiUnavailableError(String(error)));
+			})
 			.finally(() => {
-				this.#opening = false;
+				if (this.#opening !== opening) return;
+				this.#opening = undefined;
 				if (this.#lineSessions.length > 0 && !this.#line && !this.#closing && !this.#storeFailed) this.#openLine();
 			});
 	}
 
-	async #connectLine(): Promise<void> {
+	async #connectLine(signal: AbortSignal): Promise<void> {
 		for (let attempt = 1; ; attempt++) {
-			const host = await this.#ready();
+			const host = await this.#ready(signal);
 			try {
-				const line = await Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler: this.#lineHandler });
-				if (!line.isOpen) throw new ConnectionError("the line closed while it opened");
-				if (this.#lineSessions.length === 0 || this.#closing) {
+				const line = await Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler: this.#lineHandler, signal });
+				if (signal.aborted) {
 					line.close();
 					return;
 				}
+				if (!line.isOpen) throw new ConnectionError("the line closed while it opened");
 				this.#line = line;
 				line.watch(this.#lineSessions);
 				return;
 			} catch (error) {
 				if (this.#storeFailed) return;
-				await this.#retryAfter(host, error, attempt > 1);
+				await this.#retryAfter(host, error, attempt > 1, signal);
 			}
 		}
 	}

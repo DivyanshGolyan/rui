@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { RuiRequestError } from "../src/errors.ts";
 import { Session, Sessions, type Link, type ListSessionsOptions } from "../src/sessions.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
-import { scriptedLink, settle } from "./scripted-line.ts";
+import { activityPage, gatedPages } from "./scripted-line.ts";
 
 test("archive and unarchive use one durable intent route", async () => {
 	const bodies: unknown[] = [];
@@ -63,34 +63,36 @@ test("session lists keep archive visibility across pages and expose independent 
 	}
 });
 
-test("archival reaches an idle watcher only through the Host's nudge, and submits no Message", { timeout: 5000 }, async () => {
+test("archival reaches an idle watcher only through the Host's nudge, and submits no Message", { timeout: 5000 }, async (t) => {
 	const controller = new AbortController();
-	let pageReads = 0;
 	let archiveRequests = 0;
-	const line = scriptedLink(async (path) => {
-		if (path === "/v1/control/session-archive") {
-			archiveRequests++;
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", archived: true }, completion: { status: "completed" } }));
-		}
-		assert.equal(path, "/v1/activity-page");
-		pageReads++;
-		return Buffer.from(JSON.stringify({ delta: "full", since: "token", end: "0", items: [], more: false, aggregates: { as_of: "0", call_activity: { total: "0", entries: [] }, queued: { count: "0" } }, work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: "idle" } } }));
+	const line = gatedPages(t.signal, async (path) => {
+		assert.equal(path, "/v1/control/session-archive");
+		archiveRequests++;
+		return Buffer.from(JSON.stringify({ answer: { status: "accepted", archived: true }, completion: { status: "completed" } }));
 	});
 	const session = new Session(line.link, "k7m2qx");
-	const followed = session.watch({ signal: controller.signal }).next();
+	const watch = session.watch({ signal: controller.signal });
 	try {
-		await settle();
-		assert.equal(pageReads, 1);
+		const catchUp = watch.next();
+		line.changed(session.id);
+		(await line.nextPage()).reply(activityPage("1", [{
+			position: "1", ordinal: "0", at: "1", value: { stop: { key: "caught-up", turn: null, cutoff: "1", completion: "completed" } },
+		}]));
+		assert.equal((await catchUp).value?.position, "1");
+		const followed = watch.next();
 		await session.archive();
-		await settle();
-		assert.equal(pageReads, 1, "a local write is not a nudge");
-		line.changed("k7m2qx");
-		await settle();
-		assert.equal(pageReads, 2, "the Host's nudge is what reads the feed");
+		assert.equal(line.reads.length, 1, "a local write is not a nudge");
+		line.changed(session.id);
+		const afterArchive = await line.nextPage();
+		assert.equal(afterArchive.body.position, "1");
+		afterArchive.reply(activityPage("2", []));
 		assert.equal(archiveRequests, 1);
-	} finally {
 		controller.abort();
 		assert.equal((await followed).done, true);
+	} finally {
+		controller.abort();
+		await watch.return(undefined);
 	}
 });
 

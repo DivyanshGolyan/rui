@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { request } from "node:http";
 import type { Socket } from "node:net";
 
@@ -32,7 +33,9 @@ export class Line {
 		this.#handler = handler;
 	}
 
-	static open(options: { socketPath: string; instance: string; handler: LineHandler }): Promise<Line> {
+	static open(options: { socketPath: string; instance: string; handler: LineHandler; signal?: AbortSignal }): Promise<Line> {
+		const { signal } = options;
+		if (signal?.aborted) return Promise.reject(signal.reason);
 		return new Promise((resolve, reject) => {
 			const outgoing = request({
 				socketPath: options.socketPath,
@@ -46,14 +49,27 @@ export class Line {
 					"X-Rui-Host-Instance": options.instance,
 				},
 			});
-			outgoing.on("error", (error) => reject(new ConnectionError(error.message, { cause: error })));
+			const fail = (error: unknown) => {
+				abort?.[Symbol.dispose]();
+				reject(error);
+			};
+			const abort = signal && addAbortListener(signal, () => {
+				fail(signal.reason);
+				outgoing.destroy();
+			});
+			outgoing.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
 			outgoing.on("response", (incoming) => {
 				const chunks: Buffer[] = [];
 				incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
-				incoming.on("error", (error) => reject(new ConnectionError(error.message, { cause: error })));
-				incoming.on("end", () => reject(refusal(incoming.statusCode, Buffer.concat(chunks))));
+				incoming.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
+				incoming.on("end", () => fail(refusal(incoming.statusCode, Buffer.concat(chunks))));
 			});
 			outgoing.on("upgrade", (_incoming, socket, head) => {
+				abort?.[Symbol.dispose]();
+				if (signal?.aborted) {
+					socket.destroy();
+					return;
+				}
 				const line = new Line(socket, options.handler);
 				socket.on("data", (chunk: Buffer) => line.#receive(chunk));
 				socket.on("error", (error) => line.#finish(new ConnectionError(error.message, { cause: error })));

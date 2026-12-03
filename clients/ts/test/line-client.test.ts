@@ -186,3 +186,34 @@ test("TS-14 a Host page refusal leaves healthy watches of the same Session runni
 		await close();
 	}
 });
+
+test("TS-14 a held line upgrade belongs to the currently watched Sessions", { timeout: 15_000 }, async (t) => {
+	const plans = [{ kind: "reply", status: 200, body: pageOf([[1, "live"]]) }] satisfies Step[];
+	for (const peerRemains of [false, true]) await t.test(peerRemains ? "still watched" : "last watcher leaves", async (caseTest) => {
+		const { rui, close, receipt } = await openScriptedLine([[{ holdUpgrade: true }]], plans);
+		const first = new AbortController();
+		const second = new AbortController();
+		const deadline = () => AbortSignal.any([caseTest.signal, AbortSignal.timeout(3_000)]);
+		const remainingSession = peerRemains ? "09azvw" : SESSION;
+		const nextRows = () => nextKeys(rui.getSession(remainingSession).watch({ signal: AbortSignal.any([second.signal, deadline()]) }), 1);
+		try {
+			const pending = rui.getSession(SESSION).watch({ signal: first.signal }).next();
+			await receipt("upgrade", "held", deadline());
+			const survivor = peerRemains ? nextRows() : undefined;
+			first.abort();
+			const rows = Promise.allSettled([survivor ?? nextRows()]);
+			assert.deepEqual(await pending, { done: true, value: undefined });
+			if (peerRemains) {
+				assert.ok(rui.pid);
+				process.kill(rui.pid, "SIGUSR1");
+				await receipt("upgrade", "accepted", deadline());
+			}
+			assert.deepEqual(await rows, [{ status: "fulfilled", value: ["live"] }],
+				peerRemains ? "the existing upgrade must deliver to the surviving watcher" : "the withdrawn socket must close before the replacement can deliver");
+		} finally {
+			first.abort();
+			second.abort();
+			await close();
+		}
+	});
+});
