@@ -465,7 +465,7 @@ def fixture_main(args):
 
         def do_GET(self):
             # A signed-in connection's usage read (ChatGPT's usage endpoint beside its responses path).
-            body = json.dumps(FIXTURE_USAGE if self.path.endswith("/wham/usage") else {"verify_rui_fixture": run.meta["id"]}).encode()
+            body = json.dumps(fixture_usage(int(time.time())) if self.path.endswith("/wham/usage") else {"verify_rui_fixture": run.meta["id"]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
@@ -840,12 +840,13 @@ def tap_main(args):
 
 
 DEFAULT_SERVE = ("codex",)
-# What the fixture answers a signed-in connection's usage read: 47% of the weekly window and all of the 5-hour window
-# used, resetting far ahead so the shown spans stay put.
-FIXTURE_USAGE = {"plan_type": "plus", "rate_limit": {
-    "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": 4102444800},
-    "secondary_window": {"used_percent": 47, "limit_window_seconds": 604800, "reset_at": 4102444800},
-}}
+# What the fixture answers a signed-in connection's usage read: all of the 5-hour window and 47% of the weekly window
+# used, resetting a little more than 2 hours and 3 days from the read.
+def fixture_usage(now):
+    return {"plan_type": "plus", "rate_limit": {
+        "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": now + 2 * 3600 + 7 * 60 + 30},
+        "secondary_window": {"used_percent": 47, "limit_window_seconds": 604800, "reset_at": now + 3 * 86400 + 4 * 3600 + 30},
+    }}
 SERVABLE_PROVIDERS = ("codex", "openai", "chatgpt")
 LAUNCH_ATTEMPTS = 5
 
