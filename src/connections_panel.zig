@@ -70,8 +70,13 @@ pub const Rows = struct {
             }
         }
         const reading = fact.usage orelse {
-            // A browser sign-in sends no usage headers; any other connection simply has not reported yet.
-            rows.add("", "  {s}", .{if (fact.route == .chatgpt_plan) "no usage for browser sign-ins" else "no usage seen yet"});
+            // Only a device-code sign-in reports usage windows; a browser sign-in sends no usage headers, and an API
+            // key or a plain endpoint bills per use with no window to show.
+            rows.add("", "  {s}", .{switch (fact.route) {
+                .chatgpt_device => "no usage seen yet",
+                .chatgpt_plan => "no usage for browser sign-ins",
+                .key_file, .endpoint, .unserved => "no usage limits to show",
+            }});
             return;
         };
         var age_bytes: [32]u8 = undefined;
@@ -186,6 +191,7 @@ test "SUI-183 the Connections reference draws each connection as a block with it
         served("home", "ChatGPT", .chatgpt_plan, null),
         served("lab", "ChatGPT (device code)", .chatgpt_device, null),
         served("odd", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 5, .primary = odd, .secondary = null }),
+        served("team", "API key", .key_file, null),
     };
     const expected = [_][]const u8{
         "work||ChatGPT (device code)",
@@ -205,6 +211,9 @@ test "SUI-183 the Connections reference draws each connection as a block with it
         "odd||ChatGPT (device code)",
         "|  updated just now",
         "|  90-minute  ░░░░░░░░░░  3% used",
+        "|",
+        "team||API key",
+        "|  no usage limits to show",
     };
     var rows: Rows = .{};
     const shown = rows.build(&facts, now, true);
