@@ -7412,7 +7412,19 @@ test "archive row marker survives a clipped name without overlapping the age" {
     state.rows.items[0].archive_state = .archived;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try expectRow((try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments, 40, &.{ .{ "A long archived Sess…", .normal }, .{ "· archived", .quiet }, .{ "now", .quiet } });
+    const Case = struct { width: u16, title: []const u8, age: bool };
+    for ([_]Case{
+        .{ .width = 40, .title = "A long archived Session …", .age = false },
+        .{ .width = 42, .title = "A long archived Session na…", .age = false },
+        .{ .width = 43, .title = "A long archived Session…", .age = true },
+    }) |case| {
+        const segments = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), case.width, .{}, 0)).?.segments;
+        if (case.age) {
+            try expectRow(segments, case.width, &.{ .{ case.title, .normal }, .{ "· archived", .quiet }, .{ "now", .quiet } });
+        } else {
+            try expectRow(segments, case.width, &.{ .{ case.title, .normal }, .{ "· archived", .quiet } });
+        }
+    }
 }
 
 const window_test_page = 5;
