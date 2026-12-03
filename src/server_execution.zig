@@ -1429,7 +1429,7 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
             work.generation = null;
             continue;
         }
-        if (listingCredential(run, kind)) |credential| if (credential.leased()) {
+        if (slotConnection(run, kind)) |found| if (found.served.credential.leased()) {
             work.auth = .waiting;
             continue;
         };
@@ -1437,9 +1437,10 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
     }
 }
 
-fn listingCredential(run: *Run, kind: listing_slot.ListingSlot) ?providers.Credential {
-    const found = run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind) orelse return null;
-    return found.served.credential;
+/// The connection a listing slot reads for: its model list, or else its usage. Every request a slot sends takes its
+/// credential and headers from here, so a slot never sends a request as a connection other than the one it reads for.
+fn slotConnection(run: *Run, kind: listing_slot.ListingSlot) ?providers.Providers.Listed {
+    return run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind);
 }
 
 /// A device-code sign-in lists no models, so its connection's listing slot reads ChatGPT's usage endpoint instead: the
@@ -1483,7 +1484,7 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     defer headers.deinit();
     var source: ?store_module.ModelCatalogSource = null;
     var fields: [1]http.Field = undefined;
-    const request_fields: []const http.Field = if (run.settings.providers.listed(kind)) |found| fields: {
+    const request_fields: []const http.Field = if (slotConnection(run, kind)) |found| fields: {
         try found.served.requestHeaders(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
         work.credential = headers.takeCredential();
         break :fields headers.fields();
@@ -2641,7 +2642,7 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, slots: []Executi
     for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| {
         if (work.auth != .waiting) continue;
         work.auth = .requested;
-        worker.request(listingCredential(run, kind).?.signIn().?);
+        worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
         return true;
     }
     return false;
