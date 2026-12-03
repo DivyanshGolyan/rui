@@ -17,6 +17,7 @@ const server_mcp_relist = @import("server_mcp_relist.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 const UsageAsks = @import("UsageAsks.zig");
+const ConnectionAccounts = @import("ConnectionAccounts.zig");
 const server_host = @import("server_host.zig");
 const execution_owner = @import("execution_owner.zig");
 const server_reply = @import("server_reply.zig");
@@ -66,6 +67,7 @@ pub const Shared = struct {
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
     usage_asks: *UsageAsks,
+    accounts: *ConnectionAccounts,
     scratch_used: *const std.atomic.Value(u64),
     environments: ?*SessionEnvironments,
 };
@@ -92,6 +94,7 @@ pub const Replies = struct {
     lists: *ModelLists,
     usage: *ConnectionUsage,
     usage_asks: *UsageAsks,
+    accounts: *ConnectionAccounts,
     lease: *const platform.StoreLease,
     store: *store_module.Store,
     lifecycle: *Lifecycle,
@@ -120,6 +123,7 @@ pub const Replies = struct {
             .lists = shared.model_lists,
             .usage = shared.usage,
             .usage_asks = shared.usage_asks,
+            .accounts = shared.accounts,
             .lease = shared.lease,
             .store = shared.store,
             .lifecycle = shared.lifecycle,
@@ -335,6 +339,12 @@ pub const Replies = struct {
         if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
         var readings: [connection.max_served]?protocol.UsageReading = undefined;
         const usage = readingsOf(self.usage, entries, &readings);
+        var emails: [connection.max_served]?ConnectionAccounts.Email = undefined;
+        var accounts: [connection.max_served]?[]const u8 = undefined;
+        for (entries, 0..) |entry, index| {
+            emails[index] = self.accounts.get(entry.name);
+            accounts[index] = if (emails[index]) |*email| email.slice() else null;
+        }
         try replyJson(fd, 200, protocol.max_host_info_response_bytes, host_reply.renderHostInfo, .{host_reply.HostInfo{
             .store = self.lease.paths.store_identity.slice(),
             .instance = self.instance,
@@ -346,6 +356,7 @@ pub const Replies = struct {
             .paused = self.lifecycle.turnsHeld(),
             .connections = entries,
             .usage = usage,
+            .accounts = accounts[0..entries.len],
             .doublewrite = self.store.admissionDiagnostic().doublewrite,
             .settings_digest = self.settings_digest,
         }});
@@ -812,6 +823,7 @@ pub const testing_parts = if (builtin.is_test) struct {
             .model_lists = &host.model_lists,
             .usage = &host.usage,
             .usage_asks = &host.usage_asks,
+            .accounts = &host.accounts,
             .scratch_used = &host.scratch_used,
             .environments = host.environments,
         };

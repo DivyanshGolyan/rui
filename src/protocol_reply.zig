@@ -379,6 +379,13 @@ fn usageWindow(wire: ?protocol.UsageWindowWire) !?protocol.UsageWindow {
     return .{ .used_percent = percent, .minutes = minutes, .reset_at = reset_at };
 }
 
+fn accountEmail(text: []const u8) !protocol.AccountEmail {
+    if (!protocol.plainAccount(text)) return error.InvalidHostInfo;
+    var email: protocol.AccountEmail = .{};
+    email.set(text) catch unreachable;
+    return email;
+}
+
 fn connectionFacts(list: anytype) !protocol.Connections {
     if (list.len > provider_route.max_served) return error.InvalidHostInfo;
     var out: protocol.Connections = .{};
@@ -391,7 +398,8 @@ fn connectionFacts(list: anytype) !protocol.Connections {
             .primary = try usageWindow(wire.primary),
             .secondary = try usageWindow(wire.secondary),
         } else null;
-        out.items[out.len] = .{ .name = name, .label = label, .route = item.route, .usage = usage };
+        const account: ?protocol.AccountEmail = if (item.account) |text| try accountEmail(text) else null;
+        out.items[out.len] = .{ .name = name, .label = label, .route = item.route, .account = account, .usage = usage };
         out.len += 1;
     }
     return out;
@@ -4885,6 +4893,30 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     response.len = 0;
     try response.render(host_reply.renderHostInfo, .{none});
     for ((try parseHostInfo(response.slice(), "/sqlite")).ready.capabilities.connections.slice()) |fact| try std.testing.expectEqual(@as(?protocol.UsageReading, null), fact.usage);
+}
+
+test "ACC-2 host info carries each connection's account email to the client's facts, and refuses one that is empty, spaced, quoted, escaped, non-ASCII or too long" {
+    const host_reply = @import("host_reply.zig");
+    var entries: [2]provider_route.Entry = undefined;
+    entries[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
+    entries[1] = .{ .name = connection.Name.parse("home").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
+    const longest = &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*);
+    const accounts = [_]?[]const u8{ longest, null };
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .accounts = &accounts, .doublewrite = null, .settings_digest = null };
+    var response: protocol.ResponseBuffer = .{};
+    try response.render(host_reply.renderHostInfo, .{info});
+    const good = response.slice();
+    const reported = (try parseHostInfo(good, "/sqlite")).ready.capabilities.connections.slice();
+    try std.testing.expectEqualStrings(longest, reported[0].account.?.slice());
+    try std.testing.expect(reported[1].account == null);
+    const swaps = [_][]const u8{ "\"\"", "\"a b@example.com\"", "\"a\\\"b@example.com\"", "\"a\\\\b@example.com\"", "\"a\\u0007@example.com\"", "\"\u{e9}@example.com\"", "\"" ++ @as([protocol.max_account_bytes]u8, @splat('a')) ++ "@example.com\"" };
+    var scratch: [protocol.max_host_info_response_bytes]u8 = undefined;
+    const quoted = "\"" ++ longest ++ "\"";
+    const at = std.mem.indexOf(u8, good, quoted) orelse return error.TestUnexpectedResult;
+    for (swaps) |swap| {
+        const bad = std.fmt.bufPrint(&scratch, "{s}{s}{s}", .{ good[0..at], swap, good[at + quoted.len ..] }) catch return error.TestUnexpectedResult;
+        if (parseHostInfo(bad, "/sqlite")) |_| return error.TestUnexpectedResult else |_| {}
+    }
 }
 
 test "CM-68 a host info reply whose usage numbers are not in the Host's own form is refused" {

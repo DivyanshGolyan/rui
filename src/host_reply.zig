@@ -256,6 +256,7 @@ pub const HostInfo = struct {
     paused: bool,
     connections: []const @import("provider_route.zig").Entry,
     usage: []const ?protocol.UsageReading = &.{},
+    accounts: []const ?[]const u8 = &.{},
     doublewrite: ?[]const u8,
     settings_digest: ?@import("host_settings_handoff.zig").Digest,
 };
@@ -271,7 +272,8 @@ pub fn renderHostInfo(response: protocol.JsonOut, info: HostInfo) !void {
     for (info.connections, 0..) |*entry, index| {
         if (index != 0) try response.append(",");
         const reading: ?protocol.UsageReadingJson = if (index < info.usage.len) if (info.usage[index]) |value| .{ .value = value } else null else null;
-        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, reading });
+        const account: ?protocol.AccountEmailJson = if (index < info.accounts.len) if (info.accounts[index]) |email| .{ .value = email } else null else null;
+        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, account, reading });
     }
     try response.append(shape.connections_tail);
 }

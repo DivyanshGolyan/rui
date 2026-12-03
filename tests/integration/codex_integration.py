@@ -19,7 +19,7 @@ import host_process
 import os_semantics
 from host_process import HostDiagnostics, PauseGate, READY_TRANSPORT, retain_failure_state, start_ready_process
 from control_fixture import raw_request
-from codex_fixture import ACCESS, ACCOUNT, OPENAI_KEY, credentials, expected_user_agent
+from codex_fixture import ACCESS, ACCOUNT, EMAIL_ID, OPENAI_KEY, credentials, expected_user_agent
 
 
 class ManagedHandler(fixture.SuccessHandler):
@@ -754,7 +754,7 @@ def usage_journey():
     private.mkdir(mode=0o700)
     credential_file = private / "codex.json"
     os.environ["RUI_CODEX_CREDENTIAL_FILE"] = str(credential_file)
-    credentials(credential_file)
+    credentials(credential_file, id_token=EMAIL_ID)
     endpoint = fixture.SuccessEndpoint([], {})
     endpoint.RequestHandlerClass = UsageHandler
     endpoint.header_observations = []
@@ -772,12 +772,15 @@ def usage_journey():
     host = None
     complete = False
 
-    def host_usage():
+    def host_connection():
         head, body = raw_request(host.rui_ready_fields["socket"], "/v1/host-info", json.dumps({
             "version": host_process.WIRE_VERSION, "kind": "host_info", "store": str(store),
         }).encode())
         assert b" 200 " in head, head
-        return json.loads(body)["capabilities"]["connections"][0]["usage"]
+        return json.loads(body)["capabilities"]["connections"][0]
+
+    def host_usage():
+        return host_connection()["usage"]
 
     try:
         host = start(store, url)
@@ -789,9 +792,10 @@ def usage_journey():
         for _ in range(5):
             host_usage()
         assert len(endpoint.usage_reads) == 1, "usage was read again within a minute"
+        assert host_connection()["account"] == "ada@example.com", "the usage read's credential did not name its account"
         fixture.stop_host(host)
         host = None
-        print("usage read passed: a device-code connection's usage comes from the usage endpoint on a Host read, once a minute at most")
+        print("usage read passed: a device-code connection's usage and account come from the usage endpoint on a Host read, once a minute at most")
         complete = True
     finally:
         incoming_error = sys.exc_info()[1]

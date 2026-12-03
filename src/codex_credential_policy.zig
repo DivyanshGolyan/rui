@@ -13,12 +13,15 @@ pub const opaque_refresh_seconds: i64 = 8 * 24 * 60 * 60;
 pub const fixture_access_token = "e30.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln";
 pub const fixture_id_token = "e30.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJydWktdGVzdC1hY2NvdW50In0.c2ln";
 pub const fixture_fedramp_id_token = "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoicnVpLXRlc3QtYWNjb3VudCIsImNoYXRncHRfYWNjb3VudF9pc19mZWRyYW1wIjp0cnVlfX0.c2ln";
+/// The fixture account's ID token naming its email, for fixtures that check where an account's email is shown.
+pub const fixture_email_id_token = "e30.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJydWktdGVzdC1hY2NvdW50IiwiZW1haWwiOiJhZGFAZXhhbXBsZS5jb20ifQ.c2ln";
 pub const fixture_account_id = "rui-test-account";
 pub const fixture_client_id = "rui-test-plan-client";
 
 pub fn isFixtureId(id_token: []const u8) bool {
     return std.mem.eql(u8, id_token, fixture_id_token) or
-        std.mem.eql(u8, id_token, fixture_fedramp_id_token);
+        std.mem.eql(u8, id_token, fixture_fedramp_id_token) or
+        std.mem.eql(u8, id_token, fixture_email_id_token);
 }
 
 pub fn Bounded(comptime capacity: usize) type {

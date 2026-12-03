@@ -42,6 +42,7 @@ const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 const usage_fetch = @import("usage_fetch.zig");
 const UsageAsks = @import("UsageAsks.zig");
+const ConnectionAccounts = @import("ConnectionAccounts.zig");
 const model_refusals = @import("model_refusals.zig");
 const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
@@ -186,6 +187,7 @@ pub const Shared = struct {
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
     usage_asks: *UsageAsks,
+    accounts: *ConnectionAccounts,
     environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
     github_environment: ?*const std.process.Environ.Map = null,
@@ -563,6 +565,7 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
             .model_lists = &host.model_lists,
             .usage = &host.usage,
             .usage_asks = &host.usage_asks,
+            .accounts = &host.accounts,
             .environments = host.environments,
             .allowance_diagnostic = &host.allowance_diagnostic,
         };
@@ -1495,6 +1498,9 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     if (usageRead(run.settings.providers, kind)) |found| {
         work.usage_epoch = run.turn_states.bind(found.name, found.served.credential.routingOwner(lease));
     }
+    if (lease) |held| if (run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind)) |found| {
+        run.shared.accounts.observe(found.name, held.accountEmail());
+    };
     const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usageRead(run.settings.providers, kind) != null) usage_fetch.max_response_bytes else model_list.max_response_bytes;
     work.response = try pages.mapZeroed(u8, response_limit);
     try reactor.startListing(kind, &work.fetch, request_fields, work.response.?);
@@ -2775,6 +2781,7 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
+    if (lease) |held| run.shared.accounts.observe(request.provider, held.accountEmail());
     moveSlot(run, slot, .provider, .{
         .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
         .rejection = served.credential.rejection(lease),

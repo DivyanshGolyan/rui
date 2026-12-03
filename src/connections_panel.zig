@@ -10,7 +10,9 @@ const provider_route = @import("provider_route.zig");
 const Panel = @import("widgets/Panel.zig");
 
 const max_line = 96;
-const lines_per_connection = 7;
+const lines_per_connection = 8;
+/// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
+const max_account_cells = 37;
 const max_lines = connection.max_served * lines_per_connection;
 const bar_cells = 10;
 const max_named_days = 999;
@@ -56,6 +58,17 @@ pub const Rows = struct {
         const label = fact.label.slice();
         @memcpy(rows.labels[index][0..label.len], label);
         rows.fields[rows.len - 1].right = rows.labels[index][0..label.len];
+        // The account tells two connections signed in to different ChatGPT accounts apart.
+        if (fact.account) |account| {
+            const email = account.slice();
+            if (email.len <= max_account_cells) {
+                rows.add("", "  {s}", .{email});
+            } else {
+                const mark = if (unicode) "…" else "...";
+                const kept = max_account_cells - (if (unicode) 1 else mark.len);
+                rows.add("", "  {s}{s}", .{ email[0..kept], mark });
+            }
+        }
         const reading = fact.usage orelse {
             // A browser sign-in sends no usage headers; any other connection simply has not reported yet.
             rows.add("", "  {s}", .{if (fact.route == .chatgpt_plan) "no usage for browser sign-ins" else "no usage seen yet"});
@@ -138,6 +151,13 @@ fn served(name: []const u8, label: []const u8, route: protocol.Route, usage: ?pr
     return .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(label).?, .route = route, .usage = usage };
 }
 
+fn signedIn(fact: protocol.ConnectionFact, email: []const u8) protocol.ConnectionFact {
+    var with = fact;
+    with.account = .{};
+    with.account.?.set(email) catch unreachable;
+    return with;
+}
+
 fn rowCells(field: Panel.Field) usize {
     var width: usize = 1 + cellCount(field.label);
     if (field.label.len > 0 and field.value.len > 0) width += 3;
@@ -164,13 +184,14 @@ test "SUI-183 the Connections reference draws each connection as a block with it
     const full: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 300, .reset_at = now + 7 * 60 };
     const odd: protocol.UsageWindow = .{ .used_percent = 3, .minutes = 90, .reset_at = null };
     const facts = [_]protocol.ConnectionFact{
-        served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 12 * 60, .primary = week, .secondary = full }),
+        signedIn(served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 12 * 60, .primary = week, .secondary = full }), "ada@example.com"),
         served("home", "ChatGPT", .chatgpt_plan, null),
         served("lab", "ChatGPT (device code)", .chatgpt_device, null),
         served("odd", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 5, .primary = odd, .secondary = null }),
     };
     const expected = [_][]const u8{
         "work||ChatGPT (device code)",
+        "|  ada@example.com",
         "|  12 m ago",
         "|  weekly  █████░░░░░  47%",
         "|          resets in 3 d 4 h",
@@ -193,7 +214,7 @@ test "SUI-183 the Connections reference draws each connection as a block with it
     var buffer: [128]u8 = undefined;
     for (expected, shown) |want, got| try std.testing.expectEqualStrings(want, text(got, &buffer));
     var ascii: Rows = .{};
-    try std.testing.expectEqualStrings("|  weekly  #####-----  47%", text(ascii.build(&facts, now, false)[2], &buffer));
+    try std.testing.expectEqualStrings("|  weekly  #####-----  47%", text(ascii.build(&facts, now, false)[3], &buffer));
 }
 
 test "SUI-183 the Connections blocks cover each connection's rows in served order for zero, one, many and sixteen connections" {
@@ -228,7 +249,7 @@ test "SUI-183 every Connections row fits the narrowest dialog for the longest na
     const long_minutes: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 999 * 1440 - 1, .reset_at = now + 99 * 86400 + 23 * 3600 };
     const unnamed: protocol.UsageWindow = .{ .used_percent = 0, .minutes = std.math.maxInt(u64), .reset_at = null };
     const facts = [_]protocol.ConnectionFact{
-        served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 400 * 86400, .primary = worst, .secondary = worst }),
+        signedIn(served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 400 * 86400, .primary = worst, .secondary = worst }), &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*)),
         served("x", "ChatGPT", .chatgpt_plan, null),
         served("long", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = long_minutes, .secondary = unnamed }),
     };
@@ -238,6 +259,26 @@ test "SUI-183 every Connections row fits the narrowest dialog for the longest na
             if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
             try std.testing.expect(rowCells(field) <= width);
         }
+    }
+}
+
+test "SUI-183 an account row shows the whole email when it fits the narrowest dialog and cuts it with a mark when not" {
+    const now: u64 = 1_800_000_000;
+    const exact = &(@as([max_account_cells - 12]u8, @splat('a')) ++ "@example.com".*);
+    const over = &(@as([max_account_cells - 11]u8, @splat('b')) ++ "@example.com".*);
+    var buffer: [128]u8 = undefined;
+    var rows: Rows = .{};
+    const cases = [_]struct { email: []const u8, unicode: bool, want: []const u8 }{
+        .{ .email = "x@y", .unicode = true, .want = "|  x@y" },
+        .{ .email = exact, .unicode = true, .want = "|  " ++ exact },
+        .{ .email = over, .unicode = true, .want = "|  " ++ over[0 .. max_account_cells - 1] ++ "…" },
+        .{ .email = over, .unicode = false, .want = "|  " ++ over[0 .. max_account_cells - 3] ++ "..." },
+    };
+    for (cases) |case| {
+        const facts = [_]protocol.ConnectionFact{signedIn(served("w", "ChatGPT (device code)", .chatgpt_device, null), case.email)};
+        const shown = rows.build(&facts, now, case.unicode);
+        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
+        try std.testing.expect(rowCells(shown[1]) <= 40);
     }
 }
 
