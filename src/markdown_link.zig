@@ -1,4 +1,5 @@
 const std = @import("std");
+const Code = @import("markdown_code.zig");
 
 pub const Label = struct {
     const Nested = enum { none, link, image };
@@ -10,32 +11,19 @@ pub const Label = struct {
     nested_open: Nested = .none,
     nested_destination: Destination = .{},
     nested_has_delimiter: bool = false,
-    ticks: u16 = 0,
-    opening_ticks: u16 = 0,
+    code: Code = .{},
     escaped: bool = false,
     literal_ticks: bool = false,
 
     const Result = enum { hold, complete, reject };
 
     pub fn hasOpenCode(self: Label) bool {
-        return self.opening_ticks != 0 and self.opening_ticks != self.ticks;
+        return self.code.unclosed();
     }
 
     pub fn useCodeLookahead(self: *Label, suffix: []const u8) void {
-        if (self.opening_ticks != 0 or self.ticks != 0 or self.escaped or self.literal_ticks) return;
-        const width = tickRun(suffix);
-        var rest = suffix[width..];
-        while (std.mem.indexOfScalar(u8, rest, '`')) |at| {
-            const next = tickRun(rest[at..]);
-            if (next == width) return;
-            rest = rest[at + next ..];
-        }
-        self.literal_ticks = true;
-    }
-
-    fn tickRun(bytes: []const u8) usize {
-        for (bytes, 0..) |byte, index| if (byte != '`') return index;
-        return bytes.len;
+        if (self.code.active() or self.escaped or self.literal_ticks) return;
+        self.literal_ticks = Code.matchingEnd(suffix) == null;
     }
 
     pub fn push(self: *Label, offset: u16, byte: u8, image: bool) Result {
@@ -59,16 +47,13 @@ pub const Label = struct {
         if (self.literal_ticks and byte == '`') return .hold;
         self.literal_ticks = false;
         if (byte == '`' and !self.escaped) {
-            self.ticks += 1;
+            self.code.tick();
             self.nested_close = .none;
             self.image_marker = false;
             return .hold;
         }
-        if (self.ticks != 0) {
-            if (self.opening_ticks == 0) self.opening_ticks = self.ticks else if (self.opening_ticks == self.ticks) self.opening_ticks = 0;
-            self.ticks = 0;
-        }
-        if (self.opening_ticks != 0) return .hold;
+        if (self.code.endRun()) self.code = .{};
+        if (self.code.active()) return .hold;
         const escaped = self.escaped and punctuation(byte);
         self.escaped = !escaped and byte == '\\';
         const nested_close = self.nested_close;

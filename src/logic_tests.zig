@@ -111,6 +111,7 @@ const cores = .{
     .{ "keymap.zig", @import("keymap.zig") },
     .{ "line.zig", @import("line.zig") },
     .{ "line_wire.zig", @import("line_wire.zig") },
+    .{ "markdown_code.zig", @import("markdown_code.zig") },
     .{ "marks.zig", @import("marks.zig") },
     .{ "mcp/arguments.zig", @import("mcp/arguments.zig") },
     .{ "mcp/EventStream.zig", @import("mcp/EventStream.zig") },
