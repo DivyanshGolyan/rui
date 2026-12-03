@@ -5495,9 +5495,11 @@ test "SUI-104 overview End then Up shows the tail title before its age" {
     var ops = fake_operations;
     ops.list = Listing.list;
     const cases = [_]struct { width: u16, prefix: []const u8, age: []const u8 = "" }{
-        .{ .width = 30, .prefix = "ABCDEFGHIJKLMNOPQRSTU" },
-        .{ .width = 36, .prefix = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0" },
-        .{ .width = 37, .prefix = "ABCDEFGHIJKLMNOPQRSTUVW", .age = " 999d" },
+        .{ .width = 30, .prefix = "ABCDEFGHIJKLMNOPQRS" },
+        .{ .width = 36, .prefix = "ABCDEFGHIJKLMNOPQRSTUVWXY" },
+        .{ .width = 37, .prefix = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" },
+        .{ .width = 38, .prefix = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0" },
+        .{ .width = 39, .prefix = "ABCDEFGHIJKLMNOPQRSTUVW", .age = " 999d" },
     };
     const widget_style = @import("widget_style.zig");
     const height = 10;
