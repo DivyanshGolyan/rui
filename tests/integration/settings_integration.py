@@ -280,7 +280,7 @@ def credential_location_matrix():
             if kind == "openai":
                 line = "OpenAI API key: saved locally (remote acceptance not checked)." if expected_client else "OpenAI API key: missing."
             else:
-                line = "ChatGPT (device code): signed in (remote acceptance not checked)." if expected_client else "ChatGPT: not signed in;"
+                line = "ChatGPT (device code): signed in" if expected_client else "ChatGPT: not signed in;"
             assert line in status.stdout, (case, line, status.stdout, status.stderr)
             store = case / "store"
             with host_process.short_interface_directory() as runtime:

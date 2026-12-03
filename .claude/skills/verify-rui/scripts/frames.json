@@ -3856,10 +3856,12 @@
       "expect": [
         "What I changed",
         "retry.zig",
+        "design sketch",
         "pub fn next",
         "Late request  waits 30 s  fails at once",
         "retry policy notes"
       ],
+      "absent": ["[design sketch]"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
