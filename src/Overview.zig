@@ -1635,7 +1635,7 @@ fn flushSaves(self: *Self) !void {
     const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin };
     var failure: ?anyerror = null;
     while (for (self.jobs[0..self.job_count], 0..) |job, index| {
-        if (job == .defaults or job == .move) break index;
+        if (job == .defaults or job == .move or job == .restart) break index;
     } else null) |index| {
         self.job.deinit(self.init.gpa);
         self.job = self.take(index);
@@ -1743,8 +1743,9 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.restart_words = answer.restarted.words;
                 self.restart_shown = .{ .done = answer.restarted.category };
                 // The Host that answered before the restart is gone; read the one that is there now.
-                self.queueHost(null);
-                if (self.state.left) if (answer.restarted.failure) |err| return err;
+                if (self.state.left) {
+                    if (answer.restarted.failure) |err| return err;
+                } else self.queueHost(null);
             } else |err| {
                 self.restart_words.set("could not restart the Host") catch unreachable;
                 self.restart_shown = .{ .done = .failed };
@@ -6748,6 +6749,32 @@ test "Settings' restart of the Host runs off the event loop, shows running until
     overview.answer = .none;
     try std.testing.expectError(error.HostRefused, overview.deliver(error.HostRefused));
     try std.testing.expect(backend.restart_of.?(backend.context).view == .done);
+    // A restart still queued when the terminal leaves is run and reported, whatever it came to.
+    for ([_]?anyerror{ null, error.HostRefused }) |failure| {
+        const Later = struct {
+            var failing: ?anyerror = null;
+            fn run(_: *Self, _: client.Requests) anyerror!Restarted {
+                var out: Restarted = .{ .category = .restarted, .failure = failing };
+                out.words.set("restarted") catch unreachable;
+                return out;
+            }
+        };
+        Later.failing = failure;
+        var later_cancellation: client.Cancellation = .{};
+        var later_ops = fake_operations;
+        later_ops.restart = Later.run;
+        const later = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, later_ops, &later_cancellation);
+        defer later.close();
+        const later_backend = later.overview.settingsBackend();
+        later_backend.restart_host.?(later_backend.context);
+        _ = try later.overview.event(.leave);
+        if (failure) |err| {
+            try std.testing.expectError(err, later.overview.flushSaves());
+        } else {
+            try later.overview.flushSaves();
+        }
+        try std.testing.expect(later_backend.restart_of.?(later_backend.context).view == .done);
+    }
 }
 
 test "A reorder asked before the terminal leaves is written and reported on departure, whatever it came to" {

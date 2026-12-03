@@ -133,7 +133,10 @@ pub fn discover(init: std.process.Init, allocator: std.mem.Allocator, home: []co
 
 pub const Scope = union(enum) {
     all,
+    /// Ordinary start: only an older foreign Host is handed over to the selected build.
     store: []const u8,
+    /// An explicit restart of one Store's Host, under the same policy as `all`: a same-build Host restarts when its saved settings changed.
+    chosen: []const u8,
 };
 
 pub const Options = struct {
@@ -161,7 +164,7 @@ pub const StoreRestart = struct {
 
 /// Restarts this Store's Host so it reads its saved settings. A Host already serving them reads as "no saved change to apply".
 pub fn restartSelected(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, store: []const u8, cancellation: ?*const client.Cancellation) !StoreRestart {
-    var batch = try restart(init, allocator, .{ .home = home, .scope = .{ .store = store }, .cancellation = cancellation });
+    var batch = try restart(init, allocator, .{ .home = home, .scope = .{ .chosen = store }, .cancellation = cancellation });
     defer batch.deinit(allocator);
     const selected = batch.selected(store);
     var out: StoreRestart = .{ .category = switch (selected) {
@@ -182,7 +185,8 @@ pub fn restartSelected(init: std.process.Init, allocator: std.mem.Allocator, hom
 pub fn restart(init: std.process.Init, allocator: std.mem.Allocator, options: Options) !Batch {
     switch (options.scope) {
         .all => {},
-        .store => |directory| return restartStore(init, allocator, options, directory),
+        .store => |directory| return restartStore(init, allocator, options, directory, false),
+        .chosen => |directory| return restartStore(init, allocator, options, directory, true),
     }
     var batch = try discover(init, allocator, options.home, options.cancellation);
     errdefer batch.deinit(allocator);
@@ -221,17 +225,17 @@ pub fn restart(init: std.process.Init, allocator: std.mem.Allocator, options: Op
     return batch;
 }
 
-fn restartStore(init: std.process.Init, allocator: std.mem.Allocator, options: Options, directory: []const u8) !Batch {
+fn restartStore(init: std.process.Init, allocator: std.mem.Allocator, options: Options, directory: []const u8, explicit: bool) !Batch {
     const entries = try allocator.alloc(Entry, 1);
     entries[0] = .{ .state = .{ .outcome = .not_needed } };
     var batch: Batch = .{ .entries = entries };
     errdefer batch.deinit(allocator);
     entries[0].directory = try allocator.dupe(u8, directory);
-    entries[0].state = try storeState(init, allocator, options, directory, &batch.version);
+    entries[0].state = try storeState(init, allocator, options, directory, explicit, &batch.version);
     return batch;
 }
 
-fn storeState(init: std.process.Init, allocator: std.mem.Allocator, options: Options, directory: []const u8, version: *?release.Version) !@FieldType(Entry, "state") {
+fn storeState(init: std.process.Init, allocator: std.mem.Allocator, options: Options, directory: []const u8, explicit: bool, version: *?release.Version) !@FieldType(Entry, "state") {
     process.check(options.cancellation) catch return .{ .outcome = .cancelled };
     var observation = HostLifecycle.observe(allocator, init.io, options.home, directory, options.cancellation) catch |err|
         return .{ .failed = .of(.observation, err) };
@@ -256,7 +260,7 @@ fn storeState(init: std.process.Init, allocator: std.mem.Allocator, options: Opt
     const actual = std.Io.Dir.cwd().realPathFileAlloc(init.io, binary, allocator) catch |err| return .{ .failed = .of(.selection, err) };
     defer allocator.free(actual);
     const selected_is_self = std.mem.eql(u8, actual, try @import("self_executable.zig").path(init.io));
-    if (!activation.startHandoverEligible(observation.managed.observed.foreign, observation.managed.version.order(target.version), selected_is_self)) {
+    if (!explicit and !activation.startHandoverEligible(observation.managed.observed.foreign, observation.managed.version.order(target.version), selected_is_self)) {
         return .{ .outcome = .{ .unsupported = .of(.not_start_eligible) } };
     }
     return .{ .outcome = HostLifecycle.activate(init, allocator, &observation, .same, target.build, target.version, options.cancellation, options.progress) };
