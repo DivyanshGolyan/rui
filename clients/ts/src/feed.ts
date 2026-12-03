@@ -1,3 +1,5 @@
+import { addAbortListener } from "node:events";
+
 
 import type { InterruptTarget, Link, ServedWork } from "./sessions.ts";
 import { ContentIsPartsError, RuiRequestError, RuiUnavailableError } from "./errors.ts";
@@ -137,7 +139,7 @@ function entryOf(row: Row): { entry: FeedEntry; reference: Schemas["ContentValue
 	return { entry, reference: reference && wanted ? reference : undefined };
 }
 
-function activityBody(store: string, session: string, request: { end: string | null; position: string; ordinal: string | null; kinds: readonly FeedKind[]; since: string | null }): string {
+function activityBody(store: string, session: string, request: PageRequest): string {
 	return JSON.stringify({
 		version: WIRE_VERSION,
 		kind: "activity_page",
@@ -193,8 +195,8 @@ export interface PageRequest {
 	kinds: readonly FeedKind[];
 }
 
-export async function readPage(link: Link, session: string, request: PageRequest): Promise<Schemas["ActivityPageReply"]> {
-	const reply = await link.exchange("/v1/activity-page", (store) => activityBody(store, session, request));
+export async function readPage(link: Link, session: string, request: PageRequest, signal?: AbortSignal): Promise<Schemas["ActivityPageReply"]> {
+	const reply = await link.exchange("/v1/activity-page", (store) => activityBody(store, session, request), undefined, undefined, signal);
 	return JSON.parse(reply.toString("utf8")) as Schemas["ActivityPageReply"];
 }
 
@@ -208,31 +210,31 @@ function startOf(after: string | undefined): { position: string; ordinal: string
 
 async function* entriesOf(link: Link, session: string, items: readonly Row[], signal: AbortSignal | undefined): AsyncGenerator<FeedEntry, void, undefined> {
 	for (const row of items) {
-		if (signal?.aborted) return;
+		signal?.throwIfAborted();
 		const { entry, reference } = entryOf(row);
 		if (reference && "content" in entry) {
 			if (reference.type === "parts") {
-				entry.parts = await listParts(link, session, reference.owner);
+				entry.parts = await listParts(link, session, reference.owner, signal);
 				let inline = INLINE_TEXT_BYTES;
 				for (const part of entry.parts) {
 					if (part.type !== "text") continue;
-					if (signal?.aborted) return;
+					signal?.throwIfAborted();
 					const bytes = Number(part.bytes);
 					if (bytes > inline) {
 						part.truncated = true;
 						continue;
 					}
 					inline -= bytes;
-					part.text = (await readPartBytes(link, session, reference.owner, part.ordinal, { prefix: INLINE_TEXT_BYTES })).toString("utf8");
+					part.text = (await readPartBytes(link, session, reference.owner, part.ordinal, { prefix: INLINE_TEXT_BYTES }, signal)).toString("utf8");
 				}
 			} else if (Number(reference.bytes) > INLINE_TEXT_BYTES) {
 				entry.truncated = true;
 			} else {
-				const prefix = await link.exchange("/v1/activity-content", (store) => contentBody(store, session, row), undefined, { prefix: INLINE_TEXT_BYTES });
+				const prefix = await link.exchange("/v1/activity-content", (store) => contentBody(store, session, row), undefined, { prefix: INLINE_TEXT_BYTES }, signal);
 				entry.text = prefix.toString("utf8");
 			}
 		}
-		if (signal?.aborted) return;
+		signal?.throwIfAborted();
 		yield entry;
 	}
 }
@@ -240,14 +242,22 @@ async function* entriesOf(link: Link, session: string, items: readonly Row[], si
 export async function* watchActivity(link: Link, session: string, options: WatchOptions = {}, observe?: (target: InterruptTarget | null) => void): AsyncGenerator<FeedEntry, void, undefined> {
 	const follows = link.follows;
 	if (!follows) throw new RuiUnavailableError("this client has no line to follow a Session on");
+	if (options.signal?.aborted) return;
 	const watcher = follows.join(session, { ...startOf(options.after), since: null }, kindsOf(options.kinds));
+	const ended = Symbol("watch canceled by caller");
+	const cancel = () => follows.leave(watcher, ended);
+	const abort = options.signal && addAbortListener(options.signal, cancel);
+	if (abort) addAbortListener(watcher.signal, () => abort[Symbol.dispose]());
+	if (options.signal?.aborted) cancel();
 	try {
 		for (;;) {
-			const page = await watcher.take(options.signal);
-			if (page === undefined) return;
+			const page = await watcher.take();
+			watcher.signal.throwIfAborted();
 			observe?.(servedWork(page.work).interruptTarget);
-			yield* entriesOf(link, session, page.items, options.signal);
+			yield* entriesOf(link, session, page.items, watcher.signal);
 		}
+	} catch (error) {
+		if (error !== ended) throw error;
 	} finally {
 		follows.leave(watcher);
 	}
@@ -261,18 +271,23 @@ export async function* listActivity(link: Link, session: string, options: ListAc
 	const kinds = kindsOf(options.kinds);
 	let { position, ordinal } = startOf(options.after);
 	let end: string | null = null;
-	while (!options.signal?.aborted) {
-		const page = await readPage(link, session, { end, position, ordinal, since: null, kinds });
-		if (page.delta !== "full") throw new Error("the Host answered not_modified to a request with no token");
-		observe?.(servedWork(page.work).interruptTarget);
-		yield* entriesOf(link, session, page.items, options.signal);
-		if (!page.more) return;
-		end = page.end;
-		const last = page.items.at(-1);
-		if (last) {
-			position = last.position;
-			ordinal = last.ordinal;
+	try {
+		while (!options.signal?.aborted) {
+			const page = await readPage(link, session, { end, position, ordinal, since: null, kinds }, options.signal);
+			options.signal?.throwIfAborted();
+			if (page.delta !== "full") throw new Error("the Host answered not_modified to a request with no token");
+			observe?.(servedWork(page.work).interruptTarget);
+			yield* entriesOf(link, session, page.items, options.signal);
+			if (!page.more) return;
+			end = page.end;
+			const last = page.items.at(-1);
+			if (last) {
+				position = last.position;
+				ordinal = last.ordinal;
+			}
 		}
+	} catch (error) {
+		if (!options.signal?.aborted || error !== options.signal.reason) throw error;
 	}
 }
 
@@ -293,16 +308,20 @@ export async function* searchActivity(link: Link, session: string, query: string
 	if (!Number.isInteger(limit) || limit < 1 || limit > PAGE_ROWS) throw new RangeError("limit must be 1–16");
 	const kinds = options.kinds === undefined ? FEED_KINDS : FEED_KINDS.filter((kind) => options.kinds?.includes(kind));
 	let before = options.before === undefined ? null : decodeCursor(options.before);
-	while (!options.signal?.aborted) {
-		const page = JSON.parse((await link.exchange("/v1/activity-search", (store) => JSON.stringify({
-			version: WIRE_VERSION, kind: "activity_search", store, session, query, kinds: [...kinds],
-			before_position: before?.position ?? null, before_ordinal: before?.ordinal ?? null, limit: String(limit),
-		} satisfies Schemas["ActivitySearchRequest"]))).toString("utf8")) as Schemas["ActivitySearchReply"];
-		for (const item of page.items) {
-			if (options.signal?.aborted) return;
-			yield { ...item, cursor: encodeCursor(item.position, item.ordinal) };
+	try {
+		while (!options.signal?.aborted) {
+			const page = JSON.parse((await link.exchange("/v1/activity-search", (store) => JSON.stringify({
+				version: WIRE_VERSION, kind: "activity_search", store, session, query, kinds: [...kinds],
+				before_position: before?.position ?? null, before_ordinal: before?.ordinal ?? null, limit: String(limit),
+			} satisfies Schemas["ActivitySearchRequest"]), undefined, undefined, options.signal)).toString("utf8")) as Schemas["ActivitySearchReply"];
+			for (const item of page.items) {
+				if (options.signal?.aborted) return;
+				yield { ...item, cursor: encodeCursor(item.position, item.ordinal) };
+			}
+			if (page.next === null) return;
+			before = page.next;
 		}
-		if (page.next === null) return;
-		before = page.next;
+	} catch (error) {
+		if (!options.signal?.aborted || error !== options.signal.reason) throw error;
 	}
 }

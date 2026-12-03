@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { addAbortListener, EventEmitter } from "node:events";
 import { mkdtemp, rm, stat, symlink } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -68,7 +68,7 @@ interface Host {
 
 interface Waiter {
 	resolve: (host: Host) => void;
-	reject: (error: Error) => void;
+	reject: (error: unknown) => void;
 }
 
 interface Launch {
@@ -97,18 +97,18 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	readonly #runtimeDir: string;
 	#host: Host | undefined;
 	#child: ChildProcess | undefined;
-	#waiters: Waiter[] = [];
+	readonly #waiters = new Set<Waiter>();
 	readonly #exchanges = new Set<(error: Error) => void>();
 	#backoff = FIRST_RESTART_MS;
 	#restart: NodeJS.Timeout | undefined;
 	#closing: Promise<void> | undefined;
 	#dead: Error | undefined;
 	#storeFailed: RuiStoreFailedError | undefined;
-	readonly follows: Follows = new Follows((session, request) => readPage(this, session, request), { watch: (sessions) => this.#watchLine(sessions) });
+	readonly follows: Follows = new Follows((session, request, signal) => readPage(this, session, request, signal), { watch: (sessions) => this.#watchLine(sessions) });
 	#line: Line | undefined;
 	#lineSessions: readonly string[] = [];
 	#silentCloses = 0;
-	#opening = false;
+	#opening: AbortController | undefined;
 	readonly #lineHandler: LineHandler = {
 		frame: (frame) => this.#lineFrame(frame),
 		closed: (line, error) => this.#lineClosed(line, error),
@@ -208,18 +208,25 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		return this.exchange(path, () => body, environment, limits);
 	}
 
-	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer> {
+	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer> {
 		if (this.#storeFailed) return Promise.reject(this.#storeFailed);
+		if (signal?.aborted) return Promise.reject(signal.reason);
 		return new Promise((resolve, reject) => {
 			const cancellation = new AbortController();
+			const finish = () => {
+				if (!this.#exchanges.delete(fail)) return false;
+				abort?.[Symbol.dispose]();
+				return true;
+			};
 			const fail = (error: unknown) => {
-				if (!this.#exchanges.delete(fail)) return;
+				if (!finish()) return;
 				reject(error);
 				cancellation.abort(error);
 			};
+			const abort = signal && addAbortListener(signal, () => fail(signal.reason));
 			this.#exchanges.add(fail);
 			void this.#runExchange(path, build, environment, limits, cancellation.signal).then((reply) => {
-				if (this.#exchanges.delete(fail)) resolve(reply);
+				if (finish()) resolve(reply);
 			}, fail);
 		});
 	}
@@ -227,7 +234,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	async #runExchange(path: string, build: (store: string) => string, environment: Buffer | undefined, limits: ReplyLimits | undefined, signal: AbortSignal): Promise<Buffer> {
 		let body: string | undefined;
 		for (let retried = false; ; retried = true) {
-			const host = await this.#ready();
+			const host = await this.#ready(signal);
 			signal.throwIfAborted();
 			body ??= build(host.info.store);
 			try {
@@ -269,21 +276,34 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		return this.#host?.info;
 	}
 
-	#ready(): Promise<Host> {
+	#ready(signal?: AbortSignal): Promise<Host> {
 		if (this.#storeFailed) return Promise.reject(this.#storeFailed);
+		if (signal?.aborted) return Promise.reject(signal.reason);
 		if (this.#closing) return Promise.reject(new RuiUnavailableError("the Rui client is closed"));
 		if (this.#host) return Promise.resolve(this.#host);
 		const failed = this.#dead;
 		if (failed) return Promise.reject(failed);
 		this.#restart?.ref();
-		return new Promise((resolve, reject) => this.#waiters.push({ resolve, reject }));
+		return new Promise((resolve, reject) => {
+			const cleanup = () => {
+				this.#waiters.delete(waiter);
+				abort?.[Symbol.dispose]();
+				if (this.#waiters.size === 0) this.#restart?.unref();
+			};
+			const waiter: Waiter = {
+				resolve: (host) => { cleanup(); resolve(host); },
+				reject: (error) => { cleanup(); reject(error); },
+			};
+			const abort = signal && addAbortListener(signal, () => waiter.reject(signal.reason));
+			this.#waiters.add(waiter);
+		});
 	}
 
 	#adopt(host: Host): void {
 		this.#host = host;
 		this.#child = host.child;
 		this.#backoff = FIRST_RESTART_MS;
-		for (const waiter of this.#waiters.splice(0)) waiter.resolve(host);
+		for (const waiter of this.#waiters) waiter.resolve(host);
 		void host.fenced.then((cause) => this.#latchStoreFailed(cause));
 		void host.exited.then(async (exit) => {
 			await waitForObservation(host.outputObserved, OUTPUT_GRACE_MS);
@@ -305,14 +325,17 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 
 	#fail(error: Error): void {
 		this.follows.fail(error);
-		for (const waiter of this.#waiters.splice(0)) waiter.reject(error);
+		for (const waiter of this.#waiters) waiter.reject(error);
 	}
 
 	#watchLine(sessions: readonly string[]): void {
 		this.#lineSessions = sessions;
 		if (sessions.length === 0) {
 			const line = this.#line;
+			const opening = this.#opening;
 			this.#line = undefined;
+			this.#opening = undefined;
+			opening?.abort();
 			line?.close();
 			return;
 		}
@@ -322,31 +345,35 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 
 	#openLine(): void {
 		if (this.#opening) return;
-		this.#opening = true;
-		this.#connectLine()
-			.catch((error: unknown) => this.follows.fail(error instanceof Error ? error : new RuiUnavailableError(String(error))))
+		const opening = new AbortController();
+		this.#opening = opening;
+		this.#connectLine(opening.signal)
+			.catch((error: unknown) => {
+				if (!opening.signal.aborted) this.follows.fail(error instanceof Error ? error : new RuiUnavailableError(String(error)));
+			})
 			.finally(() => {
-				this.#opening = false;
+				if (this.#opening !== opening) return;
+				this.#opening = undefined;
 				if (this.#lineSessions.length > 0 && !this.#line && !this.#closing && !this.#storeFailed) this.#openLine();
 			});
 	}
 
-	async #connectLine(): Promise<void> {
+	async #connectLine(signal: AbortSignal): Promise<void> {
 		for (let attempt = 1; ; attempt++) {
-			const host = await this.#ready();
+			const host = await this.#ready(signal);
 			try {
-				const line = await Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler: this.#lineHandler });
-				if (!line.isOpen) throw new ConnectionError("the line closed while it opened");
-				if (this.#lineSessions.length === 0 || this.#closing) {
+				const line = await Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler: this.#lineHandler, signal });
+				if (signal.aborted) {
 					line.close();
 					return;
 				}
+				if (!line.isOpen) throw new ConnectionError("the line closed while it opened");
 				this.#line = line;
 				line.watch(this.#lineSessions);
 				return;
 			} catch (error) {
 				if (this.#storeFailed) return;
-				await this.#retryAfter(host, error, attempt > 1);
+				await this.#retryAfter(host, error, attempt > 1, signal);
 			}
 		}
 	}
@@ -388,7 +415,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		const delay = this.#backoff;
 		this.#backoff = Math.min(this.#backoff * 2, MAX_RESTART_MS);
 		this.#restart = setTimeout(() => void this.#restartNow(), delay);
-		if (this.#waiters.length === 0) this.#restart.unref();
+		if (this.#waiters.size === 0) this.#restart.unref();
 	}
 
 	async #restartNow(): Promise<void> {

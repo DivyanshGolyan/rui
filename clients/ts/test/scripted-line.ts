@@ -1,16 +1,21 @@
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+
 import { readPage } from "../src/feed.ts";
-import { Follows, type LineControl } from "../src/follow.ts";
+import { Follows, type LineControl, type Page } from "../src/follow.ts";
 import type { Link } from "../src/sessions.ts";
+import { WIRE_VERSION } from "../src/transport.ts";
+import type { components } from "../src/wire.ts";
 
 type Exchange = Link["exchange"];
 
-export function scriptedLink(exchange: Exchange) {
+export function scriptedLink(exchange: Exchange, catchUp = true) {
 	const lines: string[][] = [];
 	const line: LineControl = { watch: (sessions) => {
 		lines.push([...sessions]);
-		for (const session of sessions) follows.nudge(session);
+		if (catchUp) for (const session of sessions) follows.nudge(session);
 	} };
-	const follows: Follows = new Follows((session, request) => readPage({ exchange }, session, request), line);
+	const follows: Follows = new Follows((session, request, signal) => readPage({ exchange }, session, request, signal), line);
 	const link: Link = { exchange, follows };
 	return {
 		link,
@@ -21,42 +26,51 @@ export function scriptedLink(exchange: Exchange) {
 	};
 }
 
-export function fakeFeed(sessions: readonly string[] = ["k7m2qx"]) {
-	const rows = new Map<string, { position: number; key: string }[]>(sessions.map((session) => [session, []]));
-	let reads = 0;
-	const exchange: Exchange = async (path, build) => {
-		if (path !== "/v1/activity-page") throw new Error(`unexpected ${path}`);
-		reads++;
-		const request = JSON.parse(build("store")) as { session: string; position: string; ordinal: string | null; since: string | null };
-		const feed = rows.get(request.session);
-		if (!feed) throw new Error(`unknown session ${request.session}`);
-		const token = `t${feed.length}`;
-		if (request.since === token) return json({ version: "24", type: "activity_page", delta: "not_modified", since: token });
-		const from = Number(request.position);
-		const after = feed.filter((row) => row.position > from);
-		const items = after.slice(0, 16);
-		const last = feed.at(-1)?.position ?? 0;
-		return json({
-			version: "24", type: "activity_page", delta: "full", since: token,
-			items: items.map((row) => ({ position: String(row.position), ordinal: "0", at: "1", value: { stop: { key: row.key, turn: null, cutoff: "1", completion: "completed" } } })),
-			more: after.length > items.length, end: String(last),
-			aggregates: { as_of: String(after.length > items.length ? items.at(-1)?.position ?? last : last), call_activity: { total: "0", entries: [] }, queued: { count: "0" } },
-			work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: "working", since: "1" } },
+type Schemas = components["schemas"];
+
+interface PageExchange {
+	body: Schemas["ActivityPageRequest"];
+	signal: AbortSignal | undefined;
+	reply(page: Schemas["ActivityPageReply"]): void;
+	refuse(error: Error): void;
+}
+
+export function gatedPages(watchdog: AbortSignal, exchange?: Exchange) {
+	const reads: PageExchange[] = [];
+	const entered = new EventEmitter<{ page: [] }>();
+	const line = scriptedLink((path, build, environment, limits, signal) => {
+		if (exchange && path !== "/v1/activity-page") return exchange(path, build, environment, limits, signal);
+		assert.equal(path, "/v1/activity-page");
+		return new Promise((resolve, reject) => {
+			reads.push({
+				body: JSON.parse(build("store")), signal,
+				reply: (page) => resolve(Buffer.from(JSON.stringify(page))),
+				refuse: reject,
+			});
+			entered.emit("page");
 		});
-	};
+	}, false);
+	let taken = 0;
 	return {
-		exchange,
-		append(session: string, ...keys: string[]): void {
-			const feed = rows.get(session);
-			if (!feed) throw new Error(`unknown session ${session}`);
-			for (const key of keys) feed.push({ position: feed.length + 1, key });
+		...line,
+		reads,
+		async nextPage(): Promise<PageExchange> {
+			const index = taken++;
+			while (!reads[index]) await once(entered, "page", { signal: watchdog });
+			return reads[index];
 		},
-		reads: () => reads,
 	};
 }
 
-function json(value: unknown): Buffer {
-	return Buffer.from(JSON.stringify(value));
+export function activityPage(end: string, items: Page["items"], { more = false, since = `t${end}` } = {}): Page {
+	return {
+		version: WIRE_VERSION, type: "activity_page", delta: "full", direction: "forward", end, items, more, since,
+		aggregates: null,
+		work: {
+			creator: null, read_version: "1", revision: "1", workspace: "/work", turn: null, operation: null, first_action: null,
+			actions: { stop: false, interrupt: null, decide: null }, state: { kind: "idle", since: "1" },
+		},
+	};
 }
 
 export async function nextKeys(feed: AsyncIterator<unknown>, count: number): Promise<string[]> {
@@ -73,9 +87,4 @@ function keyOf(entry: unknown): string {
 	const value = entry as { kind: string; key?: string };
 	if (value.kind !== "stop" || value.key === undefined) throw new Error(`unexpected entry ${JSON.stringify(entry)}`);
 	return value.key;
-}
-
-export async function settle(turns = 20): Promise<void> {
-	const { setImmediate: turn } = await import("node:timers/promises");
-	for (let index = 0; index < turns; index++) await turn();
 }

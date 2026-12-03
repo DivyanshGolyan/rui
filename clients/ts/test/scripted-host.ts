@@ -35,7 +35,7 @@ fs.writeFileSync(attemptFile, String(attempt + 1));
 const steps = (${JSON.stringify(plans)})[attempt] ?? [];
 const frames = (${JSON.stringify(lineFrames)})[attempt] ?? [];
 const queue = frames.map((value) => value);
-let lineSocket;
+let lineSocket, releaseUpgrade, heldUpgradeSocket;
 const pump = (socket) => {
   while (queue.length > 0) {
     const value = queue[0];
@@ -48,6 +48,7 @@ const pump = (socket) => {
   }
 };
 process.on("SIGUSR1", () => {
+  if (releaseUpgrade) return releaseUpgrade();
   if (!lineSocket || lineSocket.destroyed || queue[0]?.wait !== true) return;
   queue.shift();
   pump(lineSocket);
@@ -93,23 +94,46 @@ process.stdin.on("data", chunk => {
           return respond(socket, refusal.status, refusal.body);
         }
         upgraded = true;
-        socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n");
-        socket.write(frameOf({ type: "hello", line: 1, instance }));
-        // A frame with silent set is a Host that closes its line after hello, without answering a watch.
-        if (frames.some((value) => value.silent)) return socket.end();
-        lineSocket = socket;
-        socket.on("close", () => { if (lineSocket === socket) lineSocket = undefined; });
-        pump(socket);
-        let pending = Buffer.alloc(0);
-        socket.on("data", bytes => {
-          pending = Buffer.concat([pending, bytes]);
-          while (pending.length >= 4 && pending.length >= 4 + pending.readUInt32BE(0)) {
-            const length = pending.readUInt32BE(0);
-            const value = JSON.parse(pending.subarray(4, 4 + length).toString());
-            pending = pending.subarray(4 + length);
-            if (value.type === "watch") for (const session of value.sessions) socket.write(frameOf({ type: "changed", session }));
-          }
-        });
+        const upgrade = () => {
+          socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n");
+          socket.write(frameOf({ type: "hello", line: 1, instance }));
+          // A frame with silent set is a Host that closes its line after hello, without answering a watch.
+          if (frames.some((value) => value.silent)) return socket.end();
+          lineSocket = socket;
+          socket.on("close", () => { if (lineSocket === socket) lineSocket = undefined; });
+          pump(socket);
+          let pending = Buffer.alloc(0);
+          socket.on("data", bytes => {
+            pending = Buffer.concat([pending, bytes]);
+            while (pending.length >= 4 && pending.length >= 4 + pending.readUInt32BE(0)) {
+              const length = pending.readUInt32BE(0);
+              const value = JSON.parse(pending.subarray(4, 4 + length).toString());
+              pending = pending.subarray(4 + length);
+              if (value.type === "watch") for (const session of value.sessions) socket.write(frameOf({ type: "changed", session }));
+            }
+          });
+        };
+        if (queue[0]?.holdUpgrade) {
+          queue.shift();
+          const release = () => {
+            releaseUpgrade = undefined;
+            upgrade();
+            record("upgrade", "accepted");
+          };
+          releaseUpgrade = release;
+          heldUpgradeSocket = socket;
+          socket.once("close", () => {
+            heldUpgradeSocket = undefined;
+            if (releaseUpgrade === release) releaseUpgrade = undefined;
+            record("upgrade", "closed");
+          });
+          record("upgrade", "held");
+          return;
+        }
+        if (heldUpgradeSocket) {
+          // A replacement may connect before the old close reaches the Host.
+          heldUpgradeSocket.once("close", () => { if (!socket.destroyed) upgrade(); });
+        } else upgrade();
         return;
       }
       const length = Number(/content-length: (\d+)/i.exec(input.slice(0, end))[1]);
@@ -164,7 +188,7 @@ export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][
 	const alive = setInterval(() => {}, 100);
 	return {
 		rui,
-		receipt(name: string, state: "held" | "closed", signal: AbortSignal): Promise<void> {
+		receipt(name: string, state: "held" | "closed" | "accepted", signal: AbortSignal): Promise<void> {
 			const file = join(directory, `${name}.${state}`);
 			return new Promise((resolve, reject) => {
 				signal.throwIfAborted();
