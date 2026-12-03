@@ -1757,7 +1757,7 @@ fi
                 if name == 'qualify-macos.yml':
                     self.assertIn('workflow_call:', workflow)
                 self.assertEqual(workflow.count("publish-caches: 'false'"),
-                                 workflow.count('uses: ./.github/actions/setup'))
+                                 len(re.findall(r'(?m)uses: \./\.github/actions/setup$', workflow)))
         for path in Path('.github/workflows').glob('*.yml'):
             if path.name not in read_only:
                 workflow = path.read_text()
