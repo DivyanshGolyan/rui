@@ -59,6 +59,7 @@ const Link = enum {
 };
 const Boundary = enum { word, prose, other };
 const LinkMode = enum { normal, replay, bare_web };
+const LabelStyle = enum { none, link, image };
 
 pub const Destination = display_text.Target;
 
@@ -96,7 +97,7 @@ link_len: usize = 0,
 link_destination: MarkdownLink.Destination = .{},
 link_label: MarkdownLink.Label = .{},
 link_text_end: usize = 0,
-label_style: enum { none, link, image } = .none,
+label_style: LabelStyle = .none,
 boundary: Boundary = .prose,
 fence_len: usize = 0,
 fence_body_start: usize = 0,
@@ -1022,7 +1023,7 @@ fn showText(self: *Renderer, target: ?Target) !void {
     const text_start: usize = if (target == null) 2 else 1;
     const text_end = self.link_text_end;
     self.releaseHeld(.end);
-    if (target) |link| try self.openTarget(link) else self.label_style = .image;
+    if (target) |link| try self.openTarget(link) else try self.setLabelStyle(.image);
     self.prose_previous = ' ';
     for (self.held[text_start..text_end]) |byte| try self.prose(byte);
     try self.finishLabel();
@@ -1045,7 +1046,11 @@ fn openTarget(self: *Renderer, target: Target) !void {
         },
     }
     try self.out.writeAll(TerminalText.link_end);
-    self.label_style = .link;
+    try self.setLabelStyle(.link);
+}
+
+fn setLabelStyle(self: *Renderer, style: LabelStyle) !void {
+    self.label_style = style;
     try self.transition(self.base());
 }
 
@@ -1054,8 +1059,7 @@ fn finishLabel(self: *Renderer) !void {
     self.escape_next = false;
     self.literal_run = null;
     const linked_label = self.label_style == .link;
-    self.label_style = .none;
-    try self.transition(self.base());
+    try self.setLabelStyle(.none);
     try self.terminal_text.finish(self.out);
     if (linked_label) try self.out.writeAll(TerminalText.link_close);
     self.boundary = .word;
