@@ -765,7 +765,9 @@ test "an overdue pending stream ends before it is sent, even with room on a warm
 }
 
 test "a read cap defers expiry only for streams on that connection" {
-    const harness = try Harness.create(.{ .peer = .{ .on_request = hold }, .inactivity_ns = 100 * ns_per_ms, .io = TestClock.start() });
+    // Interleaved small frames put bytes for every busy stream in the first capped read, so once the frozen clock is past
+    // the limit no later read, capped or drained, can find a busy stream overdue.
+    const harness = try Harness.create(.{ .peer = .{ .on_request = hold, .data_chunk_bytes = 4 * 1024, .interleave = true }, .inactivity_ns = 100 * ns_per_ms, .io = TestClock.start() });
     defer harness.destroy();
     const quiet = try Peer.start(std.testing.allocator, .{ .on_request = hold });
     defer quiet.stop();
@@ -802,6 +804,10 @@ test "a read cap defers expiry only for streams on that connection" {
     try harness.client.drive(&harness.receiver);
     try std.testing.expectEqual(@as(usize, 1), harness.client.finishedCount());
     try std.testing.expectEqual(http.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&silent));
+    for (&busy) |*stream| try std.testing.expect(stream.responseLength() > 0);
+    while ((os.socket.unreadBytes(busy_socket) orelse return error.Unexpected) > 0) try harness.client.drive(&harness.receiver);
+    try harness.client.drive(&harness.receiver);
+    try std.testing.expectEqual(@as(usize, 0), harness.client.finishedCount());
 
     try harness.runUntilFinished(5);
     while (harness.client.nextFinished()) |stream| {
