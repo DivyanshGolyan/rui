@@ -192,8 +192,8 @@ pub fn imageAt(bytes: []const u8) ?Image {
     return null;
 }
 
-/// Decoding can only shrink the destination. A separate buffer preserves the spelling on rejection.
-pub fn decode(raw: []const u8, scratch: []u8) []const u8 {
+/// Return the destination or null if decoding needs more scratch. Keep raw available for literal fallback.
+pub fn decode(raw: []const u8, scratch: []u8) ?[]const u8 {
     if (std.mem.indexOfAny(u8, raw, "\\&") == null) return raw;
     var read: usize = 0;
     var written: usize = 0;
@@ -205,6 +205,7 @@ pub fn decode(raw: []const u8, scratch: []u8) []const u8 {
             if (std.mem.indexOfScalar(u8, candidate, ';')) |end| {
                 var scalar: [4]u8 = undefined;
                 if (reference(candidate[0..end], &scalar)) |bytes| {
+                    if (bytes.len > scratch.len - written) return null;
                     @memcpy(scratch[written..][0..bytes.len], bytes);
                     written += bytes.len;
                     read += end + 2;
@@ -212,6 +213,7 @@ pub fn decode(raw: []const u8, scratch: []u8) []const u8 {
                 }
             }
         }
+        if (written == scratch.len) return null;
         scratch[written] = raw[read];
         written += 1;
         read += 1;

@@ -934,7 +934,7 @@ fn linkByte(self: *Renderer, byte: u8) !void {
                 if (self.held[0] == '!') return self.showText(null);
                 var scratch: [fence_limit]u8 = undefined;
                 const raw = self.held[range.start..range.end];
-                const target = MarkdownLink.decode(raw, &scratch);
+                const target = MarkdownLink.decode(raw, &scratch) orelse return self.dropLink(byte);
                 if (self.markdownLocalParts(target)) |parts| return self.showText(Target{ .local = parts });
                 if (TerminalText.linkTarget(target) or
                     (self.destination == .viewport and session_id.fromLink(target) != null)) return self.showText(Target{ .address = target });
@@ -1953,6 +1953,22 @@ fn replaceAll(buffer: []u8, template: []const u8, with: []const u8) ![]const u8 
 }
 
 test "content_link_render SUI-26 link targets and labels" {
+    {
+        const entity = "&nGt;";
+        const references: [682][entity.len]u8 = @splat(entity.*);
+        const path = "/abc" ++ std.mem.asBytes(&references).*;
+        var exact: [4096]u8 = undefined;
+        const decoded = MarkdownLink.decode(path, &exact).?;
+        try std.testing.expectEqual(exact.len, decoded.len);
+        try std.testing.expectEqualStrings("/abc", decoded[0..4]);
+        var expanded = std.mem.window(u8, decoded[4..], 6, 6);
+        while (expanded.next()) |reference| try std.testing.expectEqualStrings("\u{226b}\u{20d2}", reference);
+        try std.testing.expect(MarkdownLink.decode(path ++ entity, &exact) == null);
+        try std.testing.expect(MarkdownLink.decode(path ++ "x", &exact) == null);
+
+        const overflow = "[x](" ++ path ++ entity ++ ")";
+        try expectRendered(overflow ++ " [next](/tmp/next)", overflow ++ " " ++ comptime linked("file:///tmp/next", "next"));
+    }
     {
         try expectRendered("See [review](rui-session:k7m2qx).", "See " ++ comptime linked("rui-session:k7m2qx", "review") ++ ".");
         for ([_][]const u8{
