@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const Waker = @import("os").Waker;
 const job = @import("job.zig");
 const Resolver = @This();
@@ -9,7 +9,7 @@ pub const Job = job.Job(Resolver);
 pub const max_addresses = 8;
 
 port: u16,
-host: [h2.max_host_bytes + 1]u8,
+host: [http.max_host_bytes + 1]u8,
 count: u8,
 addresses: [max_addresses]Address,
 
@@ -48,8 +48,28 @@ pub const Address = struct {
     }
 };
 
+/// The addresses a host connects to without a lookup: an IP literal, or `localhost` as 127.0.0.1
+/// then ::1. `len == 0` means the host needs a lookup.
+pub const Pinned = struct {
+    addresses: [2]Address = undefined,
+    len: u8 = 0,
+
+    pub fn of(host: []const u8, port: u16) Pinned {
+        if (Address.literal(host, port)) |address| return .{ .addresses = .{ address, undefined }, .len = 1 };
+        if (!http.isLoopbackHost(host)) return .{};
+        return .{
+            .addresses = .{ Address.literal("127.0.0.1", port).?, Address.literal("::1", port).? },
+            .len = 2,
+        };
+    }
+
+    pub fn get(self: *const Pinned, index: u8) ?Address {
+        return if (index < self.len) self.addresses[index] else null;
+    }
+};
+
 pub fn start(waker: *Waker, host: []const u8, port: u16) ?*Job {
-    std.debug.assert(host.len <= h2.max_host_bytes);
+    std.debug.assert(host.len <= http.max_host_bytes);
     var lookup: Resolver = .{ .port = port, .host = undefined, .count = 0, .addresses = undefined };
     @memcpy(lookup.host[0..host.len], host);
     lookup.host[host.len] = 0;
@@ -138,6 +158,26 @@ test "literal addresses" {
     try std.testing.expectEqual(@as(u8, 1), v6.storage.addr[15]);
     try std.testing.expect(Address.literal("localhost", 443) == null);
     try std.testing.expect(Address.literal("api.openai.com", 443) == null);
+
+    const pinned_v4 = Pinned.of("127.0.0.1", 8443);
+    try std.testing.expectEqual(@as(u8, 1), pinned_v4.len);
+    try std.testing.expectEqual(@as(c_uint, std.c.AF.INET), pinned_v4.get(0).?.family);
+    try std.testing.expect(pinned_v4.get(1) == null);
+    const pinned_v6 = Pinned.of("::1", 8443);
+    try std.testing.expectEqual(@as(u8, 1), pinned_v6.len);
+    try std.testing.expectEqual(@as(c_uint, std.c.AF.INET6), pinned_v6.get(0).?.family);
+    try std.testing.expect(pinned_v6.get(1) == null);
+    for ([_][]const u8{ "localhost", "LOCALHOST" }) |host| {
+        const pinned = Pinned.of(host, 8443);
+        try std.testing.expectEqual(@as(u8, 2), pinned.len);
+        try std.testing.expectEqual(@as(c_uint, std.c.AF.INET), pinned.get(0).?.family);
+        try std.testing.expectEqual(@as(c_uint, std.c.AF.INET6), pinned.get(1).?.family);
+        try std.testing.expectEqual(@as(u16, 8443), std.mem.bigToNative(u16, pinned.get(0).?.storage.port));
+        try std.testing.expectEqual(@as(u16, 8443), std.mem.bigToNative(u16, pinned.get(1).?.storage.port));
+        try std.testing.expect(pinned.get(2) == null);
+    }
+    try std.testing.expectEqual(@as(u8, 0), Pinned.of("api.openai.com", 443).len);
+    try std.testing.expectEqual(@as(u8, 0), Pinned.of("api.localhost", 443).len);
 }
 
 test "families alternate, the first answer's family leading, and both fit" {

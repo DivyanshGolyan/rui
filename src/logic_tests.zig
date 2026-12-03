@@ -9,6 +9,7 @@ const cores = .{
     .{ "action_value_limits.zig", @import("action_value_limits.zig") },
     .{ "ActionConsent.zig", @import("ActionConsent.zig") },
     .{ "activity_facts.zig", @import("activity_facts.zig") },
+    .{ "activity_group.zig", @import("activity_group.zig") },
     .{ "activity_read.zig", @import("activity_read.zig") },
     .{ "activity_reply.zig", @import("activity_reply.zig") },
     .{ "answer_link_click.zig", @import("answer_link_click.zig") },
@@ -75,12 +76,17 @@ const cores = .{
     .{ "feed_reads.zig", @import("feed_reads.zig") },
     .{ "find_tools_words.zig", @import("find_tools_words.zig") },
     .{ "first_line.zig", @import("first_line.zig") },
+    .{ "github_discussion.zig", @import("github_discussion.zig") },
+    .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
     .{ "github_pr_watch.zig", @import("github_pr_watch.zig") },
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
+    .{ "github_rest_link.zig", @import("github_rest_link.zig") },
     .{ "github_watch_origin.zig", @import("github_watch_origin.zig") },
-    .{ "h2/connection_state.zig", @import("h2/connection_state.zig") },
-    .{ "h2/job_state.zig", @import("h2/job_state.zig") },
+    .{ "github_workflow_attempt.zig", @import("github_workflow_attempt.zig") },
+    .{ "github_workflow_attempt_baseline.zig", @import("github_workflow_attempt_baseline.zig") },
+    .{ "github_workflow_poll.zig", @import("github_workflow_poll.zig") },
+    .{ "github_workflow_requests.zig", @import("github_workflow_requests.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
@@ -92,8 +98,8 @@ const cores = .{
     .{ "host_settings_handoff.zig", @import("host_settings_handoff.zig") },
     .{ "hosted_action.zig", @import("hosted_action.zig") },
     .{ "HostStartupWait.zig", @import("HostStartupWait.zig") },
-    .{ "http1/Parser.zig", @import("http1/Parser.zig") },
-    .{ "http1/request.zig", @import("http1/request.zig") },
+    .{ "http/connection_state.zig", @import("http/connection_state.zig") },
+    .{ "http/job_state.zig", @import("http/job_state.zig") },
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
     .{ "input_media.zig", @import("input_media.zig") },
     .{ "input_parts.zig", @import("input_parts.zig") },
@@ -123,14 +129,17 @@ const cores = .{
     .{ "message_admission.zig", @import("message_admission.zig") },
     .{ "message_agent_arguments.zig", @import("message_agent_arguments.zig") },
     .{ "message_observation.zig", @import("message_observation.zig") },
+    .{ "message_reveal.zig", @import("message_reveal.zig") },
     .{ "model_capability.zig", @import("model_capability.zig") },
     .{ "model_catalog.zig", @import("model_catalog.zig") },
     .{ "model_catalog_snapshot.zig", @import("model_catalog_snapshot.zig") },
+    .{ "model_choice_step.zig", @import("model_choice_step.zig") },
     .{ "model_evidence.zig", @import("model_evidence.zig") },
     .{ "model_list.zig", @import("model_list.zig") },
     .{ "model_picker.zig", @import("model_picker.zig") },
     .{ "model_picker_view.zig", @import("model_picker_view.zig") },
     .{ "model_refresh_state.zig", @import("model_refresh_state.zig") },
+    .{ "model_refusals.zig", @import("model_refusals.zig") },
     .{ "models_dev.zig", @import("models_dev.zig") },
     .{ "mutation_answer.zig", @import("mutation_answer.zig") },
     .{ "mysql_limits.zig", @import("mysql_limits") },
@@ -233,6 +242,7 @@ const cores = .{
     .{ "ViewportPosition.zig", @import("ViewportPosition.zig") },
     .{ "widgets/Feed.zig", @import("widgets/Feed.zig") },
     .{ "widgets/key_list_step.zig", @import("widgets/key_list_step.zig") },
+    .{ "widgets/lit.zig", @import("widgets/lit.zig") },
     .{ "wire_field.zig", @import("wire_field.zig") },
     .{ "wire_version.zig", @import("wire_version.zig") },
     .{ "word_search.zig", @import("word_search.zig") },
@@ -246,6 +256,8 @@ test {
     _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
+    _ = @import("github_discussion_compare_test.zig");
+    _ = @import("github_discussion_fetch.zig");
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
     _ = @import("history_memo.zig");
@@ -319,30 +331,44 @@ fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
     return names;
 }
 
+test "the HTTP/1.1 parser stays within the core boundary" {
+    if (core_boundary.check(@embedFile("http1/Parser.zig"), &.{})) |violation| {
+        std.debug.print("http1/Parser.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+        return error.CoreBoundaryViolation;
+    }
+}
+
+test "the HTTP/1.1 request writer stays within the core boundary" {
+    if (core_boundary.check(@embedFile("http1/request.zig"), &.{"Parser.zig"})) |violation| {
+        std.debug.print("http1/request.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+        return error.CoreBoundaryViolation;
+    }
+}
+
 test "the HTTP/2 client's proxy logic stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/proxy.zig"), &.{})) |violation| {
-        std.debug.print("h2/proxy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/proxy.zig"), &.{})) |violation| {
+        std.debug.print("http/proxy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }
 
 test "the HTTP/2 client's policy stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/policy.zig"), &.{})) |violation| {
-        std.debug.print("h2/policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/policy.zig"), &.{})) |violation| {
+        std.debug.print("http/policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }
 
 test "the HTTP/2 client's liveness stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/liveness.zig"), &.{})) |violation| {
-        std.debug.print("h2/liveness.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/liveness.zig"), &.{})) |violation| {
+        std.debug.print("http/liveness.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }
 
 test "the HTTP/2 client's dial policy stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/dial_policy.zig"), &.{"policy.zig"})) |violation| {
-        std.debug.print("h2/dial_policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/dial_policy.zig"), &.{"policy.zig"})) |violation| {
+        std.debug.print("http/dial_policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }

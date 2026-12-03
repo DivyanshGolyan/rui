@@ -824,42 +824,87 @@ def _retain_connection_failure(store, host, diagnostics, endpoint, observed, ses
         print(f"retained connection failure diagnostics: {path}", file=sys.stderr, flush=True)
 
 
-def unsupported_https(root):
+def http1_https(root):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "cert.pem", root / "key.pem")
     tls.set_alpn_protocols(["http/1.1"])
-    endpoint = dispatch.SuccessEndpoint([])
+    endpoint = dispatch.SuccessEndpoint([dispatch.sse_answer("http1-response", "http1-reasoning", "http1-answer", "over http/1.1")[0]])
     endpoint.socket = tls.wrap_socket(endpoint.socket, server_side=True)
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
-    store = root / "non-h2-store"
-    host = dispatch.start_host(
-        store, f"https://localhost:{endpoint.server_port}/responses",
-        "--set", "network.caFile=" + str(str(root / "cert.pem")),
-    )
+    endpoints = {endpoint: thread}
+    processes = []
     try:
-        session = dispatch.configure(root, store, "non-h2-config", None, "gpt-6-sol")
-        dispatch.message(root, store, "non-h2-message", session, "non-h2")
+        thread.start()
+        store = root / "http1-store"
+        host = dispatch.start_host(
+            store, f"https://localhost:{endpoint.server_port}/responses",
+            "--set", "network.caFile=" + str(str(root / "cert.pem")),
+        )
+        processes.append(host)
+        session = dispatch.configure(root, store, "http1-config", None, "gpt-6-sol")
+        dispatch.message(root, store, "http1-message", session, "http1")
         result_deadline = time.monotonic() + 20
         result = dispatch.wait_for(
-            lambda: dispatch.observe(store, "non-h2-message", deadline=result_deadline).get("result"),
-            "non-H2 HTTPS failure", deadline=result_deadline,
+            lambda: dispatch.observe(store, "http1-message", deadline=result_deadline).get("result"),
+            "HTTP/1.1 HTTPS result", deadline=result_deadline,
         )
-        assert result["code"] == "provider_http2_required", result
-        assert endpoint.requests == []
+        assert result["status"] == "completed", result
+        assert len(endpoint.requests) == 1, endpoint.requests
         dispatch.stop_host(host)
-        with sqlite3.connect(store / "rui.sqlite3") as database:
-            attempts = database.execute(
-                "SELECT attempt_ordinal FROM model_operation"
-            ).fetchone()
-            assert attempts == (1,), attempts
-        print(json.dumps({"case": "non_h2_https", "result": result["code"],
-                          "posts": 0, "attempts": attempts[0]}), flush=True)
+        print(json.dumps({"case": "http1_https", "result": result["status"],
+                          "posts": len(endpoint.requests)}), flush=True)
     finally:
+        dispatch.dispose_dispatch(processes, endpoints, [])
+
+
+def http1_gateway(root):
+    endpoint = dispatch.SuccessEndpoint([
+        dispatch.sse_answer("gateway-first", "gateway-first-r", "gateway-first-m", "first")[0],
+        dispatch.sse_answer("gateway-second", "gateway-second-r", "gateway-second-m", "second")[0],
+        dispatch.ResponseSpec(b"forbidden", {}, status=403),
+        dispatch.ResponseSpec(dispatch.sse_answer("gateway-streamed", "gateway-streamed-r", "gateway-streamed-m", "chunked over http/1.1")[0], {}, chunked=True),
+    ])
+    endpoint.h2c = False
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    endpoints = {endpoint: thread}
+    processes = []
+    diagnostics = None
+    try:
+        thread.start()
+        store = root / "http1-gateway-store"
+        host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
+        processes.append(host)
+        diagnostics = HostDiagnostics(host)
+        session = dispatch.configure(root, store, "gateway-config", None, "gpt-6-sol")
+
+        def settle(key, text):
+            dispatch.message(root, store, key, session, text)
+            deadline = time.monotonic() + 20
+            return dispatch.wait_for(
+                lambda: dispatch.observe(store, key, deadline=deadline).get("result"),
+                f"{key} result", deadline=deadline,
+            )
+
+        first = settle("gateway-first-message", "first")
+        second = settle("gateway-second-message", "second")
+        assert first["status"] == "completed" and second["status"] == "completed", (first, second)
+        assert len(endpoint.requests) == 2, endpoint.requests
+        refused = settle("gateway-refused-message", "refused")
+        assert (refused["status"], refused.get("code")) == ("failed", "provider_http_403"), refused
+        assert len(endpoint.requests) == 3, endpoint.requests
+        streamed = settle("gateway-streamed-message", "streamed")
+        assert streamed["status"] == "completed", streamed
+        assert len(endpoint.requests) == 4, endpoint.requests
+        completed = sum(result["status"] == "completed" for result in (first, second, streamed))
         dispatch.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
+        print(json.dumps({"case": "http1_gateway", "completed": completed, "failed": 1,
+                          "refused_code": refused["code"], "posts": len(endpoint.requests)}), flush=True)
+    except BaseException:
+        if diagnostics is not None:
+            print(diagnostics.tail().decode(errors="replace"), file=sys.stderr, flush=True)
+        raise
+    finally:
+        dispatch.dispose_dispatch(processes, endpoints, [])
 
 
 def negotiated_h2_early_error(root, endpoint):
@@ -1056,4 +1101,5 @@ def main():
             endpoint.shutdown()
             endpoint.server_close()
             thread.join(timeout=5)
-        unsupported_https(root)
+        http1_https(root)
+        http1_gateway(root)

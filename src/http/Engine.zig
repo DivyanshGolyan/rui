@@ -1,11 +1,13 @@
 const std = @import("std");
 const c = @import("h2_c");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 const dial_policy = @import("dial_policy.zig");
 const liveness = @import("liveness.zig");
 const Record = @import("Stream.zig");
 const Connection = @import("Connection.zig");
+const H2Session = @import("H2Session.zig");
+const Env = @import("Env.zig");
 const Clock = @import("Clock.zig");
 const Origin = @import("Origin.zig");
 const Waker = @import("os").Waker;
@@ -13,13 +15,13 @@ const tls = @import("tls.zig");
 const Engine = @This();
 
 allocator: std.mem.Allocator,
-options: h2.Options,
+options: http.Options,
 callbacks: *c.nghttp2_session_callbacks,
 session_options: *c.nghttp2_option,
-origins: [h2.max_endpoints]Origin = undefined,
-pending: [h2.max_endpoints]Record.Queue = undefined,
+origins: [http.max_endpoints]Origin = undefined,
+pending: [http.max_endpoints]Record.Queue = undefined,
 origin_count: u8,
-endpoints: [h2.max_endpoints]Endpoint = undefined,
+endpoints: [http.max_endpoints]Endpoint = undefined,
 endpoint_count: u8,
 connections: []Connection,
 connections_len: u32,
@@ -28,21 +30,21 @@ pollfds: []std.c.pollfd,
 timers: Record.List,
 finished: Record.List,
 finished_count: usize,
-scratch: *Connection.Scratch,
+scratch: *Env.Scratch,
 receiver: ?Receiver,
 clock: Clock,
 connection_serial: u64,
 waker: Waker,
 tls_context: ?tls.Context,
 proxy_route: ?Origin.Route,
-env: Connection.Env,
+env: Env,
 
 pub const size = @sizeOf(Engine);
 pub const alignment = @alignOf(Engine);
 
 pub const Receiver = struct {
     context: *anyopaque,
-    observe: *const fn (*anyopaque, *Record, h2.Event) h2.Verdict,
+    observe: *const fn (*anyopaque, *Record, http.Event) http.Verdict,
 };
 
 pub const Endpoint = struct {
@@ -51,14 +53,14 @@ pub const Endpoint = struct {
     path: []const u8,
 };
 
-pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2.Options) h2.InitError!void {
+pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: http.Options) http.InitError!void {
     std.debug.assert(options.stream_capacity > 0 and options.inactivity_ns > 0 and options.connect_timeout_ns > 0);
     var proxy_route: ?Origin.Route = if (options.proxy) |settings| try Origin.Route.init(allocator, settings) else null;
     errdefer if (proxy_route) |*value| value.deinit(allocator);
     var callbacks: ?*c.nghttp2_session_callbacks = null;
     if (c.nghttp2_session_callbacks_new(&callbacks) != 0) return error.OutOfMemory;
     errdefer c.nghttp2_session_callbacks_del(callbacks);
-    Connection.setCallbacks(callbacks.?);
+    H2Session.setCallbacks(callbacks.?);
     var session_options: ?*c.nghttp2_option = null;
     if (c.nghttp2_option_new(&session_options) != 0) return error.OutOfMemory;
     errdefer c.nghttp2_option_del(session_options);
@@ -71,8 +73,8 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     errdefer freeUnwritten(allocator, policy.ConnectionView, views);
     const pollfds = try allocUnwritten(allocator, std.c.pollfd, dial_policy.max_attempts * capacity + 1);
     errdefer freeUnwritten(allocator, std.c.pollfd, pollfds);
-    const scratch = &(try allocUnwritten(allocator, Connection.Scratch, 1))[0];
-    errdefer freeUnwritten(allocator, Connection.Scratch, scratch[0..1]);
+    const scratch = &(try allocUnwritten(allocator, Env.Scratch, 1))[0];
+    errdefer freeUnwritten(allocator, Env.Scratch, scratch[0..1]);
     scratch.chunk_count = 0;
     var waker = try Waker.init();
     errdefer waker.deinit();
@@ -113,6 +115,7 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
         .scratch = self.scratch,
         .tls = &self.tls_context,
         .connect_timeout_ns = options.connect_timeout_ns,
+        .protocol_requirement = options.protocol_requirement,
         .stream_capacity = options.stream_capacity,
         .streams = .{
             .context = self,
@@ -125,9 +128,17 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     };
 }
 
-fn streamsHead(context: *anyopaque, record: *Record, head: h2.Head) h2.Verdict {
+/// One owner for whether a head may reach the receiver: no content coding is
+/// decoded here, so a final head carrying one ends the stream first.
+fn streamsHead(context: *anyopaque, record: *Record, head: http.Head) ?policy.Cause {
     const self: *Engine = @ptrCast(@alignCast(context));
-    return self.observe(record, .{ .head = head });
+    if (head.kind == .final) for (head.fields) |field| {
+        if (std.mem.eql(u8, field.name, "content-encoding") and !policy.identityOnly(field.value)) return .encoded_response;
+    };
+    return switch (self.observe(record, .{ .head = head })) {
+        .accept => null,
+        .refuse => .rejected_headers,
+    };
 }
 
 fn streamsDeliver(context: *anyopaque, record: *Record, iovecs: []std.posix.iovec_const, total: usize) ?policy.Cause {
@@ -194,7 +205,7 @@ pub fn deinit(self: *Engine) void {
     for (self.endpoints[0..self.endpoint_count]) |endpoint| self.allocator.free(endpoint.url);
     if (self.tls_context) |*context| context.deinit();
     if (self.proxy_route) |*via| via.deinit(self.allocator);
-    freeUnwritten(self.allocator, Connection.Scratch, self.scratch[0..1]);
+    freeUnwritten(self.allocator, Env.Scratch, self.scratch[0..1]);
     freeUnwritten(self.allocator, std.c.pollfd, self.pollfds);
     freeUnwritten(self.allocator, policy.ConnectionView, self.views);
     freeUnwritten(self.allocator, Connection, self.connections);
@@ -204,13 +215,13 @@ pub fn deinit(self: *Engine) void {
     self.* = undefined;
 }
 
-pub fn addEndpoint(self: *Engine, url: []const u8) h2.EndpointError!h2.Endpoint {
+pub fn addEndpoint(self: *Engine, url: []const u8) http.EndpointError!http.Endpoint {
     std.debug.assert(self.receiver == null);
-    _ = try h2.parseUrl(url);
-    if (self.endpoint_count == h2.max_endpoints) return error.TooManyEndpoints;
+    _ = try http.parseUrl(url);
+    if (self.endpoint_count == http.max_endpoints) return error.TooManyEndpoints;
     const owned = try self.allocator.dupe(u8, url);
     errdefer self.allocator.free(owned);
-    const parsed = h2.parseUrl(owned) catch unreachable;
+    const parsed = http.parseUrl(owned) catch unreachable;
     if (parsed.scheme == .https and self.tls_context == null) self.tls_context = try tls.Context.init(self.options.trust);
     const origin_index: u8 = for (self.origins[0..self.origin_count], 0..) |origin, index| {
         if (origin.scheme == parsed.scheme and origin.port == parsed.port and std.mem.eql(u8, origin.host, parsed.host))
@@ -226,11 +237,11 @@ pub fn addEndpoint(self: *Engine, url: []const u8) h2.EndpointError!h2.Endpoint 
     return @fromBackingInt(@intCast(self.endpoint_count - 1));
 }
 
-pub fn prepare(self: *Engine, record: *Record, request: h2.Request) h2.PrepareError!void {
+pub fn prepare(self: *Engine, record: *Record, request: http.Request) http.PrepareError!void {
     std.debug.assert(self.receiver == null);
     std.debug.assert(record.state == .idle);
     if (@backingInt(request.endpoint) >= self.endpoint_count) return error.InvalidRequest;
-    if (request.fields.len > h2.max_fields) return error.InvalidRequest;
+    if (request.fields.len > http.max_fields) return error.InvalidRequest;
     if (request.method == .get and switch (request.body) {
         .file => |file| file.length != 0,
         .bytes => |bytes| bytes.len != 0,
@@ -243,7 +254,7 @@ pub fn prepare(self: *Engine, record: *Record, request: h2.Request) h2.PrepareEr
         copied_len += Record.FieldBlock.entryBytes(.{ .name = field.name, .value = field.value });
         block_len += Record.FieldBlock.entryBytes(field);
     }
-    if (copied_len > h2.max_field_block_bytes) return error.InvalidRequest;
+    if (copied_len > http.max_field_block_bytes) return error.InvalidRequest;
     const block = try self.allocator.alloc(u8, block_len);
     var written: usize = 0;
     for (request.fields) |field| {
@@ -275,7 +286,7 @@ fn validFieldName(name: []const u8) bool {
         'a'...'z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
         else => return false,
     };
-    for (h2.owned_fields) |owned| {
+    for (http.owned_fields) |owned| {
         if (std.mem.eql(u8, name, owned)) return false;
     }
     return true;
@@ -344,7 +355,7 @@ fn retireBody(self: *Engine, record: *Record) void {
     _ = self.observe(record, .body_retired);
 }
 
-fn observe(self: *Engine, record: *Record, event: h2.Event) h2.Verdict {
+fn observe(self: *Engine, record: *Record, event: http.Event) http.Verdict {
     const receiver = self.receiver.?;
     return receiver.observe(receiver.context, record, event);
 }
@@ -369,7 +380,7 @@ pub fn hasConnections(self: *const Engine) bool {
     return self.connections_len > 0;
 }
 
-pub fn drive(self: *Engine, receiver: Receiver) h2.DriveError!void {
+pub fn drive(self: *Engine, receiver: Receiver) http.DriveError!void {
     std.debug.assert(self.receiver == null);
     self.receiver = receiver;
     defer self.receiver = null;
@@ -384,7 +395,7 @@ pub fn drive(self: *Engine, receiver: Receiver) h2.DriveError!void {
     self.trimTable();
 }
 
-fn pollReadiness(self: *Engine) h2.DriveError!void {
+fn pollReadiness(self: *Engine) http.DriveError!void {
     const count = self.fillPollfds();
     if (count == 0) return;
     while (true) {
@@ -403,19 +414,7 @@ fn fillPollfds(self: *Engine) usize {
 
 fn advanceSetups(self: *Engine) void {
     const time = self.clock.now();
-    for (self.active()) |*connection| {
-        if (!connection.settingUp()) continue;
-        switch (connection.state) {
-            .resolving => self.settleFailure(connection, connection.finishLookup()),
-            .connecting => self.settleFailure(connection, connection.advanceConnect(time)),
-            .tunneling => if (connection.revents != 0) self.settleFailure(connection, connection.continueTunnel()),
-            .handshaking => if (connection.revents != 0) self.settleFailure(connection, connection.continueHandshake()),
-            .verifying => self.settleFailure(connection, connection.finishVerification()),
-            else => {},
-        }
-        if (connection.settingUp() and time >= connection.setup_deadline_ns)
-            self.setupFailed(connection, .connect_timeout);
-    }
+    for (self.active()) |*connection| self.settleFailure(connection, connection.advanceSetup(time));
 }
 
 fn settleFailure(self: *Engine, connection: *Connection, failure: ?Connection.Failure) void {
@@ -423,6 +422,8 @@ fn settleFailure(self: *Engine, connection: *Connection, failure: ?Connection.Fa
     switch (applied) {
         .setup => |cause| self.setupFailed(connection, cause),
         .lost => |lost| self.lose(connection, lost),
+        // Nothing was sent on this connection, so no stream settles; the next drive opens HTTP/1.1 connections.
+        .redial => connection.close(.abrupt),
     }
 }
 
@@ -472,7 +473,7 @@ fn submitPending(self: *Engine) void {
         for (self.active()) |*connection| {
             if (connection.origin == origin_index and connection.settingUp()) setting_up += 1;
         }
-        var opening = policy.connectionsToOpen(pending.len, setting_up, origin.learned_max_streams);
+        var opening = policy.connectionsToOpen(pending.len, setting_up, origin.maxStreams());
         while (opening > 0 and pending.len > 0) : (opening -= 1) {
             const connection = self.freeConnection() orelse break;
             self.connection_serial += 1;
@@ -500,7 +501,7 @@ fn freeConnection(self: *Engine) ?*Connection {
         return connection;
     }
     for (self.active()) |*connection| {
-        if ((connection.state == .ready or connection.state == .draining) and connection.streams == 0) {
+        if ((connection.state == .ready or connection.state == .draining) and connection.inFlight() == 0) {
             connection.close(.goaway);
             return connection;
         }
@@ -508,7 +509,7 @@ fn freeConnection(self: *Engine) ?*Connection {
     return null;
 }
 
-pub fn retireConnections(self: *Engine, endpoint: h2.Endpoint) void {
+pub fn retireConnections(self: *Engine, endpoint: http.Endpoint) void {
     std.debug.assert(self.receiver == null);
     const origin = self.endpoints[@backingInt(endpoint)].origin;
     for (self.active()) |*connection| {
@@ -534,7 +535,7 @@ fn checkLiveness(self: *Engine) void {
     const time = self.clock.now();
     for (self.active()) |*connection| {
         if (connection.state != .ready and connection.state != .draining) continue;
-        if (connection.state == .draining and connection.streams == 0) {
+        if (connection.state == .draining and connection.inFlight() == 0) {
             connection.close(.abrupt);
             continue;
         }
@@ -550,15 +551,16 @@ fn checkLiveness(self: *Engine) void {
 fn livenessFacts(self: *Engine, connection: *const Connection, time: u64) liveness.Facts {
     var only_idle = true;
     for (self.connections[0..connection.index]) |*other| {
-        if (other.origin == connection.origin and other.state == .ready and other.streams == 0) only_idle = false;
+        if (other.origin == connection.origin and other.state == .ready and other.inFlight() == 0) only_idle = false;
     }
     return .{
         .now_ns = time,
         .last_inbound_ns = connection.last_inbound_ns,
         .ping_sent_ns = connection.ping_sent_ns,
-        .streams = connection.streams,
+        .streams = connection.inFlight(),
         .idle_since_ns = connection.idle_since_ns,
         .is_only_idle = only_idle,
+        .pings = connection.pings(),
     };
 }
 
@@ -614,7 +616,7 @@ fn writeSink(self: *Engine, record: *Record, iovecs: []std.posix.iovec_const, to
     return true;
 }
 
-pub fn wait(self: *Engine, timeout_ms: u32) h2.DriveError!void {
+pub fn wait(self: *Engine, timeout_ms: u32) http.DriveError!void {
     return self.armWait(timeout_ms).block();
 }
 
@@ -623,7 +625,7 @@ pub const Armed = struct {
     timeout_ms: u32,
     waker: *Waker,
 
-    pub fn block(self: Armed) h2.DriveError!void {
+    pub fn block(self: Armed) http.DriveError!void {
         const result = std.c.poll(self.pollfds.ptr, @intCast(self.pollfds.len), @intCast(@min(self.timeout_ms, std.math.maxInt(c_int))));
         if (result < 0 and std.posix.errno(result) != .INTR) return error.PollFailed;
         if (result > 0 and self.pollfds[0].revents != 0) self.waker.drain();

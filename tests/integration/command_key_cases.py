@@ -9,6 +9,8 @@ import tempfile
 import host_process
 from host_launch_fixture import forced_crash_cleanup
 from settings_fixture import frame
+from human_cli_fixture import overview_frame, overview_title, terminal_exit
+from terminal_process import close_pty, open_pty, spawn
 
 
 def command_key_cases(rui):
@@ -22,6 +24,8 @@ def command_key_cases(rui):
         source.chmod(0o600)
         observed = home / "observed"
         env = dict(os.environ, HOME=str(home), SYNTHETIC_AMBIENT_SECRET="not-inherited")
+        for name in ("RUI_STORE", "RUI_ADDRESS", "RUI_SENDER_HANDLE", "RUI_RUNTIME_DIR"):
+            env.pop(name, None)
 
         def flags(command, store):
             connection = {"name": "alpha", "label": "Alpha", "base_url": "https://gateway.example/v1",
@@ -84,6 +88,43 @@ def command_key_cases(rui):
             lines = observed.read_text().splitlines()
             assert lines == before + ["/", str(home), "/usr/local/bin:/usr/bin:/bin", "unset"], lines
             check_store(store)
+
+        store = root / "saved-terminal"
+        saved_marker = root / "saved-command-runs"
+        saved_command = f'printf x >> {shlex.quote(str(saved_marker))}; cat {shlex.quote(str(source))}'
+        connection = json.loads(flags(saved_command, store)[-1].removeprefix("connections="))
+        for key, value in (("providers", "{}"), ("connections", json.dumps(connection, separators=(",", ":"))),
+                           ("models.catalogUrl", "http://127.0.0.1:1/api.json")):
+            result = run(["host", "set", "--store", str(store), key, value])
+            assert result.returncode == 0, (key, result.stderr)
+        config = home / ".config/rui"
+        config.mkdir(parents=True, exist_ok=True, mode=0o700)
+        preferences = config / "preferences"
+        preferences.write_text(f"version=4\nstore={store}\nconnection=alpha\nmodel=gpt-5.5\nnotifications=on\n"
+                               "reasoning_effort=max\npermission_mode=bypass\n")
+        preferences.chmod(0o600)
+        for args in (["host", "settings", "--check", "--store", str(store)],
+                     ["defaults", "inspect"]):
+            result = run(args)
+            assert result.returncode == 0, (args, result.stderr)
+            if args[0] == "defaults":
+                assert json.loads(result.stdout)["next_session"]["local_credential"] == "deferred_command", result.stdout
+            assert not saved_marker.exists(), args
+        master, slave = open_pty()
+        caller = None
+        try:
+            caller = spawn([str(rui), "--store", str(store)], cwd=root, env=env,
+                           stdin=slave, stdout=slave, stderr=subprocess.PIPE)
+            overview_frame(master, overview_title, timeout=30)
+            assert saved_marker.read_text() == "x"
+            os.write(master, b"\x04")
+            _, errors = terminal_exit(caller, master)
+            assert caller.wait(timeout=5) == 0, errors
+        finally:
+            host_process.dispose_all(lambda: host_process.stop_process(caller, timeout=5) if caller else None,
+                                     lambda: close_pty(master), lambda: close_pty(slave),
+                                     lambda: forced_crash_cleanup(store) if saved_marker.exists() else None)
+        check_store(store)
 
         for case, command, expected in (
             ("failure", f'cat {shlex.quote(str(source))}; cat {shlex.quote(str(source))} >&2; exit 2', b"CommandKeyFailed"),

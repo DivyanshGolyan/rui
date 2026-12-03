@@ -54,7 +54,7 @@ On MySQL the plain form keeps an index for each strict foreign key (the one MySQ
 A database team may delete any row of the v1 Store directly, since the plain form has no FOREIGN KEY and Rui ships no deletion command.
 A gone reference target has a typed outcome and is never `CorruptStore`; `src/store/gone.zig` owns the outcome per reference, and references without one (`gone.undecided`) still read as corruption.
 A gone Session already reads as not found where the Host follows it: a gone lane root offers no app tools, a gone ancestor ends the MCP root walk at the last reference followed, and an Attempt whose Session is gone is stale.
-A forward or owed-stop link whose endpoint Session is gone is absent (`src/store/domain/session_link.zig`): it is never picked or delivered, and the Host queues no forward to a gone parent; an owed stop whose cause alone is gone still stops its child, which already reads as stopped through the owed row.
+A forward or owed-stop link whose endpoint Session is gone is absent (`src/store/domain/session_link.zig`): it is never picked or delivered and owes its target no work, a forward already delivered stays in the target's feed, and the Host queues no forward to a gone parent; an owed stop whose cause alone is gone still stops its child, which already reads as stopped through the owed row.
 Wiring the remaining outcomes follows in #2371.
 
 Migration choices a reader of the step text cannot recover:
@@ -263,12 +263,12 @@ A canonical Content Reference is a durable identity, not an open file or transfe
 The Store reuses one read-only blob handle only within a locked entry point and closes it before releasing access.
 Logical readers retain identities, copied windows and decoding cursors, never SQLite handles or read transactions across socket delivery, callbacks or preparation yields.
 For streaming content whose length or known encoded extent exceeds 1 MiB, each reader optionally owns one 128 KiB heap window of copied source bytes, never shared; allocation happens outside Store access, and its failure keeps the original bounded reads rather than fencing the Host.
-One hundred such readers own at most 12.5 MiB of additional payload.
+One hundred such readers own at most 12.5 MiB of additional payload. Explicit range reads fetch only the requested bounded window.
 Private continuation access remains exclusive to the Operation-bound provider view.
 
 Committed content remains available for saved requests, historical Operation views and recovery; temporary cleanup cannot invalidate it, and V1 selects no canonical-content garbage collection or lease.
 Read failures cannot masquerade as EOF or a successful prefix; missing or corrupt required content follows the Host-wide storage-fault boundary.
-Content readers hold no decode window; each hashes what it reads in order from the start and checks the digest at the end.
+Content readers hold no decode window. A traversal from the start hashes what it reads and checks the digest at the end under the same Store access as the final read.
 
 #### Connection recovery and representation bounds
 

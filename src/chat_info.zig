@@ -67,6 +67,7 @@ pub const Backend = struct {
     state: *const fn (*anyopaque) SaveState,
     unconfirmed_key: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: *const fn (*anyopaque) ModelChoice.Snapshot,
+    ask_models: *const fn (*anyopaque) void,
     caps: *const fn (*anyopaque) Caps,
     copied: *const fn (*anyopaque) bool,
 };
@@ -91,7 +92,7 @@ pending: ?usize = null,
 effort_labels: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
 effort_count: usize = 0,
 tool_draft: ?tools.Selection = null,
-tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = undefined,
+tool_checked: [std.enums.values(tools.BuiltInTool).len]bool = @splat(false),
 model_choice: ModelChoice = .{},
 accounts: connection_names.NameSet = .{},
 account_choices: connection_names.NameSet = .{},
@@ -247,7 +248,6 @@ fn bind(self: *Self) void {
         .hover = widget_style.of(caps, .{ .background = .hover }),
         .title = widget_style.of(caps, .{ .colour = .strong, .bold = true }),
         .quiet = widget_style.of(caps, .{ .colour = .quiet }),
-        .rule = widget_style.line(caps, .horizontal),
     };
     self.model_choice.present(.{
         .unicode = caps.unicode,
@@ -305,7 +305,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         2 => {
             self.tool_draft = self.session.builtInTools();
             self.updateTools();
-            self.panel.openChoice(&self.tool_labels, null);
+            self.panel.openChecklist(&tool_labels, &self.tool_checked);
         },
         model_row => self.openModel(),
         account_row => self.openAccounts(),
@@ -335,6 +335,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
 }
 
 fn openModel(self: *Self) void {
+    self.backend.ask_models(self.backend.context);
     self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, self.session.provider, self.session.model.slice());
     if (!self.model_choice.active) self.failures[model_row] = " · models unavailable";
 }
@@ -366,11 +367,14 @@ fn contextReading(self: *const Self) ?session_line.Context {
     return session_line.Context.of(self.session.context_estimate, self.session.compaction_trigger);
 }
 
+const tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = labels: {
+    var names: [std.enums.values(tools.BuiltInTool).len][]const u8 = undefined;
+    for (std.enums.values(tools.BuiltInTool), 0..) |tool, at| names[at] = tools.shown(tool);
+    break :labels names;
+};
+
 fn updateTools(self: *Self) void {
-    inline for (std.enums.values(tools.BuiltInTool), 0..) |tool, at| {
-        const name = comptime tools.shown(tool);
-        self.tool_labels[at] = if (self.tool_draft.?.contains(tool)) "✓ " ++ name else "  " ++ name;
-    }
+    for (std.enums.values(tools.BuiltInTool), 0..) |tool, at| self.tool_checked[at] = self.tool_draft.?.contains(tool);
 }
 
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !void {
@@ -382,7 +386,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
         2 => {
             self.tool_draft.?.toggle(std.enums.values(tools.BuiltInTool)[choice]);
             self.updateTools();
-            self.panel.openChoice(&self.tool_labels, null);
+            self.panel.openChecklist(&tool_labels, &self.tool_checked);
             self.panel.selectChoice(choice);
         },
         else => unreachable,
@@ -644,10 +648,12 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const caps = self.backend.caps(self.backend.context);
     const name = try safe(ctx.arena, self.title());
+    // Only the labels: on the composer box's bottom edge the chat chrome turns the ground around them into the box's line,
+    // leaving one ground cell either side of each, so the name starts two cells in and esc ends one cell early.
     const footer: Footer = .{
         .left = try Panel.displayText(ctx.arena, name, caps.unicode),
-        .right = "esc",
-        .left_inset = 1,
+        .right = "esc ",
+        .left_inset = 2,
         .style = widget_style.of(caps, .{ .colour = .quiet }),
     };
     var surface = try footer.widget().draw(ctx);
@@ -692,6 +698,7 @@ const Fixture = struct {
     edit: ?Edit = null,
     text: [status.max_model_bytes]u8 = undefined,
     archives: usize = 0,
+    model_asks: usize = 0,
     copies: usize = 0,
     copy_notice: @import("session_chrome.zig").Notice(64) = .{},
     menu: ?*const @import("model_picker.zig").Menu = null,
@@ -706,7 +713,7 @@ const Fixture = struct {
         self.session.context_estimate = 18;
     }
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .state = state, .models = models, .caps = caps, .copied = copied };
+        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .state = state, .models = models, .ask_models = askModels, .caps = caps, .copied = copied };
     }
     fn read(raw: *anyopaque, out: *status.Session) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -741,6 +748,10 @@ const Fixture = struct {
     fn models(raw: *anyopaque) ModelChoice.Snapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return .{ .menu = self.menu };
+    }
+    fn askModels(raw: *anyopaque) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.model_asks += 1;
     }
     fn copied(raw: *anyopaque) bool {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -872,6 +883,67 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
     try std.testing.expect(!fixture.edit.?.tools.allowed.contains("bash"));
     try std.testing.expect(fixture.edit.?.tools.allowed.contains("skill"));
     try std.testing.expect(fixture.edit.?.tools.allowed.contains("web_search"));
+}
+
+fn labelRow(surface: vxfw.Surface, label: []const u8) ?u16 {
+    for (0..surface.size.height) |row| {
+        for (label, 0..) |byte, at| {
+            const grapheme = surface.readCell(@intCast(7 + at), @intCast(row)).char.grapheme;
+            if (grapheme.len != 1 or grapheme[0] != byte) break;
+        } else return @intCast(row);
+    }
+    return null;
+}
+
+fn expectMarkOnly(surface: vxfw.Surface, row: u16, current: bool) !void {
+    for (0..surface.size.width) |col| {
+        const grapheme = surface.readCell(@intCast(col), row).char.grapheme;
+        try std.testing.expectEqual(current and col == 5, std.mem.eql(u8, grapheme, "✓"));
+    }
+    try std.testing.expectEqualStrings(if (current) "✓" else " ", surface.readCell(5, row).char.grapheme);
+}
+
+test "Chat info Allowed tools marks checked tools in the column Effort uses and a pick moves only its row" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    fixture.session.tools = try .of(&.{ "bash", "skill", "web_search" });
+    fixture.session.effort_override = false;
+    var page: Self = .{ .backend = fixture.backend() };
+    page.refresh();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 60 }, .cell_size = .{} };
+    page.panel.selected = 0;
+    try press(&page, &ctx, vaxis.Key.enter);
+    const effort = try page.widget().draw(draw_ctx);
+    const effort_mark_row = labelRow(effort.children[0].surface, page.panel.choice.?.labels[0]) orelse return error.TestUnexpectedResult;
+    try expectMarkOnly(effort.children[0].surface, effort_mark_row, true);
+    try press(&page, &ctx, vaxis.Key.escape);
+    page.panel.selected = 2;
+    try press(&page, &ctx, vaxis.Key.enter);
+    const drawn = try page.widget().draw(draw_ctx);
+    for (std.enums.values(tools.BuiltInTool)) |tool| {
+        const row = labelRow(drawn.children[0].surface, tools.shown(tool)) orelse return error.TestUnexpectedResult;
+        const on = switch (tool) {
+            .bash, .skill, .web_search => true,
+            else => false,
+        };
+        try expectMarkOnly(drawn.children[0].surface, row, on);
+    }
+    const find_row = labelRow(drawn.children[0].surface, tools.shown(.find_tools)) orelse return error.TestUnexpectedResult;
+    try @import("testing/app_events.zig").mouse(&ctx, drawn, .{ .col = 7, .row = @intCast(find_row), .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expect(page.tool_draft.?.contains(.find_tools));
+    try std.testing.expectEqual(@as(usize, 1), page.panel.choice.?.selected);
+    const picked = try page.widget().draw(draw_ctx);
+    for (std.enums.values(tools.BuiltInTool)) |tool| {
+        const row = labelRow(picked.children[0].surface, tools.shown(tool)) orelse return error.TestUnexpectedResult;
+        const on = switch (tool) {
+            .bash, .skill, .web_search, .find_tools => true,
+            else => false,
+        };
+        try expectMarkOnly(picked.children[0].surface, row, on);
+    }
 }
 
 test "Chat info read-only rows are skipped by arrows and never activated" {
@@ -1243,7 +1315,7 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
     }
 }
 
-test "Chat info footer stays plain in both themes and widths" {
+test "Chat info footer draws only quiet labels, leaving the edge cells around them as ground, in both themes and widths" {
     var fixture: Fixture = .{};
     fixture.init();
     var page: Self = .{ .backend = fixture.backend() };
@@ -1254,9 +1326,10 @@ test "Chat info footer stays plain in both themes and widths" {
         fixture.background = background;
         const surface = try page.footerWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
         const plain = widget_style.of(fixture.backend().caps(&fixture), .{ .colour = .quiet });
+        // The name starts two cells in and esc ends one cell early: the chat chrome draws the box's line around them.
         for (surface.buffer, 0..) |cell, col| {
             try std.testing.expectEqual(plain, cell.style);
-            const expected = if (col > 0 and col <= page.title().len) page.title()[col - 1] else if (col >= width - 3) "esc"[col - (width - 3)] else ' ';
+            const expected = if (col >= 2 and col < 2 + page.title().len) page.title()[col - 2] else if (col >= width - 4 and col < width - 1) "esc"[col - (width - 4)] else ' ';
             try std.testing.expectEqual(expected, cell.char.grapheme[0]);
         }
     };
@@ -1618,6 +1691,17 @@ test "Chat info Rename recovers refused input without reopening its field" {
     }
 }
 
+test "Chat info Model asks the shared model read before it opens the choice" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    var page: Self = .{ .backend = fixture.backend() };
+    page.refresh();
+    page.openModel();
+    try std.testing.expectEqual(@as(usize, 1), fixture.model_asks);
+    page.openModel();
+    try std.testing.expectEqual(@as(usize, 2), fixture.model_asks);
+}
+
 test "Chat info natural body matches the mock grows by actual Model rows and shrinks on filtering or cancel" {
     const picker = @import("model_picker.zig");
     const entries = comptime blk: {
@@ -1763,10 +1847,19 @@ test "Chat info standalone choices reuse edits hide pending preserve failures an
 }
 
 test "Chat info standalone draw invalidation never falls through to enclosing page" {
+    const picker = @import("model_picker.zig");
+    const entries = comptime blk: {
+        var result: [10]picker.Entry = undefined;
+        // The picker opens focused on the session model, so the replacement lists it: the focus stays put.
+        for (&result, 0..) |*entry, index| entry.* = .{ .id = if (index == 0) "gpt-6.1-sol" else std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        break :blk result;
+    };
+    const menu: picker.Menu = .{ .entries = &entries };
     const Live = struct {
+        const Source = struct { revision: u64 = 0, menu: ?*const picker.Menu = &menu };
         fn read(raw: *anyopaque) ModelChoice.Snapshot {
-            const revision: *u64 = @ptrCast(@alignCast(raw));
-            return .{ .revision = revision.* };
+            const live: *Source = @ptrCast(@alignCast(raw));
+            return .{ .menu = live.menu, .revision = live.revision };
         }
     };
     var fixture: Fixture = .{};
@@ -1777,11 +1870,18 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
     try page.openStandaloneChoice(&events, .model);
-    var revision: u64 = 0;
-    page.model_choice.source = .{ .context = &revision, .read = Live.read };
-    page.model_choice.revision = revision;
-    _ = try page.standaloneWidget().draw(ctx);
-    revision += 1;
+    var live: Live.Source = .{};
+    page.model_choice.source = .{ .context = &live, .read = Live.read };
+    page.model_choice.revision = live.revision;
+    const first = try page.standaloneWidget().draw(ctx);
+    try std.testing.expect(first.size.height > 0);
+    // A revision bump while the menu is still held rebinds the open picker: it stays open on the same menu.
+    live.revision += 1;
+    const rebound = try page.standaloneWidget().draw(ctx);
+    try std.testing.expect(rebound.size.height > 0);
+    try std.testing.expect(page.standaloneOpen());
+    // Releasing the held menu ends the borrow: the draw is empty and does not fall through to the page.
+    live.menu = null;
     const closed = try page.standaloneWidget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), closed.size.height);
     try std.testing.expectEqual(@as(usize, 0), closed.buffer.len);
@@ -1807,13 +1907,13 @@ test "Chat info standalone effort checks the actual Session effort without chang
         page.refresh();
         try press(&page, &ctx, vaxis.Key.enter);
         const actual: ?usize = if (effort == null) 0 else if (effort == .high) 1 else null;
-        try std.testing.expectEqual(if (!explicit) @as(?usize, 0) else actual, page.panel.choice.?.current);
+        try std.testing.expectEqual(if (!explicit) @as(?usize, 0) else actual, page.panel.choice.?.current.one);
         page.cancelChoice();
         try page.openStandaloneChoice(&ctx, .effort);
         try std.testing.expectEqual(@as(usize, 2), page.effort_count);
         try std.testing.expectEqualStrings("model default", page.effort_labels[0]);
         try std.testing.expectEqualStrings("high", page.effort_labels[1]);
-        try std.testing.expectEqual(actual, page.panel.choice.?.current);
+        try std.testing.expectEqual(actual, page.panel.choice.?.current.one);
         for ([_]u16{ 46, 140 }) |width| {
             const drawn = try page.standaloneWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
             for (0..page.effort_count) |row| try std.testing.expectEqualStrings(if (actual == row) "✓" else " ", drawn.readCell(3, @intCast(row + 1)).char.grapheme);
@@ -1883,7 +1983,7 @@ test "Chat info standalone failure retry preserves field-only presentation and t
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(Row.effort, page.standalone.?.row);
     try std.testing.expectEqual(Row.effort, page.standalone.?.row);
-    try std.testing.expectEqual(@as(?usize, 1), page.panel.choice.?.current);
+    try std.testing.expectEqual(@as(?usize, 1), page.panel.choice.?.current.one);
     try press(&page, &ctx, vaxis.Key.enter);
     fixture.state_value = .saved;
     try page.widget().handleEvent(&ctx, .tick);
@@ -1948,7 +2048,7 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
             try std.testing.expectEqualStrings(fixture.session.model.slice(), page.model_choice.current);
         } else {
             const choice = page.panel.choice.?;
-            try std.testing.expectEqualStrings("high", choice.labels[choice.current.?]);
+            try std.testing.expectEqualStrings("high", choice.labels[choice.current.one.?]);
         }
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(before_save + 1, fixture.save_calls);

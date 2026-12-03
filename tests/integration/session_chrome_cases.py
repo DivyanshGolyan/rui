@@ -1,7 +1,8 @@
 from terminal_screen import (BOX_BOTTOM_RIGHT, HORIZONTAL_RULE, PLACEHOLDER, VERTICAL_DIVIDER, chat_footer_row,
-                             cell_width, composer_box, composer_bounds, composer_line, footer_text)
+                             cell_width, composer_box, composer_bounds, composer_line, footer_text, split_pane_row)
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ import time
 
 import model_fixture as fixture
 import canonical_fixture
-from host_process import dispose_all, screen_fixture_root, stop_process
+from host_process import WaitTimeout, dispose_all, screen_fixture_root, stop_process
 from human_cli_fixture import (
     admit,
     assert_chat_info_layout,
@@ -20,6 +21,7 @@ from human_cli_fixture import (
     footer_click,
     assert_model_choice,
     conversation_text,
+    faded_text,
     keyed_frame,
     model_choice_frame,
     model_choice_shown,
@@ -37,10 +39,11 @@ def rows(screen):
     return screen.split("\n")
 
 
-def feed_bottom(screen):
+def feed_end(screen):
+    """The row past the feed's last: the composer's top edge."""
     bounds = composer_bounds(screen)
     assert bounds is not None, ("composer rules", screen)
-    return bounds[0] - 1
+    return bounds[0]
 
 
 def status(screen):
@@ -52,28 +55,34 @@ def footer(screen):
 
 
 def transcript_rows(screen):
-    return [chat_content_row(composer_line(screen, index)) for index in range(feed_bottom(screen) + 1)]
+    return [chat_content_row(composer_line(screen, index)) for index in range(feed_end(screen))]
 
 
-def sent_rows(screen, text):
-    """Indexes of the feed rows that show `text` as a sent message: the bubble's text starts the row, with no queued mark."""
+def feed_text_rows(screen, text):
+    """Indexes of the feed rows that start with `text`: a sent band, or a faded bubble that still waits."""
     if composer_bounds(screen) is None:
         return []
     return [index for index, row in enumerate(transcript_rows(screen)) if row.lstrip().startswith(text)]
 
 
-def tail_rows(screen):
-    shown = transcript_rows(screen)[:-1]
-    start = max((n for n, row in enumerate(shown) if not row.strip()), default=-1) + 1
-    return shown[start:]
+def sent_rows(master, text):
+    """Indexes of the live feed rows that show `text` as a sent band: a faded bubble is not yet sent."""
+    capture = terminal_capture(master)
+    faded = faded_text(capture)
+    return [index for index in feed_text_rows(capture.completed, text) if index not in faded]
+
+
+def bubble_texts(master):
+    """The texts of the faded bubbles on the live screen."""
+    return list(faded_text(terminal_capture(master)).values())
 
 
 def marker(screen):
+    """The way back to the feed's end, centred on the composer's top edge as "─ ↓ ─" or "─ ↓ N new ─"; None when absent."""
     shown = rows(screen)
-    row = shown[feed_bottom(screen)].rstrip() if len(shown) == ROWS else ""
-    if row.endswith(" new") and "↓ " in row:
-        return row[row.rindex("↓ "):]
-    return "↓" if row.endswith("↓") else None
+    bounds = composer_bounds(screen) if len(shown) == ROWS else None
+    found = re.search(r"─ (↓(?: \d+ new)?) ─", shown[bounds[0]]) if bounds is not None else None
+    return found.group(1) if found else None
 
 
 class Chrome:
@@ -200,14 +209,14 @@ def activity_case():
             os.write(master, b"HOLD-QUESTION\r")
             release.set()
             running = chrome.frame(master, b"", lambda screen: "◝ Held call · " in screen)
-            bottom = feed_bottom(running)
+            bottom = feed_end(running)
             tail = transcript_rows(running)[bottom - 1:bottom]
             assert [line for line in transcript_rows(running)[:bottom] if line.startswith(("◝", "◌"))] == tail, running
             assert tail == [tail[-1]] and tail[-1].startswith("◝ Held call · "), running
-            assert transcript_rows(running)[bottom - 1].startswith("◝ Held call · ") and not rows(running)[bottom].strip(), running
+            assert transcript_rows(running)[bottom - 1].startswith("◝ Held call · "), running
             assert tail[-1].removeprefix("◝ Held call · ").rstrip("s").isdigit(), running
             last = footer(running)
-            assert last.startswith("‹ ") and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 73, running
+            assert last.startswith("‹ ") and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 80, running
             admissions = []
             for index in range(3):
                 text = f"WAITING-{index}\nsecond line {index}"
@@ -221,19 +230,23 @@ def activity_case():
                 admissions.append(int(matching[0]["admission"]))
                 count = f"{index + 1} · " if index else ""
                 waiting = chrome.frame(master, b"", lambda screen, count=count, index=index:
-                    f"◌ {count}WAITING-{index}" in screen and composing(screen, "")
-                    and all(not sent_rows(screen, f"WAITING-{i}")
+                    f"{count}WAITING-{index}" in bubble_texts(master) and composing(screen, "")
+                    and all(not sent_rows(master, f"WAITING-{i}")
                         and f"second line {i}" not in screen for i in range(index + 1)))
                 assert "Sending" not in waiting, waiting
             assert admissions == sorted(admissions) and len(set(admissions)) == 3, admissions
-            bottom = feed_bottom(waiting)
-            tail = transcript_rows(waiting)[bottom - 2:bottom]
-            assert [line for line in transcript_rows(waiting)[:bottom] if line.startswith(("◝", "◌"))] == tail, waiting
-            assert tail[-2].startswith("◝ Held call · ") and tail[-1] == "◌ 3 · WAITING-2", waiting
-            assert transcript_rows(waiting)[bottom - 1] == "◌ 3 · WAITING-2" and not rows(waiting)[bottom].strip(), waiting
+            bottom = feed_end(waiting)
+            lines = transcript_rows(waiting)
+            # The 4-row bubble: a ground row, a tinted row, its text, then a tinted row above the composer.
+            text_row = bottom - 2
+            assert faded_text(terminal_capture(master)) == {text_row: "3 · WAITING-2"}, waiting
+            held = [index for index, line in enumerate(lines[:bottom]) if line.startswith("◝")]
+            assert len(held) == 1 and lines[held[0]].startswith("◝ Held call · ") and not any(
+                line.strip() for line in lines[held[0] + 1:text_row]), waiting
+            assert not rows(waiting)[text_row + 1].strip(), waiting
             assert "queued" not in waiting.lower(), waiting
             for index in range(3):
-                assert not sent_rows(waiting, f"WAITING-{index}"), waiting
+                assert not sent_rows(master, f"WAITING-{index}"), waiting
                 assert f"second line {index}" not in waiting, waiting
             assert waiting.count("WAITING-2") == 1, waiting
             assert footer(waiting).endswith("▪ stop"), waiting
@@ -241,9 +254,9 @@ def activity_case():
             done = chrome.frame(master, b"", lambda screen: "HELD-DONE" in screen
                 and "◌" not in screen and "◝" not in screen, timeout=30)
             assert footer(done).startswith("‹ ") and "▪ stop" not in footer(done), done
-            order = [len(sent_rows(done, f"WAITING-{i}")) for i in range(3)]
+            order = [len(sent_rows(master, f"WAITING-{i}")) for i in range(3)]
             assert order == [1, 1, 1], done
-            positions = [sent_rows(done, f"WAITING-{i}")[0] for i in range(3)]
+            positions = [sent_rows(master, f"WAITING-{i}")[0] for i in range(3)]
             assert positions == sorted(positions), done
             assert [done.count(f"second line {i}") for i in range(3)] == [1, 1, 1], done
             assert positions[0] < positions[1] < positions[2], done
@@ -251,7 +264,7 @@ def activity_case():
         finally:
             release.set()
             (chrome.workspace / "release").write_text("")
-    print("session chrome: the running call and its clock, ◌ 3 · the newest waiting Message, ▪ stop; waiting Messages appear only in the queue until applied, then once as bands", flush=True)
+    print("session chrome: the running call and its clock, the faded bubble of the newest waiting Message, ▪ stop; waiting Messages appear only in the queue until applied, then once as bands", flush=True)
 
 
 
@@ -278,10 +291,10 @@ def thinking_queue_case():
                     before_forward=gate_send)
                 try:
                     queued = chrome.frame(master, b"MIDTURN-HI\r", lambda screen:
-                        "◌ MIDTURN-HI" in screen and composing(screen, ""))
-                    assert send_started.wait(8), "local submission never reached the gate"
+                        "MIDTURN-HI" in bubble_texts(master) and composing(screen, ""))
+                    fixture.wait_for(send_started.is_set, "local submission reaching the gate", timeout=8)
                     assert "Thinking" in queued, queued
-                    assert queued.count("MIDTURN-HI") == 1 and not sent_rows(queued, "MIDTURN-HI"), queued
+                    assert queued.count("MIDTURN-HI") == 1 and not sent_rows(master, "MIDTURN-HI"), queued
                     def inspect():
                         return json.loads(run(chrome.home, "session", "inspect", "--store", chrome.store,
                             "--session", session, "--profile", "full"))
@@ -292,21 +305,21 @@ def thinking_queue_case():
                         ready=lambda state: any(m["content"].get("text") == "MIDTURN-HI" for m in state["full"]["messages"]))
                     original = next(m for m in pending["full"]["messages"] if m["content"].get("text") == "MIDTURN-HI")
                     assert original["application"] == "pending" and original["turn"] is None, original
-                    queued = chrome.frame(master, b"", lambda screen: "◌ MIDTURN-HI" in screen)
-                    assert queued.count("MIDTURN-HI") == 1 and not sent_rows(queued, "MIDTURN-HI"), queued
+                    queued = chrome.frame(master, b"", lambda screen: "MIDTURN-HI" in bubble_texts(master))
+                    assert queued.count("MIDTURN-HI") == 1 and not sent_rows(master, "MIDTURN-HI"), queued
                 finally:
                     send_release.set()
                     proxy.close()
                 first_release.set()
                 taken = chrome.frame(master, b"", lambda screen:
-                    "FIRST-DONE" in screen and sent_rows(screen, "MIDTURN-HI") and "Thinking" in screen, timeout=30)
-                assert taken.count("MIDTURN-HI") == 1 and "◌ MIDTURN-HI" not in taken, taken
+                    "FIRST-DONE" in screen and sent_rows(master, "MIDTURN-HI") and "Thinking" in screen, timeout=30)
+                assert taken.count("MIDTURN-HI") == 1 and "MIDTURN-HI" not in bubble_texts(master), taken
                 applied = inspect()
                 matched = next(m for m in applied["full"]["messages"] if m["command_key"] == original["command_key"])
                 assert matched["admission"] == original["admission"] and matched["application"] == "applied", matched
                 next_release.set()
                 done = chrome.frame(master, b"", lambda screen: "SECOND-DONE" in screen, timeout=30)
-                assert done.count("MIDTURN-HI") == 1 and "◌ MIDTURN-HI" not in done, done
+                assert done.count("MIDTURN-HI") == 1 and "MIDTURN-HI" not in bubble_texts(master), done
                 chrome.leave(master, caller)
             finally:
                 first_release.set()
@@ -334,9 +347,9 @@ def pending_second_enter_case():
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/message", lambda response: response,
                 before_forward=gate_send)
             local = chrome.frame(master, b"ORIGINAL-HELD\r", lambda screen:
-                "◌ ORIGINAL-HELD" in screen and composing(screen, ""))
-            assert send_started.wait(8), "original submission never reached the gate"
-            assert local.count("ORIGINAL-HELD") == 1 and not sent_rows(local, "ORIGINAL-HELD"), local
+                "ORIGINAL-HELD" in bubble_texts(master) and composing(screen, ""))
+            fixture.wait_for(send_started.is_set, "original submission reaching the gate", timeout=8)
+            assert local.count("ORIGINAL-HELD") == 1 and not sent_rows(master, "ORIGINAL-HELD"), local
             draft = chrome.frame(master, b"NEXT-ONE\nNEXT-TWO", lambda screen: composing_lines(screen, "NEXT-ONE", "NEXT-TWO"))
             assert composing_lines(draft, "NEXT-ONE", "NEXT-TWO"), draft
             refused = chrome.frame(master, b"\r", lambda screen: "Input still pending" in screen and
@@ -356,7 +369,7 @@ def pending_second_enter_case():
             original = next(m for m in admitted["full"]["messages"] if m["content"].get("text") == "ORIGINAL-HELD")
             assert original["application"] == "pending" and original["turn"] is None, original
             first_release.set()
-            applied_frame = chrome.frame(master, b"", lambda screen: sent_rows(screen, "ORIGINAL-HELD") and
+            applied_frame = chrome.frame(master, b"", lambda screen: sent_rows(master, "ORIGINAL-HELD") and
                 composing_lines(screen, "NEXT-ONE", "NEXT-TWO"), timeout=30)
             assert applied_frame.count("ORIGINAL-HELD") == 1, applied_frame
             applied = inspect()
@@ -406,9 +419,12 @@ def stopped_local_input_case():
 
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/activity-page", hold_activity)
             try:
-                assert read_started.wait(8), "Activity response was not gated"
+                # The chat reads only when its Session changes, so one more queued Message starts the held read.
+                run(chrome.home, "session", "send", "--store", chrome.store, "--session", session,
+                    input="OLDER-20 " + "x" * 2200)
+                fixture.wait_for(read_started.is_set, "gated Activity response", timeout=8)
                 chrome.frame(master, b"LOCAL-EXCLUDED-UNIQUE\r", lambda screen:
-                    "◌ LOCAL-EXCLUDED-UNIQUE" in screen and composing(screen, ""))
+                    "LOCAL-EXCLUDED-UNIQUE" in bubble_texts(master) and composing(screen, ""))
                 def inspect():
                     return json.loads(run(chrome.home, "session", "inspect", "--store", chrome.store,
                         "--session", session, "--profile", "full"))
@@ -428,7 +444,7 @@ def stopped_local_input_case():
                 read_release.set()
                 frame = chrome.frame(master, b"", lambda screen: "Stopped before it ran" in screen and
                     ("more summaries" in screen if capped else "LOCAL-EXCLUDED-UNIQUE" in screen), timeout=20)
-                assert not sent_rows(frame, "LOCAL-EXCLUDED-UNIQUE") or frame.count("LOCAL-EXCLUDED-UNIQUE") == 1, frame
+                assert not sent_rows(master, "LOCAL-EXCLUDED-UNIQUE") or frame.count("LOCAL-EXCLUDED-UNIQUE") == 1, frame
                 if not capped:
                     assert frame.count("LOCAL-EXCLUDED-UNIQUE") == 1, frame
                 chrome.frame(master, b"NEXT-DRAFT-UNIQUE", lambda screen: composing(screen, "NEXT-DRAFT-UNIQUE"))
@@ -460,8 +476,8 @@ def send_recovery_case():
             note = "Not confirmed · ctrl+r retries original"
             failed = chrome.frame(master, b"RECOVER-ME\r", lambda screen: note in screen)
             transcript = "\n".join(transcript_rows(failed))
-            assert transcript.count("◌ RECOVER-ME") == 1 and transcript.count(note) == 1, failed
-            assert transcript.index("◌ RECOVER-ME") < transcript.index(note), failed
+            assert transcript.count("RECOVER-ME") == 1 and "RECOVER-ME" in bubble_texts(master) and transcript.count(note) == 1, failed
+            assert transcript.index("RECOVER-ME") < transcript.index(note), failed
             assert note not in footer(failed) and note not in status(failed), failed
             assert "Sending" not in failed and composing(failed, ""), failed
             original = attempts[0]
@@ -478,8 +494,8 @@ def send_recovery_case():
             assert json.loads(run(chrome.home, "request", "inspect", key))["observation"]["status"] == "accepted"
             for frame in frames:
                 assert "Sending" not in frame, frame
-                assert len(sent_rows(frame, "RECOVER-ME")) <= 1, frame
-            assert len(sent_rows(frames[-1], "RECOVER-ME")) == 1, frames[-1]
+                assert len(feed_text_rows(frame, "RECOVER-ME")) <= 1, frame
+            assert len(sent_rows(master, "RECOVER-ME")) == 1, frames[-1]
             chrome.leave(master, caller)
         finally:
             proxy.close()
@@ -692,9 +708,13 @@ def opening_case():
             for index in range(2):
                 admit(chrome.home, "session", "send", "--session", session, input=f"WAITING-{index}")
             release.set()
-            master, caller, opened = chrome.open(session, lambda screen: "◌ 2 · WAITING-1" in screen and "◝ Held call · " in screen)
-            tail = tail_rows(opened)
-            assert tail[-2].startswith("◝ Held call · ") and tail[-1] == "◌ 2 · WAITING-1", opened
+            master, caller, opened = chrome.open(session, lambda screen: "2 · WAITING-1" in screen and "◝ Held call · " in screen)
+            # The bubble of a waiting Message is faded text, so its count prefix reads only from the bubble.
+            lines, bottom = transcript_rows(opened), feed_end(opened)
+            assert faded_text(terminal_capture(master)) == {bottom - 2: "2 · WAITING-1"}, opened
+            held = [index for index, line in enumerate(lines[:bottom]) if line.startswith("◝")]
+            assert held and lines[held[-1]].startswith("◝ Held call · ") and not any(
+                line.strip() for line in lines[held[-1] + 1:bottom - 2]), opened
             assert footer(opened).endswith("▪ stop"), opened
             (chrome.workspace / "release").write_text("")
             chrome.frame(master, b"", lambda screen: latest(screen, "HELD-DONE") and "◌" not in screen, timeout=30)
@@ -753,8 +773,8 @@ def configure_refresh_case():
             master, caller, opened = chrome.open(session, lambda frame: "gpt-6.1-terra" in frame,
                                                  columns=120, height=36)
             marker = "high" if field == "effort" else "gpt-6.1-terra"
-            chrome.frame(master, footer_click(opened, marker=marker),
-                         lambda frame: "✓" in frame)
+            click = footer_click(opened, marker=marker)
+            picker = chrome.frame(master, click, lambda frame: "✓" in frame)
             def hold_current(response):
                 statuses.append(json.loads(response.split(b"\r\n\r\n", 1)[1]))
                 captured.set()
@@ -762,8 +782,17 @@ def configure_refresh_case():
                 return response
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
             try:
-                os.write(master, b"\x1b[A\r" if field == "effort" else b"gpt-5.5\r")
-                assert captured.wait(10), "accepted Current was not requested"
+                if field == "model":
+                    # Enter picks what the filter shows, so wait for the typed filter before picking.
+                    chrome.frame(master, b"gpt-5.5", lambda frame: re.search(r"│\s+gpt-5\.5\s+│", frame) is not None)
+                os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
+                try:
+                    # wait_for drains the terminal: a bare Event wait leaves the TUI's frames unread, and once the PTY
+                    # buffer fills (a few KB on macOS) the TUI blocks writing a frame and never reads the keys.
+                    fixture.wait_for(captured.is_set, "accepted Current request", timeout=10)
+                except WaitTimeout:
+                    shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
+                    raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
                 expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
                 expected_effort = "medium" if field == "effort" else "high"
                 assert statuses[0]["session"]["model"] == expected_model, statuses
@@ -834,7 +863,8 @@ def configure_receipt_case():
 
             def sidebar_click(frame, label):
                 for row, line in enumerate(frame.splitlines(), 1):
-                    left = line.split("│", 1)[0]
+                    # A card row with nothing in the chat pane beside it ends at the card's edge and is all sidebar.
+                    left = split_pane_row(line)[0] or line
                     if label in left:
                         col = left.index(label) + 1
                         return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()

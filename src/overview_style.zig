@@ -10,7 +10,7 @@ pub const Colour = enum {
     on_band,
 };
 
-pub const Background = enum { ground, bar, input_surface, user_message, selection, hover, band, raised, scrim };
+pub const Background = enum { ground, bar, input_surface, user_message, selection, hover, band };
 
 pub const Style = struct {
     colour: Colour = .normal,
@@ -18,6 +18,7 @@ pub const Style = struct {
     dim: bool = false,
     bold: bool = false,
     reverse: bool = false,
+    underline: bool = false,
 };
 
 pub const Segment = struct {

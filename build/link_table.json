@@ -1,5 +1,5 @@
 {
-  "inputs": "a2611b744367c890da58f99ab6246ee0",
+  "inputs": "5859e23a8233f25f3eefbceb5c09a15d",
   "targets": {
     "activity-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "admission-debug-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
@@ -67,7 +67,7 @@
     "terminal-restoration-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "test": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "test-full": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
-    "test-h2": ["nghttp2", "openssl", "translate_c"],
+    "test-http": ["nghttp2", "openssl", "translate_c"],
     "test-logic": ["translate_c", "vaxis"],
     "test-logic-only": ["translate_c", "vaxis"],
     "test-native": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],

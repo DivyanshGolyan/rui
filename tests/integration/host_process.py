@@ -397,7 +397,7 @@ WIRE_VERSION = _owned("src/wire_version.zig", r'^pub const wire_version = "(\d+)
 STORE_SCHEMA = int(_owned("src/store/schema.zig", r"^pub const schema_version: u32 = (\d+);$", "schema_version"))
 
 
-NGHTTP2_VERSION = _owned("src/h2/h2.zig", r'^pub const nghttp2_version = "([^"]+)";$', "nghttp2_version")
+NGHTTP2_VERSION = _owned("src/http/http.zig", r'^pub const nghttp2_version = "([^"]+)";$', "nghttp2_version")
 READY_TRANSPORT = {"execution": "enabled", "nghttp2": NGHTTP2_VERSION}
 
 
@@ -407,6 +407,7 @@ def assert_caller_error(stderr, context, code, not_sent=True):
     assert text.startswith(context) and text.endswith(ending) and text.count("\n") == 1, (context, code, text)
 
 
+UPGRADE_SUMMARY_NAME = "upgrade-summary.json"
 MAX_RETAINED_ROOTS = 16
 MAX_RETAINED_FILES_PER_ROOT = 8
 MAX_RETAINED_BYTES_PER_ROOT = 1024 * 1024
@@ -441,7 +442,8 @@ def copy_failure_diagnostics(state, destination):
             name.startswith(".") or any(word in name.lower() for word in _PRIVATE_WORDS)
             or (pathlib.Path(directory) / name).is_symlink()))
         for name in sorted(names):
-            if not _labelled_diagnostic(name):
+            is_upgrade_summary = name == UPGRADE_SUMMARY_NAME and pathlib.Path(directory) == state
+            if not (is_upgrade_summary or _labelled_diagnostic(name)):
                 continue
             if files >= MAX_RETAINED_FILES_PER_ROOT:
                 return
@@ -626,9 +628,15 @@ class TestHTTPServer(http.server.ThreadingHTTPServer):
         super().serve_forever(poll_interval=poll_interval)
 
     h2_connections = 0
+    h2c = True
 
     def finish_request(self, request, client_address):
         if not isinstance(request, ssl.SSLSocket) and _opens_with_h2_preface(request):
+            if not self.h2c:
+                # Like a gateway: an HTTP/1 status line, since BaseHTTPRequestHandler sends a bare body for "HTTP/2.0".
+                request.recv(4096)
+                request.sendall(b"HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                return
             with _h2_connection_lock:
                 self.h2_connections += 1
             _H2Connection(self, request, client_address).serve()

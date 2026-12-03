@@ -1,3 +1,4 @@
+const opening = @import("opening.zig");
 const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
@@ -1492,7 +1493,7 @@ fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void 
     try std.testing.expect(wake.isSet());
 }
 
-fn sh109_each_commit_notifies_the_subscriber_once(case: *store_testing.Case) !void {
+fn sh109_settlement_notifies_the_subscriber_once(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1509,12 +1510,10 @@ fn sh109_each_commit_notifies_the_subscriber_once(case: *store_testing.Case) !vo
     var subscriber: store_core.CommitSubscriber = .{ .context = &counter, .notify = Counter.notify };
     storage.commitSubscriber().store(&subscriber, .release);
     defer storage.commitSubscriber().store(null, .release);
-    const generation = storage.commit_generation.load(.acquire);
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expectEqual(@as(usize, 0), counter.count);
     _ = try configureTestSession(&storage, "subscriber-config");
-    try std.testing.expect(counter.count >= 1);
-    try std.testing.expectEqual(storage.commit_generation.load(.acquire) - generation, counter.count);
+    try std.testing.expectEqual(@as(usize, 1), counter.count);
 }
 
 fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
@@ -1548,7 +1547,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     const missing = store_core.untouchedForTesting(&storage);
     try std.testing.expectEqual(true, missing != null);
     try std.testing.expectEqualStrings(session.slice(), &missing.?);
-    mt.clearTouchOracleForTesting(&storage);
+    storage.engine.mysql.clearTouchOracleForTesting();
     try std.testing.expect(storage.engine.inTransaction());
     try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
     try store_core.rollbackAfterError(&storage, .{});
@@ -1592,7 +1591,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     }
     try meter.stop(.readOpenAiModelIds);
     meter.start();
-    try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+    try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
     try meter.stop(.saveHostToolSet);
     meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;
@@ -1956,6 +1955,9 @@ fn skillTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_test
     try replies.keep(storage.readAgentsMd(session.slice(), agents_md));
     try meter.stop(.readAgentsMd);
     for (0..shown.len) |index| try std.testing.expect(!agents_md.isCaptured(index));
+    meter.start();
+    try std.testing.expectEqual(@as(usize, 0), (try replies.keep(storage.readAgentsMdLatest(arena.allocator(), session.slice()))).len);
+    try meter.stop(.readAgentsMdLatest);
     try std.testing.expectEqual(@as(usize, 1), saved.catalog.entries.len);
     try std.testing.expectEqualStrings("demo", saved.catalog.entries[0].name);
     try std.testing.expectEqualStrings("/budget/demo/SKILL.md", saved.catalog.entries[0].path);
@@ -2329,7 +2331,7 @@ fn sh2_store_mysql_live_a_connection_lost_around() !void {
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
         try std.testing.expect(state.connection_id != old_connection);
         var second: mt.Store = undefined;
-        try std.testing.expectError(error.StoreLocked, mt.open(&second, &tmp, std.testing.io, .{}));
+        try std.testing.expectError(error.StoreLocked, testing.openMysql(&second, &tmp, std.testing.io, .{}));
         if (drop == .after_commit) {
             try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
             try std.testing.expect(!storage.isFenced());
@@ -2560,7 +2562,7 @@ fn sh27_store_mysql_live_get_lock_excludes_a() !void {
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     var second: mt.Store = undefined;
-    try std.testing.expectError(error.StoreLocked, mt.open(&second, &tmp, std.testing.io, .{}));
+    try std.testing.expectError(error.StoreLocked, testing.openMysql(&second, &tmp, std.testing.io, .{}));
     try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
     try std.testing.expect(!storage.isFenced());
 }
@@ -2798,7 +2800,7 @@ test "SH-109 every Session whose rows changed is named as touched, and only a ch
             try sh109_an_access_that_touches_a_fifth_session(case);
             try sh109_the_touch_oracle_names_a_session_whose(case);
             try sh109_an_entry_point_that_changed_rows_sets(case);
-            try sh109_each_commit_notifies_the_subscriber_once(case);
+            try sh109_settlement_notifies_the_subscriber_once(case);
             if (case.engine == .mysql and !case.rerun) try sh109_store_mysql_touch_oracle_observes_and_clears();
         }
     }.run);

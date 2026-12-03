@@ -3,6 +3,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Hover = @import("Hover.zig");
 const RowInset = @import("RowInset.zig");
+const lit = @import("lit.zig");
 
 pub fn List(comptime Target: type) type {
     return struct {
@@ -12,7 +13,6 @@ pub fn List(comptime Target: type) type {
             start: u16,
             end: u16,
             target: Target,
-            selected: bool = false,
             tint_start: ?u16 = null,
             tint_end: ?u16 = null,
         };
@@ -68,6 +68,22 @@ pub fn List(comptime Target: type) type {
         pub const Edge = enum { above, below };
         pub const Counts = struct { above: u32, below: u32 };
         pub const Edges = struct { userdata: *const anyopaque, lineFn: *const fn (*const anyopaque, Edge, Range, Counts, std.mem.Allocator) std.mem.Allocator.Error!?Line };
+        /// The tint each `lit.Look` lays over a row's cells; a plain row keeps its own styles. Only the background,
+        /// reverse and an underline come from a tint, so a lit row keeps its text, weight and ink (lit SUI-246).
+        pub const Looks = struct {
+            cursor: vaxis.Style = .{},
+            hover: vaxis.Style = .{},
+            kept: vaxis.Style = .{},
+
+            fn of(self: Looks, which: lit.Look) ?vaxis.Style {
+                return switch (which) {
+                    .plain => null,
+                    .cursor => self.cursor,
+                    .hover => self.hover,
+                    .kept => self.kept,
+                };
+            }
+        };
 
         rows: Rows = .none,
         inset_rows: bool = false,
@@ -82,11 +98,12 @@ pub fn List(comptime Target: type) type {
         on_press: ?Press = null,
         on_pointer: ?Pointer = null,
         base_style: vaxis.Style = .{},
-        selection_style: vaxis.Style = .{ .reverse = true },
+        /// The selected row is a cursor the list keeps while the keyboard is elsewhere, not the row Enter acts on.
+        kept: bool = false,
+        looks: Looks = .{},
         indicator_style: ?vaxis.Style = null,
         indicator_align: @FieldType(vxfw.RichText, "text_align") = .left,
         aboveFn: ?*const fn (count: u32, arena: std.mem.Allocator) std.mem.Allocator.Error!Line = null,
-        hover_style: vaxis.Style = .{ .ul_style = .single },
         belowFn: ?*const fn (count: u32, arena: std.mem.Allocator) std.mem.Allocator.Error!Line = null,
         list: vxfw.ListView = .{ .children = .{ .slice = &.{} }, .draw_cursor = false },
         shown: Range = .{},
@@ -172,27 +189,29 @@ pub fn List(comptime Target: type) type {
             row: ?Row = null,
             base_style: vaxis.Style = .{},
             hovered: ?struct { start: u16, end: u16 } = null,
-            selection_style: vaxis.Style = .{},
-            hover_style: ?vaxis.Style = null,
 
             fn widget(self: *Lazy) vxfw.Widget {
                 return .{ .userdata = self, .drawFn = drawRow };
+            }
+
+            /// The look of this row's cells, pointed at or not: the one rule in `lit` decides, so the list never ranks
+            /// the cursor, hover and a kept cursor itself.
+            fn look(self: *const Lazy, hovered: bool) lit.Look {
+                const cursor: lit.Cursor = if (self.owner.selected != self.index) .none else if (self.owner.kept) .kept else .enter;
+                return lit.row(.{ .live = .{ .cursor = cursor, .hovered = hovered } });
             }
 
             fn load(self: *Lazy, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
                 if (self.row == null) {
                     const row = try self.owner.rows.rowFn(self.owner.rows.userdata, self.index, arena);
                     std.debug.assert(row.lines.len > 0 and row.lines.len <= std.math.maxInt(u16));
-                    const selected = self.owner.selected == self.index;
-                    self.hover_style = if (selected) null else self.owner.hover_style;
-                    self.selection_style = self.owner.selection_style;
-                    self.base_style = self.owner.base_style;
-                    if (selected) self.base_style = selection(self.base_style, self.owner.selection_style);
+                    const shown = self.owner.looks.of(self.look(false));
+                    self.base_style = tinted(self.owner.base_style, shown);
                     const lines = try arena.alloc(Line, row.lines.len);
                     for (row.lines, lines) |line, *copy| {
                         const segments = try arena.alloc(vaxis.Segment, line.len);
                         for (line, segments) |segment, *dest| {
-                            dest.* = .{ .text = try arena.dupe(u8, segment.text), .style = if (selected) selection(segment.style, self.owner.selection_style) else segment.style };
+                            dest.* = .{ .text = try arena.dupe(u8, segment.text), .style = tinted(segment.style, shown) };
                         }
                         copy.* = segments;
                     }
@@ -216,37 +235,25 @@ pub fn List(comptime Target: type) type {
                         if (drawn.size.height != 0) @memcpy(surface.buffer[y * surface.size.width ..][0..surface.size.width], drawn.buffer[0..surface.size.width]);
                     }
                 }
-                if (self.hovered) |range| if (self.hover_style) |hover| for (0..surface.size.height) |y| {
+                const pointed = self.look(true);
+                if (self.hovered) |range| if (pointed != self.look(false)) for (0..surface.size.height) |y| {
                     for (range.start..range.end) |x| {
-                        const focused = for (row.regions) |region| {
-                            if (region.selected and x >= (region.tint_start orelse region.start) and x < (region.tint_end orelse region.end)) break true;
-                        } else false;
-                        if (!focused) {
-                            const cell = &surface.buffer[y * surface.size.width + x];
-                            cell.style = hovering(cell.style, hover);
-                        }
-                    }
-                };
-                for (row.regions) |region| if (region.selected and (region.tint_start orelse region.start) < surface.size.width) {
-                    for (0..surface.size.height) |y| for ((region.tint_start orelse region.start)..@min(region.tint_end orelse region.end, surface.size.width)) |x| {
                         const cell = &surface.buffer[y * surface.size.width + x];
-                        cell.style = selection(cell.style, self.selection_style);
-                    };
+                        cell.style = tinted(cell.style, self.owner.looks.of(pointed));
+                    }
                 };
                 return surface;
             }
         };
 
-        fn selection(style: vaxis.Style, selected: vaxis.Style) vaxis.Style {
+        /// Lays a tint over a style: its background, reverse and underline, never the text's ink or weight. A tint
+        /// does not erase an underline the cell already draws (the keyboard cursor's mark), and a lit cell is never dim.
+        fn tinted(style: vaxis.Style, tint: ?vaxis.Style) vaxis.Style {
+            const over = tint orelse return style;
             var result = style;
-            result.bg = selected.bg;
-            result.reverse = selected.reverse;
-            result.dim = false;
-            return result;
-        }
-
-        fn hovering(style: vaxis.Style, hover: vaxis.Style) vaxis.Style {
-            var result = Hover.look(style, hover);
+            result.bg = over.bg;
+            result.reverse = over.reverse;
+            if (over.ul_style != .off) result.ul_style = over.ul_style;
             result.dim = false;
             return result;
         }
@@ -483,10 +490,12 @@ pub fn List(comptime Target: type) type {
 const TestList = List(u32);
 const TestLine = TestList.Line;
 const TestRow = TestList.Row;
-const testHovering = TestList.hovering;
+const testTinted = TestList.tinted;
 const TestRegion = TestList.Region;
 
 const Testing = struct {
+    const looks: TestList.Looks = .{ .cursor = .{ .bg = .{ .index = 2 } }, .hover = .{ .bg = .{ .index = 5 }, .ul_style = .single }, .kept = .{ .bg = .{ .index = 7 } } };
+
     fn context(arena: std.mem.Allocator, height: u16) vxfw.DrawContext {
         return .{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 20, .height = height }, .cell_size = .{} };
     }
@@ -516,7 +525,7 @@ const Testing = struct {
             found = true;
             try std.testing.expectEqual(height, child.surface.size.height);
             try std.testing.expect(child.origin.row + height <= content(surface).size.height);
-            for (child.surface.buffer) |cell| try std.testing.expect(cell.style.reverse);
+            for (child.surface.buffer) |cell| try std.testing.expectEqual(looks.cursor.bg, cell.style.bg);
         }
         try std.testing.expect(found);
     }
@@ -559,7 +568,7 @@ test "List builds only visible rows once even with a below line and a distant se
         }
     };
     var counted: Counted = .{};
-    var list: TestList = .{ .rows = .{ .userdata = &counted, .count = 10_000, .rowFn = Counted.row, .countFromFn = Counted.count }, .selected = 9_000 };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .{ .userdata = &counted, .count = 10_000, .rowFn = Counted.row, .countFromFn = Counted.count }, .selected = 9_000 };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 5);
@@ -576,7 +585,7 @@ test "List builds only visible rows once even with a below line and a distant se
 
 test "List keeps both selected lines visible at small heights and leaves every key to the caller" {
     const rows: []const TestRow = &Testing.mixed;
-    var list: TestList = .{ .rows = .of(&rows), .selected = 3, .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = 3, .belowFn = Testing.below };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 5);
@@ -600,7 +609,7 @@ test "List keeps both selected lines visible at small heights and leaves every k
 
 test "List below counts fully hidden selectable rows and disappears at the end" {
     const rows: []const TestRow = &Testing.mixed;
-    var list: TestList = .{ .rows = .of(&rows), .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .belowFn = Testing.below };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 5);
@@ -623,7 +632,7 @@ test "List presses use drawn targets on either line but never headings or the be
     var rows_data = Testing.mixed;
     const rows: []const TestRow = &rows_data;
     var pressed: Testing.Pressed = .{};
-    var list: TestList = .{ .rows = .of(&rows), .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     _ = try list.widget().draw(Testing.context(arena.allocator(), 5));
@@ -648,7 +657,7 @@ test "List presses use drawn targets on either line but never headings or the be
 
 test "List zero and tiny sizes retain selection and clear stale press spans" {
     const rows: []const TestRow = &Testing.mixed;
-    var list: TestList = .{ .rows = .of(&rows), .selected = 3, .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = 3, .belowFn = Testing.below };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 5);
@@ -677,7 +686,7 @@ test "List retains frame text and styles when source rows change before child re
     var lines = [_]TestLine{&segments};
     var rows_data = [_]TestRow{.{ .lines = &lines, .target = 9 }};
     const rows: []const TestRow = &rows_data;
-    var list: TestList = .{ .rows = .of(&rows), .selected = 0, .selection_style = .{ .bg = .{ .index = 2 } } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = 0 };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 2);
@@ -697,7 +706,7 @@ test "List retains frame text and styles when source rows change before child re
 test "List wheel scrolls without changing selection and presses match the visible two-line row" {
     const rows: []const TestRow = &Testing.mixed;
     var pressed: Testing.Pressed = .{};
-    var list: TestList = .{ .rows = .of(&rows), .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 4);
@@ -728,7 +737,7 @@ test "List wheel scrolls without changing selection and presses match the visibl
 
 test "List reports a wheel scroll after the draw applies it, even when the content surface takes the wheel" {
     const rows: []const TestRow = &Testing.mixed;
-    var list: TestList = .{ .rows = .of(&rows), .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .belowFn = Testing.below };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 4);
@@ -748,7 +757,7 @@ test "List reports a wheel scroll after the draw applies it, even when the conte
 
 test "List wheel moves past an anchored top row, and the anchor then follows the new top" {
     const rows: []const TestRow = &Testing.mixed;
-    var list: TestList = .{ .rows = .of(&rows), .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .belowFn = Testing.below };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 4);
@@ -770,7 +779,7 @@ test "List under an above marker maps the rows surface's mouse rows to the rows 
     }
     const rows: []const TestRow = &rows_data;
     var pressed: Testing.Pressed = .{};
-    var list: TestList = .{ .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 5);
@@ -806,7 +815,7 @@ test "List preserves each segment foreground while selecting every line and blan
         &.{.{ .text = "detail", .style = .{ .fg = .{ .index = 4 }, .dim = true } }},
         &.{},
     }, .target = 1 }};
-    var list: TestList = .{ .rows = .of(&rows), .selected = 0, .selection_style = .{ .bg = .{ .index = 2 } } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = 0 };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 3);
@@ -822,9 +831,9 @@ test "List preserves each segment foreground while selecting every line and blan
         try std.testing.expectEqual(vaxis.Color{ .index = 2 }, cell.style.bg);
         try std.testing.expect(!cell.style.dim);
     }
-    try std.testing.expect(!testHovering(.{ .dim = true }, .{}).dim);
-    try std.testing.expect(testHovering(.{ .dim = true }, .{}).ul_style == .off);
-    list.selection_style = .{ .reverse = true };
+    try std.testing.expect(!testTinted(.{ .dim = true }, .{}).dim);
+    try std.testing.expect(testTinted(.{ .dim = true }, .{}).ul_style == .off);
+    list.looks.cursor = .{ .reverse = true };
     const plain = try list.widget().draw(ctx);
     for (plain.children[0].surface.buffer) |cell| try std.testing.expect(cell.style.reverse);
 }
@@ -897,6 +906,7 @@ test "List both markers count rows and preserve selection at viewport edges" {
         defer arena.deinit();
         var pressed: Testing.Pressed = .{};
         var list: TestList = .{
+            .looks = Testing.looks,
             .rows = .{ .userdata = &case.count, .count = case.count, .rowFn = Source.row, .countFromFn = Source.count },
             .selected = case.selected,
             .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed },
@@ -940,7 +950,7 @@ test "List both markers yield to two-line selections through navigation and resi
     const rows: []const TestRow = &Testing.mixed;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var list: TestList = .{ .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below };
     for (2..11) |height| {
         const ctx = Testing.context(arena.allocator(), @intCast(height));
         for ([_]u32{ 1, 3, 4, 3, 1 }) |selected| {
@@ -974,7 +984,7 @@ test "List every two-line scroll offset shows whole rows and accounts for every 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
-        var list: TestList = .{ .rows = .of(&rows), .selected = selected, .aboveFn = Words.above, .belowFn = Words.below };
+        var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = selected, .aboveFn = Words.above, .belowFn = Words.below };
         const ctx = Testing.context(alloc, height).withConstraints(.{}, .{ .width = width, .height = height });
         list.list.item_count = @intCast(rows.len);
         list.list.cursor = selected orelse 0;
@@ -1044,7 +1054,7 @@ test "List mixed-height rows scroll in both directions and reach EOF without par
     for ([_]u16{ 46, 140 }) |width| for ([_]u16{ 6, 7, 8, 9, 10 }) |height| for (data, 0..) |row, index| for (0..row.lines.len) |offset| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        var list: TestList = .{ .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below };
+        var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below };
         list.list.wheel_scroll = 1;
         const ctx = Testing.context(arena.allocator(), height).withConstraints(.{}, .{ .width = width, .height = height });
         list.last_size = ctx.max.size();
@@ -1103,6 +1113,7 @@ test "List wheel reaches every Session from either end regardless of selection m
         defer arena.deinit();
         const ctx = Testing.context(arena.allocator(), height);
         var list: TestList = .{
+            .looks = Testing.looks,
             .rows = .of(&rows),
             .selected = selected,
             .aboveFn = if (markers & 1 != 0) Testing.below else null,
@@ -1152,7 +1163,7 @@ test "List wheel reaches every Session from either end regardless of selection m
 
 test "List hides a row taller than the viewport instead of painting a partial selection" {
     const rows: []const TestRow = &.{Testing.mixed[1]};
-    var list: TestList = .{ .rows = .of(&rows), .selected = 0, .aboveFn = Testing.below, .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = 0, .aboveFn = Testing.below, .belowFn = Testing.below };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const surface = try list.widget().draw(Testing.context(arena.allocator(), 1));
@@ -1161,10 +1172,32 @@ test "List hides a row taller than the viewport instead of painting a partial se
     try std.testing.expectEqual(@as(usize, 0), list.shown_at.len);
 }
 
+test "SUI-246 a List row takes the look lit gives its cursor and the pointer, for every combination" {
+    const rows: []const TestRow = &Testing.mixed;
+    var pressed: Testing.Pressed = .{};
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = 4, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx = Testing.context(arena.allocator(), 9);
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]bool{ false, true }) |kept| for ([_]bool{ false, true }) |hovered| {
+        list.kept = kept;
+        _ = try list.widget().draw(ctx);
+        if (hovered) {
+            try list.widget().handleEvent(&events, .mouse_enter);
+            try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 3, .row = 6, .button = .none, .type = .motion, .mods = .{} } });
+        } else try list.widget().handleEvent(&events, .mouse_leave);
+        const surface = try list.widget().draw(ctx);
+        const expected: vaxis.Color = if (!kept) Testing.looks.cursor.bg else if (hovered) Testing.looks.hover.bg else Testing.looks.kept.bg;
+        for (surface.children[4].surface.buffer) |cell| try std.testing.expectEqual(expected, cell.style.bg);
+        for (surface.children[1].surface.buffer) |cell| try std.testing.expectEqual(vaxis.Color.default, cell.style.bg);
+    };
+}
+
 test "List hover paints only complete clickable rows without moving selection and clears on leave" {
     const rows: []const TestRow = &Testing.mixed;
     var pressed: Testing.Pressed = .{};
-    var list: TestList = .{ .rows = .of(&rows), .selected = 4, .selection_style = .{ .bg = .{ .index = 2 } }, .hover_style = .{ .bg = .{ .index = 5 } }, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .selected = 4, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 9);
@@ -1175,8 +1208,8 @@ test "List hover paints only complete clickable rows without moving selection an
         for ([_]i16{ 0, 19 }) |x| {
             try list.widget().handleEvent(&events, .{ .mouse = .{ .col = x, .row = y, .button = .none, .type = .motion, .mods = .{} } });
             const hovered = try list.widget().draw(ctx);
-            for (hovered.children[1].surface.buffer) |cell| try std.testing.expectEqual(list.hover_style.bg, cell.style.bg);
-            for (hovered.children[4].surface.buffer) |cell| try std.testing.expectEqual(list.selection_style.bg, cell.style.bg);
+            for (hovered.children[1].surface.buffer) |cell| try std.testing.expectEqual(list.looks.hover.bg, cell.style.bg);
+            for (hovered.children[4].surface.buffer) |cell| try std.testing.expectEqual(list.looks.cursor.bg, cell.style.bg);
             try std.testing.expectEqual(@as(?u32, 4), list.selected);
             try std.testing.expectEqual(@as(?u32, null), pressed.target);
             try std.testing.expect(list.hover.pointing);
@@ -1184,7 +1217,7 @@ test "List hover paints only complete clickable rows without moving selection an
     }
     try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 0, .row = 6, .button = .none, .type = .motion, .mods = .{} } });
     const both = try list.widget().draw(ctx);
-    for (both.children[4].surface.buffer) |cell| try std.testing.expectEqual(list.selection_style.bg, cell.style.bg);
+    for (both.children[4].surface.buffer) |cell| try std.testing.expectEqual(list.looks.cursor.bg, cell.style.bg);
     try list.widget().handleEvent(&events, .mouse_leave);
     const plain = try list.widget().draw(ctx);
     try std.testing.expectEqual(list.base_style.bg, plain.children[1].surface.readCell(0, 0).style.bg);
@@ -1211,7 +1244,7 @@ test "List hover paints only complete clickable rows without moving selection an
     try std.testing.expect(!list.hover.pointing);
     list.list.scroll.top = 1;
     const whole = try list.widget().draw(clipped_ctx);
-    try std.testing.expectEqual(list.hover_style.bg, whole.children[0].surface.readCell(0, 0).style.bg);
+    try std.testing.expectEqual(list.looks.hover.bg, whole.children[0].surface.readCell(0, 0).style.bg);
     try std.testing.expectEqual(@as(u16, 2), list.shown_at[0].height);
     try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 1, .row = 2, .button = .none, .type = .motion, .mods = .{} } });
     try std.testing.expect(!list.hover.pointing);
@@ -1230,7 +1263,7 @@ test "List column actions override row targets and region-only rows clip hover a
         .{ .lines = &.{&.{.{ .text = "below" }}}, .regions = &.{.{ .start = 0, .end = 3, .target = 40 }} },
     };
     var pressed: Testing.Pressed = .{};
-    var list: TestList = .{ .rows = .of(&rows), .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed }, .belowFn = Testing.below };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed }, .belowFn = Testing.below };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const draw_ctx = Testing.context(arena.allocator(), 2);
@@ -1290,10 +1323,29 @@ test "Hover leave never reads targets from a frame that may be freed" {
     }
 }
 
+test "Hover hides after a key press until the pointer moves again, at the same spot too" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const rect: Hover.Rect = .{ .row = 2, .width = 4 };
+    var first: Hover = .{ .targets = &.{rect} };
+    var second: Hover = .{ .targets = &.{rect} };
+    const motion: vxfw.Event = .{ .mouse = .{ .col = 1, .row = 2, .button = .none, .mods = .{}, .type = .motion } };
+    try first.handleEvent(&ctx, motion);
+    try second.handleEvent(&ctx, motion);
+    try std.testing.expect(first.contains(rect) and second.contains(rect));
+    Hover.keyPressed();
+    try std.testing.expect(!first.contains(rect) and !second.contains(rect));
+    ctx.redraw = false;
+    try first.handleEvent(&ctx, motion);
+    try std.testing.expect(ctx.redraw);
+    try std.testing.expect(first.contains(rect) and !second.contains(rect));
+}
+
 test "List markers never acquire whole-row hover or press targets" {
     const rows: []const TestRow = &.{ Testing.mixed[1], Testing.mixed[1], Testing.mixed[1], Testing.mixed[1], Testing.mixed[1], Testing.mixed[1] };
     var pressed: Testing.Pressed = .{};
-    var list: TestList = .{ .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 4);
@@ -1308,20 +1360,18 @@ test "List markers never acquire whole-row hover or press targets" {
         const surface = try list.widget().draw(ctx);
         const content = y == 1 or y == 2;
         try std.testing.expectEqual(content, list.hover.pointing);
-        try std.testing.expectEqual(if (content) list.hover_style.ul_style else vaxis.Style.Underline.off, surface.children[0].surface.children[0].surface.readCell(0, 0).style.ul_style);
+        try std.testing.expectEqual(if (content) list.looks.hover.ul_style else vaxis.Style.Underline.off, surface.children[0].surface.children[0].surface.readCell(0, 0).style.ul_style);
         try list.widget().handleEvent(&events, Testing.left(y));
         try std.testing.expectEqual(if (content) @as(?u32, 11) else null, pressed.target);
     }
 }
 
-test "List selected regions retain focus while other regions hover and whitespace stays inert" {
+test "List regions hover and press while whitespace stays inert" {
     const ranges = [_]TestRegion{ .{ .start = 1, .end = 4, .target = 11 }, .{ .start = 7, .end = 10, .target = 22 } };
-    for ([_]u16{ 0, 1, 2, 4, 7, 9, 10, 20 }) |width| for ([_]?usize{ null, 0, 1 }) |focus| for ([_]i16{ -1, 0, 1, 3, 4, 6, 7, 9, 10, 19, 20 }) |pointer| {
-        var regions = ranges;
-        for (&regions, 0..) |*region, index| region.selected = focus == index;
-        const rows: []const TestRow = &.{.{ .lines = &.{&.{.{ .text = " one   two", .style = .{ .fg = .{ .index = 3 } } }}}, .regions = &regions }};
+    for ([_]u16{ 0, 1, 2, 4, 7, 9, 10, 20 }) |width| for ([_]i16{ -1, 0, 1, 3, 4, 6, 7, 9, 10, 19, 20 }) |pointer| {
+        const rows: []const TestRow = &.{.{ .lines = &.{&.{.{ .text = " one   two", .style = .{ .fg = .{ .index = 3 } } }}}, .regions = &ranges }};
         var pressed: Testing.Pressed = .{};
-        var list: TestList = .{ .rows = .of(&rows), .selection_style = .{ .bg = .{ .index = 2 } }, .hover_style = .{ .bg = .{ .index = 5 } }, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+        var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const draw_ctx = Testing.context(arena.allocator(), 1).withConstraints(.{}, .{ .width = width, .height = 1 });
@@ -1337,9 +1387,8 @@ test "List selected regions retain focus while other regions hover and whitespac
         if (hovered != null) try std.testing.expectEqual(vaxis.Mouse.Shape.pointer, events.cmds.items[events.cmds.items.len - 1].set_mouse_shape);
         const shown = try list.widget().draw(draw_ctx);
         if (width != 0) for (0..width) |x| {
-            const selected = if (focus) |index| x >= ranges[index].start and x < ranges[index].end else false;
             const under = if (hovered) |index| x >= ranges[index].start and x < ranges[index].end else false;
-            try std.testing.expectEqual(if (selected) list.selection_style.bg else if (under) list.hover_style.bg else list.base_style.bg, shown.children[0].surface.readCell(@intCast(x), 0).style.bg);
+            try std.testing.expectEqual(if (under) list.looks.hover.bg else list.base_style.bg, shown.children[0].surface.readCell(@intCast(x), 0).style.bg);
         };
         events.redraw = false;
         events.cmds.clearRetainingCapacity();
@@ -1357,7 +1406,7 @@ test "SUI-107 List anchors mixed-height rows at the nearest attainable physical 
     const three: []const TestLine = &.{ &.{.{ .text = "one" }}, &.{.{ .text = "two" }}, &.{.{ .text = "three" }} };
     const rows: [10]TestRow = @splat(.{ .lines = three });
     const all: []const TestRow = &rows;
-    var list: TestList = .{ .rows = .of(&all), .anchor = .{ .index = 5, .row = 4 } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&all), .anchor = .{ .index = 5, .row = 4 } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 12, .height = 12 }, .cell_size = .{} };
@@ -1382,7 +1431,7 @@ test "List reports a held pointer and its release over the drawn target under it
     };
     var seen: Seen = .{};
     var pressed: Testing.Pressed = .{};
-    var list: TestList = .{ .rows = .of(&rows), .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed }, .on_pointer = .{ .userdata = &seen, .moved = Seen.moved } };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed }, .on_pointer = .{ .userdata = &seen, .moved = Seen.moved } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     _ = try list.widget().draw(Testing.context(arena.allocator(), 3));

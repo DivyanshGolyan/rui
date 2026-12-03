@@ -6,7 +6,8 @@ import sys
 import tempfile
 import unittest
 
-from select_tests import execution_batches
+import run_selected
+from select_tests import ExecutionBatch, execution_batches, execution_groups
 
 
 class NativePartitionTest(unittest.TestCase):
@@ -87,6 +88,55 @@ sys.exit(1 if str(len(rows) - 1) == os.environ["FAIL_BATCH"] else 0)
         normal = execution_batches(selected, "both", parallel_clock_witnesses=True)
         processes = execution_batches(selected, "both", parallel_clock_witnesses=True, execution_processes_only=True)
         self.assertEqual(processes, [[*normal[0], "-Dfull-execution=processes"], *normal[1:]])
+
+    def test_mac_overlap_keeps_exclusive_evidence_after_a_failure(self):
+        targets = ["check-full", "test-logic", "test-full", "transport-h2-integration"]
+        ordinary = execution_batches(targets, "both", execution_processes_only=True)
+        flags = ["-Dcheck-part=execution", "-Dfull-execution=processes"]
+        shared = ExecutionBatch(["check-full", "test-logic", *flags], "batch")
+        exclusive = ExecutionBatch(["check-full", *flags], "exclusive")
+        grouped = execution_groups(ordinary, overlap_darwin_execution=True)
+        self.assertEqual(grouped, [(shared, exclusive), *((ExecutionBatch(batch),) for batch in ordinary[2:])])
+        no_shared = [ordinary[0], *ordinary[2:]]
+        self.assertEqual(execution_groups(no_shared, overlap_darwin_execution=True),
+                         [(ExecutionBatch(batch),) for batch in no_shared])
+        for failures in ({"batch": 2}, {"exclusive": 3}, {"batch": 2, "exclusive": 3}, {}):
+            with self.subTest(failures=failures), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                (path / run_selected.RELEASE_EXECUTABLE).touch()
+                zig = path / "zig"
+                zig.write_text('''#!/usr/bin/env python3
+import json, os, sys
+phase = os.environ.get("RUI_DARWIN_EXECUTION_PHASE")
+with open(os.environ["BATCH_LOG"], "a") as log:
+    print(json.dumps([sys.argv[2:], phase]), file=log)
+print(f"failure diagnostic for {phase}")
+sys.exit(json.loads(os.environ["FAIL_PHASES"]).get(phase, 0))
+''')
+                zig.chmod(0o755)
+                log = path / "batches.jsonl"
+                env = dict(os.environ, PATH=str(path) + os.pathsep + os.environ["PATH"],
+                           BATCH_LOG=str(log), FAIL_PHASES=json.dumps(failures), RUNNER_TEMP=directory)
+                for name in ("GITHUB_STEP_SUMMARY", "GITHUB_EVENT_NAME", "RUI_DARWIN_EXECUTION_PHASE"):
+                    env.pop(name, None)
+                argv = [sys.executable, "-B", "tests/ci/run_selected.py", json.dumps(targets),
+                        "--check-part", "both", "--ci-artifacts", directory,
+                        "--execution-processes-only", "--overlap-darwin-execution"]
+                result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, next(iter(failures.values()), 0), result.stdout + result.stderr)
+                expected = [shared, exclusive] if failures else [item for group in grouped for item in group]
+                options = [f"-Dci-artifacts={directory}", f"-Drui-under-test={path / run_selected.RELEASE_EXECUTABLE}",
+                           "--summary", "all", "--test-timeout", "5m"]
+                actual = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(actual, [[[*batch.args, *options], batch.process_phase] for batch in expected])
+                record = path / "rui-failed-steps.jsonl"
+                if failures:
+                    actual = [json.loads(line) for line in record.read_text().splitlines()]
+                    self.assertEqual([row["argv"][:2] for row in actual],
+                                     [["env", f"RUI_DARWIN_EXECUTION_PHASE={phase}"] for phase in failures])
+                    self.assertTrue(all(row["excerpt"] for row in actual))
+                else:
+                    self.assertFalse(record.exists())
 
 
 if __name__ == "__main__":

@@ -16,68 +16,73 @@ import host_process
 
 class NavigationTests(unittest.TestCase):
     @staticmethod
-    def check(screen, first, browsing, feed_rows):
+    def scenarios():
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
-            from scenarios import assert_navigation_history
-        assert_navigation_history(screen, first, browsing, feed_rows)
+            import scenarios
+        return scenarios
 
-    @staticmethod
-    def screen(first, count, chip="↓"):
-        return "\n".join([f"History line {n:03d}" for n in range(first, first + count)]
-                         + [chip, *composer_drawing(80, [""], "‹ fixture")])
+    def check(self, screen, top, browsing, feed_rows):
+        self.scenarios().assert_navigation_history(screen, top, browsing, feed_rows)
 
-    def test_continuous_feed_ranges_and_reserved_chip(self):
+    def screen(self, top, count, chip="↓"):
+        feed = self.scenarios().HISTORY_FEED
+        box = composer_drawing(80, [""], "‹ fixture")
+        if chip:
+            label = f" {chip} "
+            start = (80 - 4 - len(label)) // 2 + 2
+            box[0] = box[0][:start] + label + box[0][start + len(label):]
+        return "\n".join(feed[top:top + count] + box)
+
+    def test_continuous_feed_ranges_and_edge_chip(self):
         for feed_rows in (8, 18, 19, 27):
-            live_first = 101 - feed_rows
-            self.check(self.screen(live_first, feed_rows - 1, "TD4 history end\n"), live_first, False, feed_rows)
+            live_top = len(self.scenarios().HISTORY_FEED) - feed_rows
+            self.check(self.screen(live_top, feed_rows, ""), live_top, False, feed_rows)
             for back in (1, 3, feed_rows // 2, 2 * (feed_rows // 2)):
-                first = live_first - back
-                with self.subTest(feed_rows=feed_rows, first=first):
-                    self.check(self.screen(first, feed_rows), first, True, feed_rows)
-                    for actual, count in ((first, feed_rows + 1), (first, feed_rows - 1),
-                                          (first - 1, feed_rows), (first + 1, feed_rows)):
+                top = live_top - back
+                with self.subTest(feed_rows=feed_rows, top=top):
+                    self.check(self.screen(top, feed_rows), top, True, feed_rows)
+                    for actual, count in ((top, feed_rows + 1), (top, feed_rows - 1),
+                                          (top - 1, feed_rows), (top + 1, feed_rows)):
                         with self.assertRaisesRegex(AssertionError, "navigation (history anchor/distance|feed capacity changed)"):
-                            self.check(self.screen(actual, count), first, True, feed_rows)
+                            self.check(self.screen(actual, count), top, True, feed_rows)
             for chip in ("", "↓ 1 new"):
                 with self.assertRaisesRegex(AssertionError, "navigation marker"):
-                    self.check(self.screen(live_first - 1, feed_rows, chip), live_first - 1, True, feed_rows)
+                    self.check(self.screen(live_top - 1, feed_rows, chip), live_top - 1, True, feed_rows)
 
     def test_capacity_comes_from_composer_not_history_count(self):
-        with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
-            from scenarios import navigation_rows, navigation_first
+        scenarios = self.scenarios()
         for rows in (8, 18, 19, 27):
             screen = self.screen(0, rows)
-            self.assertEqual(navigation_rows(screen.replace("History line", "Other output")), rows)
-            live_first = 101 - rows
-            self.assertEqual(navigation_first(live_first, rows, {"pages": 2, "lines": 1}),
-                             live_first - 2 * (rows // 2) - 1)
+            self.assertEqual(scenarios.navigation_rows(screen.replace("History line", "Other output")), rows)
+            self.assertEqual(scenarios.navigation_top(rows, {"pages": 2, "lines": 1}),
+                             len(scenarios.HISTORY_FEED) - rows - 2 * (rows // 2) - 1)
             with self.assertRaisesRegex(AssertionError, "navigation composer"):
-                navigation_rows(screen.replace("─", " "))
+                scenarios.navigation_rows(screen.replace("─", " "))
 
     def test_chrome_geometry_comes_from_input_rules_with_one_footer(self):
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
             from human_cli_fixture import footer_click
             from terminal_screen import composer_bounds
-            from session_chrome_cases import composing, feed_bottom, status, transcript_rows
+            from session_chrome_cases import composing, feed_end, status, transcript_rows
         for persistent in ([], ["Opening…"], ["held line 1", "held line 2", "held line 3"]):
             for draft in ("", "kept draft"):
                 for split in (False, True):
                     for right in ("alt+i info", "! Unknown command /nosuch"):
                         with self.subTest(persistent=persistent, draft=draft, split=split, right=right):
-                            feed = 24 - len(persistent) - 4
+                            feed = 24 - len(persistent) - 3
                             # The open line box: a top rule ending in ╮, the text row with │ at the right edge, and the
                             # bottom rule carrying the footer inline and closing with ─╯.
                             bottom = "── ‹ Archived " + "─" * (46 - 14 - len(right) - 4) + " " + right + " ─╯"
-                            lines = (["history"] * feed + ["", "─" * 45 + "╮", draft.ljust(45) + "│", bottom]
+                            lines = (["history"] * feed + ["─" * 45 + "╮", draft.ljust(45) + "│", bottom]
                                      + persistent)
                             if split:
                                 lines = [" " * 40 + "│" + line for line in lines]
                             screen = "\n".join(lines)
-                            self.assertEqual(composer_bounds(screen), (feed + 1, feed + 3))
+                            self.assertEqual(composer_bounds(screen), (feed, feed + 2))
                             self.assertTrue(composing(screen, draft))
                             self.assertFalse(composing(screen, draft + "x"))
-                            self.assertEqual(feed_bottom(screen), feed)
-                            self.assertEqual(len(transcript_rows(screen)), feed + 1)
+                            self.assertEqual(feed_end(screen), feed)
+                            self.assertEqual(len(transcript_rows(screen)), feed)
                             self.assertEqual(status(screen), "\n".join(persistent))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, column=1))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, marker="Archived"))
@@ -113,7 +118,7 @@ class NavigationTests(unittest.TestCase):
         for changed, expected in (
                 ([*lines, " Chat                esc"], "single bottom info footer"),
                 ([line.replace("…/long-parent/specimen", "…/long-parent/spec    ") for line in lines], "Folder retains basename"),
-                ([*lines[:8], "not a gap".ljust(79) + "│", *lines[9:]], "chat info action separator")):
+                ([*lines[:8], composer_drawing(80, ["not a gap"])[1], *lines[9:]], "chat info action separator")):
             with self.subTest(expected=expected), self.assertRaisesRegex(AssertionError, expected):
                 chat_info_ready(Terminal(changed), "specimen")
 
@@ -150,9 +155,9 @@ class OverviewTests(unittest.TestCase):
             def wait(self, predicate, *, label):
                 assert predicate(), label
 
-        frame = "   + New chat\n     TD4 saved conversation\n     Settings"
+        frame = "     Chats  Archived     +\n     TD4 saved conversation\n     Settings"
         escaped_overview(Terminal(frame), "TD4 saved conversation")
-        for marker in ("+ New chat", "TD4 saved conversation", "Settings"):
+        for marker in ("Chats  Archived", "TD4 saved conversation", "Settings"):
             with self.subTest(missing=marker), self.assertRaisesRegex(AssertionError, "overview after expired standalone Esc"):
                 escaped_overview(Terminal(frame.replace(marker, "missing")), "TD4 saved conversation")
         with self.assertRaisesRegex(AssertionError, "overview after expired standalone Esc"):

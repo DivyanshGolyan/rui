@@ -18,9 +18,10 @@ from host_process import TestHTTPServer, canonical_fixture_root, dispose_all, re
 
 HOST_SECRET = "host-only-secret-5c1e"
 CLIENT_PATH = "/client/bin:/usr/bin:/bin"
-SHOW = ('printf "ENV[%s|%s|%s|%s]" "${CLIENT_MARK-unset}" "${HOST_SECRET-unset}" '
-        '"${RUI_FAKE-unset}" "$PATH"')
-RESULT = re.compile(r"ENV\[([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]")
+STARTUP_MARKER = "BASH_STARTUP_MARKER"
+SHOW = ('printf "ENV[%s|%s|%s|%s|%s]" "${CLIENT_MARK-unset}" "${HOST_SECRET-unset}" '
+        '"${RUI_FAKE-unset}" "$PATH" "$RUI_SENDER_HANDLE"')
+RESULT = re.compile(r"ENV\[([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]")
 
 
 def session_of(request):
@@ -54,7 +55,7 @@ class Model(TestHTTPServer):
             if outputs:
                 found = RESULT.search(outputs[-1])
                 if found:
-                    self.results.setdefault(session, []).append(found.groups())
+                    self.results.setdefault(session, []).append((found.groups(), outputs[-1]))
                 return fixture.sse_answer(f"{name}-answer", f"{name}-reasoning", f"{name}-message", "done")[0]
         text = last_user_text(request)
         command = SHOW if text == "show" else f"printf show | rui session send --session {text.removeprefix('relay ')}"
@@ -148,9 +149,14 @@ def main(placement="default"):
         def next_result(session, count):
             results = wait_for(lambda: endpoint.results.get(session, [])[count:] or None,
                                f"Bash result {count + 1} of {session}", timeout=20)
-            return results[0]
+            fields, output = results[0]
+            assert STARTUP_MARKER not in output, output
+            assert fields[-1], output
+            return fields[:-1]
 
-        a = terminal(home, CLIENT_MARK="terminal-a")
+        startup = state / "startup.bash"
+        startup.write_text(f"printf '{STARTUP_MARKER}\n'\n")
+        a = terminal(home, CLIENT_MARK="terminal-a", BASH_ENV=str(startup))
         session = configure(a)
         send(a, session, "show", "first")
         assert next_result(session, 0) == ("terminal-a", "unset", "unset", f"{rui_dir}:{CLIENT_PATH}")

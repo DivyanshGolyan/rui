@@ -73,7 +73,7 @@ pub const ActivityPage = struct {
         const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: Ref, final: bool }, call: Call, tool_result: struct { content: Ref, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
-        const Calls = JsonArray(CallEntry, 3);
+        const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
         const Work = struct { creator: ?JsonString(protocol.session_id_bytes), read_version: JsonString(protocol.SinceToken.max_bytes), state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions, revision: JsonString(20), workspace: JsonString(protocol.max_workspace_bytes) };
         const Queued = struct { count: JsonString(20), oldest_position: JsonString(20), newest_admission: JsonString(20), newest_position: JsonString(20), newest_content: ?Ref };
         const Wire = struct { version: JsonString(8), type: JsonString(32), delta: JsonEnum(enum { full }), since: ?JsonString(SessionToken.max_bytes), end: JsonString(20), direction: JsonEnum(@FieldType(ActivityCursor, "direction")), items: Items, more: bool, aggregates: ?struct { as_of: JsonString(20), call_activity: struct { total: JsonString(20), entries: Calls }, queued: Queued }, work: Work };
@@ -203,7 +203,7 @@ pub const ActivityPage = struct {
             var aggregates: activity_facts.Aggregates = .{ .as_of = as_of };
             aggregates.call_activity.total = try id(wire_aggregates.call_activity.total, true);
             aggregates.call_activity.count = wire_aggregates.call_activity.entries.count;
-            if (aggregates.call_activity.count != @min(3, aggregates.call_activity.total)) return error.InvalidActivityPage;
+            if (aggregates.call_activity.count != @min(protocol.CallActivity.max_entries, aggregates.call_activity.total)) return error.InvalidActivityPage;
             var previous: ?protocol.CallActivity.Entry = null;
             for (wire_aggregates.call_activity.entries.values[0..aggregates.call_activity.count], aggregates.call_activity.entries[0..aggregates.call_activity.count]) |entry, *fact| {
                 fact.* = .{ .operation = try id(entry.operation, false), .ordinal = try id(entry.ordinal, true), .presentation = entry.presentation.value };
@@ -335,7 +335,7 @@ test "a model list reply reads as what the Host writes" {
     try model_list.writeProviders(&out, model_catalog.shipped, &.{
         .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
         .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6-luna\nunlisted-model\n" } } },
-    });
+    }, model_list.unrefused);
     try out.writeAll(protocol.model_list_reply.tail);
     var menu = try model_picker.read(std.testing.allocator, try modelListProviders(out.buffered()));
     defer menu.deinit(std.testing.allocator);
@@ -1077,6 +1077,8 @@ pub const Current = struct {
     action_total: u64,
     rejected_total: u64,
     actionable_count: u64,
+    /// The Session's running background Actions.
+    background_count: u64,
     first_action: ?u64,
     indeterminate_count: u64,
     first_indeterminate: ?u64,
@@ -1239,7 +1241,7 @@ pub const Current = struct {
         const actions = wire.actions.value orelse return error.InvalidObservation;
         const rejected = wire.rejected_calls.value orelse return error.InvalidObservation;
         const actionable = wire.actionable_permissions.value orelse return error.InvalidObservation;
-        if (wire.background_actions.value == null) return error.InvalidObservation;
+        const background = wire.background_actions.value orelse return error.InvalidObservation;
         if (rejected.count.value != rejected.items.count or actions.count.value < actions.unresolved.count + actions.resolved.count or actionable.count > actions.unresolved.count) return error.InvalidObservation;
         return .{ .current = .{
             .settings = settings,
@@ -1254,6 +1256,7 @@ pub const Current = struct {
             .action_total = actions.count.value,
             .rejected_total = rejected.count.value,
             .actionable_count = actionable.count,
+            .background_count = background.count,
             .first_action = actionable.first,
             .indeterminate_count = actions.resolved.indeterminate,
             .first_indeterminate = actions.resolved.first_indeterminate,
@@ -2391,9 +2394,9 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
         .at = std.math.maxInt(i64) - index,
         .value = .{ .tool_result = .{ .content = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } }, .presentation = .{ .line = maximum.value.value.line, .sign = .finished, .code = .succeeded, .publication_position = index + 1 } } },
     };
-    facts.aggregates.?.call_activity = .{ .total = std.math.maxInt(i64), .count = 3 };
+    facts.aggregates.?.call_activity = .{ .total = std.math.maxInt(i64), .count = protocol.CallActivity.max_entries };
     for (&facts.aggregates.?.call_activity.entries, 0..) |*entry, index| entry.* = .{
-        .operation = std.math.maxInt(i64) - 2 + index,
+        .operation = std.math.maxInt(i64) + 1 - protocol.CallActivity.max_entries + index,
         .ordinal = std.math.maxInt(i64) - 1,
         .presentation = .{ .line = maximum.value.value.line, .sign = .failed, .code = .infrastructure_shutdown, .publication_position = std.math.maxInt(i64) },
     };

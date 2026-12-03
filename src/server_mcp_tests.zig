@@ -158,7 +158,7 @@ fn run(case: Case) !void {
         .success => @import("mcp/servers.zig").default_timeout_ms,
         else => 5_000,
     };
-    var servers = [_]mcp.Server{ .{ .name = @constCast("docs"), .url = url, .token = @constCast("secret"), .target = try @import("http1/request.zig").parseTarget(url), .timeout_ms = timeout_ms }, .{ .name = @constCast("other"), .url = other_url, .token = @constCast("other-secret"), .target = try @import("http1/request.zig").parseTarget(other_url), .timeout_ms = 5_000 } };
+    var servers = [_]mcp.Server{ .{ .name = @constCast("docs"), .url = url, .token = @constCast("secret"), .target = try @import("http1").request.parseTarget(url), .timeout_ms = timeout_ms }, .{ .name = @constCast("other"), .url = other_url, .token = @constCast("other-secret"), .target = try @import("http1").request.parseTarget(other_url), .timeout_ms = 5_000 } };
     const retention = @import("output_retention.zig");
     const root_buffer = try allocator.create([protocol.max_store_bytes]u8);
     defer allocator.destroy(root_buffer);

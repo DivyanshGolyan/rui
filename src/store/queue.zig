@@ -11,6 +11,8 @@ pub const Queue = struct {
     deferring: std.atomic.Value(std.Thread.Id) = .init(0),
     batch: Batch,
 
+    pub const Settlement = enum { durable, committed_but_fenced, failed };
+
     pub const Batch = struct {
         context: *anyopaque,
         start: *const fn (*anyopaque) void,
@@ -18,7 +20,7 @@ pub const Queue = struct {
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
-        settle: *const fn (*anyopaque) bool,
+        settle: *const fn (*anyopaque) Settlement,
     };
 
     pub const Job = struct {
@@ -41,13 +43,12 @@ pub const Queue = struct {
         self.release();
     }
 
-    pub noinline fn run(self: *Queue, comptime body: anytype, args: anytype) Answer(body) {
+    pub noinline fn run(self: *Queue, comptime body: anytype, args: anytype) ReadAnswer(body) {
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
-        const answer = @call(.auto, body, args);
-        if (!self.defers()) _ = self.batch.settle(self.batch.context);
-        return answer;
+        if (!self.defers() and self.batch.settle(self.batch.context) != .durable) return error.StoreFenced;
+        return @call(.auto, body, args);
     }
 
     pub noinline fn write(self: *Queue, comptime body: anytype, args: anytype) Answer(body) {
@@ -136,7 +137,7 @@ pub const Queue = struct {
                     while (at) |job| : (at = job.next) job.run.?(job);
                     ok = self.batch.finish(self.batch.context);
                 }
-                if (ok and observed) ok = self.batch.settle(self.batch.context);
+                if (ok and observed) ok = self.batch.settle(self.batch.context) != .failed;
                 observed = false;
                 if (first and own != null) committed = ok;
                 first = false;
@@ -251,6 +252,11 @@ pub const Queue = struct {
         return true;
     }
 
+    fn ReadAnswer(comptime body: anytype) type {
+        const answer = @typeInfo(Answer(body)).error_union;
+        return (answer.error_set || error{StoreFenced})!answer.payload;
+    }
+
     fn Answer(comptime body: anytype) type {
         return @typeInfo(@TypeOf(body)).@"fn".return_type.?;
     }
@@ -273,7 +279,6 @@ const Probe = struct {
     io: std.Io,
     log: [32]u8 = undefined,
     len: std.atomic.Value(usize) = .init(0),
-    lost: bool = false,
 
     fn note(self: *Probe, mark: u8) error{ Refused, StoreFenced }!void {
         self.log[self.len.fetchAdd(1, .monotonic)] = mark;
@@ -291,10 +296,10 @@ const Probe = struct {
         }
     }
 
-    fn lose(self: *Probe, queue: *Queue) void {
-        queue.write(note, .{ self, 'e' }) catch |err| switch (err) {
-            error.StoreFenced => self.lost = true,
-            else => unreachable,
+    fn attempt(self: *Probe, queue: *Queue, how: enum { read, write }, answer: *error{ Refused, StoreFenced }!void) void {
+        answer.* = switch (how) {
+            .read => queue.run(note, .{ self, 'q' }),
+            .write => queue.write(note, .{ self, 'e' }),
         };
     }
 
@@ -357,7 +362,7 @@ const Batches = struct {
     rerun: u32 = 0,
     closes: bool = false,
     settles: u32 = 0,
-    fail_settle: bool = false,
+    settlement: Queue.Settlement = .durable,
 
     var ignored: Batches = .{};
     const none: Queue.Batch = hooks(&ignored);
@@ -366,10 +371,10 @@ const Batches = struct {
         return .{ .context = self, .start = start, .finish = finish, .closed = closed, .arm = arm, .recover = recover, .settle = settle };
     }
 
-    fn settle(context: *anyopaque) bool {
+    fn settle(context: *anyopaque) Queue.Settlement {
         const self: *Batches = @ptrCast(@alignCast(context));
         self.settles += 1;
-        return !self.fail_settle;
+        return self.settlement;
     }
 
     fn closed(context: *anyopaque) bool {
@@ -434,11 +439,12 @@ test "writes queued behind the holder share one batch and hear it fail together"
     batches.closes = false;
     batches.fail = true;
     try queue.callHeld(Probe.note, .{ &probe, 'i' });
-    const lost = try std.Thread.spawn(.{}, Probe.lose, .{ &probe, &queue });
+    var write_answer: error{ Refused, StoreFenced }!void = undefined;
+    const lost = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .write, &write_answer });
     waitQueued(&queue, 1);
     queue.release();
     lost.join();
-    try std.testing.expect(probe.lost);
+    try std.testing.expectError(error.StoreFenced, write_answer);
     try std.testing.expectError(error.StoreFenced, queue.write(Probe.note, .{ &probe, 'f' }));
 }
 
@@ -507,11 +513,28 @@ test "commits settle once someone outside the deferring thread hears them, and a
     joined.join();
     try std.testing.expectEqual(@as(u32, 3), batches.settles);
 
-    batches.fail_settle = true;
+    batches.settlement = .failed;
     try queue.write(Probe.note, .{ &probe, 'd' });
     try std.testing.expectEqual(@as(u32, 3), batches.settles);
-    const lost = try std.Thread.spawn(.{}, Probe.lose, .{ &probe, &queue });
+    var write_answer: error{ Refused, StoreFenced }!void = undefined;
+    const lost = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .write, &write_answer });
     lost.join();
-    try std.testing.expect(probe.lost);
+    try std.testing.expectError(error.StoreFenced, write_answer);
     try std.testing.expectEqualStrings("aroohjde", probe.logged());
+
+    var read_answer: error{ Refused, StoreFenced }!void = undefined;
+    const lost_read = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .read, &read_answer });
+    lost_read.join();
+    try std.testing.expectError(error.StoreFenced, read_answer);
+    try std.testing.expectEqualStrings("aroohjde", probe.logged());
+}
+
+test "a committed write keeps its answer when a post-commit read fenced the Store" {
+    var batches: Batches = .{ .settlement = .committed_but_fenced };
+    var queue: Queue = .init(std.testing.io, batches.hooks());
+    queue.opened();
+    var probe: Probe = .{ .io = std.testing.io };
+    try queue.write(Probe.note, .{ &probe, 'w' });
+    try std.testing.expectError(error.StoreFenced, queue.run(Probe.note, .{ &probe, 'r' }));
+    try std.testing.expectEqualStrings("w", probe.logged());
 }

@@ -1,3 +1,4 @@
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
@@ -43,7 +44,7 @@ test "a Store at the migration baseline with its rows takes every migration at o
         try sqlite.exec(raw, store_testing.baseline_rows);
     }
     var storage: Store = undefined;
-    storage.open(std.testing.io, migrated, root) catch |err| {
+    opening.open(&storage, std.testing.io, migrated, root) catch |err| {
         std.debug.print("the Store at the migration baseline did not open: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -94,7 +95,7 @@ test "schema 79 preserves legacy refusal diagnostics without inventing input" {
     }
     for (0..2) |_| {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key='legacy-refusal-diagnostic' AND primary_content_id IS NULL AND secondary_content_id IS NOT NULL", .{}));
         const diagnostic = try storage.commandResult("legacy-refusal-diagnostic");
@@ -133,7 +134,7 @@ test "schema 74 migration deletes a populated Store's wire label, whatever it re
         const original_id = try storeId(path);
         for (0..2) |_| {
             var storage: Store = undefined;
-            try storage.open(std.testing.io, path, root);
+            try opening.open(&storage, std.testing.io, path, root);
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
             try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta", .{}));
@@ -170,7 +171,7 @@ test "schema 72 migration opens a populated wire 15 Store and preserves its rows
     }
     for (0..2) |_| {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='format' AND meta_value=?1", .{std.fmt.comptimePrint("{d}", .{store_schema.schema_version})}));
@@ -204,7 +205,7 @@ test "schema 71 migration opens a populated wire 14 Store and preserves its rows
     }
     for (0..2) |_| {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='format' AND meta_value=?1", .{std.fmt.comptimePrint("{d}", .{store_schema.schema_version})}));
@@ -239,7 +240,7 @@ test "schema 70 migration opens a populated wire 13 Store and preserves its rows
     }
     for (0..2) |_| {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='format' AND meta_value=?1", .{std.fmt.comptimePrint("{d}", .{store_schema.schema_version})}));
@@ -279,7 +280,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
         }
         for (0..2) |_| {
             var storage: Store = undefined;
-            try storage.open(std.testing.io, path, root);
+            try opening.open(&storage, std.testing.io, path, root);
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=1 AND reasoning_effort='low' AND previous_reasoning_effort IS NULL AND effort_source_revision=1 AND effort_update=0 AND previous_effort_override IS NULL", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=99 AND previous_effort_override IS NULL AND previous_reasoning_effort='low' AND effort_source_revision=2 AND effort_update=?1", .{@intFromBool(!legacy_codec)}));
@@ -332,7 +333,7 @@ test "the previous Store format preserves change rows and keeps bounding the ret
         try sqlite.exec(raw, std.fmt.comptimePrint("PRAGMA application_id={d};PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ store_schema.application_id, previous, previous }));
     }
     var storage: Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     try storage.close();
     {
         const raw = try openRaw(path);
@@ -347,7 +348,7 @@ test "the previous Store format preserves change rows and keeps bounding the ret
         try std.testing.expectEqual(@as(u64, 2), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p'", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
     }
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     var request: protocol.ActivityPage = .{ .kinds = .initOne(.session_changed) };
     try request.session.set("d8mv7p");
@@ -428,7 +429,7 @@ test "schema 57 refusal rows migrate to wire 10 without changing command identit
     }
     for (0..2) |_| {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
         try std.testing.expectEqual(@as(u64, store_schema.schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'", .{}));
@@ -474,7 +475,7 @@ test "schema 53 moves forward with loaded tools defaulting to NULL" {
         try sqlite.exec(raw, "INSERT INTO sent_rejection(command_key,sender_session_ref,sender_position,rejected_at) SELECT 'legacy-create-message',session_ref,999999,1000 FROM session ORDER BY session_ref LIMIT 1");
     }
     var storage: Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'", .{}));
     inline for (.{ "session", "session_revision" }) |table| {
@@ -557,7 +558,7 @@ test "a Store at the maximum path backs itself up before a migration" {
     try std.testing.expectEqual(@as(usize, platform.max_database_path_bytes), database.len);
     {
         var storage: Store = undefined;
-        try storage.open(io, database, store_path);
+        try opening.open(&storage, io, database, store_path);
         defer storage.close() catch unreachable;
         _ = try configureTestSession(&storage, "migration-session");
     }
@@ -584,7 +585,7 @@ fn storeAtFormat(tmp: *std.testing.TmpDir, path_buffer: []u8, root_buffer: []u8,
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, root_buffer)];
     const path = try std.fmt.bufPrint(path_buffer, "{s}/store.sqlite3", .{root});
     var storage: Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     _ = try configureTestSession(&storage, "migration-session");
     try storage.close();
     const raw = try openRaw(path);
@@ -612,7 +613,7 @@ test "a migration that rebuilds a referenced table from the schema's text keeps 
         try store_schema.migrate(std.testing.io, raw, store.root, 7, &.{.{ .from = 7, .sqlite = rebuild, .mysql = &.{} }}, null);
     }
     var storage: Store = undefined;
-    try storage.open(std.testing.io, store.path, store.root);
+    try opening.open(&storage, std.testing.io, store.path, store.root);
     defer storage.close() catch unreachable;
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
@@ -668,7 +669,7 @@ test "schema 55 migrates recovery index and wire 8 together to the current schem
         try sqlite.expectDone(meta);
     }
     var storage: Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'", .{}));
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
@@ -703,7 +704,7 @@ test "schema 54 gains empty model catalog tables at 55 without changing its rows
         try sqlite.expectDone(meta);
     }
     var storage: Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'", .{}));
     try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{})) > 0);

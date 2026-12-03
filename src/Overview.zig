@@ -42,7 +42,6 @@ const session_upgrade = @import("session_upgrade.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const session_chrome = @import("session_chrome.zig");
 const SessionFrontend = @import("SessionFrontend.zig");
-const ConversationViewport = @import("ConversationViewport.zig");
 const session_reads = @import("session_reads.zig");
 const SessionInput = @import("SessionInput.zig");
 const SessionScreen = @import("SessionScreen.zig");
@@ -777,7 +776,7 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot };
+    const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, &self.opened, self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference, .frontend = frontend, .files = files, .ended = .detached };
@@ -1155,18 +1154,24 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         return ground;
     }
     const host = if (part == .list) null else hostNotice(self);
+    // The list is a card like the composer, beside a chat or alone: a closed box whose sides take a column each, with the
+    // tabs on its top edge and Settings on its bottom edge. Its edge is indigo while the keyboard is in it, which is always
+    // when no chat is open.
+    const keys_here = self.root.session == null or self.root.input.listFocused() or self.root.input.area == .settings_row;
+    const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = keys_here } else null;
+    const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
     _ = try view.step(&self.state, .{ .layout = .{
-        .size = .{ .width = size.width, .height = size.height },
-        .sidebar_rule = if (part == .list) self.root.bottom.rule else null,
+        .size = .{ .width = inner.width, .height = inner.height },
+        .card = card != null,
         .host_line = host != null,
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;
     const rows = try ctx.arena.create(SessionRows);
-    rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(size.width), .caps = self.caps, .frame = frame };
+    rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(inner.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
         .selected = if (view.Lines.highlighted(&self.state, self.root.input.listFocused() or self.root.session == null)) |line| @intCast(line) else null,
-        .selection_background = if (self.root.session != null and !self.root.input.listFocused()) .bar else .selection,
+        .kept = self.root.session != null and !self.root.input.listFocused(),
         .rows = .{ .userdata = rows, .count = @intCast(view.listLength(&self.state)), .rowFn = SessionRows.row, .countFromFn = SessionRows.count, .findFn = SessionRows.find },
         .edges = .{ .userdata = rows, .lineFn = SessionRows.edge },
         .caps = self.caps,
@@ -1179,16 +1184,19 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .run = self.state.upgrade.run,
         .available = self.state.upgrade.available,
         .caps = self.caps,
+        .edge = card,
     });
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
-    self.app_new_session.caps = self.caps;
-    const header = try ctx.arena.create(@import("widgets/Stack.zig"));
-    header.* = .{ .priority = .top, .children = try ctx.arena.dupe(@import("widgets/Stack.zig").Child, &.{
+    self.app_new_session.present(self.caps, card);
+    const Stack = @import("widgets/Stack.zig");
+    const header = try ctx.arena.create(Stack);
+    const header_rows: []const Stack.Child = &.{
         .{ .widget = list_top_space.widget() },
         .{ .widget = self.app_new_session.widget() },
         .{ .widget = self.app_header.widget() },
-    }) };
+    };
+    header.* = .{ .priority = .top, .children = try ctx.arena.dupe(Stack.Child, if (card != null) header_rows[1..] else header_rows) };
     self.app_screen.header = header.widget();
     defer {
         self.app_sessions.endFrame();
@@ -1197,14 +1205,25 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     }
     self.app_screen.host = host;
     self.app_header.drawn = false;
-    var surface = try self.app_screen.drawPart(ctx, .whole);
+    var surface = try self.app_screen.drawPart(ctx.withConstraints(.{}, .{ .width = inner.width, .height = inner.height }), .whole);
     self.app_redraw_at = view.nextRedrawAt(&self.state, .{
         .first = self.app_sessions.shown.first,
         .end = self.app_sessions.shown.end,
         .header = self.app_header.drawn,
     }, self.caps, awake_ms);
-    surface.widget = if (part == .list) self.listWidget() else self.widget();
-    return surface;
+    const owner = if (part == .list) self.listWidget() else self.widget();
+    const edge = card orelse {
+        surface.widget = owner;
+        return surface;
+    };
+    // The box's corners and sides sit in the card's outer columns; the tabs and Settings rows draw its top and bottom edges.
+    // The box carries the part's widget, so the inside gets the inert list widget and no event reaches the owner twice.
+    surface.widget = self.listWidget();
+    var boxed = try vxfw.Surface.init(ctx.cell_arena, owner, size);
+    @memset(boxed.buffer, .{ .style = normal });
+    @import("card_box.zig").box(boxed, self.caps, edge.lit);
+    boxed.children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 1 }, .surface = surface }});
+    return boxed;
 }
 
 const app_empty: vxfw.Text = .{ .text = "" };
@@ -1252,7 +1271,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.root.sign_in = self.sign_in.widget();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
     self.app_header = .{ .state = &self.state };
-    self.app_new_session = .{ .state = &self.state, .caps = self.caps, .userdata = self, .on_click = appClick, .on_pointer = .{ .userdata = self, .moved = appPointer } };
+    self.app_new_session = .{ .state = &self.state, .userdata = self, .on_click = appClick, .on_pointer = .{ .userdata = self, .moved = appPointer } };
     self.app_settings_line = .{ .props = .{ .caps = self.caps }, .userdata = self, .on_click = appClick };
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
@@ -1808,6 +1827,21 @@ fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
     return .{ .menu = shown.menu, .revision = shown.revision, .ready = shown.ready, .limited = shown.limited };
 }
 
+fn chatReads(raw: *anyopaque) view.ChatReads {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.state.chatReads();
+}
+
+fn takeChatRead(raw: *anyopaque) ?host_link.Ticket {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.state.takeChatRead();
+}
+
+fn askModels(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (view.requestModels(&self.state)) self.queue(.{ .models = .list });
+}
+
 fn configureKeys(raw: *anyopaque, out_keys: *[view.max_requests]@import("configure_outcome.zig").Original) usize {
     const self: *Self = @ptrCast(@alignCast(raw));
     return view.unknownConfigureKeys(&self.state, self.opened, out_keys);
@@ -2079,7 +2113,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const mark = marks.marks.get(if (detail != null and detail.? == .failed) .failed else line.mark);
     const notice = if (detail) |value| value.words() else "";
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
-    const text = try std.fmt.allocPrint(ctx.arena, "{s} {s}{s}{s}{s}{s}", .{
+    const words = try std.fmt.allocPrint(ctx.arena, "{s} {s}{s}{s}{s}{s}", .{
         if (self.caps.unicode) mark.unicode else mark.ascii,
         line.words,
         if (notice.len == 0) "" else " · ",
@@ -2087,6 +2121,10 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
         if (key.len == 0) "" else " · ",
         key,
     });
+    // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
+    const room = ctx.max.width.? -| @import("display_text.zig").width(words, .terminal);
+    const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
+    const text = try std.mem.concat(ctx.arena, u8, &.{ "   "[0..inset], words });
     const label: vxfw.Text = .{ .text = text, .softwrap = false, .style = @import("widget_style.zig").of(self.caps, .{ .colour = switch (mark.tone) {
         .ink => .ink,
         .normal => .normal,
@@ -2095,11 +2133,12 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
         .failure => .failure,
     } }) };
     var surface = try label.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = @min(1, ctx.max.height.?) }));
-    const target: Hover.Rect = .{ .row = 0, .width = surface.size.width, .height = surface.size.height };
-    self.app_host_hover.targets = if (self.hostNext() != null and surface.size.width > 0 and surface.size.height > 0) try ctx.arena.dupe(Hover.Rect, &.{target}) else &.{};
+    const start = @min(inset, surface.size.width);
+    const target: Hover.Rect = .{ .row = 0, .col = start, .width = surface.size.width - start, .height = surface.size.height };
+    self.app_host_hover.targets = if (self.hostNext() != null and target.width > 0 and surface.size.height > 0) try ctx.arena.dupe(Hover.Rect, &.{target}) else &.{};
     if (self.app_host_hover.targets.len != 0 and self.app_host_hover.contains(target)) {
         const hover = @import("widget_style.zig").of(self.caps, .{ .background = .hover });
-        for (surface.buffer) |*cell| cell.style = Hover.look(cell.style, hover);
+        for (surface.buffer[start..]) |*cell| cell.style = Hover.look(cell.style, hover);
     }
     surface.widget = hostNotice(self).?;
     return surface;
@@ -2399,7 +2438,7 @@ const fake_operations: Operations = .{
             try model_list.writeProviders(&reply.writer, model_catalog.shipped, &.{
                 .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
                 .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
-            });
+            }, model_list.unrefused);
             try reply.writer.writeAll(protocol.model_list_reply.tail);
             const bytes = try reply.toOwnedSlice();
             defer gpa.free(bytes);
@@ -2525,12 +2564,8 @@ const Rig = struct {
     fn clickNewSession(rig: *Rig, width: u16, height: u16) !?Ending {
         var frame = try rig.shown(width, height);
         defer frame.deinit();
-        for (0..height) |row| {
-            if (std.mem.indexOf(u8, try frame.line(@intCast(row)), "New chat")) |column| {
-                return rig.click(@intCast(column), @intCast(row), width, height);
-            }
-        }
-        return error.NewSessionNotDrawn;
+        const mark = try newChatMark(&frame, height);
+        return rig.click(mark.col, mark.row, width, height);
     }
 
     fn signalled(rig: *Rig) []const u8 {
@@ -2691,7 +2726,6 @@ test "SUI-40 pinned Session separator is ground and inert" {
     overview.state.rows.items[overview.state.order.items[0]].label = try @import("bounded.zig").Bounded(view.max_label_bytes).from("Pinned test Session");
     overview.caps = .{};
     const ground = @import("widget_style.zig").of(overview.caps, .{}).bg;
-    const highlight = @import("widget_style.zig").of(overview.caps, .{ .background = .selection }).bg;
     const first: view.Selection = .{ .session = overview.state.rows.items[overview.state.order.items[0]].reference };
     for ([_]view.Selection{ .new_session, first }) |selection| for ([_]u16{ 46, 140 }) |width| {
         errdefer std.debug.print("selection={s}, width={d}\n", .{ @tagName(selection), width });
@@ -2702,13 +2736,14 @@ test "SUI-40 pinned Session separator is ground and inert" {
         const pinned_row: u16 = for (0..30) |row| {
             if (std.mem.indexOf(u8, try shown.line(@intCast(row)), "Pinned test Session") != null) break @intCast(row);
         } else return error.PinnedSessionNotDrawn;
-        const new_row: u16 = for (0..30) |row| {
-            if (std.mem.indexOf(u8, try shown.line(@intCast(row)), "New chat") != null) break @intCast(row);
-        } else return error.NewSessionNotDrawn;
-        try std.testing.expectEqual(selection == .new_session, std.meta.eql(highlight, shown.screen.readCell(1, new_row).?.style.bg));
+        const new_mark = try newChatMark(&shown, 30);
+        const mark = shown.screen.readCell(new_mark.col, new_mark.row).?.style;
+        try std.testing.expectEqual(ground, mark.bg);
+        try std.testing.expectEqual(selection == .new_session, mark.ul_style == .single);
         try std.testing.expect((try shown.line(pinned_row + 2)).len != 0);
-        for ([_]u16{ new_row + 2, pinned_row + 1 }) |row| {
-            for (0..width) |col| {
+        for ([_]u16{ new_mark.row + 1, pinned_row + 1 }) |row| {
+            // Inside the card: its sides hold the outermost columns.
+            for (1..width - 1) |col| {
                 const cell = shown.screen.readCell(@intCast(col), row).?;
                 try std.testing.expect(std.mem.trim(u8, cell.char.grapheme, " ").len == 0);
                 try std.testing.expectEqual(ground, cell.style.bg);
@@ -3113,7 +3148,8 @@ test "the overview asks for frames only while a spinning mark is on screen" {
     };
     try std.testing.expect(try Frames.after(rig, 24));
     _ = try rig.press("\x1b[F\x1b[A");
-    try std.testing.expect(!try Frames.after(rig, 7));
+    // Five rows leave the card two list rows, so the cursor at the end scrolls the spinning row away.
+    try std.testing.expect(!try Frames.after(rig, 5));
     try std.testing.expect(try Frames.after(rig, 24));
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
@@ -3807,15 +3843,16 @@ test "Host line and Settings tail show together without overlap at wide and narr
         const at = view.layout(&overview.state);
         const text = try shown.text();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "Host stopped ·"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "     Settings"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, " Settings "));
         try std.testing.expectEqual(at.list.end, at.host.start);
-        try std.testing.expectEqual(@as(u16, 2), at.settings.len());
+        // Settings is the card's bottom edge, the last row; the Host line sits just above it, in the mark column.
+        try std.testing.expectEqual(@as(u16, 1), at.settings.len());
+        try std.testing.expectEqual(height - 1, at.settings.start);
         try std.testing.expectEqual(at.host.end, at.settings.start);
         try std.testing.expectEqual(@as(u16, 1), at.host.len());
         try std.testing.expectEqual(at.host.end, at.input);
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.settings.start), "─"));
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.settings.start + 1), "     Settings"));
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.host.start), "▪ Host stopped ·"));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.settings.start), "╰──── Settings "));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.host.start), "│   ▪ Host stopped ·"));
         if (at.input < height) try std.testing.expect(std.mem.indexOf(u8, try shown.line(at.input), "enter open") == null);
         for (at.list.start..at.list.end) |row| {
             const line = try shown.line(@intCast(row));
@@ -3844,7 +3881,7 @@ fn sidebarUpgradeStates() !void {
         .{ .ended = .{ .how = .{ .failed = .download }, .outcome = .unchanged } },
         .{ .ended = .{ .how = .{ .upgraded = .{ .version = version, .restarted = true } }, .outcome = .compatible } },
     };
-    for ([_]u16{ 46, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 30, 40 }) |height| for (runs) |active_run| for ([_]bool{ false, true }) |notice| {
+    for ([_]u16{ 46, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| for (runs) |active_run| for ([_]bool{ false, true }) |notice| {
         overview.state.upgrade.run = active_run;
         overview.state.upgrade.available = version;
         overview.state.notice = if (notice) .{ .colour = .quiet, .len = "Copied 3 lines".len } else null;
@@ -3852,13 +3889,12 @@ fn sidebarUpgradeStates() !void {
         var shown = try rig.shown(width, height);
         defer shown.deinit();
         try std.testing.expect(overview.root.session == null);
-        const content_height = height - @as(u16, if (height <= 24) 0 else 1);
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(content_height - 1), "     Settings"));
-        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, content_height - 2).?.char.grapheme);
-        if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(height - 1), "╰──── Settings "));
+        // Settings is the list card's bottom edge, its last row; the card's side runs above it.
+        try std.testing.expectEqualStrings("│", shown.screen.readCell(0, height - 2).?.char.grapheme);
         const at = view.layout(&overview.state);
-        try std.testing.expectEqual(content_height - 2, at.settings.start);
-        try std.testing.expectEqual(content_height, at.settings.end);
+        try std.testing.expectEqual(height - 1, at.settings.start);
+        try std.testing.expectEqual(height, at.settings.end);
         if (notice) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Copied 3 lines") != null);
         if (active_run) |running| if (running.takesEscape() and !notice) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "esc cancels") != null);
     };
@@ -3907,7 +3943,7 @@ test "Settings composes the Overview list at most once with and without a retain
             try std.testing.expectEqual(@as(usize, 1), Count.widget(surface, overview.root.settings_page.widget()));
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
-            try std.testing.expect(std.mem.count(u8, try shown.text(), "+ New chat") <= 1);
+            try std.testing.expect(std.mem.count(u8, try shown.text(), "Chats  Archived") <= 1);
         }
     }
 }
@@ -4272,9 +4308,21 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
             var shown = try rig.shown(width, 26);
             defer shown.deinit();
             const text = try shown.text();
-            if (case.words.len != 0) try std.testing.expectEqual(detail, std.mem.indexOf(u8, text, case.words) != null);
+            // In the 44 cells inside a 46-column card a long cause is clipped with an ellipsis rather than wrapped.
+            const clipped = clipped: {
+                var lines = std.mem.splitScalar(u8, text, '\n');
+                while (lines.next()) |line| if (std.mem.indexOf(u8, line, " Host ") != null) break :clipped width < 100 and std.mem.indexOf(u8, line, "…") != null;
+                break :clipped false;
+            };
+            if (case.words.len != 0 and !clipped) try std.testing.expectEqual(detail, std.mem.indexOf(u8, text, case.words) != null);
             try std.testing.expectEqual(next == .retry, std.mem.indexOf(u8, text, "· retry") != null);
-            try std.testing.expectEqual(next == .start, std.mem.indexOf(u8, text, "· start\n") != null);
+            // `start` ends the Host line: only ground and the card's side follow it.
+            const start_last = start: {
+                const at = std.mem.indexOf(u8, text, "· start") orelse break :start false;
+                const end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+                break :start std.mem.eql(u8, std.mem.trim(u8, text[at + "· start".len .. end], " "), "│");
+            };
+            try std.testing.expectEqual(next == .start, start_last);
             if (after != .ready) try std.testing.expect(std.mem.indexOf(u8, text, if (after == .stopped) "Host stopped" else "Host paused") != null);
             if (failure and after != .ready) try std.testing.expect(std.mem.indexOf(u8, text, "× Host") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "rui host") == null);
@@ -4681,8 +4729,17 @@ test "Shift-Up and Shift-Down select the row above and below after ignored input
 
 fn statusRowsShown(shown: *Shown, first: u16, end: u16) ![]const []const u8 {
     const rows = try shown.arena.allocator().alloc([]const u8, end - first);
-    for (rows, first..) |*row, at| row.* = std.mem.trim(u8, try shown.line(@intCast(at)), " ");
+    // Status rows sit inside the list card: its sides are not part of the row.
+    for (rows, first..) |*row, at| row.* = std.mem.trim(u8, cardInside(try shown.line(@intCast(at))), " ");
     return rows;
+}
+
+/// A drawn row of the list card without the card's sides.
+fn cardInside(line: []const u8) []const u8 {
+    const side = "│";
+    const left = if (std.mem.startsWith(u8, line, side)) line[side.len..] else line;
+    const trimmed = std.mem.trimEnd(u8, left, " ");
+    return if (std.mem.endsWith(u8, trimmed, side)) trimmed[0 .. trimmed.len - side.len] else left;
 }
 
 test "Footer notice domain uses production clipping sanitization and colour" {
@@ -4711,17 +4768,19 @@ test "Footer notice domain uses production clipping sanitization and colour" {
         defer shown.deinit();
         var drawn_buffer: [1024]u8 = undefined;
         const drawn = try std.fmt.bufPrint(&drawn_buffer, "{s}{s}", .{ if (colour == .attention) "! " else "", case.displayed });
-        const visible = drawn[0..@min(drawn.len, width)];
+        // The footer runs inside the list card, whose sides take the outermost columns; Settings is its bottom edge.
+        const inside = width - 2;
+        const visible = drawn[0..@min(drawn.len, inside)];
         const footer_row = view.layout(&rig.overview.state).settings.start - 1;
-        const footer = try shown.line(footer_row);
-        try std.testing.expectEqual(@as(u16, 22), footer_row + 1);
-        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, footer_row + 1).?.char.grapheme);
+        const footer = cardInside(try shown.line(footer_row));
+        try std.testing.expectEqual(@as(u16, 23), footer_row + 1);
+        try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, footer_row + 1).?.char.grapheme);
         try std.testing.expectEqualStrings(visible, footer[footer.len - @min(footer.len, visible.len) ..]);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try shown.text(), visible));
         try std.testing.expectEqual(@as(usize, 0), (try statusRowsShown(&shown, view.layout(&rig.overview.state).input, footer_row)).len);
         try std.testing.expect(std.mem.indexOf(u8, footer, "enter open") == null);
         const style = @import("widget_style.zig").of(rig.overview.caps, .{ .colour = colour });
-        for (visible, width - visible.len..width) |byte, col| {
+        for (visible, width - 1 - visible.len..width - 1) |byte, col| {
             const cell = shown.screen.readCell(@intCast(col), footer_row).?;
             try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
             try std.testing.expectEqual(style, cell.style);
@@ -4753,10 +4812,10 @@ test "Footer notices fit or truncate on the right without adding rows; persisten
             const at = view.layout(&rig.overview.state);
             const footer_row = at.settings.start - @as(u16, @intFromBool(case.notice != null));
             const rows = try statusRowsShown(&shown, at.input, footer_row);
-            const footer = try shown.line(if (case.notice != null) footer_row else at.settings.start);
+            const footer = cardInside(try shown.line(if (case.notice != null) footer_row else at.settings.start));
             if (case.notice != null) {
                 try std.testing.expectEqual(@as(usize, 0), rows.len);
-                const visible = case.displayed[0..@min(case.displayed.len, width)];
+                const visible = case.displayed[0..@min(case.displayed.len, width - 2)];
                 try std.testing.expect(std.mem.endsWith(u8, footer, std.mem.trimEnd(u8, visible, " ")));
                 try std.testing.expect(std.mem.indexOf(u8, footer, "enter open") == null);
             } else {
@@ -5370,17 +5429,22 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
             defer rig.close();
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
-            try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(0), " "));
+            // The top row is the list card's top edge; a click on its line, left of the tabs, does nothing.
+            try std.testing.expect(std.mem.startsWith(u8, try shown.line(0), "╭───"));
             try std.testing.expect(try rig.click(3, 0, width, 30) == null);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
             try std.testing.expect(!rig.overview.state.creating());
             try std.testing.expect(!rig.overview.root.input.layer.settingsOpen());
 
-            const label = if (control == .new_session) "New chat" else "Settings";
             var column: u16 = undefined;
-            const row: u16 = for (0..30) |at| {
-                if (std.mem.indexOf(u8, try shown.line(@intCast(at)), label)) |col| {
-                    column = @intCast(col);
+            const row: u16 = if (control == .new_session) at: {
+                const mark = try newChatMark(&shown, 30);
+                column = mark.col;
+                break :at mark.row;
+            } else for (0..30) |at| {
+                const line = try shown.line(@intCast(at));
+                if (std.mem.indexOf(u8, line, "Settings")) |col| {
+                    column = @intCast(try std.unicode.utf8CountCodepoints(line[0..col]));
                     break @intCast(at);
                 }
             } else return error.TestExpectedRow;
@@ -5397,6 +5461,17 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
             }
         }
     }
+}
+
+/// Where the tab row's new-chat mark is drawn: the last `+` on the row that holds the tabs.
+fn newChatMark(shown: anytype, height: u16) !struct { row: u16, col: u16 } {
+    for (0..height) |row| {
+        const line = try shown.line(@intCast(row));
+        if (std.mem.indexOf(u8, line, "Chats  Archived") == null) continue;
+        const at = std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
+        return .{ .row = @intCast(row), .col = @intCast(try std.unicode.utf8CountCodepoints(line[0..at])) };
+    }
+    return error.NewSessionNotDrawn;
 }
 
 test "SUI-30 clicking a scrolled Session opens the drawn row" {
@@ -5579,7 +5654,8 @@ test "App overview prepares full-width list rows and splits only beside a Sessio
     const header = overview.app_header.widget();
     for ([_]u16{ 46, 140 }) |width| {
         const surface = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 40 }, .cell_size = .{} });
-        try std.testing.expectEqual(width, overview.state.size.width);
+        // The full list lays out inside its card too, one column in from each side.
+        try std.testing.expectEqual(width - 2, overview.state.size.width);
         try std.testing.expectEqual(@as(usize, 1), Find.count(surface, header));
         try std.testing.expectEqual(@as(usize, 1), Find.count(surface, overview.widget()));
     }
@@ -5589,7 +5665,8 @@ test "App overview prepares full-width list rows and splits only beside a Sessio
     try overview.root.openSession(&ctx, chat.widget(), null);
     const wide = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 40 }, .cell_size = .{} });
     const panes = wide.children[0].surface.children;
-    try std.testing.expectEqual(@as(u16, 40), overview.state.size.width);
+    // The list lays out inside the sidebar card, one column in from each side.
+    try std.testing.expectEqual(@as(u16, 38), overview.state.size.width);
     try std.testing.expectEqual(@as(u16, 40), panes[0].surface.size.width);
     try std.testing.expectEqual(@as(u16, 99), panes[2].surface.size.width);
     try std.testing.expectEqual(@as(usize, 1), Find.count(panes[0].surface, header));
@@ -5677,10 +5754,11 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     overview.state.cursor.selected = .{ .session = "b4n8wd".* };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 8 }, .cell_size = .{} };
+    // Six rows leave the card three list rows, fewer than the listed chats, so the wheel has somewhere to scroll.
+    const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 6 }, .cell_size = .{} };
     const frame = try overview.root.widget().draw(draw);
     const selected = overview.app_sessions.props.selected.?;
-    const target = (try view.Lines.at(arena.allocator(), &overview.state, selected, 40, overview.caps, 0)).?.target.?;
+    const target = (try view.Lines.at(arena.allocator(), &overview.state, selected, 38, overview.caps, 0)).?.target.?;
     try std.testing.expectEqualStrings("k7m2qx", &target.open);
     try std.testing.expectEqualStrings("b4n8wd", &overview.state.cursor.selected.session);
     const before = overview.app_sessions.list.scroll;
@@ -5705,7 +5783,7 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     try std.testing.expect(overview.state.presentation_revision != revision);
     _ = try overview.root.widget().draw(draw);
     try std.testing.expectEqual(@as(usize, 2), overview.state.rows.items.len);
-    try std.testing.expectEqual(@as(u16, 40), overview.state.size.width);
+    try std.testing.expectEqual(@as(u16, 38), overview.state.size.width);
     try std.testing.expect(overview.root.session.?.eql(peer.widget()));
 }
 test "App overview list press follows only after the open child settles and opens once" {
@@ -5807,7 +5885,8 @@ test "a chat row pressed in the list and released on the Archived tab archives i
                 var shown = try rig.shown(width, 30);
                 defer shown.deinit();
                 for (0..30) |row| if (std.mem.indexOf(u8, try shown.line(@intCast(row)), "Archived")) |column| {
-                    tab = .{ .col = @intCast(column + 2), .row = @intCast(row) };
+                    const line = try shown.line(@intCast(row));
+                    tab = .{ .col = @intCast(try std.unicode.utf8CountCodepoints(line[0..column]) + 2), .row = @intCast(row) };
                     break;
                 };
             }
@@ -5883,7 +5962,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
     }
 }
 
-test "App shell divider follows overview locale across layouts and screen selection" {
+test "App sidebar card follows overview locale across layouts and screen selection" {
     const rig = try openOverview();
     defer rig.close();
     try rig.environ.put("NO_COLOR", "1");
@@ -5909,9 +5988,10 @@ test "App shell divider follows overview locale across layouts and screen select
                     const surface = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
                     const layout = surface.children[0].surface;
                     if (open and width >= Root.split_at) {
-                        const divider = layout.children[1].surface;
-                        for (divider.buffer) |cell| try std.testing.expectEqualStrings(case.glyph, cell.char.grapheme);
-                        try std.testing.expectEqualDeep(@import("widget_style.zig").line(overview.caps, .vertical).style, divider.buffer[0].style);
+                        const gap = layout.children[1].surface;
+                        for (gap.buffer) |cell| try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+                        const card = layout.children[0].surface;
+                        try std.testing.expectEqualStrings(case.glyph, card.buffer[@as(usize, 5) * card.size.width].char.grapheme);
                     } else try std.testing.expect(layout.widget.eql(if (open) session.widget() else overview.widget()));
                     var screen: vaxis.Screen = try .init(arena.allocator(), .{ .cols = width, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
                     const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 24, .screen = &screen };
@@ -6266,7 +6346,8 @@ fn sui4SettingsEntry() !void {
                 try std.testing.expect(overview.root.session.?.eql(widget_));
                 try std.testing.expect(overview.app_session.?.frontend.? == frontend.?);
                 try std.testing.expectEqualStrings("retained draft", frontend.?.input.composition().bytes);
-                try std.testing.expectEqual(@as(usize, 0), opened.children[0].surface.children.len);
+                // The chat behind Settings keeps its draft but is not shown while the dialog is open.
+                try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "retained draft") == null);
             } else try std.testing.expect(overview.root.session == null);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
             try std.testing.expectEqual(@as(usize, 0), overview.retired.items.len);
@@ -6446,14 +6527,15 @@ fn controlsAboveScroll() !void {
         defer rig.close();
         _ = try rig.press("\x1b[F\x1b[A");
         const selected = rig.overview.state.cursor.selected.session;
+        // Seven rows leave the card four list rows for five chats, so the list scrolls.
         for (0..2) |_| {
-            var shown = try rig.shown(width, 9);
+            var shown = try rig.shown(width, 7);
             defer shown.deinit();
             var control: ?usize = null;
             var marker: ?usize = null;
-            for (0..9) |row| {
+            for (0..7) |row| {
                 const line = try shown.line(@intCast(row));
-                if (std.mem.indexOf(u8, line, "New chat") != null) control = row;
+                if (std.mem.indexOf(u8, line, "Chats  Archived") != null) control = row;
                 if (std.mem.indexOf(u8, line, "↑") != null) marker = row;
             }
             try std.testing.expect(control != null and marker != null and control.? < marker.?);
@@ -6462,7 +6544,7 @@ fn controlsAboveScroll() !void {
             } else return error.SelectedSessionMissing;
             try std.testing.expectEqual(@as(u16, 1), span.height);
         }
-        try std.testing.expect(try rig.clickNewSession(width, 9) == null);
+        try std.testing.expect(try rig.clickNewSession(width, 7) == null);
         try std.testing.expect(rig.overview.state.creating());
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
@@ -6490,7 +6572,7 @@ fn sidebarControls() !void {
     _ = try rig.press("\x1b[F\x1b[A");
     var before = try rig.shown(140, 11);
     defer before.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, try before.text(), "+ New chat") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try before.text(), "Chats  Archived") != null);
     const selected = rig.overview.state.cursor.selected.session;
     _ = try rig.press("\r");
     for ([_]u16{ 140, 46, 140, 46 }) |width| {
@@ -6498,11 +6580,11 @@ fn sidebarControls() !void {
         defer shown.deinit();
         const text = try shown.text();
         try std.testing.expect(std.mem.indexOf(u8, text, "Chat transcript") != null);
-        try std.testing.expectEqual(width == 140, std.mem.indexOf(u8, text, "+ New chat") != null);
+        try std.testing.expectEqual(width == 140, std.mem.indexOf(u8, text, "Chats  Archived") != null);
         try std.testing.expectEqual(width == 140, std.mem.indexOf(u8, text, "Archived") != null);
         if (width == 140) {
             const line = rig.overview.app_sessions.props.selected.?;
-            const target = (try view.Lines.at(shown.arena.allocator(), &rig.overview.state, line, 40, rig.overview.caps, 0)).?.target.?;
+            const target = (try view.Lines.at(shown.arena.allocator(), &rig.overview.state, line, 38, rig.overview.caps, 0)).?.target.?;
             try std.testing.expectEqualStrings(&selected, &target.open);
         }
     }
@@ -6513,7 +6595,7 @@ fn sidebarControls() !void {
     for ([_]u16{ 46, 140 }) |width| {
         var shown = try rig.shown(width, 20);
         defer shown.deinit();
-        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Archived") != null);
     }
@@ -6556,8 +6638,8 @@ fn sidebarLateListing() !void {
         for ([_]vxfw.Size{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 30 } }) |size| {
             var shown = try rig.shown(size.width, size.height);
             defer shown.deinit();
-            try std.testing.expectEqual(size.width == 140, std.mem.indexOf(u8, try shown.text(), "+ New chat") != null);
-            try std.testing.expect(std.mem.indexOf(u8, try shown.line(size.height - 2), "alt+i info") == null);
+            try std.testing.expectEqual(size.width == 140, std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
+            try std.testing.expect(std.mem.indexOf(u8, try shown.line(size.height - 1), "alt+i info") == null);
             if (size.width == 140) {
                 try std.testing.expectEqual(if (listed) listed_references.len else 1, overview.app_sessions.shown_at.len);
                 if (listed) {
@@ -6575,23 +6657,33 @@ fn sidebarLateListing() !void {
         overview.caps.unicode = unicode;
         try std.testing.expect(frontend.input.editors[frontend.input.active].set(draft, draft.len) == null);
         frontend.info_open = panel;
-        for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 30, 40 }) |height| {
+        for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| {
             var shown = try rig.shown(width, height);
             defer shown.deinit();
-            const last_content_row = height - @as(u16, if (height <= 24) 1 else 2);
-            if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
-            const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
-            // The box's footer rule is the last content row; its top rule sits above the typing rows, lifted by a multi-line draft.
+            const last_row = height - 1;
+            // The box's footer rule is the last terminal row; its top rule sits above the typing rows, lifted by a multi-line draft.
             const box_rows: u16 = if (draft.len == 0) 3 else 5;
-            // The box is the feed column of the chat pane, so its top rule starts at that column's left edge.
-            const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column, if (chat_column != 0) 2 else 1).x;
+            // The box is the feed column of the chat pane, so its top rule starts at that column's left edge. Hand-computed:
+            // the chat pane starts 41 columns in at 100 and above (sidebar 40 plus its divider). The feed column is at most
+            // 84 cells, centred in the room left after the feed inset: at 46 that room is 45 cells, so the column starts at 1;
+            // at 99 it is 84 of 98 cells, starting at 1 + 7; at 100 and 140 the chat pane is 59 and 99 wide.
+            const box_left: u16 = switch (width) {
+                46 => 1,
+                99 => 8,
+                100 => 43,
+                140 => 49,
+                else => unreachable,
+            };
             // An open info panel grows the box upward past the rule, so its top rule is not seated there.
-            if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_content_row + 1 - box_rows).?.char.grapheme);
+            if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_row + 1 - box_rows).?.char.grapheme);
+            try std.testing.expectEqualStrings(if (unicode) "╰" else "+", shown.screen.readCell(box_left, last_row).?.char.grapheme);
             if (width >= Root.split_at) {
-                // The sidebar divider stays on the row above the typing row, whatever the draft.
-                try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_content_row - 2).?.char.grapheme);
-                try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_content_row - 2).?.char.grapheme);
-                try std.testing.expect(std.mem.startsWith(u8, try shown.line(last_content_row - 1), "     Settings"));
+                // The sidebar card ends on the composer's bottom row, whatever the draft, with Settings on its edge and
+                // page ground (no rule) between the card and the chat.
+                try std.testing.expectEqualStrings(if (unicode) "╰" else "+", shown.screen.readCell(0, last_row).?.char.grapheme);
+                try std.testing.expectEqualStrings(if (unicode) "╯" else "+", shown.screen.readCell(Root.list_width - 1, last_row).?.char.grapheme);
+                try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, last_row).?.char.grapheme);
+                try std.testing.expectEqualStrings("S", shown.screen.readCell(6, last_row).?.char.grapheme);
             }
             try std.testing.expectEqualStrings(draft, frontend.input.composition().bytes);
         };
@@ -6600,9 +6692,7 @@ fn sidebarLateListing() !void {
     var focus_ctx = rig.context();
     defer focus_ctx.cmds.deinit(std.testing.allocator);
     try overview.root.focusChat(&focus_ctx);
-    try std.testing.expect(try rig.click(5, 29, 140, 30) == null);
-    try std.testing.expect(!overview.root.input.listFocused());
-    try std.testing.expect(try rig.click(6, 27, 140, 30) == null);
+    try std.testing.expect(try rig.click(6, 29, 140, 30) == null);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(frontend.input.editors[frontend.input.active].set("", 0) == null);
@@ -6619,20 +6709,21 @@ fn sidebarLateListing() !void {
         }
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        const row: u16 = if (mode == .unconfirmed or mode == .rejected) 25 else 26;
-        const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
+        const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
         try std.testing.expectEqual(row, overview.root.bottom.rule.?);
         // An open info panel grows the box upward past the rule, so its top rule is not seated there.
-        const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column, if (chat_column != 0) 2 else 1).x;
+        // Hand-computed as above: the feed column starts at 1 in the 46-wide pane and at 49 in the 140-wide one (41 + 8).
+        const box_left: u16 = if (width == 46) 1 else 49;
         if (mode != .info) try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
-        if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(28), "Copied 3 lines") != null);
+        if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
         if (width >= Root.split_at) {
-            try std.testing.expectEqual(row, view.layout(&overview.state).settings.start);
-            try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
-            try std.testing.expect(std.mem.startsWith(u8, try shown.line(row + 1), "     Settings"));
+            // Settings is the card's bottom edge, on the composer's bottom row whatever sits above the box.
+            try std.testing.expectEqual(@as(u16, 29), view.layout(&overview.state).settings.start);
+            try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, 29).?.char.grapheme);
+            try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
+            try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Settings") != null);
         }
     };
     frontend.info_open = false;
@@ -6645,14 +6736,13 @@ fn sidebarLateListing() !void {
         defer shown.deinit();
         const bottom = overview.root.bottom;
         if (bottom.rule) |row| {
-            // The open line box's bottom rule runs along the feed column, from its left edge.
-            const box_left = Root.list_width + 1 + ConversationViewport.composerColumn(140 - Root.list_width - 1, 2).x;
+            // The open line box's bottom rule runs along the feed column, from its left edge: 41 + 8 at 140 columns (the 99-cell chat pane, inset 2, 84 cells centred).
+            const box_left: u16 = 49;
             try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
-        } else {
-            for (0..height) |row| try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
         }
+        // However short the screen, the card closes on its last row and no rule stands between it and the chat.
+        for (0..height) |row| try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
+        if (height >= 2) try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, height - 1).?.char.grapheme);
     };
     frontend.submission.intent = null;
     frontend.info_open = false;
@@ -6663,14 +6753,15 @@ fn sidebarLateListing() !void {
     for ([_]u16{ 140, 46 }) |width| {
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Fix the flaky test") != null);
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(28), "     Settings"));
-        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, 27).?.char.grapheme);
-        try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(29), " "));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(29), "╰──── Settings "));
+        try std.testing.expectEqualStrings("│", shown.screen.readCell(0, 28).?.char.grapheme);
     }
+    try std.testing.expect(try rig.click(6, 29, 46, 30) == null);
+    try std.testing.expect(overview.root.input.layer.settingsOpen());
 }
 
 fn controlsAboveProvider() !void {
@@ -6684,8 +6775,8 @@ fn controlsAboveProvider() !void {
         try std.testing.expect(view.band(state) != null);
         var shown = try rig.shown(width, 4);
         defer shown.deinit();
-        try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(0), " "));
-        try std.testing.expect(std.mem.indexOf(u8, try shown.line(1), "New chat") != null);
+        // The tabs stay on the card's top edge, above the provider band.
+        try std.testing.expect(std.mem.indexOf(u8, try shown.line(0), "Chats  Archived") != null);
     }
 }
 test "relaunch departure matrix preserves every screen and all unsent drafts" {
@@ -6847,7 +6938,9 @@ test "relaunch startup restores chat drafts and open conversation without upgrad
     try std.testing.expect(rig.overview.options.restoration == null);
 }
 
-test "App settings Model borrow ends on every Overview menu replacement or release" {
+// A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.
+// A release ends the borrow: the next input cancels it before the Enter reaches the Model row.
+test "App settings Model borrow rebinds on every Overview menu replacement and ends on release" {
     for ([_]bool{ false, true }) |release| {
         const rig = try openOverview();
         defer rig.close();
@@ -6869,7 +6962,8 @@ test "App settings Model borrow ends on every Overview menu replacement or relea
         }
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(!page.hasChoice());
-        try std.testing.expectEqual(AppSettings.SaveState.idle, overview.defaults_save);
+        // Released: no row is chosen, so nothing saves. Replaced: the retained focused row (gpt-5.5) is chosen and saves.
+        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaults_save);
         try std.testing.expect(overview.root.input.layer.settingsOpen());
     }
 }
@@ -7120,24 +7214,25 @@ fn sui4Hover() !void {
     var plain = try rig.shown(80, 24);
     defer plain.deinit();
     const row: u16 = for (0..24) |y| {
-        if (std.mem.startsWith(u8, try plain.line(@intCast(y)), "     Settings")) break @intCast(y);
+        if (std.mem.startsWith(u8, try plain.line(@intCast(y)), "╰──── Settings ")) break @intCast(y);
     } else return error.TestExpectedSettingsRow;
     const selection = rig.overview.state.cursor.selected;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try rig.overview.app_settings_line.widget().handleEvent(&ctx, .mouse_enter);
-    try rig.overview.app_settings_line.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 5, .row = 1, .button = .none, .type = .motion, .mods = .{} } });
+    try rig.overview.app_settings_line.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 5, .row = 0, .button = .none, .type = .motion, .mods = .{} } });
+    // Settings is the card's bottom edge: its own row 0, one column in from the screen.
     var hovered = try rig.shown(80, 24);
     defer hovered.deinit();
-    try std.testing.expectEqual(@import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover }).bg, hovered.screen.readCell(5, row).?.style.bg);
-    try std.testing.expectEqual(@import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover }).reverse, hovered.screen.readCell(5, row).?.style.reverse);
+    try std.testing.expectEqual(@import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover }).bg, hovered.screen.readCell(6, row).?.style.bg);
+    try std.testing.expectEqual(@import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover }).reverse, hovered.screen.readCell(6, row).?.style.reverse);
     try std.testing.expectEqual(selection, rig.overview.state.cursor.selected);
     for (ctx.cmds.items) |cmd| try std.testing.expect(cmd != .request_focus);
     try rig.overview.app_settings_line.widget().handleEvent(&ctx, .mouse_leave);
     var left = try rig.shown(80, 24);
     defer left.deinit();
-    try std.testing.expectEqual(plain.screen.readCell(5, row).?.style, left.screen.readCell(5, row).?.style);
-    try std.testing.expect(try rig.click(5, row, 80, 24) == null);
+    try std.testing.expectEqual(plain.screen.readCell(6, row).?.style, left.screen.readCell(6, row).?.style);
+    try std.testing.expect(try rig.click(6, row, 80, 24) == null);
     try std.testing.expect(rig.overview.root.input.layer.settingsOpen());
 }
 
@@ -7169,10 +7264,12 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         var events = rig.context();
         defer events.cmds.deinit(std.testing.allocator);
         try host_widget.handleEvent(&events, .mouse_enter);
-        try host_widget.handleEvent(&events, .{ .mouse = .{ .col = 2, .row = 0, .button = .none, .type = .motion, .mods = .{} } });
+        // Inside the list card the line starts in the mark column; the cells before it are not its target.
+        const inset: usize = if (overview.state.card) 3 else 0;
+        try host_widget.handleEvent(&events, .{ .mouse = .{ .col = 5, .row = 0, .button = .none, .type = .motion, .mods = .{} } });
         const hovered = try host_widget.draw(draw_ctx);
         const hover = @import("widget_style.zig").of(overview.caps, .{ .background = .hover });
-        for (hovered.buffer, plain.buffer) |cell, before| {
+        for (hovered.buffer[inset..], plain.buffer[inset..]) |cell, before| {
             try std.testing.expectEqual(hover.bg, cell.style.bg);
             try std.testing.expectEqual(hover.ul_style, cell.style.ul_style);
             try std.testing.expectEqual(before.style.fg, cell.style.fg);
@@ -7183,7 +7280,7 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         for (events.cmds.items) |cmd| try std.testing.expect(cmd != .request_focus);
         try host_widget.handleEvent(&events, .mouse_leave);
         const left = try host_widget.draw(draw_ctx);
-        try std.testing.expectEqual(plain.readCell(2, 0).style, left.readCell(2, 0).style);
+        try std.testing.expectEqual(plain.readCell(5, 0).style, left.readCell(5, 0).style);
         for ([_]vxfw.Size{ .{ .width = 0, .height = 1 }, .{ .width = 60, .height = 0 } }) |size| {
             _ = try host_widget.draw(draw_ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
             try std.testing.expectEqual(@as(usize, 0), overview.app_host_hover.targets.len);
@@ -7195,12 +7292,42 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         const row: u16 = for (0..24) |y| {
             if (std.mem.indexOf(u8, try frame.line(@intCast(y)), "Host stopped") != null) break @intCast(y);
         } else return error.TestExpectedHostLine;
-        try std.testing.expect(try rig.click(2, row, 80, 24) == null);
+        try std.testing.expect(try rig.click(6, row, 80, 24) == null);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(starts + 1, HostRecovery.starts);
         try std.testing.expect(hostNotice(overview) == null);
         try std.testing.expectEqual(@as(usize, 0), overview.app_host_hover.targets.len);
     };
+}
+
+test "Overview Host line inside the card starts in the mark column or the left edge, never between" {
+    const ops = HostRecovery.operations();
+    HostRecovery.availability = .stopped;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.queue(.{ .host = null });
+    try std.testing.expect(try rig.settle() == null);
+    const host_widget = hostNotice(overview).?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const wide: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 200, .height = 1 }, .cell_size = .{} };
+    overview.state.card = false;
+    const plain = try host_widget.draw(wide);
+    var words: u16 = 0;
+    for (0..plain.size.width) |col| if (!std.mem.eql(u8, plain.readCell(@intCast(col), 0).char.grapheme, " ")) {
+        words = @intCast(col + 1);
+    };
+    overview.state.card = true;
+    // Room after the words of 0, 1, 2, 3 and more: the mark is in column 0 until three cells are free, then in column 3.
+    for (0..6) |room| {
+        const width: u16 = words + @as(u16, @intCast(room));
+        const drawn = try host_widget.draw(wide.withConstraints(.{}, .{ .width = width, .height = 1 }));
+        const mark: u16 = if (room >= 3) 3 else 0;
+        for (0..mark) |col| try std.testing.expectEqualStrings(" ", drawn.readCell(@intCast(col), 0).char.grapheme);
+        try std.testing.expectEqualStrings(plain.readCell(0, 0).char.grapheme, drawn.readCell(mark, 0).char.grapheme);
+    }
 }
 
 test "Overview mouse Host line without a start or retry has no hover or click action" {
@@ -7258,18 +7385,18 @@ test "Overview pinned New Session hover survives unchanged frames without select
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         const pinned = rig.overview.app_new_session.widget();
-        const new_row: u16 = for (0..30) |row| {
-            if (std.mem.indexOf(u8, try plain.line(@intCast(row)), "New chat") != null) break @intCast(row);
-        } else return error.NewSessionNotDrawn;
-        const motion: vxfw.Event = .{ .mouse = .{ .col = 4, .row = 0, .button = .none, .type = .motion, .mods = .{} } };
+        const mark = try newChatMark(&plain, 30);
+        const new_row = mark.row;
+        // The tabs row sits inside the card, one column in from the screen.
+        const motion: vxfw.Event = .{ .mouse = .{ .col = @intCast(mark.col - 1), .row = 0, .button = .none, .type = .motion, .mods = .{} } };
         try pinned.handleEvent(&ctx, .mouse_enter);
         try pinned.handleEvent(&ctx, motion);
         for (0..2) |_| {
             var hovered = try rig.shown(width, 30);
             defer hovered.deinit();
             const style = @import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover });
-            try std.testing.expectEqual(style.bg, hovered.screen.readCell(4, new_row).?.style.bg);
-            try std.testing.expectEqual(style.reverse, hovered.screen.readCell(4, new_row).?.style.reverse);
+            try std.testing.expectEqual(style.bg, hovered.screen.readCell(mark.col, new_row).?.style.bg);
+            try std.testing.expectEqual(style.reverse, hovered.screen.readCell(mark.col, new_row).?.style.reverse);
             try std.testing.expect(rig.overview.app_new_session.row.inner.hover.pointing);
             try std.testing.expectEqual(selected, rig.overview.state.cursor.selected);
             for (ctx.cmds.items) |cmd| try std.testing.expect(cmd != .request_focus);
@@ -7282,7 +7409,7 @@ test "Overview pinned New Session hover survives unchanged frames without select
         try pinned.handleEvent(&ctx, .mouse_leave);
         var left = try rig.shown(width, 30);
         defer left.deinit();
-        try std.testing.expectEqual(plain.screen.readCell(4, new_row).?.style, left.screen.readCell(4, new_row).?.style);
+        try std.testing.expectEqual(plain.screen.readCell(mark.col, new_row).?.style, left.screen.readCell(mark.col, new_row).?.style);
         try std.testing.expect(!rig.overview.app_new_session.row.inner.hover.pointing);
     }
 }
@@ -7788,7 +7915,7 @@ const EmptySessionOwner = struct {
     cancellation: client.Cancellation = .{},
 
     const references = [_]view.Reference{ "e2m4pt".*, "f3n5qw".* };
-    const message = "Name the admitted empty chat";
+    const message = "Name the empty chat";
     var rows: [references.len]protocol.SessionRow = undefined;
     var efforts: [references.len]?model_capability.ReasoningEffort = @splat(.high);
     var count: usize = 0;
@@ -8068,14 +8195,16 @@ const EmptySessionOwner = struct {
                 for (0..columns) |col| try text.writer.writeAll(shown.screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
                 try text.writer.writeByte('\n');
             }
-            try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, name, "New chat")) 2 else 1), std.mem.count(u8, text.written(), name));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text.written(), name));
             try std.testing.expect(std.mem.indexOf(u8, text.written(), &reference) == null);
             try std.testing.expectEqual(@as(?u32, 0), overview.app_sessions.props.selected);
-            var bold_name = false;
+            var named = false;
             for ((try view.Lines.at(shown.arena.allocator(), &overview.state, 0, columns, overview.caps, 0)).?.segments) |segment| {
-                if (std.mem.indexOf(u8, segment.text, name) != null) bold_name = segment.style.bold;
+                if (std.mem.indexOf(u8, segment.text, name) == null) continue;
+                named = true;
+                try std.testing.expect(!segment.style.bold);
             }
-            try std.testing.expect(bold_name);
+            try std.testing.expect(named);
         }
     }
 
@@ -8585,15 +8714,16 @@ fn sui4Pointer() !void {
         _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        const row = view.layout(&rig.overview.state).settings.start + 1;
+        // Settings is the list card's bottom edge: the word spans columns 6 to 13, one in from the card's side.
+        const row = view.layout(&rig.overview.state).settings.start;
         const selection = rig.overview.state.cursor.selected;
-        for ([_]u16{ 0, 4, 13, 20, width - 1 }) |col| {
+        for ([_]u16{ 0, 4, 5, 14, 20, width - 1 }) |col| {
             try std.testing.expect(try rig.click(col, row, width, 30) == null);
             try std.testing.expect(rig.overview.root.input.listFocused());
             try std.testing.expectEqual(selection, rig.overview.state.cursor.selected);
             try std.testing.expect(!rig.overview.root.input.layer.settingsOpen());
         }
-        try std.testing.expect(try rig.click(5, row, width, 30) == null);
+        try std.testing.expect(try rig.click(6, row, width, 30) == null);
         try std.testing.expect(rig.overview.root.input.layer.settingsOpen());
         try std.testing.expectEqual(selection, rig.overview.state.cursor.selected);
     }
@@ -8726,10 +8856,10 @@ test "Overview Settings live memory frame uses quiet role in day and night" {
         var shown = try rig.shown(80, 24);
         defer shown.deinit();
         const row: u16 = for (0..24) |y| {
-            if (std.mem.startsWith(u8, try shown.line(@intCast(y)), "     Settings")) break @intCast(y);
+            if (std.mem.startsWith(u8, try shown.line(@intCast(y)), "╰──── Settings ")) break @intCast(y);
         } else return error.TestExpectedSettingsRow;
         const text = try shown.line(row);
-        const memory = std.mem.indexOf(u8, text, "38 MB") orelse return error.TestExpectedMemory;
+        const memory = try std.unicode.utf8CountCodepoints(text[0 .. std.mem.indexOf(u8, text, "38 MB") orelse return error.TestExpectedMemory]);
         const expected = @import("widget_style.zig").of(caps, .{ .colour = .quiet });
         for (memory..memory + "38 MB".len) |column| try std.testing.expectEqual(expected, shown.screen.readCell(@intCast(column), row).?.style);
         try std.testing.expectEqual(rig.overview.state.memory, memoryValue(rig.overview));
@@ -9043,7 +9173,10 @@ test "upgrade attempt presentation domain ends synthetic pause and publishing wi
             defer shown.deinit();
             const text = try shown.text();
             try std.testing.expectEqual(paused, std.mem.indexOf(u8, text, "▪ Host paused") != null);
-            try std.testing.expectEqual(attempt == .installing and attempt.installing.step == .publishing, std.mem.indexOf(u8, text, "Publishing; cancelling no longer rolls back") != null);
+            // A notice may wrap inside the narrow card, so read the card's rows as one run of words.
+            var words: std.Io.Writer.Allocating = .init(shown.arena.allocator());
+            for (0..30) |row| try words.writer.print("{s} ", .{std.mem.trim(u8, cardInside(try shown.line(@intCast(row))), " ")});
+            try std.testing.expectEqual(attempt == .installing and attempt.installing.step == .publishing, std.mem.indexOf(u8, words.written(), "Publishing; cancelling no longer rolls back") != null);
             if (attempt == .ended and attempt.ended.how == .incompatible) {
                 try std.testing.expect(std.mem.indexOf(u8, text, "restart rui") != null);
             }
@@ -9088,7 +9221,7 @@ test "wide launch draws late listing after presentation deadline without flashin
         {
             var frame = try rig.shown(140, 40);
             defer frame.deinit();
-            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") == null);
+            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") == null);
         }
         if (fast) {
             Seen.now.listed = 1;
@@ -9096,19 +9229,19 @@ test "wide launch draws late listing after presentation deadline without flashin
             try std.testing.expect(try rig.settle() == null);
             var frame = try rig.shown(140, 40);
             defer frame.deinit();
-            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") == null);
+            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") == null);
         } else {
             _ = try overview.event(.{ .presentation_tick = .{ .now_ms = 1149, .list_visible = true, .host_unavailable = false } });
             {
                 var frame = try rig.shown(140, 40);
                 defer frame.deinit();
-                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") == null);
+                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") == null);
             }
             _ = try overview.event(.{ .presentation_tick = .{ .now_ms = 1150, .list_visible = true, .host_unavailable = false } });
             {
                 var frame = try rig.shown(140, 40);
                 defer frame.deinit();
-                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") != null);
+                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") != null);
             }
             _ = try overview.event(.presentation_presented);
             Seen.now.listed = 1;
@@ -9116,14 +9249,14 @@ test "wide launch draws late listing after presentation deadline without flashin
             try std.testing.expect(try rig.settle() == null);
             var frame = try rig.shown(140, 40);
             defer frame.deinit();
-            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") != null);
+            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") != null);
         }
         try std.testing.expect(try rig.next(try overview.event(.launch_poll)) == null);
         try std.testing.expect(overview.state.launchPhase() == .creating);
         {
             var pending = try rig.shown(140, 40);
             defer pending.deinit();
-            try std.testing.expectEqual(!fast, std.mem.indexOf(u8, try pending.text(), "+ New chat") != null);
+            try std.testing.expectEqual(!fast, std.mem.indexOf(u8, try pending.text(), "Chats  Archived") != null);
         }
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
@@ -9132,9 +9265,11 @@ test "wide launch draws late listing after presentation deadline without flashin
         try std.testing.expect(overview.root.listVisible());
         var split = try rig.shown(140, 40);
         defer split.deinit();
-        const divider = split.screen.readCell(Root.list_width, 0).?.char.grapheme;
-        try std.testing.expect(std.mem.eql(u8, divider, "│") or std.mem.eql(u8, divider, "|"));
-        try std.testing.expect(std.mem.indexOf(u8, try split.text(), "+ New chat") != null);
+        // The sidebar is a card: its corner opens the top row and page ground, not a rule, separates it from the chat.
+        const corner = split.screen.readCell(0, 0).?.char.grapheme;
+        try std.testing.expect(std.mem.eql(u8, corner, "╭") or std.mem.eql(u8, corner, "+"));
+        try std.testing.expectEqualStrings(" ", split.screen.readCell(Root.list_width, 0).?.char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, try split.text(), "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try split.text(), "enter open") == null);
     }
 }
@@ -9162,7 +9297,7 @@ test "wide launch waits for listing and opens the newest empty Session without c
     _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
     var shown = try rig.shown(140, 40);
     defer shown.deinit();
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try shown.text(), "+ New chat"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try shown.text(), "Chats  Archived"));
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try shown.text(), "enter open"));
     var ctx = rig.context();
     defer {
@@ -9297,7 +9432,7 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
     try std.testing.expect(overview.state.launchPhase() == .creating);
     var pending = try rig.shown(140, 40);
     defer pending.deinit();
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try pending.text(), "+ New chat"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try pending.text(), "Chats  Archived"));
     _ = try rig.settle();
     try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
     const frontend = overview.app_session.?.frontend.?;
@@ -9307,8 +9442,10 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
     try std.testing.expect(overview.root.listVisible());
     var split = try rig.shown(140, 40);
     defer split.deinit();
-    const divider = split.screen.readCell(Root.list_width, 0).?.char.grapheme;
-    try std.testing.expect(std.mem.eql(u8, divider, "│") or std.mem.eql(u8, divider, "|"));
+    // The sidebar is a card: its corner opens the top row and page ground, not a rule, separates it from the chat.
+    const corner = split.screen.readCell(0, 0).?.char.grapheme;
+    try std.testing.expect(std.mem.eql(u8, corner, "╭") or std.mem.eql(u8, corner, "+"));
+    try std.testing.expectEqualStrings(" ", split.screen.readCell(Root.list_width, 0).?.char.grapheme);
     try std.testing.expect(std.mem.indexOf(u8, try split.text(), "enter open") == null);
     try std.testing.expect(try rig.press("\x1b[D") == null);
     try std.testing.expect(overview.root.input.listFocused());
@@ -9360,7 +9497,7 @@ test "wide launch refused and unconfirmed creation restore the overview" {
         var refused = try rig.shown(140, 40);
         defer refused.deinit();
         const text = try refused.text();
-        try std.testing.expect(std.mem.indexOf(u8, text, "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, if (uncertain) "Creation unsure; details on exit" else "Not created") != null);
         try std.testing.expectEqual(uncertain, rig.overview.state.creating());
     }
@@ -9388,7 +9525,7 @@ test "wide launch shows stopped Host recovery and failed listing" {
         var recovered = try rig.shown(140, 40);
         defer recovered.deinit();
         const text = try recovered.text();
-        try std.testing.expect(std.mem.indexOf(u8, text, "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, if (availability == .stopped) "Host stopped" else "Host unreachable") != null);
         if (availability == .stopped) try std.testing.expect(std.mem.indexOf(u8, text, "start") != null);
         try std.testing.expectEqual(.done, rig.overview.state.launchPhase());
@@ -9442,7 +9579,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
             }
             errdefer std.debug.print("paint cells: {s}\n", .{text.written()});
             for (labels) |label| try std.testing.expect(std.mem.indexOf(u8, text.written(), label) != null);
-            try std.testing.expect(std.mem.indexOf(u8, text.written(), "+ New chat") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text.written(), "Chats  Archived") != null);
             try std.testing.expect(std.mem.indexOf(u8, text.written(), "Settings") != null);
         }
     };
@@ -9520,7 +9657,8 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
             try std.testing.expect(ctx.redraw);
             stage = "spinner paint";
             try Frames.paint(rig, &vx, &output.writer, size);
-            const glyph = vx.screen_last.readCell(3, working_row).?.char.grapheme;
+            // The mark column is column 3 inside the list card, column 4 on screen.
+            const glyph = vx.screen_last.readCell(4, working_row).?.char.grapheme;
             if (previous.len != 0 and !std.mem.eql(u8, previous.slice(), glyph)) changed = true;
             try previous.set(glyph);
         }

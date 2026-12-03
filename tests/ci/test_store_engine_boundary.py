@@ -34,7 +34,6 @@ DOMAIN_REACH = {
     ("command.zig", '@import("../sqlite.zig")'): 1,
     ("content.zig", ".queue()"): 2,
     ("content.zig", "Store.enter"): 2,
-    ("content.zig", "Store.fence"): 1,
     ("historical.zig", ".queue()"): 8,
     ("historical.zig", "Store.enter"): 8,
     ("historical.zig", "Store.fence"): 1,

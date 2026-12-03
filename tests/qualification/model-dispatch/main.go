@@ -394,13 +394,13 @@ func overlap(binary, root string, fixture *endpoint) (map[string]any, error) {
 }
 
 func h2Pin(repo, name string) (string, error) {
-	source, err := os.ReadFile(filepath.Join(repo, "src", "h2", "h2.zig"))
+	source, err := os.ReadFile(filepath.Join(repo, "src", "http", "http.zig"))
 	if err != nil {
 		return "", err
 	}
 	match := regexp.MustCompile(`(?m)^pub const ` + name + ` = "([^"]+)";$`).FindSubmatch(source)
 	if match == nil {
-		return "", fmt.Errorf("src/h2/h2.zig declares no %s", name)
+		return "", fmt.Errorf("src/http/http.zig declares no %s", name)
 	}
 	return string(match[1]), nil
 }

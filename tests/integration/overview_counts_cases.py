@@ -1,4 +1,4 @@
-from terminal_screen import RULE_GLYPHS, chat_footer_row, chat_footer_shown, composer_line, names_chat
+from terminal_screen import card_inside, chat_footer_row, chat_footer_shown, composer_line, names_chat
 from contextlib import contextmanager
 import json
 import os
@@ -8,7 +8,7 @@ import threading
 import canonical_fixture
 import model_fixture as fixture
 from overview_fixture import world
-from human_cli_fixture import conversation_text
+from human_cli_fixture import conversation_text, faded_text
 
 
 def answer(name):
@@ -36,7 +36,7 @@ def rows_by_mark():
                  **{name: (answer(name), held) for name, held in holds.items()}}
     with world("drawing-marks", responses, active_capacity=2) as w, released(*holds.values()):
         with w.overview(columns=99, rows=30) as screen:
-            screen.contains("+ New chat")
+            screen.contains("Chats  Archived")
             asking = w.session("--label", "Asking", "--tools", "bash", "--permission-mode", "ask")
             failing = w.session("--label", "Failing")
             send(w, asking, "ask")
@@ -49,11 +49,11 @@ def rows_by_mark():
             frame = screen.contains("◌ q1")
             lines = frame.split("\n")
             queued = next(i for i, line in enumerate(lines) if "◌ q1" in line)
-            assert re.fullmatch(r"◌ q1 +now", lines[queued].strip()), frame
+            assert re.fullmatch(r"◌ q1 +now", card_inside(lines[queued]).strip()), frame
             assert "Queued" not in frame and "workspace" not in frame, frame
             assert "slots " not in frame, frame
             for line in lines:
-                if not line.startswith("     Settings"):
+                if "Settings" not in line:
                     assert not re.search(r"(?:rui|tools) \d+(?:\.\d+)? (?:MB|GB)\b", line), frame
             assert screen.style("● Asking").fg != screen.style("× Failing").fg, frame
             holds["w1"].set()
@@ -66,12 +66,12 @@ def rows_by_mark():
 
 def pinned_settings():
     with world("drawing-settings") as w, w.overview(columns=46, rows=16) as screen:
-        frame = screen.wait(lambda f: any(re.fullmatch(r"\s*Settings\s+\d+(?:\.\d+)? (?:MB|GB)\s*", line)
-                            for line in f.splitlines()), "Settings and memory on the same row")
+        # Settings and memory sit on the card's bottom edge, the screen's last row.
+        frame = screen.wait(lambda f: any(re.fullmatch(r"╰─+ Settings ─+ \d+(?:\.\d+)? (?:MB|GB) ╯", line)
+                            for line in f.splitlines()), "Settings and memory on the card's bottom edge")
         rows = frame.splitlines()
         settings = next(i for i, line in enumerate(rows) if "Settings" in line)
         assert settings == len(rows) - 1, frame
-        assert set(rows[settings - 1].strip()) <= set(RULE_GLYPHS) and rows[settings - 1].strip(), frame
         assert not re.search(r"0\.\d+\.\d+|unreleased", frame), frame
         assert "rui " not in rows[settings] and "tools " not in rows[settings], frame
         assert "enter open" not in frame, frame
@@ -81,11 +81,11 @@ def pinned_settings():
         screen.contains("Notifications")
         screen.keys(b"\x1b")
         frame = screen.wait(lambda f: "Settings" in f and "Notifications" not in f, "return to list")
-        assert frame.splitlines()[settings].lstrip().startswith("Settings"), frame
+        assert frame.splitlines()[settings].startswith("╰──── Settings "), frame
         assert "What shall we work on?" not in frame and "/nope" not in frame and "pasted task" not in frame, frame
         assert "Unknown command" not in frame and requests(w) == before, frame
         assert json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"] == [], frame
-    print("overview drawing: Settings shares the bottom row with memory; version stays hidden; "
+    print("overview drawing: Settings shares the card's bottom edge with memory; version stays hidden; "
           "text and paste create no draft or request", flush=True)
 
 
@@ -111,10 +111,12 @@ def unconfirmed_status():
                 screen.keys(b"\r")
                 note = "Not confirmed · ctrl+r retries original"
                 frame = screen.wait(lambda f: note in conversation_text(f)
-                    and conversation_text(f).count("◌ lost") == 1,
-                    "unconfirmed note attached to the queued preview", timeout=15)
+                    and "lost" in faded_text(screen.capture).values(),
+                    "unconfirmed note attached to the queued bubble", timeout=15)
                 transcript = conversation_text(frame)
-                assert transcript.count(note) == 1 and transcript.index("◌ lost") < transcript.index(note), frame
+                bubble = [row for row, text in faded_text(screen.capture).items() if text == "lost"]
+                note_rows = [index for index, line in enumerate(frame.split("\n")) if note in line]
+                assert transcript.count(note) == 1 and len(bubble) == 1 and note_rows and bubble[0] < note_rows[0], frame
                 assert "! Not confirmed" not in frame and "Sending" not in frame, frame
                 footer = chat_footer_row(frame)
                 assert note not in "\n".join(composer_line(frame, index)
@@ -130,11 +132,11 @@ def unconfirmed_status():
             rows = screen.rows()
             status = next(at for at, row in enumerate(rows) if line in row)
             settings = next(at for at, row in enumerate(rows) if "Settings" in row)
-            assert status < settings - 1 and "What shall we work on?" not in frame, frame
-            assert rows[status].strip() == line, frame
+            assert status < settings and "What shall we work on?" not in frame, frame
+            assert card_inside(rows[status]).strip() == line, frame
             assert "enter open" not in frame, frame
             assert screen.style("! Not confirmed").fg is not None, frame
-    print("overview counts: an unconfirmed send shows above the Settings divider with "
+    print("overview counts: an unconfirmed send shows above the card edge that holds Settings, with "
           "rui request recover and its saved key", flush=True)
 
 

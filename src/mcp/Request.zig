@@ -1,6 +1,6 @@
 const std = @import("std");
-const Exchange = @import("../http1/Exchange.zig");
-const http1 = @import("../http1/request.zig");
+const Exchange = @import("Exchange.zig");
+const http1 = @import("http1").request;
 const EventStream = @import("EventStream.zig");
 const reply = @import("reply.zig");
 

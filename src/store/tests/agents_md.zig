@@ -7,6 +7,7 @@ const skills_domain = @import("../domain/skills.zig");
 const command_domain = @import("../domain/command.zig");
 const shared_fixtures = @import("../tests.zig");
 const agents_md_domain = @import("../domain/agents_md.zig");
+const wire_request = @import("../../wire_request.zig");
 
 const Message = struct { key: []const u8, text: []const u8, capture: skills_domain.MessageCapture };
 
@@ -241,6 +242,61 @@ test "agents md the Store answers for every captured directory, however many the
             try std.testing.expectEqual([_]bool{ true, true, true, true }, answer.flags(4));
             try answer.read(&storage, session.slice(), &.{ &directories[69], "/dir-070", &directories[0], "/dir-071" });
             try std.testing.expectEqual([_]bool{ true, false, true, false }, answer.flags(4));
+        }
+    }.run);
+}
+
+test "agents md a reload appends a replacement for each changed file, nothing for an unchanged one, from either reload door" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var path: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try store_testing.completeConfiguration("agents-reload-config", "", try store_testing.canonicalCwd(std.testing.io, &path), "model-a");
+            create.configuration.tools = try .of(&.{"skill"});
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+            const sub = "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nsub\n</INSTRUCTIONS>";
+            const sub_edited = "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nsub, edited\n</INSTRUCTIONS>";
+            const root_removed = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\n/repo/AGENTS.md was removed. Its earlier instructions for /repo no longer apply.\n</INSTRUCTIONS>";
+            try submit(&storage, &tmp, session.slice(), .{ .key = "agents-reload-first", .text = "first", .capture = .{ .bound = .{
+                .agents_md = &.{ .{ .directory = "/repo", .text = root }, .{ .directory = "/repo/sub", .text = sub } },
+            } } });
+
+            var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+            try reload.key.set("agents-reload-configure");
+            const edited: skills_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = &.{ .{ .directory = "/repo", .text = root }, .{ .directory = "/repo/sub", .text = sub_edited } } } };
+            try std.testing.expect(try storage.configureWithCapturedSkills(&reload, null, null, &edited, std.testing.allocator, .{}) == .accepted);
+            try std.testing.expectEqual(@as(u64, 3), try captures(&storage, session.slice()));
+            try reload.key.set("agents-reload-again");
+            try std.testing.expect(try storage.configureWithCapturedSkills(&reload, null, null, &edited, std.testing.allocator, .{}) == .accepted);
+            try std.testing.expectEqual(@as(u64, 3), try captures(&storage, session.slice()));
+
+            try store_testing.submitTestMessage(&storage, &tmp, "agents-reload-input", "agents-reload-message", session.slice(), "reload");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try shared_fixtures.settleCallsForTesting(&storage, &tmp, model, "agents-reload-calls", &.{.{ .item_id = "agents-reload-item", .name = "skill", .encoded_call_id = "agents-reload-call", .decoded_call_id = "agents-reload-call", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" }});
+            const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            const removed: skills_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = &.{.{ .directory = "/repo", .text = root_removed }} } };
+            try std.testing.expect(try storage.settleSkillTool(input.binding, arena.allocator(), &removed, .{}));
+            try std.testing.expectEqual(@as(u64, 4), try captures(&storage, session.slice()));
+
+            const latest = try storage.readAgentsMdLatest(arena.allocator(), session.slice());
+            try std.testing.expectEqual(@as(usize, 2), latest.len);
+            try std.testing.expectEqualStrings("/repo/sub", latest[0].directory);
+            try std.testing.expect(latest[0].holds(sub_edited) and !latest[0].holds(sub));
+            try std.testing.expectEqualStrings("/repo", latest[1].directory);
+            try std.testing.expect(latest[1].holds(root_removed) and !latest[1].holds(root));
+            try std.testing.expectError(error.SessionNotFound, storage.readAgentsMdLatest(arena.allocator(), "zzzzzz"));
+
+            _ = (try storage.admitNextModelAttempt(.{})).?;
+            for ([_][]const u8{ root, sub, sub_edited, root_removed }) |text| {
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=?1 AND e.entry_kind=5 AND c.digest=?2", .{ session.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
+            }
         }
     }.run);
 }

@@ -48,12 +48,15 @@ pub const Scheme = url_value.Scheme;
 pub const Url = url_value.Url;
 pub const parseUrl = url_value.parseUrl;
 pub const parseHostPort = url_value.parseHostPort;
+pub const isLoopbackHost = url_value.isLoopbackHost;
 
 pub const Endpoint = enum(u8) { _ };
 
 pub const Liveness = liveness.Liveness;
 
 pub const Trust = tls_client.Trust;
+
+pub const ProtocolRequirement = enum { negotiated, h2_required };
 
 pub const Options = struct {
     stream_capacity: u32,
@@ -62,6 +65,7 @@ pub const Options = struct {
     liveness: Liveness = .{},
     trust: Trust = .system,
     proxy: ?Proxy = null,
+    protocol_requirement: ProtocolRequirement = .negotiated,
 };
 
 pub const Proxy = struct {
@@ -309,6 +313,7 @@ pub const Exchange = struct {
     response: []u8,
     trust: Trust = .system,
     proxy: ?Proxy = null,
+    protocol_requirement: ProtocolRequirement = .negotiated,
     connect_timeout_ns: u64,
     total_timeout_ns: u64,
     cancelled: ?*const fn () bool = null,
@@ -332,6 +337,7 @@ pub fn exchange(io: std.Io, request: Exchange) ExchangeError!ExchangeOutcome {
         .connect_timeout_ns = request.connect_timeout_ns,
         .trust = request.trust,
         .proxy = request.proxy,
+        .protocol_requirement = request.protocol_requirement,
     });
     defer client.deinit();
     const endpoint = try client.addEndpoint(request.url);
@@ -380,7 +386,9 @@ test {
     _ = @import("liveness.zig");
     _ = Record;
     _ = Engine;
+    _ = @import("H1Session.zig");
     _ = @import("Resolver.zig");
+    _ = @import("Origin.zig");
     _ = @import("job_state.zig");
     _ = @import("proxy.zig");
     _ = @import("tls.zig");

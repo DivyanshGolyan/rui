@@ -737,7 +737,7 @@ class TerminalScreen:
 
     def launch_overview(self):
         frame = wait_for(self.observe, "wide launch chat beside the overview", timeout=15,
-                         ready=lambda screen: "+ New chat" in screen and any(split_pane_row(row)[1] for row in screen.splitlines())
+                         ready=lambda screen: "Chats  Archived" in screen and any(split_pane_row(row)[1] for row in screen.splitlines())
                          and "What shall we work on?" in screen and self.capture.draft("", 0))
         assert "Settings" in frame, frame
         self.send("\x1b")
@@ -746,7 +746,7 @@ class TerminalScreen:
     def overview(self, *, ready=True):
         frame = wait_for(self.observe, "terminal overview list and footer", timeout=15,
                          ready=lambda screen: all(shown(marker, screen) for marker in
-                                                  ("+ New chat", "Settings"))
+                                                  ("Chats  Archived", "Settings"))
                          and "Notifications" not in screen
                          and "What shall we work on?" not in screen
                          and not composer_shown(screen))
@@ -780,7 +780,8 @@ class TerminalScreen:
 
     def sidebar(self, *, failed=False):
         right = "Update failed" if failed else r"\d+(?:\.\d+)? (?:MB|GB)"
-        pattern = re.compile(r"\s*Settings\s+" + right + r"\s*")
+        # Plain, or on the card's bottom edge: `╰──── Settings ─── 14 MB ──`, with `╯` when the row is the whole screen.
+        pattern = re.compile(r"\s*(?:[╰+][─-]*\s)?Settings\s+(?:[─-]+\s)?" + right + r"(?:\s[─-]*)?\s*[╯+]?")
 
         def ready(frame):
             if "Upgraded to " in frame or " · upgraded to " in frame:
@@ -1813,10 +1814,7 @@ def first_click_watch_cases(root, binary, releases):
                                 screen.contains("up to date")
                                 assert not archive.entered.is_set()
                             elif outcome == "error":
-                                if columns == 140:
-                                    screen.contains("couldn't reach GitHub")
-                                else:
-                                    screen.contains("Update failed")
+                                screen.contains("couldn't reach GitHub")
                                 assert not archive.entered.is_set()
                             else:
                                 screen.until(lookup.entered.is_set, "explicit check held at latest release")
@@ -1858,7 +1856,7 @@ def main():
     match = re.match(r"rui (0\.[0-9]+\.[0-9]+) \(", version_output)
     assert match, "supply a native release-identity actor (production owners), not an unreleased build"
     version = match[1]
-    configured_artifacts = os.environ.get("RUI_UPGRADE_FAILURES") or os.environ.get("RUI_FAILURE_ARTIFACTS")
+    configured_artifacts = os.environ.get("RUI_UPGRADE_FAILURES")
     artifacts = pathlib.Path(configured_artifacts).resolve() if configured_artifacts else None
     if artifacts is not None:
         artifacts.mkdir(parents=True, exist_ok=True)

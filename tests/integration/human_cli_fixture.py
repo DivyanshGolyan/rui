@@ -27,16 +27,17 @@ CHOICE = "Allow once    Deny"
 ALLOW = b"\r"
 
 
-CHOICE_ROW = re.compile(r"^(?: [›>])? Allow", re.M)
+# The choice row: inside the composer's box (│  Allow once), or before the box (› Allow once) on earlier builds.
+CHOICE_ROW = re.compile(r"(?:^(?: [›>])?|[│|] ) Allow once", re.M)
 
 
 def highlighted(capture):
     rows = capture.completed.split("\n")
     for index, row in enumerate(rows):
-        if CHOICE_ROW.match(row):
+        if CHOICE_ROW.search(row):
             cells = capture.completed_cells[index]
             marked = [label for label in ("Allow once", "Deny")
-                      if label in row and cells[row.index(label)].reverse]
+                      if label in row and cells[row.index(label)].underline != 0]
             assert len(marked) <= 1, (row, marked)
             return marked[0] if marked else None
     return None
@@ -104,6 +105,17 @@ def current_screen(master):
     return terminal_capture(master).completed
 
 
+def faded_text(capture):
+    """Rows holding the faded bubble, {row index: its text}: the faint cells on a tinted background (or reversed where no colour is set)."""
+    found = {}
+    for index, row in enumerate(capture.completed_cells):
+        text = "".join(cell.data if cell.faint and (cell.bg or cell.reverse) else "\n" for cell in row)
+        runs = [run.strip() for run in text.split("\n") if run.strip()]
+        if runs:
+            found[index] = " ".join(runs)
+    return found
+
+
 def shown(text, screen):
     from terminal_screen import shown as wrapped
     return wrapped(text, screen)
@@ -149,14 +161,15 @@ def conversation_text(frame):
                      for _, divider, content in rows)
 
 
-DIALOG_EDGES = "\u2595\u258f\u2506|"
+DIALOG_EDGES = "\u2502\u2595\u258f\u2506|"
 
 
 def dialog_content(row):
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
     if len(edges) < 2:
         return pane_content(row)
-    # The card's side sits in its outer ring, one cell further from the content than the previous release's stitch.
+    # The box's side (│, or the previous release's ▕▏ edge) sits in its outer ring, three cells from the content; the
+    # release before that drew a ┆ stitch one cell nearer.
     inset = 2 if row[edges[0]] == "\u2506" else 3
     return row[edges[0] + inset:edges[-1]].rstrip()
 
@@ -193,13 +206,25 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     return found[0]
 
 
+SETTINGS_TOP = re.compile(r"[╭+][─-] Settings [─-]+[╮+]")
+SETTINGS_BOTTOM = re.compile(r"[╰+][─-]+ esc [─-][╯+]")
+
+
 def settings_dialog_open(frame):
-    return any(dialog_content(row).split() == ["Settings", "esc"] for row in frame.split("\n"))
+    # The Settings dialog's box carries its name on the top edge and esc on the bottom edge.
+    rows = [row.strip() for row in frame.split("\n")]
+    return any(SETTINGS_TOP.fullmatch(row) for row in rows) and any(SETTINGS_BOTTOM.fullmatch(row) for row in rows)
+
+
+def _list_edge(row):
+    """A list row without the list card's corners, sides and edge line, so the tabs and Settings read alike either way."""
+    return row.strip().strip("╭╮╰╯│|+").strip("─- ")
 
 
 def overview_title(frame):
-    return ("   + New chat" in frame and "     Settings" in frame and "What shall we work on?" not in frame
-            and not settings_dialog_open(frame))
+    rows = [_list_edge(row) for row in frame.split("\n")]
+    return (any(row.startswith("Chats  Archived") for row in rows) and any(row.startswith("Settings") for row in rows)
+            and "What shall we work on?" not in frame and not settings_dialog_open(frame))
 
 
 def overview_frame(master, accept, keys=b"", timeout=15, *, ready=True):
@@ -242,9 +267,10 @@ def assert_chat_info_layout(screen, *, context=None):
     assert "alt+i info" not in screen, ("live chat footer must be substituted", screen)
     assert not any(any(char in row for char in ("┌┐└┘" + VERTICAL_DIVIDER)) for row in box.rows), screen
     assert not box.row(actions[0] - 1).strip(), ("blank row before chat actions", screen)
-    assert not any(row.strip().startswith("Context") and "unknown" in row for row in contents), screen
+    # Rows inside the box are read without its sides, so a field reads the same in a closed or an open box.
+    assert not any(row.strip().startswith("Context") and "unknown" in row for row in others), screen
     if context is not None:
-        assert any(row.strip().startswith("Context") for row in contents) == context, screen
+        assert any(row.strip().startswith("Context") for row in others) == context, screen
 
 
 
@@ -288,8 +314,8 @@ def app_settings_open(master):
 
 def model_choice_details(screen):
     # The chat-info panel draws inside the composer box: read its rows from the box's edge, without the side. Settings
-    # draws as a dialog card instead, whose plain top and bottom rules (ASCII) are not a box to read from.
-    box = composer_box(screen)
+    # is a dialog in the same box, but its content sits at the dialog's inset, so read it as dialog content.
+    box = None if settings_dialog_open(screen) else composer_box(screen)
     box = box if box is not None and box.boxed else None
     rows = [dialog_content(row) if box is None or box.row(y) is None else box.row(y)
             for y, row in enumerate(screen.split("\n"))]
@@ -365,9 +391,12 @@ def app_model_open(master, query=b"", *, catalog=None):
     if catalog is not None:
         _fixture().wait_for(catalog.entered.is_set, "initial Model catalog requested")
         catalog.release.set()
-        panel_frame(master, lambda screen: not model_choice_shown(screen))
+        _fixture().wait_for(lambda: bool(catalog.proxy.exchanges), "initial Model catalog reply")
+        # The reply replaces the menu under the open picker. The replacement may draw the same rows, so no visible change
+        # is awaited: once the screen settles, the picker must still be open on the replacement with no reopen Enter.
+        shown = settle_screen(master, quiet=0.5)
+        assert_model_choice(shown, query="")
         catalog.close()
-        shown = model_choice_frame(master, b"\r", query="")
     if query:
         shown = model_choice_frame(master, query, query=query.decode())
     return shown

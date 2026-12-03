@@ -107,16 +107,19 @@ pub const Line = struct {
         self.seen = newest;
     }
 
-    /// Bring the line up to the ring's newest generation: a cursor the ring forgot owes a resync,
-    /// otherwise every watched Session the ring recorded after the cursor is marked dirty.
-    pub fn catchUp(self: *Line, view: *const change_ring.Ring.View) void {
+    /// Bring the line up to the newest settled generation. A cursor the ring forgot owes a resync.
+    pub fn catchUp(self: *Line, view: *const change_ring.Ring.View, settled: u64) void {
+        const newest = @min(view.newest, settled);
+        if (self.seen >= newest) return;
         if (!view.covers(self.seen)) {
-            self.wrap(view.newest);
+            self.wrap(newest);
             return;
         }
         var walk = view.newer(self.seen);
-        while (walk.next()) |entry| self.absorb(entry.session);
-        self.advance(view.newest);
+        while (walk.next()) |entry| {
+            if (entry.generation <= newest) self.absorb(entry.session);
+        }
+        self.advance(newest);
     }
 
     pub fn pump(self: *Line, now_ms: u64) void {
@@ -376,7 +379,7 @@ test "a ring wrap owes resync and drops the dirty state it supersedes" {
     try expectFrames(&line, &.{"{\"type\":\"changed\",\"session\":\"k7m2qx\"}"});
 }
 
-test "a catch-up absorbs the watched sessions recorded after the cursor, then owes resync once the ring forgot them" {
+test "a catch-up emits only settled Session changes and resyncs when settled history is unavailable" {
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = "k7m2qx".*, .workspace = 1 });
@@ -394,13 +397,21 @@ test "a catch-up absorbs the watched sessions recorded after the cursor, then ow
     try watchSessions(&line, &.{ "a00000", "k7m2qx" }, 0);
     line.pump(0);
     line.consumed(line.pending().len);
-    line.catchUp(view);
+    line.catchUp(view, 2);
+    try std.testing.expectEqual(@as(u64, 2), line.seen);
+    line.pump(0);
+    try expectFrames(&line, &.{"{\"type\":\"changed\",\"session\":\"k7m2qx\"}"});
+    line.catchUp(view, 3);
     try std.testing.expectEqual(@as(u64, 3), line.seen);
     line.pump(0);
-    try expectFrames(&line, &.{ "{\"type\":\"changed\",\"session\":\"a00000\"}", "{\"type\":\"changed\",\"session\":\"k7m2qx\"}" });
+    try expectFrames(&line, &.{"{\"type\":\"changed\",\"session\":\"a00000\"}"});
+
     ring.forget(9);
     view.capture(&ring);
-    line.catchUp(view);
+    line.catchUp(view, 3);
+    line.pump(0);
+    try expectFrames(&line, &.{});
+    line.catchUp(view, 9);
     try std.testing.expectEqual(@as(u64, 9), line.seen);
     line.pump(0);
     try expectFrames(&line, &.{"{\"type\":\"resync\"}"});

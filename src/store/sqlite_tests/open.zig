@@ -1,3 +1,4 @@
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const std = @import("std");
 const platform = @import("../../store_path.zig");
@@ -23,7 +24,7 @@ test "Store open failures return typed errors without unwinding panics" {
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/missing-dir/store.sqlite3", .{root});
     var refused: Store = undefined;
-    try std.testing.expectError(error.StoreOpenFailed, refused.open(std.testing.io, database, root));
+    try std.testing.expectError(error.StoreOpenFailed, opening.open(&refused, std.testing.io, database, root));
 }
 
 test "Store target owns SQLite identity routes and neutral diagnostics" {
@@ -36,14 +37,14 @@ test "Store target owns SQLite identity routes and neutral diagnostics" {
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite3", .{root});
     var storage: Store = undefined;
-    try storage.openTarget(std.testing.io, .{ .sqlite = path }, root, .{});
+    try opening.openTarget(&storage, std.testing.io, .{ .sqlite = path }, root, .{});
     defer storage.close() catch unreachable;
     @memset(&root_buffer, 'x');
     @memset(&path_buffer, 'x');
     try std.testing.expectEqual(.sqlite, storage.kind());
     try std.testing.expectEqualStrings(expected.slice(), storage.storeId());
     try std.testing.expect(storage.admissionDiagnostic().doublewrite == null);
-    const diagnostic = storage.diagnostic();
+    const diagnostic = try storage.diagnostic();
     try std.testing.expect(diagnostic == .sqlite);
     try std.testing.expectEqualStrings("wal", diagnostic.sqlite.journal_mode.?.slice());
     try std.testing.expect(storage.hostTools().set_id != 0);
@@ -73,7 +74,7 @@ test "an outside SQLite writer cannot take the open Store's lock" {
     var database_buffer: [platform.max_database_path_bytes + 1:0]u8 = undefined;
     const database = try std.fmt.bufPrintSentinel(&database_buffer, "{s}/store.sqlite3", .{root}, 0);
     var storage: Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
 
@@ -114,7 +115,7 @@ test "an outside SQLite writer cannot take the open Store's lock" {
     storage_open = false;
 
     var reopened: Store = undefined;
-    try reopened.open(std.testing.io, database, root);
+    try opening.open(&reopened, std.testing.io, database, root);
     defer reopened.close() catch unreachable;
     try std.testing.expect((try store_testing.observeCommandForTesting(&reopened, "busy-save")).status != .absent);
     try std.testing.expect((try reopened.inspectSessionForTesting(configured.accepted.session.slice())).found);
@@ -165,11 +166,11 @@ test "production Store applies finite durable SQLite settings" {
     try std.testing.expectEqual(@as(i64, sqlite_heap_bytes), c.sqlite3_hard_heap_limit64(-1));
     try std.testing.expectEqual(@as(c_int, 16 * 1024), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_SQL_LENGTH, -1));
     try std.testing.expectEqual(@as(c_int, 65), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_VARIABLE_NUMBER, -1));
-    try std.testing.expectEqual(@as(c_int, 50), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_COLUMN, -1));
+    try std.testing.expectEqual(@as(c_int, 51), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_COLUMN, -1));
     try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_ATTACHED, -1));
     try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_WORKER_THREADS, -1));
 
-    const diagnostic = storage.diagnostic().sqlite;
+    const diagnostic = (try storage.diagnostic()).sqlite;
     try std.testing.expectEqual(@as(?u64, sqlite_heap_bytes), diagnostic.hard_heap_limit_bytes);
     try std.testing.expectEqual(@as(?u64, 4096), diagnostic.page_size_bytes);
     try std.testing.expectEqual(@as(?i64, -1024), diagnostic.cache_size_setting);
@@ -222,7 +223,7 @@ test "Store WAL lifecycle at the maximum path: sidecars, lock ownership, crash c
     try tmp.dir.createDir(io, "database-only", .default_dir);
 
     var storage: Store = undefined;
-    try storage.open(io, database, store_path);
+    try opening.open(&storage, io, database, store_path);
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
     try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),0,0,zeroblob(0))", .{});
@@ -242,7 +243,7 @@ test "Store WAL lifecycle at the maximum path: sidecars, lock ownership, crash c
         try std.testing.expect(prepared == c.SQLITE_BUSY or (prepared == c.SQLITE_OK and c.sqlite3_step(statement) == c.SQLITE_BUSY));
     }
     var refused: Store = undefined;
-    if (refused.open(io, database, store_path)) |_| return error.TestUnexpectedResult else |_| {}
+    if (opening.open(&refused, io, database, store_path)) |_| return error.TestUnexpectedResult else |_| {}
     _ = c.sqlite3_hard_heap_limit64(sqlite_heap_bytes);
 
     try cwd.copyFile(database, tmp.dir, "crash/rui.sqlite3", io, .{});
@@ -260,7 +261,7 @@ test "Store WAL lifecycle at the maximum path: sidecars, lock ownership, crash c
 
     try tmp.dir.copyFile("crash/rui.sqlite3", cwd, database, io, .{});
     try tmp.dir.copyFile("crash/rui.sqlite3-wal", cwd, wal, io, .{});
-    try storage.open(io, database, store_path);
+    try opening.open(&storage, io, database, store_path);
     storage_open = true;
     try std.testing.expectEqual(crash_rows, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM content", .{}));
     var database_only_buffer: [protocol.max_store_bytes + 32]u8 = undefined;
@@ -280,7 +281,8 @@ test "measurement Store can disable cache spill without changing other limits" {
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: Store = undefined;
-    try storage.openTarget(
+    try opening.openTarget(
+        &storage,
         std.testing.io,
         .{ .sqlite = database },
         root,
@@ -288,7 +290,7 @@ test "measurement Store can disable cache spill without changing other limits" {
     );
     defer storage.close() catch unreachable;
 
-    const diagnostic = storage.diagnostic().sqlite;
+    const diagnostic = (try storage.diagnostic()).sqlite;
     try std.testing.expectEqual(@as(?i64, 0), diagnostic.cache_spill_threshold);
     try std.testing.expectEqual(@as(?u64, sqlite_heap_bytes), diagnostic.hard_heap_limit_bytes);
     try std.testing.expectEqual(@as(?i64, -1024), diagnostic.cache_size_setting);
@@ -306,17 +308,17 @@ test "measurement Store can force a smaller SQLite cache without changing produc
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
 
     var storage: Store = undefined;
-    try storage.openTarget(std.testing.io, .{ .sqlite = database }, root, .{ .cache_kib = 32 });
+    try opening.openTarget(&storage, std.testing.io, .{ .sqlite = database }, root, .{ .cache_kib = 32 });
     defer storage.close() catch unreachable;
-    try std.testing.expectEqual(@as(?i64, -32), storage.diagnostic().sqlite.cache_size_setting);
+    try std.testing.expectEqual(@as(?i64, -32), (try storage.diagnostic()).sqlite.cache_size_setting);
     var refused: Store = undefined;
 
     try std.testing.expectError(
         error.InvalidSqliteCacheSize,
-        refused.openTarget(std.testing.io, .{ .sqlite = database }, root, .{ .cache_kib = 0 }),
+        opening.openTarget(&refused, std.testing.io, .{ .sqlite = database }, root, .{ .cache_kib = 0 }),
     );
     try std.testing.expectError(
         error.InvalidSqliteCacheSize,
-        refused.openTarget(std.testing.io, .{ .sqlite = database }, root, .{ .cache_kib = 4097 }),
+        opening.openTarget(&refused, std.testing.io, .{ .sqlite = database }, root, .{ .cache_kib = 4097 }),
     );
 }

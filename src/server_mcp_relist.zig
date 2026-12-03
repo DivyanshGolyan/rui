@@ -303,7 +303,7 @@ pub const Relist = struct {
         owned.* = set;
         for (self.servers, self.names[0..self.servers.len]) |*server, *name| name.* = server.name.slice();
         owned.configured_servers = self.names[0..self.servers.len];
-        try store.saveHostToolSet(owned);
+        try store_module.opening.saveHostToolSet(store, owned);
 
         for (&next, &self.kept) |*copy, *kept| if (copy.arena != null) {
             kept.deinit();

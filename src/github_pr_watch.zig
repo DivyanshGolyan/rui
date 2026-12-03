@@ -1,4 +1,8 @@
+const discussion = @import("github_discussion.zig");
+const discussion_compare = @import("github_discussion_compare.zig");
 const std = @import("std");
+const workflow_attempt = @import("github_workflow_attempt.zig");
+const workflow_baseline = @import("github_workflow_attempt_baseline.zig");
 
 pub const PrKey = struct {
     owner: []const u8,
@@ -37,24 +41,37 @@ fn validRepo(s: []const u8) bool {
     return true;
 }
 
-pub const Digest = [20]u8;
+pub const Digest = workflow_attempt.Digest;
 pub const Identity = [32]u8;
 pub const Lifecycle = enum { open, draft, closed, merged };
-pub const Checks = enum { pending, passing, failing, incomplete };
-pub const Reviews = enum { none, pending, approved, changes_requested, incomplete };
-pub const Coverage = enum { complete, partial };
-pub const CheckState = enum { pending, success, failure, neutral, skipped };
-pub const CheckSource = enum { check_run, commit_status };
+pub const Reviews = enum { none, pending, approved, changes_requested };
+pub const Coverage = workflow_attempt.Coverage;
+pub const RunConclusion = enum { success, failure, neutral, skipped, timed_out, cancelled, action_required, startup_failure, stale };
+pub const RunState = union(enum) {
+    queued,
+    in_progress,
+    waiting,
+    requested,
+    pending,
+    completed: RunConclusion,
+};
+pub const CommitState = enum { pending, success, failure, @"error" };
+pub const CheckState = union(enum) { check_run: RunState, commit_status: CommitState };
 pub const observation_page_size = 100;
 pub const observation_page_limit = 10;
-const max_check_runs = observation_page_size * observation_page_limit;
 
 pub const Check = struct {
-    source: CheckSource,
-    identity: Identity,
-    updated_at: i64,
     id: u64,
     state: CheckState,
+};
+
+pub const ObservedCheck = struct {
+    id: u64,
+    data: union(enum) { check_run: RunState, commit_status: struct {
+        context: Identity,
+        created_at: i64,
+        state: CommitState,
+    } },
 };
 
 pub const ReviewDecision = enum { approved, changes_requested, dismissed, comment };
@@ -66,118 +83,86 @@ pub const Review = struct {
     applicable: bool,
 };
 
+pub const Metadata = struct {
+    title: ?Identity = null,
+    body: ?Identity = null,
+    labels: ?[]const u64 = null,
+    assignees: ?[]const u64 = null,
+    milestone: ?Milestone = null,
+    locked: ?bool = null,
+    base: ?Base = null,
+    mergeable: ?bool = null,
+    merge_state: ?MergeState = null,
+    auto_merge: ?AutoMerge = null,
+    queue: ?QueueMembership = null,
+
+    fn eventCapacity(self: *const Metadata, next: *const Metadata) usize {
+        const scalar_events = 8;
+        const queue_replacement_events = 2;
+        return scalar_events + queue_replacement_events +
+            setChangeCapacity(self.labels, next.labels) + setChangeCapacity(self.assignees, next.assignees);
+    }
+
+    fn setChangeCapacity(before: ?[]const u64, after: ?[]const u64) usize {
+        const old = before orelse return 0;
+        const seen = after orelse return 0;
+        return old.len + seen.len;
+    }
+};
+
+pub const MetadataSets = struct {
+    labels: [observation_page_size]u64 = undefined,
+    assignees: [observation_page_size]u64 = undefined,
+};
+
+pub const Milestone = union(enum) { none, id: u64 };
+pub const MergeState = enum { behind, blocked, clean, dirty, draft, has_hooks, unstable };
+pub const AutoMerge = enum { disabled, merge, squash, rebase };
+
+pub const QueueState = enum { awaiting_checks, locked, mergeable, queued, unmergeable };
+pub const QueueEntry = struct { id: Identity, state: QueueState };
+pub const QueueMembership = union(enum) { absent, entry: QueueEntry };
+
+pub const Base = struct {
+    repository_id: u64,
+    ref: Identity,
+    sha: Digest,
+
+    pub fn sameTarget(self: Base, other: Base) bool {
+        return self.repository_id == other.repository_id and std.mem.eql(u8, &self.ref, &other.ref);
+    }
+};
+
+pub const AttemptSample = struct {
+    coverage: Coverage = .partial,
+    attribution_incomplete: bool = false,
+    current: []const workflow_attempt.Attempt = &.{},
+    exact: []const workflow_attempt.Attempt = &.{},
+};
+
+pub const AttemptTracker = workflow_baseline.Baseline(observation_page_size * observation_page_limit);
+
 pub const Observation = struct {
     observed_at: i64,
     head_before: Digest,
     head_after: Digest,
     lifecycle: Lifecycle,
-    checks: []const Check,
-    checks_coverage: Coverage,
+    checks: []const ObservedCheck,
+    runs_coverage: Coverage,
+    statuses_coverage: Coverage,
     reviews: []const Review,
     reviews_coverage: Coverage,
     review_requested: bool,
+    metadata: Metadata = .{},
+    attempts: AttemptSample = .{},
+    discussion_samples: []const discussion_compare.Sample = &.{},
 };
-
-pub const Snapshot = struct {
-    observed_at: i64,
-    head: Digest,
-    lifecycle: Lifecycle,
-    checks: Checks,
-    reviews: Reviews,
-};
-pub const Changes = packed struct {
-    head: bool = false,
-    lifecycle: bool = false,
-    checks: bool = false,
-    reviews: bool = false,
-
-    pub fn any(self: Changes) bool {
-        return self.head or self.lifecycle or self.checks or self.reviews;
-    }
-
-    pub fn with(self: Changes, other: Changes) Changes {
-        return .{ .head = self.head or other.head, .lifecycle = self.lifecycle or other.lifecycle, .checks = self.checks or other.checks, .reviews = self.reviews or other.reviews };
-    }
-};
-pub const Reduction = struct {
-    snapshot: Snapshot,
-    changed: Changes,
-    coverage: Coverage,
-};
-
-pub fn changesBetween(previous: ?Snapshot, current: Snapshot) Changes {
-    const old = previous orelse return .{ .head = true, .lifecycle = true, .checks = true, .reviews = true };
-    return .{
-        .head = !std.mem.eql(u8, &old.head, &current.head),
-        .lifecycle = old.lifecycle != current.lifecycle,
-        .checks = old.checks != current.checks and old.checks != .incomplete and current.checks != .incomplete,
-        .reviews = old.reviews != current.reviews and old.reviews != .incomplete and current.reviews != .incomplete,
-    };
-}
-
-/// The baseline after a change was reported: the current values, keeping the old ones it could not read.
-pub fn advance(baseline: Snapshot, current: Snapshot) Snapshot {
-    var next = current;
-    if (current.checks == .incomplete) next.checks = baseline.checks;
-    if (current.reviews == .incomplete) next.reviews = baseline.reviews;
-    return next;
-}
-
-pub fn rebase(baseline: Snapshot, current: Snapshot) Snapshot {
-    var next = baseline;
-    if (baseline.checks == .incomplete) next.checks = current.checks;
-    if (baseline.reviews == .incomplete) next.reviews = current.reviews;
-    return next;
-}
-
-pub fn reduce(previous: ?Snapshot, observation: Observation) error{HeadChanged}!Reduction {
-    if (!std.mem.eql(u8, &observation.head_before, &observation.head_after)) return error.HeadChanged;
-    const snapshot: Snapshot = .{
-        .observed_at = observation.observed_at,
-        .head = observation.head_before,
-        .lifecycle = observation.lifecycle,
-        .checks = reduceChecks(observation.checks, observation.checks_coverage),
-        .reviews = reduceReviews(observation.reviews, observation.reviews_coverage, observation.review_requested),
-    };
-    const changed = changesBetween(previous, snapshot);
-    return .{
-        .snapshot = snapshot,
-        .changed = changed,
-        .coverage = if (observation.checks_coverage == .complete and observation.reviews_coverage == .complete) .complete else .partial,
-    };
-}
 
 fn newer(time: i64, id: u64, other_time: i64, other_id: u64) bool {
     return time > other_time or (time == other_time and id > other_id);
 }
 
-fn reduceChecks(checks: []const Check, coverage: Coverage) Checks {
-    if (coverage == .partial) return .incomplete;
-    var any = false;
-    var pending = false;
-    for (checks, 0..) |check, i| {
-        var superseded = false;
-        for (checks, 0..) |other, j| {
-            if (i == j or check.source != other.source or !std.mem.eql(u8, &check.identity, &other.identity)) continue;
-            if (newer(other.updated_at, other.id, check.updated_at, check.id)) {
-                superseded = true;
-                break;
-            }
-        }
-        if (superseded) continue;
-        any = true;
-        switch (check.state) {
-            .failure => return .failing,
-            .pending => pending = true,
-            .success, .neutral, .skipped => {},
-        }
-    }
-    if (!any or pending) return .pending;
-    return .passing;
-}
-
-fn reduceReviews(reviews: []const Review, coverage: Coverage, requested: bool) Reviews {
-    if (coverage == .partial) return .incomplete;
+fn reduceReviews(reviews: []const Review, requested: bool) Reviews {
     var approved = false;
     for (reviews, 0..) |review, i| {
         if (!review.applicable or review.decision == .comment) continue;
@@ -212,6 +197,7 @@ pub const Outcome = enum {
     account_unavailable,
     gh_unavailable,
     account_discovery_failed,
+    resource_exhausted,
 
     pub fn succeeds(self: Outcome) bool {
         return switch (self) {
@@ -219,28 +205,36 @@ pub const Outcome = enum {
             else => false,
         };
     }
-
-    fn carriesSnapshot(self: Outcome) bool {
-        return switch (self) {
-            .changed, .closed, .merged, .no_change, .network_failure, .rate_limited => true,
-            .revoked, .pr_inaccessible, .account_unavailable, .gh_unavailable, .account_discovery_failed => false,
-        };
-    }
 };
 
-pub fn endingOutcome(baseline: Snapshot, current: Snapshot) ?Outcome {
-    switch (current.lifecycle) {
-        .closed => return .closed,
-        .merged => return .merged,
-        .open, .draft => {},
-    }
-    const changed = changesBetween(baseline, current);
-    if (changed.head or changed.lifecycle or changed.reviews) return .changed;
-    if (changed.checks and (current.checks == .passing or current.checks == .failing)) return .changed;
-    return null;
-}
+const SetChange = struct { id: u64, membership: enum { added, removed } };
 
-pub const Latest = struct { snapshot: Snapshot, changed: Changes, coverage: Coverage };
+pub const Change = struct {
+    observed_at: i64,
+    head: Digest,
+    detail: union(enum) {
+        head_changed: void,
+        lifecycle_changed: Lifecycle,
+        workflow_coverage_changed: Coverage,
+        workflow_attempt_changed: workflow_attempt.Attempt,
+        check_changed: struct { check: Check, previous: ?CheckState },
+        reviews_changed: Reviews,
+        title_edited: void,
+        description_edited: void,
+        label_changed: SetChange,
+        assignee_changed: SetChange,
+        milestone_changed: Milestone,
+        conversation_lock_changed: bool,
+        base_retargeted: struct { repository_id: u64, ref: Identity },
+        conflict_changed: enum { appeared, cleared },
+        merge_state_changed: MergeState,
+        auto_merge_changed: AutoMerge,
+        queue_entry_added: QueueEntry,
+        queue_entry_state_changed: QueueEntry,
+        queue_entry_removed: Identity,
+        discussion: *const discussion_compare.Event,
+    },
+};
 
 pub const max_retry_seconds: i64 = 3600;
 pub const max_failures = 5;
@@ -257,144 +251,436 @@ pub const Pacing = struct {
 pub const Watch = struct {
     pacing: Pacing,
     seed: u64,
-    baseline: ?Snapshot = null,
-    latest: ?Latest = null,
-    /// Changes a report could not deliver yet; the next report carries them.
-    owed: Changes = .{},
+    allocator: std.mem.Allocator,
+    pull: ?struct { head: Digest, lifecycle: Lifecycle } = null,
+    reviews: ?Reviews = null,
+    metadata: Metadata = .{},
+    metadata_sets: ?*MetadataSets = null,
+    attempt_tracker: ?*AttemptTracker = null,
+    workflow_coverage: ?Coverage = null,
+    runs_seeded: bool = false,
+    runs: std.StringHashMap(RunState),
+    run_keys: std.heap.ArenaAllocator,
+    statuses_seeded: bool = false,
+    statuses: std.StringHashMap(Status),
+    status_keys: std.heap.ArenaAllocator,
+    discussion_state: ?discussion_compare.State = null,
+    discussion_events: []discussion_compare.Event = &.{},
+    discussion_ids: discussion.IdBytes = .{ .buffer = null },
+    staged: []Change = &.{},
+    staged_len: usize = 0,
+    next: usize = 0,
+    ending: ?End = null,
     failures: u8 = 0,
-    // One worker retains at most 8,000 bytes of pending Check Run IDs.
-    pending_check_runs: [max_check_runs]u64 = undefined,
-    pending_check_run_count: usize = 0,
-    /// The head the pending Check Run IDs were seen on; a failure counts only on that same head.
-    pending_head: ?Digest = null,
+    poll_hold_ms: u64 = 0,
 
-    pub const Fault = enum {
-        revoked,
-        inaccessible,
-        budget_exhausted,
-        rate_limited,
-        transient,
-    };
+    // At most one sample per minute in production, with bounded pages per sample.
+    const max_discussion_events = 512;
+    const max_discussion_pending_bytes = 96 * 1024;
+    const max_discussion_scopes = 192;
+    const max_discussion_records = 512;
+    const max_discussion_baseline_bytes = 192 * 1024;
 
-    /// What became of a reported change.
-    pub const Report = enum {
-        /// The owning Session was told; keep watching from this snapshot.
-        delivered,
-        /// Nobody was told because the call is still in the foreground; its caller hears it as the result.
-        held,
-        /// The Session's backlog is full; report it again with the next poll's changes.
-        deferred,
-    };
+    const max_source_history = 61 * observation_page_size * observation_page_limit;
+
+    const Status = struct { id: u64, created_at: i64, state: CommitState };
+
+    pub const Fault = enum { revoked, inaccessible, budget_exhausted, rate_limited, transient };
+    pub const Report = enum { delivered, held, deferred, unavailable };
 
     pub const Event = union(enum) {
         expired,
+        retry_report,
         reported: Report,
-        observed: struct { observation: Observation, seen_at: i64, remaining_ms: u64 },
+        observed: struct { observation: Observation, seen_at: i64, remaining_ms: u64, retry_at: ?i64 = null },
         failed: struct { fault: Fault, retry_at: ?i64 = null, seen_at: i64, remaining_ms: u64 },
     };
 
-    pub const End = struct { outcome: Outcome, latest: ?Latest = null, retry_at: ?i64 = null };
-    pub const Decision = union(enum) { wait_ms: u64, report: Latest, end: End };
+    pub const End = struct {
+        outcome: Outcome,
+        change: ?Change = null,
+        retry_at: ?i64 = null,
+        undelivered_events: usize = 0,
+    };
+    pub const Decision = union(enum) { wait_ms: u64, retry_ms: u64, report: Change, end: End };
 
-    pub fn init(self: *Watch, pacing: Pacing, seed: u64) void {
-        self.pacing = pacing;
-        self.seed = seed;
-        self.baseline = null;
-        self.latest = null;
-        self.owed = .{};
-        self.failures = 0;
-        self.pending_check_run_count = 0;
-        self.pending_head = null;
+    pub fn init(allocator: std.mem.Allocator, pacing: Pacing, seed: u64) Watch {
+        return .{
+            .allocator = allocator,
+            .pacing = pacing,
+            .seed = seed,
+            .runs = .init(allocator),
+            .run_keys = .init(allocator),
+            .statuses = .init(allocator),
+            .status_keys = .init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Watch) void {
+        if (self.attempt_tracker) |tracker| self.allocator.destroy(tracker);
+        self.allocator.free(self.staged);
+        self.allocator.free(self.discussion_events);
+        if (self.discussion_ids.buffer) |bytes| self.allocator.free(bytes);
+        if (self.discussion_state) |*state| state.deinit();
+        if (self.metadata_sets) |sets| self.allocator.destroy(sets);
+        self.runs.deinit();
+        self.run_keys.deinit();
+        self.statuses.deinit();
+        self.status_keys.deinit();
+    }
+
+    pub fn hasDiscussionObservation(self: *const Watch) bool {
+        return self.discussion_state != null;
+    }
+
+    pub fn attemptBaseline(self: *const Watch) *const AttemptTracker {
+        return self.attempt_tracker orelse &AttemptTracker.empty;
     }
 
     pub fn step(self: *Watch, event: Event) Decision {
         switch (event) {
-            .expired => return self.ended(if (self.owed.any()) .changed else .no_change, null),
-            .reported => |report| switch (report) {
-                .held => return self.ended(.changed, null),
-                .delivered => {
-                    const latest = self.latest.?;
-                    self.baseline = advance(self.baseline.?, latest.snapshot);
-                    self.owed = .{};
-                    return self.polled();
-                },
-                .deferred => {
-                    self.owed = self.owed.with(self.latest.?.changed);
-                    return self.polled();
-                },
+            .expired => return .{ .end = self.expire() },
+            .retry_report => return self.ready(),
+            .reported => |report| {
+                switch (report) {
+                    .held => if (self.ending == null) return .{ .end = .{ .outcome = .changed, .change = self.pending().? } },
+                    .delivered => {},
+                    .deferred => return .{ .retry_ms = self.pacing.second_ms },
+                    .unavailable => return .{ .end = self.expire() },
+                }
+                self.next += 1;
+                if (self.next == self.staged_len) self.discussion_ids.used = 0;
+                return self.ready();
             },
-            .observed => |event_observed| {
-                const observed = reduce(null, event_observed.observation) catch return self.step(.{ .failed = .{
+            .observed => |observed| {
+                const observation = observed.observation;
+                if (!std.mem.eql(u8, &observation.head_before, &observation.head_after)) return self.step(.{ .failed = .{
                     .fault = .transient,
-                    .seen_at = event_observed.seen_at,
-                    .remaining_ms = event_observed.remaining_ms,
+                    .seen_at = observed.seen_at,
+                    .remaining_ms = observed.remaining_ms,
                 } });
-                const first = self.baseline orelse observed.snapshot;
-                var changed = changesBetween(first, observed.snapshot);
-                const newly_failed = observed.snapshot.checks != .incomplete and
-                    self.observeCheckRuns(observed.snapshot.head, event_observed.observation.checks);
-                changed.checks = changed.checks or newly_failed;
-                const owed = self.owed.any();
-                changed = changed.with(self.owed);
-                self.latest = .{ .snapshot = observed.snapshot, .changed = changed, .coverage = observed.coverage };
-                self.baseline = rebase(first, observed.snapshot);
+                self.observe(observation) catch return self.finish(.{ .outcome = .resource_exhausted });
                 self.failures = 0;
-                const ending = endingOutcome(first, observed.snapshot);
-                if (ending) |outcome| if (outcome != .changed) return self.ended(outcome, null);
-                if (ending != null or newly_failed or owed) return .{ .report = self.latest.? };
-                return self.polled();
+                self.poll_hold_ms = if (observed.retry_at != null) self.backoffMs(observed.retry_at, observed.seen_at) else 0;
+                switch (observation.lifecycle) {
+                    .closed => return self.finish(.{ .outcome = .closed }),
+                    .merged => return self.finish(.{ .outcome = .merged }),
+                    .open, .draft => return self.ready(),
+                }
             },
-            .failed => |failed| switch (failed.fault) {
-                .revoked => return self.ended(.revoked, null),
-                .inaccessible => return self.ended(.pr_inaccessible, null),
-                .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
-                .rate_limited, .transient => {
-                    self.failures +|= 1;
-                    const limited = failed.fault == .rate_limited;
-                    const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
-                    if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.ended(.rate_limited, failed.retry_at);
-                    if (self.failures >= max_failures) return self.ended(if (limited) .rate_limited else .network_failure, failed.retry_at);
-                    return .{ .wait_ms = hold_ms };
-                },
+            .failed => |failed| {
+                if (self.discussion_state) |*state| state.omit(&.{});
+                switch (failed.fault) {
+                    .revoked => return self.finish(.{ .outcome = .revoked }),
+                    .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
+                    .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
+                    .rate_limited, .transient => {
+                        self.failures +|= 1;
+                        const limited = failed.fault == .rate_limited;
+                        const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
+                        if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.finish(.{ .outcome = .rate_limited, .retry_at = failed.retry_at });
+                        if (self.failures >= max_failures) return self.finish(.{ .outcome = if (limited) .rate_limited else .network_failure, .retry_at = failed.retry_at });
+                        return .{ .wait_ms = hold_ms };
+                    },
+                }
             },
         }
     }
 
-    /// Reseeds the pending Check Run IDs from a complete observation of `head`, and says whether one that was
-    /// pending on that same head has since failed. A new head is seeded, never compared across heads.
-    fn observeCheckRuns(self: *Watch, head: Digest, checks: []const Check) bool {
-        // Complete observations are bounded by the shared page limits.
-        var run_count: usize = 0;
-        for (checks) |check| {
-            if (check.source == .check_run) run_count += 1;
+    fn observe(self: *Watch, observation: Observation) !void {
+        std.debug.assert(self.next == self.staged_len);
+        self.staged_len = 0;
+        self.next = 0;
+        const change: Change = .{ .observed_at = observation.observed_at, .head = observation.head_after, .detail = undefined };
+        const terminal = observation.lifecycle == .closed or observation.lifecycle == .merged;
+        if (terminal and self.pull == null) return;
+        if (self.metadata_sets == null and (observation.metadata.labels != null or observation.metadata.assignees != null)) {
+            self.metadata_sets = try self.allocator.create(MetadataSets);
         }
-        std.debug.assert(run_count <= max_check_runs);
+        const capacity = observation.checks.len + 5 + self.metadata.eventCapacity(&observation.metadata);
+        if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
+        const same_head = if (self.pull) |old| std.mem.eql(u8, &old.head, &change.head) else false;
+        if (self.pull) |old| {
+            if (!same_head) {
+                self.stage(change, .{ .head_changed = {} });
+                self.statuses.clearRetainingCapacity();
+                _ = self.status_keys.reset(.retain_capacity);
+            }
+            if (!terminal and old.lifecycle != observation.lifecycle) self.stage(change, .{ .lifecycle_changed = observation.lifecycle });
+        }
+        self.pull = .{ .head = change.head, .lifecycle = observation.lifecycle };
 
-        const same_head = if (self.pending_head) |seen_head| std.mem.eql(u8, &seen_head, &head) else false;
-        const previous = if (same_head) self.pending_check_runs[0..self.pending_check_run_count] else &.{};
-        var failed = false;
-        for (checks) |check| {
-            if (check.source == .check_run and check.state == .failure and
-                std.mem.indexOfScalar(u64, previous, check.id) != null) failed = true;
+        if (observation.runs_coverage == .complete) try self.observeRuns(change, observation.checks);
+        if (observation.statuses_coverage == .complete) try self.observeStatuses(change, observation.checks);
+        if (observation.reviews_coverage == .complete) {
+            const reviews = reduceReviews(observation.reviews, observation.review_requested);
+            if (self.reviews) |old| {
+                if (old != reviews) self.stage(change, .{ .reviews_changed = reviews });
+            }
+            self.reviews = reviews;
         }
-        // Always replace the pending set, so a failure is reported once, not again on every later poll.
-        self.pending_head = head;
-        self.pending_check_run_count = 0;
-        for (checks) |check| {
-            if (check.source == .check_run and check.state == .pending) {
-                self.pending_check_runs[self.pending_check_run_count] = check.id;
-                self.pending_check_run_count += 1;
+        self.observeMetadata(change, &observation.metadata);
+        self.observeDiscussion(change, observation.discussion_samples);
+        self.observeAttempts(change, observation.attempts, same_head, terminal);
+    }
+
+    fn observeAttempts(self: *Watch, change: Change, sample_: AttemptSample, same_head: bool, terminal: bool) void {
+        if (!same_head) if (self.attempt_tracker) |tracker| tracker.init();
+        const bound = sample_.current.len + sample_.exact.len;
+        var coverage: Coverage = .partial;
+        var changes: []const workflow_attempt.Attempt = &.{};
+        var buffer: []workflow_attempt.Attempt = &.{};
+        defer self.allocator.free(buffer);
+        if (sample_.coverage == .complete) accepted: {
+            // Unavailable optional storage must not discard staged REST or discussion events.
+            const needed = self.staged_len + bound + 1;
+            if (needed > self.staged.len) self.staged = self.allocator.realloc(self.staged, needed) catch break :accepted;
+            buffer = self.allocator.alloc(workflow_attempt.Attempt, bound) catch break :accepted;
+            const tracker = self.attempt_tracker orelse blk: {
+                const allocated = self.allocator.create(AttemptTracker) catch break :accepted;
+                allocated.init();
+                self.attempt_tracker = allocated;
+                break :blk allocated;
+            };
+            if (same_head and self.workflow_coverage == .partial and !tracker.hasHead(change.head)) tracker.seedHead(change.head);
+            // The tracker rejects contradictory or over-capacity observations atomically.
+            changes = tracker.observe(change.head, sample_.coverage, sample_.current, sample_.exact, buffer) catch break :accepted;
+            coverage = if (sample_.attribution_incomplete) .partial else .complete;
+        }
+        if (!terminal) {
+            if (same_head) if (self.workflow_coverage) |previous| {
+                if (previous != coverage) self.stage(change, .{ .workflow_coverage_changed = coverage });
+            };
+            self.workflow_coverage = coverage;
+        }
+        for (changes) |attempt| self.stage(change, .{ .workflow_attempt_changed = attempt });
+    }
+
+    fn observeDiscussion(self: *Watch, change: Change, samples: []const discussion_compare.Sample) void {
+        if (samples.len == 0) {
+            if (self.discussion_state) |*state| state.omit(samples);
+            return;
+        }
+        self.reserveDiscussion() catch {
+            // Keep staged REST events; missing discussion storage cannot establish coverage.
+            if (self.discussion_state) |*state| state.omit(&.{});
+            return;
+        };
+        const state = &self.discussion_state.?;
+        if (samples[0].scope == .decision) state.bind(samples[0].scope.decision) catch {
+            // Without an owned root identity, this poll cannot compare against the previous PR view.
+            state.omit(&.{});
+            return;
+        };
+        var used: usize = 0;
+        for (samples) |discussion_sample| {
+            const staged = state.observe(discussion_sample, self.discussion_events[used..], &self.discussion_ids) catch {
+                // The entire scope is degraded. Its previous baseline and pending events survive.
+                state.disarm(discussion_sample.scope);
+                continue;
+            };
+            for (staged) |*event| self.stage(change, .{ .discussion = event });
+            used += staged.len;
+        }
+        state.omit(samples);
+    }
+
+    fn reserveDiscussion(self: *Watch) !void {
+        const capacity = self.staged_len + max_discussion_events + 1;
+        if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
+        if (self.discussion_events.len == 0) self.discussion_events = try self.allocator.alloc(discussion_compare.Event, max_discussion_events);
+        if (self.discussion_ids.buffer == null) self.discussion_ids.buffer = try self.allocator.alloc(u8, max_discussion_pending_bytes);
+        if (self.discussion_state == null) self.discussion_state = try discussion_compare.State.init(
+            self.allocator,
+            max_discussion_scopes,
+            max_discussion_records,
+            max_discussion_baseline_bytes,
+        );
+    }
+
+    fn observeMetadata(self: *Watch, change: Change, seen: *const Metadata) void {
+        if (seen.base) |base| {
+            if (self.metadata.base) |old| if (!old.sameTarget(base))
+                self.stage(change, .{ .base_retargeted = .{ .repository_id = base.repository_id, .ref = base.ref } });
+            self.metadata.base = base;
+        }
+        if (seen.mergeable) |mergeable| {
+            if (self.metadata.mergeable) |old| if (old != mergeable)
+                self.stage(change, .{ .conflict_changed = if (mergeable) .cleared else .appeared });
+            self.metadata.mergeable = mergeable;
+        }
+        if (seen.merge_state) |state| {
+            if (self.metadata.merge_state) |old| if (old != state) self.stage(change, .{ .merge_state_changed = state });
+            self.metadata.merge_state = state;
+        }
+        if (seen.auto_merge) |mode| {
+            if (self.metadata.auto_merge) |old| if (old != mode) self.stage(change, .{ .auto_merge_changed = mode });
+            self.metadata.auto_merge = mode;
+        }
+        if (seen.title) |digest| {
+            if (self.metadata.title) |old| if (!std.mem.eql(u8, &old, &digest)) self.stage(change, .{ .title_edited = {} });
+            self.metadata.title = digest;
+        }
+        if (seen.body) |digest| {
+            if (self.metadata.body) |old| if (!std.mem.eql(u8, &old, &digest)) self.stage(change, .{ .description_edited = {} });
+            self.metadata.body = digest;
+        }
+        if (seen.labels) |ids| {
+            if (self.metadata.labels) |old| self.stageSetChanges(change, .label_changed, old, ids);
+            const retained = self.metadata_sets.?.labels[0..ids.len];
+            @memcpy(retained, ids);
+            self.metadata.labels = retained;
+        }
+        if (seen.assignees) |ids| {
+            if (self.metadata.assignees) |old| self.stageSetChanges(change, .assignee_changed, old, ids);
+            const retained = self.metadata_sets.?.assignees[0..ids.len];
+            @memcpy(retained, ids);
+            self.metadata.assignees = retained;
+        }
+        if (seen.milestone) |milestone| {
+            if (self.metadata.milestone) |old| if (!std.meta.eql(old, milestone)) self.stage(change, .{ .milestone_changed = milestone });
+            self.metadata.milestone = milestone;
+        }
+        if (seen.queue) |membership| self.observeQueue(change, membership);
+        if (seen.locked) |locked| {
+            if (self.metadata.locked) |old| if (old != locked) self.stage(change, .{ .conversation_lock_changed = locked });
+            self.metadata.locked = locked;
+        }
+    }
+
+    fn observeQueue(self: *Watch, change: Change, seen: QueueMembership) void {
+        if (self.metadata.queue) |previous| {
+            const old = if (previous == .entry) previous.entry else null;
+            const next = if (seen == .entry) seen.entry else null;
+            if (old != null and next != null and std.mem.eql(u8, &old.?.id, &next.?.id)) {
+                if (old.?.state != next.?.state) self.stage(change, .{ .queue_entry_state_changed = next.? });
+            } else {
+                if (old) |entry| self.stage(change, .{ .queue_entry_removed = entry.id });
+                if (next) |entry| self.stage(change, .{ .queue_entry_added = entry });
             }
         }
-        return failed;
+        self.metadata.queue = seen;
+    }
+
+    fn stageSetChanges(self: *Watch, change: Change, kind: enum { label_changed, assignee_changed }, before: []const u64, after: []const u64) void {
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < before.len or j < after.len) {
+            const item: SetChange = item: {
+                if (j == after.len or (i < before.len and before[i] < after[j])) {
+                    defer i += 1;
+                    break :item .{ .id = before[i], .membership = .removed };
+                }
+                if (i == before.len or after[j] < before[i]) {
+                    defer j += 1;
+                    break :item .{ .id = after[j], .membership = .added };
+                }
+                i += 1;
+                j += 1;
+                continue;
+            };
+            self.stage(change, switch (kind) {
+                .label_changed => .{ .label_changed = item },
+                .assignee_changed => .{ .assignee_changed = item },
+            });
+        }
+    }
+
+    fn observeRuns(self: *Watch, change: Change, checks: []const ObservedCheck) !void {
+        for (checks) |check| {
+            if (check.data != .check_run) continue;
+            const state = check.data.check_run;
+            const key = std.mem.asBytes(&check.id);
+            const previous = self.runs.get(key);
+            if (previous) |old| if (std.meta.eql(old, state)) continue;
+            try remember(&self.runs, &self.run_keys, key, state);
+            if (self.runs_seeded) self.stage(change, .{ .check_changed = .{
+                .check = .{ .id = check.id, .state = .{ .check_run = state } },
+                .previous = if (previous) |old| .{ .check_run = old } else null,
+            } });
+        }
+        self.runs_seeded = true;
+    }
+
+    fn observeStatuses(self: *Watch, change: Change, checks: []const ObservedCheck) !void {
+        var newest: std.StringHashMap(usize) = .init(self.allocator);
+        defer newest.deinit();
+        for (checks, 0..) |*check, index| {
+            if (check.data != .commit_status) continue;
+            const data = check.data.commit_status;
+            const entry = try newest.getOrPut(&check.data.commit_status.context);
+            if (entry.found_existing) {
+                const other = checks[entry.value_ptr.*];
+                if (!newer(data.created_at, check.id, other.data.commit_status.created_at, other.id)) continue;
+            }
+            entry.value_ptr.* = index;
+        }
+        for (checks, 0..) |check, index| {
+            if (check.data != .commit_status) continue;
+            const data = check.data.commit_status;
+            if (newest.get(&data.context).? != index) continue;
+            const previous = self.statuses.get(&data.context);
+            if (previous) |old| {
+                if (!newer(data.created_at, check.id, old.created_at, old.id)) continue;
+            }
+            try remember(&self.statuses, &self.status_keys, &data.context, Status{ .id = check.id, .created_at = data.created_at, .state = data.state });
+            if (self.statuses_seeded and (previous == null or previous.?.state != data.state)) self.stage(change, .{ .check_changed = .{
+                .check = .{ .id = check.id, .state = .{ .commit_status = data.state } },
+                .previous = if (previous) |old| .{ .commit_status = old.state } else null,
+            } });
+        }
+        self.statuses_seeded = true;
+    }
+
+    fn remember(map: anytype, keys: *std.heap.ArenaAllocator, key: []const u8, value: anytype) !void {
+        if (map.getPtr(key)) |slot| {
+            slot.* = value;
+            return;
+        }
+        if (map.count() >= max_source_history) return error.OutOfMemory;
+        try map.ensureUnusedCapacity(1);
+        map.putAssumeCapacityNoClobber(try keys.allocator().dupe(u8, key), value);
+    }
+
+    fn stage(self: *Watch, change: Change, detail: @FieldType(Change, "detail")) void {
+        var value = change;
+        value.detail = detail;
+        self.staged[self.staged_len] = value;
+        self.staged_len += 1;
+    }
+
+    fn pending(self: *const Watch) ?Change {
+        return if (self.next < self.staged_len) self.staged[self.next] else null;
+    }
+
+    fn expire(self: *const Watch) End {
+        const waiting = self.staged_len - self.next;
+        if (self.ending) |end| {
+            var result = end;
+            result.undelivered_events = waiting;
+            return result;
+        }
+        if (self.pending()) |change| return .{
+            .outcome = .changed,
+            .change = change,
+            .undelivered_events = waiting - 1,
+        };
+        return .{ .outcome = .no_change };
+    }
+
+    fn finish(self: *Watch, ending: End) Decision {
+        self.ending = ending;
+        return self.ready();
+    }
+
+    fn ready(self: *const Watch) Decision {
+        if (self.pending()) |change| return .{ .report = change };
+        if (self.ending) |ending| return .{ .end = ending };
+        return self.polled();
     }
 
     fn polled(self: *const Watch) Decision {
-        return .{ .wait_ms = self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms) };
-    }
-
-    fn ended(self: *const Watch, outcome: Outcome, retry_at: ?i64) Decision {
-        return .{ .end = .{ .outcome = outcome, .latest = self.latest, .retry_at = retry_at } };
+        return .{ .wait_ms = @max(self.poll_hold_ms, self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms)) };
     }
 
     fn jitter(self: *const Watch, modulus: u64) u64 {
@@ -412,38 +698,104 @@ pub const Watch = struct {
 
 pub const max_resolution_bytes = 8192;
 
-pub fn encodeOutcome(buffer: []u8, outcome: Outcome, latest: ?Latest, retry_at: ?i64) error{NoSpaceLeft}![]const u8 {
+pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const u8 {
     var out: std.Io.Writer = .fixed(buffer);
-    out.print("{{\"outcome\":\"{s}\"", .{@tagName(outcome)}) catch return error.NoSpaceLeft;
-    if (outcome.carriesSnapshot()) {
-        if (latest) |value| {
-            const snapshot = value.snapshot;
-            out.print(",\"snapshot\":{{\"observed_at\":{d},\"head_sha\":\"{x}\",\"lifecycle\":\"{s}\",\"checks\":\"{s}\",\"reviews\":\"{s}\"}},\"changed\":[", .{
-                snapshot.observed_at,
-                &snapshot.head,
-                @tagName(snapshot.lifecycle),
-                @tagName(snapshot.checks),
-                @tagName(snapshot.reviews),
-            }) catch return error.NoSpaceLeft;
-            var first = true;
-            for ([_]struct { name: []const u8, changed: bool }{
-                .{ .name = "head", .changed = value.changed.head },
-                .{ .name = "lifecycle", .changed = value.changed.lifecycle },
-                .{ .name = "checks", .changed = value.changed.checks },
-                .{ .name = "reviews", .changed = value.changed.reviews },
-            }) |dimension| {
-                if (!dimension.changed) continue;
-                out.print("{s}\"{s}\"", .{ if (first) "" else ",", dimension.name }) catch return error.NoSpaceLeft;
-                first = false;
-            }
-            out.print("],\"coverage\":\"{s}\"", .{@tagName(value.coverage)}) catch return error.NoSpaceLeft;
-        } else out.writeAll(",\"snapshot\":null") catch return error.NoSpaceLeft;
+    out.print("{{\"outcome\":\"{s}\"", .{@tagName(ending.outcome)}) catch return error.NoSpaceLeft;
+    if (ending.change) |value| {
+        out.print(",\"event\":{{\"kind\":\"{s}\",\"observed_at\":{d},\"head_sha\":\"{x}\"", .{
+            @tagName(value.detail), value.observed_at, &value.head,
+        }) catch return error.NoSpaceLeft;
+        switch (value.detail) {
+            .head_changed, .title_edited, .description_edited => {},
+            .discussion => |event| writeDiscussion(&out, event) catch return error.NoSpaceLeft,
+            .base_retargeted => |base| out.print(",\"repository_id\":{d},\"ref_id\":\"{x}\"", .{ base.repository_id, &base.ref }) catch return error.NoSpaceLeft,
+            .conflict_changed => |state| out.print(",\"conflict\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
+            .merge_state_changed => |state| out.print(",\"merge_state\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
+            .queue_entry_added, .queue_entry_state_changed => |entry| out.print(",\"entry_id\":\"{x}\",\"state\":\"{s}\"", .{ &entry.id, @tagName(entry.state) }) catch return error.NoSpaceLeft,
+            .queue_entry_removed => |id| out.print(",\"entry_id\":\"{x}\"", .{&id}) catch return error.NoSpaceLeft,
+            .auto_merge_changed => |mode| out.print(",\"auto_merge\":\"{s}\"", .{@tagName(mode)}) catch return error.NoSpaceLeft,
+            .label_changed, .assignee_changed => |item| out.print(",\"id\":{d},\"membership\":\"{s}\"", .{ item.id, @tagName(item.membership) }) catch return error.NoSpaceLeft,
+            .milestone_changed => |milestone| switch (milestone) {
+                .none => out.writeAll(",\"milestone_id\":null") catch return error.NoSpaceLeft,
+                .id => |id| out.print(",\"milestone_id\":{d}", .{id}) catch return error.NoSpaceLeft,
+            },
+            .conversation_lock_changed => |locked| out.writeAll(if (locked) ",\"locked\":true" else ",\"locked\":false") catch return error.NoSpaceLeft,
+            .lifecycle_changed => |lifecycle| out.print(",\"lifecycle\":\"{s}\"", .{@tagName(lifecycle)}) catch return error.NoSpaceLeft,
+            .reviews_changed => |reviews| out.print(",\"reviews\":\"{s}\"", .{@tagName(reviews)}) catch return error.NoSpaceLeft,
+            .workflow_coverage_changed => |coverage| out.print(",\"coverage\":\"{s}\"", .{@tagName(coverage)}) catch return error.NoSpaceLeft,
+            .workflow_attempt_changed => |attempt| {
+                out.print(",\"run_id\":{d},\"attempt\":{d},\"status\":\"{s}\"", .{ @backingInt(attempt.key.run), @backingInt(attempt.key.number), @tagName(attempt.status) }) catch return error.NoSpaceLeft;
+                if (attempt.conclusion) |conclusion| out.print(",\"conclusion\":\"{s}\"", .{@tagName(conclusion)}) catch return error.NoSpaceLeft;
+            },
+            .check_changed => |transition| {
+                out.print(",\"source\":\"{s}\",\"id\":{d}", .{ @tagName(transition.check.state), transition.check.id }) catch return error.NoSpaceLeft;
+                try writeCheckState(&out, "", transition.check.state);
+                if (transition.previous) |prior| try writeCheckState(&out, "previous_", prior);
+            },
+        }
+        out.writeByte('}') catch return error.NoSpaceLeft;
     }
-    if (outcome == .rate_limited) {
-        if (retry_at) |when| out.print(",\"retry_at\":{d}", .{when}) catch return error.NoSpaceLeft else out.writeAll(",\"retry_at\":null") catch return error.NoSpaceLeft;
+    if (ending.undelivered_events != 0) out.print(",\"undelivered_events\":{d}", .{ending.undelivered_events}) catch return error.NoSpaceLeft;
+    if (ending.outcome == .rate_limited) {
+        if (ending.retry_at) |when| out.print(",\"retry_at\":{d}", .{when}) catch return error.NoSpaceLeft else out.writeAll(",\"retry_at\":null") catch return error.NoSpaceLeft;
     }
-    out.writeAll("}") catch return error.NoSpaceLeft;
+    out.writeByte('}') catch return error.NoSpaceLeft;
     return out.buffered();
+}
+
+// Explicit projections keep the internal row and private edit inputs off the wire.
+fn writeDiscussion(out: *std.Io.Writer, event: *const discussion_compare.Event) std.Io.Writer.Error!void {
+    try out.print(",\"change\":\"{s}\",\"subject\":\"{s}\",\"details\":", .{ @tagName(event.change), @tagName(event.subject) });
+    switch (event.subject) {
+        .review_request => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .reviewer = wireActor(row.reviewer) }),
+        .review => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .state = row.state }),
+        .thread => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .resolved = row.resolved, .outdated = row.outdated }),
+        .conversation => |id| try writeDiscussionFields(out, .{ .id = id.bytes() }),
+        .inline_comment => |row| try writeDiscussionFields(out, .{
+            .id = row.id.bytes(),
+            .thread_id = row.thread.bytes(),
+            .review_id = if (row.review) |id| id.bytes() else null,
+            .reply_to_id = if (row.reply_to) |id| id.bytes() else null,
+        }),
+        .reaction => |row| try writeDiscussionFields(out, .{
+            .id = row.id.bytes(),
+            .target_kind = std.meta.activeTag(row.target),
+            .target_id = switch (row.target) {
+                inline else => |id| id.bytes(),
+            },
+            .emoji = row.emoji,
+            .actor = wireActor(row.actor),
+        }),
+        .decision => |decision| try writeDiscussionFields(out, .{ .decision = decision }),
+    }
+}
+
+fn wireActor(actor: ?discussion.Actor) ?struct { kind: @FieldType(discussion.Actor, "kind"), id: []const u8 } {
+    const value = actor orelse return null;
+    return .{ .kind = value.kind, .id = value.id.bytes() };
+}
+
+fn writeDiscussionFields(out: *std.Io.Writer, fields: anytype) std.Io.Writer.Error!void {
+    try std.json.Stringify.value(fields, .{}, out);
+}
+
+comptime {
+    std.debug.assert(@sizeOf(Change) <= 1024);
+    std.debug.assert(@sizeOf(Watch) <= 1024);
+    std.debug.assert(@sizeOf(discussion_compare.Event) <= 1024);
+    std.debug.assert(@sizeOf(discussion_compare.Record) <= 1024);
+    // Inline deletion has the largest projection, with four printable IDs.
+    std.debug.assert(4 * 2 * discussion.max_node_id_bytes + 512 <= max_resolution_bytes);
+}
+
+fn writeCheckState(out: *std.Io.Writer, prefix: []const u8, state: CheckState) error{NoSpaceLeft}!void {
+    switch (state) {
+        .check_run => |run_state| {
+            out.print(",\"{s}status\":\"{s}\"", .{ prefix, @tagName(run_state) }) catch return error.NoSpaceLeft;
+            if (run_state == .completed) out.print(",\"{s}conclusion\":\"{s}\"", .{ prefix, @tagName(run_state.completed) }) catch return error.NoSpaceLeft;
+        },
+        .commit_status => |status| out.print(",\"{s}state\":\"{s}\"", .{ prefix, @tagName(status) }) catch return error.NoSpaceLeft,
+    }
 }
 
 pub fn encodeAccountChoice(buffer: []u8, names: []const []const u8) error{NoSpaceLeft}![]const u8 {
@@ -478,540 +830,576 @@ test "PRW-1 URL accepts only bounded unambiguous GitHub pull requests" {
     for (bad) |url| try std.testing.expectError(error.InvalidUrl, parseUrl(url));
 }
 
-test "PRW-2 typed observations reject head races and report only semantic changes" {
-    const a: Digest = @splat(1);
-    const b: Digest = @splat(2);
-    var obs: Observation = .{ .observed_at = 1, .head_before = a, .head_after = a, .lifecycle = .open, .checks = &.{}, .checks_coverage = .complete, .reviews = &.{}, .reviews_coverage = .complete, .review_requested = false };
-    const first = try reduce(null, obs);
-    try std.testing.expectEqual(Checks.pending, first.snapshot.checks);
-    try std.testing.expectEqual(Reviews.none, first.snapshot.reviews);
-    try std.testing.expectEqual(Changes{ .head = true, .lifecycle = true, .checks = true, .reviews = true }, first.changed);
-    obs.observed_at = 2;
-    const same = try reduce(first.snapshot, obs);
-    try std.testing.expectEqual(Changes{}, same.changed);
-    obs.head_after = b;
-    try std.testing.expectError(error.HeadChanged, reduce(first.snapshot, obs));
-    obs.head_before = b;
-    obs.lifecycle = .merged;
-    const changed = try reduce(first.snapshot, obs);
-    try std.testing.expect(changed.changed.head and changed.changed.lifecycle);
-    try std.testing.expectEqual(Checks.pending, changed.snapshot.checks);
-    const old_approval = [_]Review{.{ .reviewer = @splat(1), .submitted_at = 1, .id = 1, .decision = .approved, .applicable = true }};
-    obs.head_before = a;
-    obs.head_after = a;
-    obs.reviews = &old_approval;
-    const approved = try reduce(null, obs);
-    try std.testing.expectEqual(Reviews.approved, approved.snapshot.reviews);
-    var stale_approval = old_approval;
-    stale_approval[0].applicable = false;
-    obs.head_before = b;
-    obs.head_after = b;
-    obs.reviews = &stale_approval;
-    const reset = try reduce(approved.snapshot, obs);
-    try std.testing.expectEqual(Reviews.none, reset.snapshot.reviews);
-    try std.testing.expect(reset.changed.head and reset.changed.reviews);
-    obs.checks_coverage = .partial;
-    obs.reviews_coverage = .partial;
-    const partial = try reduce(changed.snapshot, obs);
-    try std.testing.expectEqual(Coverage.partial, partial.coverage);
-    try std.testing.expectEqual(Checks.incomplete, partial.snapshot.checks);
-    try std.testing.expectEqual(Reviews.incomplete, partial.snapshot.reviews);
-}
-
-test "PRW-3 latest check runs and status contexts determine aggregate checks" {
-    const one: Identity = @splat(1);
-    const checks = [_]Check{
-        .{ .source = .check_run, .identity = one, .updated_at = 1, .id = 1, .state = .failure },
-        .{ .source = .check_run, .identity = one, .updated_at = 2, .id = 2, .state = .success },
-        .{ .source = .commit_status, .identity = one, .updated_at = 1, .id = 3, .state = .pending },
-    };
-    try std.testing.expectEqual(Checks.pending, testChecks(&checks, .complete));
-    try std.testing.expectEqual(Checks.passing, testChecks(checks[0..2], .complete));
-    try std.testing.expectEqual(Checks.failing, testChecks(checks[0..1], .complete));
-    try std.testing.expectEqual(Checks.incomplete, testChecks(&checks, .partial));
-    for ([_]CheckState{ .success, .neutral, .skipped }) |state| {
-        const item = [_]Check{.{ .source = .check_run, .identity = one, .updated_at = 1, .id = 1, .state = state }};
-        try std.testing.expectEqual(Checks.passing, testChecks(&item, .complete));
-    }
-}
-
-test "PRW-4 latest applicable reviewer decisions determine observed reviews" {
-    const one: Identity = @splat(1);
-    const two: Identity = @splat(2);
-    var reviews = [_]Review{
-        .{ .reviewer = one, .submitted_at = 1, .id = 1, .decision = .changes_requested, .applicable = true },
-        .{ .reviewer = one, .submitted_at = 2, .id = 2, .decision = .approved, .applicable = true },
-        .{ .reviewer = one, .submitted_at = 3, .id = 3, .decision = .comment, .applicable = true },
-        .{ .reviewer = two, .submitted_at = 1, .id = 4, .decision = .changes_requested, .applicable = true },
-    };
-    try std.testing.expectEqual(Reviews.approved, testReviews(reviews[0..3], .complete, false));
-    try std.testing.expectEqual(Reviews.changes_requested, testReviews(&reviews, .complete, false));
-    reviews[3].applicable = false;
-    try std.testing.expectEqual(Reviews.pending, testReviews(&reviews, .complete, true));
-    reviews[1].decision = .dismissed;
-    try std.testing.expectEqual(Reviews.none, testReviews(&reviews, .complete, false));
-    try std.testing.expectEqual(Reviews.incomplete, testReviews(&reviews, .partial, false));
-    const force_push_back = [_]Review{
-        .{ .reviewer = one, .submitted_at = 1, .id = 1, .decision = .approved, .applicable = true },
-        .{ .reviewer = one, .submitted_at = 2, .id = 2, .decision = .changes_requested, .applicable = false },
-    };
-    try std.testing.expectEqual(Reviews.approved, testReviews(&force_push_back, .complete, false));
-    var dismissed = force_push_back;
-    dismissed[1].decision = .dismissed;
-    try std.testing.expectEqual(Reviews.approved, testReviews(&dismissed, .complete, false));
-    dismissed[1].applicable = true;
-    try std.testing.expectEqual(Reviews.none, testReviews(&dismissed, .complete, false));
-}
-
-fn testChecks(checks: []const Check, coverage: Coverage) Checks {
-    const head: Digest = @splat(0);
-    const result = reduce(null, .{ .observed_at = 0, .head_before = head, .head_after = head, .lifecycle = .open, .checks = checks, .checks_coverage = coverage, .reviews = &.{}, .reviews_coverage = .complete, .review_requested = false }) catch unreachable;
-    return result.snapshot.checks;
-}
-
-fn testReviews(reviews: []const Review, coverage: Coverage, requested: bool) Reviews {
-    const head: Digest = @splat(0);
-    const result = reduce(null, .{ .observed_at = 0, .head_before = head, .head_after = head, .lifecycle = .open, .checks = &.{}, .checks_coverage = .complete, .reviews = reviews, .reviews_coverage = coverage, .review_requested = requested }) catch unreachable;
-    return result.snapshot.reviews;
-}
-
-fn testSnapshot(lifecycle: Lifecycle, checks: Checks, reviews: Reviews) Snapshot {
-    return .{ .observed_at = 7, .head = @splat(0xab), .lifecycle = lifecycle, .checks = checks, .reviews = reviews };
-}
-
-test "PRW-61 a watch ends on a new head, lifecycle, reviews, settled checks or a closed pull request" {
-    const base = testSnapshot(.open, .pending, .none);
-    try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(base, base));
-    try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(base, testSnapshot(.open, .incomplete, .none)));
-    try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(testSnapshot(.open, .passing, .none), testSnapshot(.open, .pending, .none)));
-    try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(testSnapshot(.open, .passing, .none), testSnapshot(.open, .incomplete, .none)));
-    try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(testSnapshot(.open, .incomplete, .none), testSnapshot(.open, .passing, .none)));
-    try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(base, testSnapshot(.open, .pending, .incomplete)));
-    for ([_]Checks{ .passing, .failing }) |settled| {
-        try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(base, testSnapshot(.open, settled, .none)));
-    }
-    try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(testSnapshot(.open, .passing, .none), testSnapshot(.open, .failing, .none)));
-    for ([_]Reviews{ .pending, .approved, .changes_requested }) |reviews| {
-        try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(base, testSnapshot(.open, .pending, reviews)));
-    }
-    try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(base, testSnapshot(.draft, .pending, .none)));
-    var moved = base;
-    moved.head = @splat(0xcd);
-    try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(base, moved));
-    try std.testing.expectEqual(@as(?Outcome, .closed), endingOutcome(base, testSnapshot(.closed, .pending, .none)));
-    try std.testing.expectEqual(@as(?Outcome, .merged), endingOutcome(base, testSnapshot(.merged, .pending, .none)));
-    const closed = testSnapshot(.closed, .passing, .approved);
-    try std.testing.expectEqual(@as(?Outcome, .closed), endingOutcome(closed, closed));
-}
-
-fn changedIf(ends: bool) ?Outcome {
-    return if (ends) Outcome.changed else null;
-}
-
-const all_checks = [_]Checks{ .pending, .passing, .failing, .incomplete };
-const all_reviews = [_]Reviews{ .none, .pending, .approved, .changes_requested, .incomplete };
-
-test "PRW-73 checks and reviews change only between two complete values" {
-    for (all_checks) |before| for (all_checks) |after| {
-        const complete = before != .incomplete and after != .incomplete;
-        const old = testSnapshot(.open, before, .none);
-        const new = testSnapshot(.open, after, .none);
-        try std.testing.expectEqual(complete and before != after, changesBetween(old, new).checks);
-        const ends = complete and before != after and (after == .passing or after == .failing);
-        try std.testing.expectEqual(changedIf(ends), endingOutcome(old, new));
-    };
-    for (all_reviews) |before| for (all_reviews) |after| {
-        const complete = before != .incomplete and after != .incomplete;
-        const old = testSnapshot(.open, .pending, before);
-        const new = testSnapshot(.open, .pending, after);
-        try std.testing.expectEqual(complete and before != after, changesBetween(old, new).reviews);
-        try std.testing.expectEqual(changedIf(complete and before != after), endingOutcome(old, new));
-    };
-    try std.testing.expectEqual(Changes{ .head = true, .lifecycle = true, .checks = true, .reviews = true }, changesBetween(null, testSnapshot(.open, .incomplete, .incomplete)));
-    var moved = testSnapshot(.open, .incomplete, .incomplete);
-    moved.head = @splat(0xcd);
-    try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(testSnapshot(.open, .incomplete, .incomplete), moved));
-    try std.testing.expectEqual(@as(?Outcome, .merged), endingOutcome(testSnapshot(.open, .passing, .none), testSnapshot(.merged, .incomplete, .incomplete)));
-}
-
-test "PRW-74 a baseline completes only the dimensions it could not read" {
-    for (all_checks) |before| for (all_checks) |after| {
-        const next = rebase(testSnapshot(.open, before, .approved), testSnapshot(.open, after, .none));
-        try std.testing.expectEqual(if (before == .incomplete) after else before, next.checks);
-        try std.testing.expectEqual(Reviews.approved, next.reviews);
-    };
-    for (all_reviews) |before| for (all_reviews) |after| {
-        const next = rebase(testSnapshot(.open, .pending, before), testSnapshot(.open, .passing, after));
-        try std.testing.expectEqual(if (before == .incomplete) after else before, next.reviews);
-        try std.testing.expectEqual(Checks.pending, next.checks);
-    };
-    var current = testSnapshot(.draft, .passing, .approved);
-    current.head = @splat(0xcd);
-    current.observed_at = 99;
-    const next = rebase(testSnapshot(.open, .incomplete, .incomplete), current);
-    try std.testing.expectEqual(Lifecycle.open, next.lifecycle);
-    try std.testing.expectEqual(@as(i64, 7), next.observed_at);
-    try std.testing.expectEqualSlices(u8, &testSnapshot(.open, .pending, .none).head, &next.head);
-}
-
-fn seen(snapshot: Snapshot, coverage: Coverage) Watch.Event {
-    const Fixture = struct {
-        const pending = [_]Check{checkRun(1, .pending)};
-        const passing = [_]Check{checkRun(1, .success)};
-        const failing = [_]Check{checkRun(1, .failure)};
-    };
-    const checks: []const Check = switch (snapshot.checks) {
-        .pending => &Fixture.pending,
-        .passing => &Fixture.passing,
-        .failing => &Fixture.failing,
-        .incomplete => &.{},
-    };
-    std.debug.assert(snapshot.reviews == .none or snapshot.reviews == .incomplete);
-    std.debug.assert((coverage == .partial) == (snapshot.checks == .incomplete or snapshot.reviews == .incomplete));
-    return .{ .observed = .{
-        .seen_at = snapshot.observed_at,
-        .remaining_ms = 3_600_000,
-        .observation = .{
-            .observed_at = snapshot.observed_at,
-            .head_before = snapshot.head,
-            .head_after = snapshot.head,
-            .lifecycle = snapshot.lifecycle,
-            .checks = checks,
-            .checks_coverage = if (snapshot.checks == .incomplete) .partial else .complete,
-            .reviews = &.{},
-            .reviews_coverage = if (snapshot.reviews == .incomplete) .partial else .complete,
-            .review_requested = false,
-        },
-    } };
-}
-
-fn failedPoll(fault: Watch.Fault, retry_at: ?i64, remaining_ms: u64) Watch.Event {
-    return .{ .failed = .{ .fault = fault, .retry_at = retry_at, .seen_at = 1000, .remaining_ms = remaining_ms } };
-}
-
-fn expectWait(expected_ms: u64, decision: Watch.Decision) !void {
-    try std.testing.expectEqual(Watch.Decision{ .wait_ms = expected_ms }, decision);
-}
-
-fn expectReport(decision: Watch.Decision) !Latest {
-    try std.testing.expect(decision == .report);
-    return decision.report;
-}
-
-fn expectEnd(outcome: Outcome, retry_at: ?i64, decision: Watch.Decision) !void {
-    try std.testing.expect(decision == .end);
-    try std.testing.expectEqual(outcome, decision.end.outcome);
-    try std.testing.expectEqual(retry_at, decision.end.retry_at);
-}
-
-test "PRW-75 a watch polls until a real change, and a partial page neither reports nor blinds it" {
-    var state: Watch = .{ .pacing = .{ .poll_ms = 1000, .poll_jitter_ms = 100 }, .seed = 7 };
-    try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
-    try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
-    try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .incomplete), .partial)));
-    try std.testing.expectEqual(Coverage.partial, state.latest.?.coverage);
-    try std.testing.expectEqual(Changes{}, state.latest.?.changed);
-    try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
-    try std.testing.expectEqual(Reviews.none, state.baseline.?.reviews);
-    var moved = testSnapshot(.open, .pending, .none);
-    moved.head = @splat(0xcd);
-    const ended = state.step(seen(moved, .complete));
-    const reported = try expectReport(ended);
-    try std.testing.expectEqual(Changes{ .head = true }, reported.changed);
-    try std.testing.expectEqualSlices(u8, &moved.head, &reported.snapshot.head);
-
-    var partial_first: Watch = .{ .pacing = .{}, .seed = 0 };
-    _ = partial_first.step(seen(testSnapshot(.open, .incomplete, .none), .partial));
-    const passing = @call(.never_inline, seen, .{ testSnapshot(.open, .passing, .none), .complete });
-    const later = @call(.never_inline, seen, .{ testSnapshot(.open, .pending, .none), .complete });
-    try std.testing.expectEqual(CheckState.pending, later.observed.observation.checks[0].state);
-    try std.testing.expect(partial_first.step(passing) == .wait_ms);
-    try std.testing.expectEqual(Checks.passing, partial_first.baseline.?.checks);
-    _ = try expectReport(partial_first.step(seen(testSnapshot(.open, .failing, .none), .complete)));
-
-    var closed: Watch = .{ .pacing = .{}, .seed = 0 };
-    try expectEnd(.closed, null, closed.step(seen(testSnapshot(.closed, .pending, .none), .complete)));
-    var merged: Watch = .{ .pacing = .{}, .seed = 0 };
-    try expectEnd(.merged, null, merged.step(seen(testSnapshot(.merged, .pending, .none), .complete)));
-}
-
-test "PRW-76 failures back off, recover, and end the watch only when they cannot be waited out" {
-    const pacing: Pacing = .{ .second_ms = 1000, .budget_wait_ms = 400 };
-    var failing: Watch = .{ .pacing = pacing, .seed = 0 };
-    _ = failing.step(seen(testSnapshot(.open, .pending, .none), .complete));
-    for ([_]u64{ 2000, 4000, 8000, 16_000 }) |hold| try expectWait(hold, failing.step(failedPoll(.transient, null, 3_600_000)));
-    const network = failing.step(failedPoll(.transient, null, 3_600_000));
-    try expectEnd(.network_failure, null, network);
-    try std.testing.expect(network.end.latest != null);
-
-    var recovering: Watch = .{ .pacing = pacing, .seed = 0 };
-    for (0..4) |_| try std.testing.expect(recovering.step(failedPoll(.transient, null, 3_600_000)) == .wait_ms);
-    _ = recovering.step(seen(testSnapshot(.open, .pending, .none), .complete));
-    for (0..4) |_| try std.testing.expect(recovering.step(failedPoll(.transient, null, 3_600_000)) == .wait_ms);
-    try expectEnd(.network_failure, null, recovering.step(failedPoll(.transient, null, 3_600_000)));
-
-    var limited: Watch = .{ .pacing = pacing, .seed = 0 };
-    try expectEnd(.rate_limited, 1030, limited.step(failedPoll(.rate_limited, 1030, 20_000)));
-    var waits: Watch = .{ .pacing = pacing, .seed = 0 };
-    try expectWait(30_000, waits.step(failedPoll(.rate_limited, 1030, 60_000)));
-    try std.testing.expect(waits.step(failedPoll(.rate_limited, 1030, 30_000)) == .end);
-    var unnamed: Watch = .{ .pacing = pacing, .seed = 0 };
-    for (0..4) |_| try std.testing.expect(unnamed.step(failedPoll(.rate_limited, null, 3_600_000)) == .wait_ms);
-    try expectEnd(.rate_limited, null, unnamed.step(failedPoll(.rate_limited, null, 3_600_000)));
-    var mixed: Watch = .{ .pacing = pacing, .seed = 0 };
-    for (0..4) |_| _ = mixed.step(failedPoll(.transient, null, 3_600_000));
-    try expectEnd(.rate_limited, null, mixed.step(failedPoll(.rate_limited, null, 3_600_000)));
-    var past: Watch = .{ .pacing = pacing, .seed = 0 };
-    try expectWait(1000, past.step(failedPoll(.rate_limited, 900, 3_600_000)));
-}
-
-test "PRW-77 pacing, revocation, inaccessibility and the deadline" {
-    const pacing: Pacing = .{ .second_ms = 1000, .budget_wait_ms = 400 };
-    var paced: Watch = .{ .pacing = pacing, .seed = 5 };
-    for (0..4) |_| _ = paced.step(failedPoll(.transient, null, 3_600_000));
-    for (0..10) |_| try expectWait(405, paced.step(failedPoll(.budget_exhausted, null, 3_600_000)));
-    try expectEnd(.network_failure, null, paced.step(failedPoll(.transient, null, 3_600_000)));
-
-    var revoked: Watch = .{ .pacing = pacing, .seed = 0 };
-    try expectEnd(.revoked, null, revoked.step(failedPoll(.revoked, null, 3_600_000)));
-    var inaccessible: Watch = .{ .pacing = pacing, .seed = 0 };
-    try expectEnd(.pr_inaccessible, null, inaccessible.step(failedPoll(.inaccessible, null, 3_600_000)));
-
-    var never: Watch = .{ .pacing = pacing, .seed = 0 };
-    const empty = never.step(.expired);
-    try expectEnd(.no_change, null, empty);
-    try std.testing.expect(empty.end.latest == null);
-    var observed: Watch = .{ .pacing = pacing, .seed = 0 };
-    _ = observed.step(seen(testSnapshot(.open, .pending, .none), .complete));
-    const late = observed.step(.expired);
-    try expectEnd(.no_change, null, late);
-    try std.testing.expect(late.end.latest != null);
-
-    for (std.enums.values(Outcome)) |outcome| {
-        const delivered = outcome == .changed or outcome == .closed or outcome == .merged or outcome == .no_change;
-        try std.testing.expectEqual(delivered, outcome.succeeds());
-    }
-}
-
-test "PRW-82 a reported change keeps the watch going once delivered, ends it while held, and rides the next poll while deferred" {
-    const base = testSnapshot(.open, .pending, .none);
-    const settled = testSnapshot(.open, .passing, .none);
-    var moved = settled;
-    moved.head = @splat(0xcd);
-    for (std.enums.values(Watch.Report)) |report| {
-        var state: Watch = .{ .pacing = .{ .poll_ms = 1000, .poll_jitter_ms = 0 }, .seed = 0 };
-        try expectWait(1000, state.step(seen(base, .complete)));
-        try std.testing.expectEqual(Changes{ .checks = true }, (try expectReport(state.step(seen(settled, .complete)))).changed);
-        const after = state.step(.{ .reported = report });
-        switch (report) {
-            .held => {
-                try expectEnd(.changed, null, after);
-                try std.testing.expectEqual(Changes{ .checks = true }, after.end.latest.?.changed);
-                continue;
-            },
-            .delivered => {
-                try expectWait(1000, after);
-                try expectWait(1000, state.step(seen(settled, .complete)));
-                try std.testing.expectEqual(Changes{ .head = true }, (try expectReport(state.step(seen(moved, .complete)))).changed);
-            },
-            .deferred => {
-                try expectWait(1000, after);
-                try std.testing.expectEqual(Changes{ .checks = true }, (try expectReport(state.step(seen(settled, .complete)))).changed);
-                try expectWait(1000, state.step(.{ .reported = .deferred }));
-                try std.testing.expectEqual(Changes{ .head = true, .checks = true }, (try expectReport(state.step(seen(moved, .complete)))).changed);
-                try expectWait(1000, state.step(.{ .reported = .deferred }));
-                try expectEnd(.changed, null, state.step(.expired));
-                continue;
-            },
-        }
-        try expectWait(1000, state.step(.{ .reported = .delivered }));
-        try expectEnd(.no_change, null, state.step(.expired));
-        var merged = moved;
-        merged.lifecycle = .merged;
-        try expectEnd(.merged, null, state.step(seen(merged, .complete)));
-    }
-}
-
-test "PRW-62 a Resolution holds only typed values" {
-    var buffer: [max_resolution_bytes]u8 = undefined;
-    const latest: Latest = .{ .snapshot = testSnapshot(.open, .passing, .approved), .changed = .{ .head = true, .checks = true }, .coverage = .partial };
-    try std.testing.expectEqualStrings(
-        "{\"outcome\":\"changed\",\"snapshot\":{\"observed_at\":7,\"head_sha\":\"abababababababababababababababababababab\",\"lifecycle\":\"open\",\"checks\":\"passing\",\"reviews\":\"approved\"},\"changed\":[\"head\",\"checks\"],\"coverage\":\"partial\"}",
-        try encodeOutcome(&buffer, .changed, latest, null),
-    );
-    try std.testing.expectEqualStrings(
-        "{\"outcome\":\"no_change\",\"snapshot\":{\"observed_at\":7,\"head_sha\":\"abababababababababababababababababababab\",\"lifecycle\":\"open\",\"checks\":\"pending\",\"reviews\":\"none\"},\"changed\":[],\"coverage\":\"complete\"}",
-        try encodeOutcome(&buffer, .no_change, .{ .snapshot = testSnapshot(.open, .pending, .none), .changed = .{}, .coverage = .complete }, 99),
-    );
-    try std.testing.expectEqualStrings("{\"outcome\":\"no_change\",\"snapshot\":null}", try encodeOutcome(&buffer, .no_change, null, null));
-    try std.testing.expectEqualStrings("{\"outcome\":\"rate_limited\",\"snapshot\":null,\"retry_at\":1234}", try encodeOutcome(&buffer, .rate_limited, null, 1234));
-    try std.testing.expectEqualStrings("{\"outcome\":\"rate_limited\",\"snapshot\":null,\"retry_at\":null}", try encodeOutcome(&buffer, .rate_limited, null, null));
-    try std.testing.expectEqualStrings("{\"outcome\":\"network_failure\",\"snapshot\":null}", try encodeOutcome(&buffer, .network_failure, null, 5));
-    for ([_]Outcome{ .revoked, .pr_inaccessible, .account_unavailable, .gh_unavailable, .account_discovery_failed }) |refusal| {
-        const text = try encodeOutcome(&buffer, refusal, latest, 5);
-        var expected: [64]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"outcome\":\"{s}\"}}", .{@tagName(refusal)}), text);
-    }
-    try std.testing.expectError(error.NoSpaceLeft, encodeOutcome(buffer[0..20], .changed, latest, null));
-}
-
 test "PRW-63 an account choice lists the sorted logins or asks for authentication" {
     var buffer: [max_resolution_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("{\"outcome\":\"auth_required\",\"host\":\"github.com\"}", try encodeAccountChoice(&buffer, &.{}));
     try std.testing.expectEqualStrings("{\"outcome\":\"account_required\",\"host\":\"github.com\",\"usernames\":[\"alice\",\"bob_2\"]}", try encodeAccountChoice(&buffer, &.{ "alice", "bob_2" }));
 }
 
-fn checkRun(id: u64, state: CheckState) Check {
-    return .{ .source = .check_run, .identity = @splat(@truncate(id)), .updated_at = @intCast(id), .id = id, .state = state };
-}
-
-fn observeChecks(state: *Watch, head: Digest, lifecycle: Lifecycle, coverage: Coverage, checks: []const Check) !Watch.Decision {
-    var event = seen(testSnapshot(lifecycle, .pending, .none), .complete);
-    event.observed.observation = .{
+fn sample(head: Digest, lifecycle: Lifecycle, checks: []const ObservedCheck, coverage: Coverage) Watch.Event {
+    return .{ .observed = .{ .seen_at = 1000, .remaining_ms = 60_000, .observation = .{
         .observed_at = 7,
         .head_before = head,
         .head_after = head,
         .lifecycle = lifecycle,
         .checks = checks,
-        .checks_coverage = coverage,
+        .runs_coverage = coverage,
+        .statuses_coverage = coverage,
         .reviews = &.{},
         .reviews_coverage = .complete,
         .review_requested = false,
-    };
-    return state.step(event);
+    } } };
 }
 
-test "a pending Check Run failing reports a change on a same-head watch whose checks were already failing" {
+fn run(id: u64, state: RunState) ObservedCheck {
+    return .{ .id = id, .data = .{ .check_run = state } };
+}
+
+fn expectReport(decision: Watch.Decision) !Change {
+    try std.testing.expect(decision == .report);
+    return decision.report;
+}
+
+fn expectCheck(decision: Watch.Decision, check: ObservedCheck, previous: ?CheckState) !void {
+    const change = try expectReport(decision);
+    try std.testing.expect(change.detail == .check_changed);
+    try std.testing.expectEqual(check.id, change.detail.check_changed.check.id);
+    const state: CheckState = switch (check.data) {
+        .check_run => |run_state| .{ .check_run = run_state },
+        .commit_status => |status| .{ .commit_status = status.state },
+    };
+    try std.testing.expect(std.meta.eql(state, change.detail.check_changed.check.state));
+    try std.testing.expect(std.meta.eql(previous, change.detail.check_changed.previous));
+}
+
+test "PRW-75 a complete baseline is silent and only confirmed per-ID check changes report" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
     const head: Digest = @splat(0xab);
-    const historical = checkRun(1, .failure);
-    const pending = checkRun(2, .pending);
-    const failed = checkRun(2, .failure);
-    var state: Watch = .{ .pacing = .{}, .seed = 0 };
-    for (0..2) |_| {
-        try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, pending })) == .wait_ms);
+    const old = run(1, .{ .completed = .failure });
+    const waiting = run(2, .pending);
+    const failed = run(2, .{ .completed = .failure });
+    const status = commitStatus(2, 1, .success);
+    try std.testing.expect(watch.step(sample(head, .open, &.{old}, .partial)) == .wait_ms);
+    try std.testing.expect(watch.step(sample(head, .open, &.{ old, waiting }, .complete)) == .wait_ms);
+    try std.testing.expect(watch.step(sample(head, .open, &.{ old, failed }, .partial)) == .wait_ms);
+    try std.testing.expect(watch.step(sample(head, .open, &.{old}, .complete)) == .wait_ms);
+    try expectCheck(watch.step(sample(head, .open, &.{ old, failed, status }, .complete)), failed, .{ .check_run = waiting.data.check_run });
+    try expectCheck(watch.step(.{ .reported = .delivered }), status, null);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watch.step(sample(head, .open, &.{ old, failed, status }, .complete)) == .wait_ms);
+    const queued = run(3, .queued);
+    const running = run(3, .in_progress);
+    const cancelled = run(3, .{ .completed = .cancelled });
+    try expectCheck(watch.step(sample(head, .open, &.{queued}, .complete)), queued, null);
+    _ = watch.step(.{ .reported = .delivered });
+    try expectCheck(watch.step(sample(head, .open, &.{running}, .complete)), running, .{ .check_run = queued.data.check_run });
+    _ = watch.step(.{ .reported = .delivered });
+    try expectCheck(watch.step(sample(head, .open, &.{cancelled}, .complete)), cancelled, .{ .check_run = running.data.check_run });
+    _ = watch.step(.{ .reported = .delivered });
+}
+
+fn commitStatus(id: u64, timestamp: i64, state: CommitState) ObservedCheck {
+    return .{ .id = id, .data = .{ .commit_status = .{ .state = state, .created_at = timestamp, .context = @splat(1) } } };
+}
+
+test "PRW-86 the latest commit status per head and context reports only state changes" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    const head: Digest = @splat(0xab);
+    const failure = commitStatus(1, 1, .failure);
+    const repost = commitStatus(2, 2, .failure);
+    const success = commitStatus(3, 2, .success);
+    try std.testing.expect(watch.step(sample(head, .open, &.{failure}, .complete)) == .wait_ms);
+    try std.testing.expect(watch.step(sample(head, .open, &.{ repost, failure }, .complete)) == .wait_ms);
+    const queued_run = run(4, .queued);
+    var partial = sample(head, .open, &.{ repost, success, queued_run }, .complete);
+    partial.observed.observation.statuses_coverage = .partial;
+    try expectCheck(watch.step(partial), queued_run, null);
+    _ = watch.step(.{ .reported = .delivered });
+    partial.observed.observation.statuses_coverage = .complete;
+    partial.observed.observation.runs_coverage = .partial;
+    try expectCheck(watch.step(partial), success, .{ .commit_status = .failure });
+    _ = watch.step(.{ .reported = .delivered });
+    try std.testing.expect(watch.step(sample(head, .open, &.{repost}, .complete)) == .wait_ms);
+
+    const next_head: Digest = @splat(0xcd);
+    const moved = try expectReport(watch.step(sample(next_head, .open, &.{success}, .complete)));
+    try std.testing.expect(moved.detail == .head_changed);
+    try expectCheck(watch.step(.{ .reported = .delivered }), success, null);
+}
+
+test "PRW-4 review events follow the latest applicable decisions across incomplete pages" {
+    const alice: Identity = @splat(1);
+    const bob: Identity = @splat(2);
+    var reviews = [_]Review{
+        .{ .reviewer = alice, .submitted_at = 1, .id = 1, .decision = .changes_requested, .applicable = true },
+        .{ .reviewer = alice, .submitted_at = 2, .id = 2, .decision = .approved, .applicable = true },
+        .{ .reviewer = alice, .submitted_at = 3, .id = 3, .decision = .comment, .applicable = true },
+        .{ .reviewer = bob, .submitted_at = 1, .id = 4, .decision = .changes_requested, .applicable = true },
+        .{ .reviewer = alice, .submitted_at = 4, .id = 5, .decision = .dismissed, .applicable = false },
+    };
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    var event = sample(@splat(1), .open, &.{}, .complete);
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    event.observed.observation.reviews = reviews[0..3];
+    try std.testing.expectEqual(Reviews.approved, (try expectReport(watch.step(event))).detail.reviews_changed);
+    _ = watch.step(.{ .reported = .delivered });
+    event.observed.observation.reviews = &reviews;
+    event.observed.observation.reviews_coverage = .partial;
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    event.observed.observation.reviews_coverage = .complete;
+    try std.testing.expectEqual(Reviews.changes_requested, (try expectReport(watch.step(event))).detail.reviews_changed);
+    _ = watch.step(.{ .reported = .delivered });
+    reviews[3].applicable = false;
+    event.observed.observation.review_requested = true;
+    try std.testing.expectEqual(Reviews.pending, (try expectReport(watch.step(event))).detail.reviews_changed);
+    _ = watch.step(.{ .reported = .delivered });
+    event.observed.observation.review_requested = false;
+    try std.testing.expectEqual(Reviews.approved, (try expectReport(watch.step(event))).detail.reviews_changed);
+    _ = watch.step(.{ .reported = .delivered });
+    reviews[4].applicable = true;
+    try std.testing.expectEqual(Reviews.none, (try expectReport(watch.step(event))).detail.reviews_changed);
+}
+
+test "PRW-82 deferred events retain their payload and order and precede the terminal result" {
+    for ([_]Watch.Report{ .delivered, .held }) |disposition| {
+        var watch = Watch.init(std.testing.allocator, .loopback, 0);
+        defer watch.deinit();
+        const head: Digest = @splat(0xab);
+        const next_head: Digest = @splat(0xcd);
+        try std.testing.expect(watch.step(sample(head, .open, &.{run(1, .pending)}, .complete)) == .wait_ms);
+        const terminal = sample(next_head, .merged, &.{ run(1, .{ .completed = .success }), run(2, .{ .completed = .success }) }, .complete);
+        const first = try expectReport(watch.step(terminal));
+        try std.testing.expect(first.detail == .head_changed);
+        try std.testing.expectEqual(next_head, first.head);
+        if (disposition == .delivered) {
+            try std.testing.expect(watch.step(.{ .reported = .deferred }) == .retry_ms);
+            try std.testing.expectEqualDeep(first, try expectReport(watch.step(.retry_report)));
+        }
+        try expectCheck(watch.step(.{ .reported = disposition }), run(1, .{ .completed = .success }), .{ .check_run = .pending });
+        try expectCheck(watch.step(.{ .reported = disposition }), run(2, .{ .completed = .success }), null);
+        const end = watch.step(.{ .reported = disposition }).end;
+        try std.testing.expectEqual(Outcome.merged, end.outcome);
+        try std.testing.expectEqual(null, end.change);
+        try std.testing.expectEqual(@as(usize, 0), end.undelivered_events);
     }
-    try std.testing.expect((try observeChecks(&state, head, .open, .partial, &.{ historical, failed })) == .wait_ms);
-    const ended = try observeChecks(&state, head, .open, .complete, &.{ historical, failed });
-    const reported = try expectReport(ended);
+}
+
+test "PRW-77 expiration returns the earliest deferred event or the terminal outcome" {
+    const head: Digest = @splat(0xab);
+    for ([_]Lifecycle{ .open, .merged, .closed }) |lifecycle| {
+        var watch = Watch.init(std.testing.allocator, .loopback, 0);
+        defer watch.deinit();
+        try std.testing.expectEqual(Outcome.no_change, watch.step(.expired).end.outcome);
+        _ = watch.step(sample(head, .open, &.{}, .complete));
+        const first = try expectReport(watch.step(sample(head, lifecycle, &.{ run(1, .{ .completed = .success }), run(2, .{ .completed = .failure }) }, .complete)));
+        _ = watch.step(.{ .reported = .deferred });
+        const end = watch.step(.expired).end;
+        switch (lifecycle) {
+            .open => {
+                try std.testing.expectEqual(Outcome.changed, end.outcome);
+                try std.testing.expectEqualDeep(first, end.change.?);
+                try std.testing.expectEqual(@as(usize, 1), end.undelivered_events);
+            },
+            .merged, .closed => {
+                try std.testing.expectEqual(if (lifecycle == .merged) Outcome.merged else .closed, end.outcome);
+                try std.testing.expectEqual(null, end.change);
+                try std.testing.expectEqual(@as(usize, 2), end.undelivered_events);
+            },
+            .draft => unreachable,
+        }
+    }
+}
+
+test "PRW-87 expiry while a terminal report is backpressured counts only unsaved events" {
+    const head: Digest = @splat(0xab);
+    const runs = [_]ObservedCheck{
+        run(1, .{ .completed = .success }),
+        run(2, .{ .completed = .failure }),
+        run(3, .{ .completed = .success }),
+    };
+    for ([_]Lifecycle{ .closed, .merged }) |lifecycle| {
+        for (0..runs.len) |saved| {
+            var watch = Watch.init(std.testing.allocator, .loopback, 0);
+            defer watch.deinit();
+            _ = watch.step(sample(head, .open, &.{}, .complete));
+            var decision = watch.step(sample(head, lifecycle, &runs, .complete));
+            for (runs[0..saved]) |check| {
+                try expectCheck(decision, check, null);
+                decision = watch.step(.{ .reported = .delivered });
+            }
+            try expectCheck(decision, runs[saved], null);
+            try std.testing.expect(watch.step(.{ .reported = .deferred }) == .retry_ms);
+            const end = watch.step(.expired).end;
+            try std.testing.expectEqual(if (lifecycle == .closed) Outcome.closed else .merged, end.outcome);
+            try std.testing.expectEqual(null, end.change);
+            try std.testing.expectEqual(runs.len - saved, end.undelivered_events);
+        }
+    }
+}
+
+test "PRW-76 watch faults back off, recover and settle with typed outcomes" {
+    var watch = Watch.init(std.testing.allocator, .{ .budget_wait_ms = 400 }, 0);
+    defer watch.deinit();
+    const transient: Watch.Event = .{ .failed = .{ .fault = .transient, .seen_at = 1000, .remaining_ms = 60_000 } };
+    for ([_]u64{ 2000, 4000, 8000, 16_000 }) |delay| try std.testing.expectEqual(delay, watch.step(transient).wait_ms);
+    const head: Digest = @splat(0xab);
+    _ = watch.step(sample(head, .open, &.{}, .complete));
+    var raced = sample(head, .merged, &.{}, .complete);
+    raced.observed.observation.head_after = @splat(0xcd);
+    try std.testing.expectEqual(@as(u64, 2000), watch.step(raced).wait_ms);
+    for ([_]u64{ 4000, 8000, 16_000 }) |delay| try std.testing.expectEqual(delay, watch.step(transient).wait_ms);
+    try std.testing.expectEqual(@as(u64, 400), watch.step(.{ .failed = .{ .fault = .budget_exhausted, .seen_at = 1000, .remaining_ms = 60_000 } }).wait_ms);
+    try std.testing.expectEqual(Outcome.network_failure, watch.step(transient).end.outcome);
+
+    var limited = Watch.init(std.testing.allocator, .{}, 0);
+    defer limited.deinit();
+    var retry: Watch.Event = .{ .failed = .{ .fault = .rate_limited, .retry_at = 1030, .seen_at = 1000, .remaining_ms = 60_000 } };
+    try std.testing.expectEqual(@as(u64, 30_000), limited.step(retry).wait_ms);
+    retry.failed.remaining_ms = 30_000;
+    const end = limited.step(retry).end;
+    try std.testing.expectEqual(Outcome.rate_limited, end.outcome);
+    try std.testing.expectEqual(@as(i64, 1030), end.retry_at.?);
+}
+
+test "PRW-62 the largest typed events fit both the watcher and Action value limits" {
+    const action_limit = @import("action_value_limits.zig").max_value_bytes;
+    const change: Change = .{ .observed_at = std.math.minInt(i64), .head = @splat(0xab), .detail = .{
+        .check_changed = .{ .check = .{ .id = std.math.maxInt(u64), .state = .{ .check_run = .{ .completed = .startup_failure } } }, .previous = .{ .check_run = .{ .completed = .action_required } } },
+    } };
     var buffer: [max_resolution_bytes]u8 = undefined;
-    const text = try encodeOutcome(&buffer, .changed, reported, null);
-    try std.testing.expectEqualStrings(
-        "{\"outcome\":\"changed\",\"snapshot\":{\"observed_at\":7,\"head_sha\":\"abababababababababababababababababababab\",\"lifecycle\":\"open\",\"checks\":\"failing\",\"reviews\":\"none\"},\"changed\":[\"checks\"],\"coverage\":\"complete\"}",
-        text,
-    );
+    const encoded = try encodeOutcome(&buffer, .{ .outcome = .changed, .change = change });
+    try std.testing.expect(encoded.len < max_resolution_bytes and encoded.len < action_limit);
+    try std.testing.expectEqualStrings("{\"outcome\":\"changed\",\"event\":{\"kind\":\"check_changed\",\"observed_at\":-9223372036854775808,\"head_sha\":\"abababababababababababababababababababab\",\"source\":\"check_run\",\"id\":18446744073709551615,\"status\":\"completed\",\"conclusion\":\"startup_failure\",\"previous_status\":\"completed\",\"previous_conclusion\":\"action_required\"}}", encoded);
+    try std.testing.expectError(error.NoSpaceLeft, encodeOutcome(buffer[0 .. encoded.len - 1], .{ .outcome = .changed, .change = change }));
 }
 
-test "only a previously pending Check Run ID counts as a new failure, and each failure is reported once" {
-    const head: Digest = @splat(0xab);
-    const historical = checkRun(1, .failure);
-    const pending = checkRun(2, .pending);
-    const failed = checkRun(2, .failure);
-    const rerun_pending = checkRun(3, .pending);
-    const rerun_failed = checkRun(3, .failure);
-    var state: Watch = .{ .pacing = .{}, .seed = 0 };
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, pending })) == .wait_ms);
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, rerun_failed })) == .wait_ms);
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, failed, rerun_failed })) == .wait_ms);
-    try std.testing.expect((try observeChecks(&state, head, .open, .partial, &.{ historical, rerun_pending })) == .wait_ms);
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, rerun_failed })) == .wait_ms);
-    const next_run = checkRun(4, .pending);
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, next_run })) == .wait_ms);
-    _ = try expectReport(try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) }));
-    try std.testing.expect(state.step(.{ .reported = .delivered }) == .wait_ms);
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) })) == .wait_ms);
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure), checkRun(5, .pending) })) == .wait_ms);
-    _ = try expectReport(try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure), checkRun(5, .failure) }));
+test "PRW-203 the same head reports confirmed conflict, base target and GitHub merge state independently" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    const head: Digest = @splat(1);
+    var event = sample(head, .open, &.{}, .complete);
+    const metadata = &event.observed.observation.metadata;
+    const base: Base = .{ .repository_id = 7, .ref = @splat(2), .sha = @splat(3) };
+    metadata.* = .{ .base = base, .mergeable = true, .merge_state = .blocked };
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.base.?.sha = @splat(4);
+    metadata.merge_state = .clean;
+    try std.testing.expectEqualDeep(@as(@FieldType(Change, "detail"), .{ .merge_state_changed = .clean }), (try expectReport(watch.step(event))).detail);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.mergeable = false;
+    try std.testing.expectEqual(.appeared, (try expectReport(watch.step(event))).detail.conflict_changed);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.* = .{};
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .base = base, .mergeable = true, .merge_state = .clean };
+    metadata.base.?.ref = @splat(5);
+    const retarget = try expectReport(watch.step(event));
+    try std.testing.expectEqual(head, retarget.head);
+    try std.testing.expectEqual(@as(u64, 7), retarget.detail.base_retargeted.repository_id);
+    try std.testing.expectEqual(metadata.base.?.ref, retarget.detail.base_retargeted.ref);
+    try std.testing.expectEqual(.cleared, (try expectReport(watch.step(.{ .reported = .delivered }))).detail.conflict_changed);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.base.?.repository_id = 8;
+    try std.testing.expectEqual(@as(u64, 8), (try expectReport(watch.step(event))).detail.base_retargeted.repository_id);
 }
 
-test "a failed Check Run wakes only after the same ID was pending on the current head" {
-    const Cases = struct {
-        prior_source: CheckSource = .check_run,
-        current_source: CheckSource = .check_run,
-        prior_state: CheckState = .pending,
-        current_state: CheckState = .failure,
-        prior_checks: Coverage = .complete,
-        current_checks: Coverage = .complete,
-        reviews: Coverage = .complete,
-        same_head: bool = true,
-        prior_failure: bool = true,
-        at_capacity: bool = false,
-        changed: ?Changes = null,
+test "PRW-204 complete metadata sets report individual membership changes through terminal delivery" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    var event = sample(@splat(1), .open, &.{}, .complete);
+    const metadata = &event.observed.observation.metadata;
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .labels = &.{ 1, 3 }, .assignees = &.{ 9, 10 } };
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{};
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .labels = &.{ 2, 3 }, .assignees = &.{ 8, 10 } };
+    event.observed.observation.lifecycle = .merged;
+    var decision = watch.step(event);
+    const expected = [_]@FieldType(Change, "detail"){
+        .{ .label_changed = .{ .id = 1, .membership = .removed } },
+        .{ .label_changed = .{ .id = 2, .membership = .added } },
+        .{ .assignee_changed = .{ .id = 8, .membership = .added } },
+        .{ .assignee_changed = .{ .id = 9, .membership = .removed } },
     };
-    const head: Digest = @splat(0xab);
-    var history = checkRun(max_check_runs + 1, .failure);
-    history.source = .commit_status;
-    for ([_]Cases{
-        .{ .prior_source = .commit_status },
-        .{ .current_source = .commit_status },
-        .{ .prior_state = .failure },
-        .{ .prior_state = .success },
-        .{ .prior_state = .neutral },
-        .{ .prior_state = .skipped },
-        .{ .current_state = .pending },
-        .{ .current_state = .success },
-        .{ .current_state = .neutral },
-        .{ .current_state = .skipped },
-        .{ .prior_checks = .partial },
-        .{ .current_checks = .partial },
-        .{ .reviews = .partial, .changed = .{ .checks = true } },
-        .{ .same_head = false, .changed = .{ .head = true } },
-        .{ .prior_failure = false, .changed = .{ .checks = true } },
-        .{ .at_capacity = true, .changed = .{ .checks = true } },
-        .{ .changed = .{ .checks = true } },
-    }) |scenario| {
-        var state: Watch = .{ .pacing = .{}, .seed = 0 };
-        const run_count: usize = if (scenario.at_capacity) max_check_runs else 1;
-        const run_id = run_count;
-        var prior: [max_check_runs + 1]Check = undefined;
-        prior[0] = history;
-        for (prior[1..run_count], 1..) |*check, index| check.* = checkRun(index, .pending);
-        prior[run_count] = checkRun(run_id, scenario.prior_state);
-        prior[run_count].source = scenario.prior_source;
-        const first: usize = if (scenario.prior_failure) 0 else 1;
-        try std.testing.expect((try observeChecks(&state, head, .open, scenario.prior_checks, prior[first .. run_count + 1])) == .wait_ms);
-
-        var current = [_]Check{ history, checkRun(run_id, scenario.current_state) };
-        current[1].source = scenario.current_source;
-        var event = seen(testSnapshot(.open, .pending, .none), .complete);
-        const current_head: Digest = if (scenario.same_head) head else @splat(0xcd);
-        event.observed.observation.head_before = current_head;
-        event.observed.observation.head_after = current_head;
-        event.observed.observation.checks = current[first..];
-        event.observed.observation.checks_coverage = scenario.current_checks;
-        event.observed.observation.reviews_coverage = scenario.reviews;
-        const decision = state.step(event);
-        if (scenario.changed) |changed| {
-            const reported = try expectReport(decision);
-            try std.testing.expectEqual(changed, reported.changed);
-            try std.testing.expectEqual(scenario.reviews, reported.coverage);
-        } else {
-            try std.testing.expect(decision == .wait_ms);
-        }
+    const first = try expectReport(decision);
+    try std.testing.expect(watch.step(.{ .reported = .deferred }) == .retry_ms);
+    try std.testing.expectEqualDeep(first, try expectReport(watch.step(.retry_report)));
+    for (expected) |detail| {
+        try std.testing.expectEqualDeep(detail, (try expectReport(decision)).detail);
+        decision = watch.step(.{ .reported = .delivered });
     }
+    try std.testing.expectEqual(Outcome.merged, decision.end.outcome);
 }
 
-test "PRW-84 a watch that continues past a new head tracks that head's Check Runs, whatever became of the head report" {
-    const old_head: Digest = @splat(0xab);
-    const new_head: Digest = @splat(0xcd);
-    for ([_]Watch.Report{ .delivered, .deferred }) |report| for ([_]Coverage{ .complete, .partial }) |first_coverage| {
-        var state: Watch = .{ .pacing = .{}, .seed = 0 };
-        try std.testing.expect((try observeChecks(&state, old_head, .open, .complete, &.{checkRun(1, .pending)})) == .wait_ms);
-        // The new head's first observation already has one failed and one pending run; neither was pending on it.
-        const moved = try expectReport(try observeChecks(&state, new_head, .open, first_coverage, &.{ checkRun(2, .failure), checkRun(3, .pending) }));
-        try std.testing.expect(moved.changed.head);
-        try std.testing.expect(state.step(.{ .reported = report }) == .wait_ms);
-        const failed = try observeChecks(&state, new_head, .open, .complete, &.{ checkRun(2, .failure), checkRun(3, .failure) });
-        if (first_coverage == .partial) {
-            // A partial first look seeds nothing; the next complete look reports the aggregate it newly sees.
-            _ = try expectReport(failed);
-            continue;
-        }
-        // The aggregate was already failing, so only the run seen pending on this head can report the change.
-        try std.testing.expectEqual(Checks.failing, moved.snapshot.checks);
-        const reported = try expectReport(failed);
-        try std.testing.expect(reported.changed.checks);
-        try std.testing.expectEqual(report == .deferred, reported.changed.head);
-        try std.testing.expect(state.step(.{ .reported = .delivered }) == .wait_ms);
-        try std.testing.expect((try observeChecks(&state, new_head, .open, .complete, &.{ checkRun(2, .failure), checkRun(3, .failure) })) == .wait_ms);
+test "PRW-205 scalar metadata emits typed values and keeps private digests out of the payload" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    var event = sample(@splat(1), .open, &.{}, .complete);
+    const metadata = &event.observed.observation.metadata;
+    metadata.* = .{ .title = @splat(2), .body = @splat(3), .auto_merge = .disabled, .locked = false, .milestone = .none };
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .title = @splat(4), .body = @splat(5), .auto_merge = .squash, .locked = true, .milestone = .{ .id = 10 } };
+    var decision = watch.step(event);
+    for ([_][]const u8{
+        "\"auto_merge\":\"squash\"",
+        "\"kind\":\"title_edited\"",
+        "\"kind\":\"description_edited\"",
+        "\"milestone_id\":10",
+        "\"locked\":true",
+    }) |field| {
+        const change = try expectReport(decision);
+        var buffer: [max_resolution_bytes]u8 = undefined;
+        const payload = try encodeOutcome(&buffer, .{ .outcome = .changed, .change = change });
+        try std.testing.expect(std.mem.indexOf(u8, payload, field) != null);
+        const decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+        defer decoded.deinit();
+        const fields = decoded.value.object.get("event").?.object.count();
+        try std.testing.expectEqual(@as(usize, switch (change.detail) {
+            .title_edited, .description_edited => 3,
+            else => 4,
+        }), fields);
+        decision = watch.step(.{ .reported = .delivered });
+    }
+    try std.testing.expect(decision == .wait_ms);
+    metadata.* = .{ .auto_merge = .disabled, .locked = false, .milestone = .none };
+    try std.testing.expectEqual(.disabled, (try expectReport(watch.step(event))).detail.auto_merge_changed);
+    try std.testing.expectEqual(Milestone.none, (try expectReport(watch.step(.{ .reported = .delivered }))).detail.milestone_changed);
+    try std.testing.expectEqual(false, (try expectReport(watch.step(.{ .reported = .delivered }))).detail.conversation_lock_changed);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+}
+
+test "PRW-207 queue transitions retain the last confirmed entry across unavailable reads" {
+    var watcher = Watch.init(std.testing.allocator, .{}, 0);
+    defer watcher.deinit();
+    var input = sample(@splat(1), .open, &.{}, .complete);
+    const metadata = &input.observed.observation.metadata;
+    const first: QueueEntry = .{ .id = @splat(0x12), .state = .queued };
+    const active: QueueEntry = .{ .id = first.id, .state = .awaiting_checks };
+    const second: QueueEntry = .{ .id = @splat(0x34), .state = .queued };
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = .absent;
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = .{ .entry = first };
+    const added = try expectReport(watcher.step(input));
+    try std.testing.expectEqualDeep(first, added.detail.queue_entry_added);
+    var buffer: [max_resolution_bytes]u8 = undefined;
+    const payload = try encodeOutcome(&buffer, .{ .outcome = .changed, .change = added });
+    try std.testing.expect(std.mem.endsWith(u8, payload, "\"entry_id\":\"1212121212121212121212121212121212121212121212121212121212121212\",\"state\":\"queued\"}}"));
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = null;
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = .{ .entry = active };
+    try std.testing.expectEqualDeep(active, (try expectReport(watcher.step(input))).detail.queue_entry_state_changed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.queue = .{ .entry = second };
+    const removed = try expectReport(watcher.step(input));
+    try std.testing.expectEqual(first.id, removed.detail.queue_entry_removed);
+    try std.testing.expect(watcher.step(.{ .reported = .deferred }) == .retry_ms);
+    try std.testing.expectEqualDeep(removed, try expectReport(watcher.step(.retry_report)));
+    try std.testing.expectEqualDeep(second, (try expectReport(watcher.step(.{ .reported = .delivered }))).detail.queue_entry_added);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.queue = .absent;
+    try std.testing.expectEqual(second.id, (try expectReport(watcher.step(input))).detail.queue_entry_removed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+}
+
+test "PRW-208 a REST rate hint preserves confirmed events and delays the next poll" {
+    var watcher = Watch.init(std.testing.allocator, .{}, 0);
+    defer watcher.deinit();
+    var input = sample(@splat(1), .open, &.{}, .complete);
+    input.observed.observation.metadata.mergeable = false;
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    input.observed.observation.metadata.mergeable = true;
+    input.observed.retry_at = input.observed.seen_at + 120;
+    try std.testing.expectEqual(.cleared, (try expectReport(watcher.step(input))).detail.conflict_changed);
+    try std.testing.expectEqual(@as(u64, 120_000), watcher.step(.{ .reported = .delivered }).wait_ms);
+    input.observed.retry_at = null;
+    try std.testing.expectEqual(@as(u64, 60_000), watcher.step(input).wait_ms);
+}
+
+test "PRW-210 one bounded observation stages all metadata changes and a queue replacement" {
+    comptime std.debug.assert(@sizeOf(Watch.Event) <= 1024);
+    var watcher = Watch.init(std.testing.allocator, .{}, 0);
+    defer watcher.deinit();
+    var ids: [observation_page_size]u64 = undefined;
+    for (&ids, 1..) |*id, number| id.* = number;
+    var input = sample(@splat(1), .open, &.{}, .complete);
+    input.observed.observation.metadata = .{
+        .base = .{ .repository_id = 1, .ref = @splat(2), .sha = @splat(3) },
+        .mergeable = false,
+        .merge_state = .dirty,
+        .auto_merge = .disabled,
+        .title = @splat(4),
+        .body = @splat(5),
+        .milestone = .none,
+        .locked = false,
+        .queue = .{ .entry = .{ .id = @splat(6), .state = .queued } },
+        .labels = &ids,
+        .assignees = &ids,
     };
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    for (&ids) |*id| id.* += observation_page_size;
+    input.observed.observation.metadata = .{
+        .base = .{ .repository_id = 2, .ref = @splat(2), .sha = @splat(3) },
+        .mergeable = true,
+        .merge_state = .clean,
+        .auto_merge = .squash,
+        .title = @splat(7),
+        .body = @splat(8),
+        .milestone = .{ .id = 10 },
+        .locked = true,
+        .queue = .{ .entry = .{ .id = @splat(9), .state = .queued } },
+        .labels = &ids,
+        .assignees = &ids,
+    };
+    input.observed.observation.head_before = @splat(2);
+    input.observed.observation.head_after = @splat(2);
+    var decision = watcher.step(input);
+    try std.testing.expect((try expectReport(decision)).detail == .head_changed);
+    var count: usize = 0;
+    while (decision == .report) : (count += 1) decision = watcher.step(.{ .reported = .delivered });
+    try std.testing.expectEqual(@as(usize, 1 + 8 + 4 * observation_page_size + 2), count);
+    try std.testing.expect(decision == .wait_ms);
+}
+
+test "PRW-3 inline deletion retains exact owned references until acknowledgement" {
+    const allocator = std.testing.allocator;
+    var state = Watch.init(allocator, .loopback, 0);
+    defer state.deinit();
+    const size = discussion.max_node_id_bytes;
+    const raw = try allocator.alloc(u8, 4 * size);
+    @memset(raw[0..size], 'i');
+    @memset(raw[size..][0..size], 't');
+    @memset(raw[2 * size ..][0..size], 'v');
+    @memset(raw[3 * size ..][0..size], 'p');
+    raw[0] = '"';
+    raw[size] = '\\';
+    const thread = try discussion.ThreadId.parse(raw[size..][0..size]);
+    const row: discussion_compare.Record = .{ .inline_comment = .{
+        .id = try discussion.InlineId.parse(raw[0..size]),
+        .thread = thread,
+        .review = try discussion.ReviewId.parse(raw[2 * size ..][0..size]),
+        .reply_to = try discussion.InlineId.parse(raw[3 * size ..][0..size]),
+        .author = null,
+        .edited_at = null,
+    } };
+    var observed = sample(@splat(5), .open, &.{}, .complete);
+    const pull = try discussion.PullId.parse("pull");
+    const parent: discussion_compare.Record = .{ .thread = .{ .id = thread, .pull = pull, .resolved = false, .outdated = false, .resolved_by = null } };
+    var readings = [_]discussion_compare.Sample{
+        .{ .scope = .{ .thread = pull }, .visibility = 1, .coverage = .complete, .records = &.{parent} },
+        .{ .scope = .{ .inline_comment = thread }, .visibility = 1, .coverage = .complete, .records = &.{row} },
+    };
+    observed.observed.observation.discussion_samples = &readings;
+    try std.testing.expect(state.step(observed) == .wait_ms);
+    readings[1].records = &.{};
+    const decision = state.step(observed);
+    // At this point both the old baseline and the observation bytes are retired.
+    @memset(raw, 'x');
+    allocator.free(raw);
+    const removed = try expectReport(decision);
+    const event = removed.detail.discussion;
+    try std.testing.expectEqual(.removed, event.change);
+    try std.testing.expectEqualStrings(&([_]u8{'"'} ++ @as([size - 1]u8, @splat('i'))), event.subject.inline_comment.id.bytes());
+    try std.testing.expectEqualStrings(&([_]u8{'\\'} ++ @as([size - 1]u8, @splat('t'))), event.subject.inline_comment.thread.bytes());
+    try std.testing.expectEqualStrings(&@as([size]u8, @splat('v')), event.subject.inline_comment.review.?.bytes());
+    try std.testing.expectEqualStrings(&@as([size]u8, @splat('p')), event.subject.inline_comment.reply_to.?.bytes());
+    const first_buffer = try allocator.alloc(u8, max_resolution_bytes);
+    defer allocator.free(first_buffer);
+    const retry_buffer = try allocator.alloc(u8, max_resolution_bytes);
+    defer allocator.free(retry_buffer);
+    const first = try encodeOutcome(first_buffer, .{ .outcome = .changed, .change = removed });
+    try std.testing.expect(state.step(.{ .reported = .deferred }) == .retry_ms);
+    const retried = try expectReport(state.step(.retry_report));
+    try std.testing.expectEqualStrings(first, try encodeOutcome(retry_buffer, .{ .outcome = .changed, .change = retried }));
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, first, .{});
+    defer parsed.deinit();
+    const details = parsed.value.object.get("event").?.object.get("details").?.object;
+    try std.testing.expectEqualStrings(event.subject.inline_comment.id.bytes(), details.get("id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.thread.bytes(), details.get("thread_id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.review.?.bytes(), details.get("review_id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.reply_to.?.bytes(), details.get("reply_to_id").?.string);
+    try std.testing.expect(state.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(state.step(.retry_report) == .wait_ms);
+}
+
+test "PRW-ACTIONS superseded attempt and rerun report before a same-poll merge" {
+    var watcher = Watch.init(std.testing.allocator, .loopback, 0);
+    defer watcher.deinit();
+    const head: Digest = @splat(0xab);
+    const first: workflow_attempt.Attempt = .{ .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(1) }, .status = .in_progress, .conclusion = null };
+    var initial = sample(head, .open, &.{}, .complete);
+    initial.observed.observation.attempts = .{ .coverage = .complete, .current = &.{first} };
+    try std.testing.expect(watcher.step(initial) == .wait_ms);
+    var failed = first;
+    failed.status = .completed;
+    failed.conclusion = .failure;
+    var passed = failed;
+    passed.key.number = @fromBackingInt(2);
+    passed.conclusion = .success;
+    var terminal = sample(head, .merged, &.{}, .complete);
+    terminal.observed.observation.attempts = .{ .coverage = .complete, .current = &.{passed}, .exact = &.{failed} };
+    const failure = try expectReport(watcher.step(terminal));
+    try std.testing.expectEqualDeep(failed, failure.detail.workflow_attempt_changed);
+    const success = try expectReport(watcher.step(.{ .reported = .held }));
+    try std.testing.expectEqualDeep(passed, success.detail.workflow_attempt_changed);
+    var buf: [max_resolution_bytes]u8 = undefined;
+    const text = try encodeOutcome(&buf, .{ .outcome = .changed, .change = success });
+    try std.testing.expect(std.mem.endsWith(u8, text, "\"run_id\":46859965472,\"attempt\":2,\"status\":\"completed\",\"conclusion\":\"success\"}}"));
+    const ending = watcher.step(.{ .reported = .held }).end;
+    try std.testing.expectEqual(Outcome.merged, ending.outcome);
+    try std.testing.expectEqual(null, ending.change);
+}
+
+test "PRW-ACTIONS coverage changes report once on the same head without changing lifecycle outcomes" {
+    var watcher = Watch.init(std.testing.allocator, .loopback, 0);
+    defer watcher.deinit();
+    const head: Digest = @splat(1);
+    var covered = sample(head, .open, &.{}, .complete);
+    covered.observed.observation.attempts.coverage = .complete;
+    const incomplete = sample(head, .open, &.{}, .complete);
+    try std.testing.expect(watcher.step(covered) == .wait_ms);
+    const lost = try expectReport(watcher.step(incomplete));
+    try std.testing.expectEqual(.partial, lost.detail.workflow_coverage_changed);
+    var buf: [max_resolution_bytes]u8 = undefined;
+    const text = try encodeOutcome(&buf, .{ .outcome = .changed, .change = lost });
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"workflow_coverage_changed\"") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "\"coverage\":\"partial\"}}"));
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watcher.step(incomplete) == .wait_ms);
+    const restored = try expectReport(watcher.step(covered));
+    try std.testing.expectEqual(.complete, restored.detail.workflow_coverage_changed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    const hidden_head: Digest = @splat(9);
+    var recovering = Watch.init(std.testing.allocator, .loopback, 0);
+    defer recovering.deinit();
+    try std.testing.expect(recovering.step(sample(hidden_head, .open, &.{}, .complete)) == .wait_ms);
+    const finished: workflow_attempt.Attempt = .{
+        .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(2) },
+        .status = .completed,
+        .conclusion = .success,
+    };
+    var proof_gap = sample(hidden_head, .open, &.{}, .complete);
+    proof_gap.observed.observation.attempts = .{ .coverage = .complete, .attribution_incomplete = true, .current = &.{finished} };
+    const visible = try expectReport(recovering.step(proof_gap));
+    try std.testing.expectEqualDeep(finished, visible.detail.workflow_attempt_changed);
+    try std.testing.expect(recovering.step(.{ .reported = .delivered }) == .wait_ms);
+    proof_gap.observed.observation.attempts.attribution_incomplete = false;
+    try std.testing.expectEqual(.complete, (try expectReport(recovering.step(proof_gap))).detail.workflow_coverage_changed);
+    try std.testing.expect(recovering.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(recovering.step(proof_gap) == .wait_ms);
+    const new_head: Digest = @splat(2);
+    const changed = try expectReport(watcher.step(sample(new_head, .open, &.{}, .complete)));
+    try std.testing.expect(changed.detail == .head_changed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    var terminal = sample(new_head, .merged, &.{}, .complete);
+    terminal.observed.observation.attempts.coverage = .complete;
+    try std.testing.expectEqual(Outcome.merged, watcher.step(terminal).end.outcome);
 }

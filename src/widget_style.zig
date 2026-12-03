@@ -13,20 +13,22 @@ pub fn line(caps: Caps, which: Line) vaxis.Cell {
     return rule.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
 }
 
-/// A line of the open box: the thread colour, or indigo while `lit` (the keyboard is here).
+/// A line of the composer's box: the thread colour, or indigo while `lit` (the keyboard is here).
 pub fn frame(caps: Caps, which: rule.Line, lit: bool) vaxis.Cell {
     return rule.cell(caps.unicode, which, of(caps, .{ .colour = if (lit) .ink else .rule }));
 }
 
 test "frame cells are the box glyph for each line, indigo when lit and thread-coloured otherwise" {
-    const lines = [_]rule.Line{ .horizontal, .vertical, .top_right, .bottom_right };
+    const lines = std.enums.values(rule.Line);
     for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |unicode| for ([_]bool{ false, true }) |lit| for (lines) |which| {
         const caps: Caps = .{ .depth = depth, .unicode = unicode };
         const cell = frame(caps, which, lit);
         const glyph: []const u8 = switch (which) {
             .horizontal => if (unicode) "─" else "-",
             .vertical => if (unicode) "│" else "|",
+            .top_left => if (unicode) "╭" else "+",
             .top_right => if (unicode) "╮" else "+",
+            .bottom_left => if (unicode) "╰" else "+",
             .bottom_right => if (unicode) "╯" else "+",
         };
         try std.testing.expectEqualStrings(glyph, cell.char.grapheme);
@@ -45,7 +47,9 @@ test "line rules are solid in the thread colour in every capability" {
             const glyph = switch (which) {
                 .horizontal => if (unicode) "─" else "-",
                 .vertical => if (unicode) "│" else "|",
+                .top_left => if (unicode) "╭" else "+",
                 .top_right => if (unicode) "╮" else "+",
+                .bottom_left => if (unicode) "╰" else "+",
                 .bottom_right => if (unicode) "╯" else "+",
             };
             try std.testing.expectEqualStrings(glyph, cell.char.grapheme);
@@ -57,38 +61,6 @@ test "line rules are solid in the thread colour in every capability" {
             try std.testing.expectEqual(expected, cell.style.fg);
         };
     }
-}
-
-pub fn backdrop(caps: Caps) vaxis.Style {
-    return if (caps.depth == .none) .{ .dim = true } else of(caps, .{ .colour = .rule, .background = .scrim });
-}
-
-test "backdrop is the thread on a scrim darker than the ground and the raised card, or faint without colour" {
-    for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for (std.enums.values(Caps.Depth)) |depth| {
-        const caps: Caps = .{ .depth = depth, .background = background };
-        const style = backdrop(caps);
-        if (depth == .none) {
-            try std.testing.expectEqual(vaxis.Style{ .dim = true }, style);
-            continue;
-        }
-        try std.testing.expectEqual(line(caps, .horizontal).style.fg, style.fg);
-        try std.testing.expect(!style.bold and !style.reverse);
-        const lum = struct {
-            fn of_(color: vaxis.Color) f64 {
-                return theme.relativeLuminance(switch (color) {
-                    .rgb => |value| value,
-                    .index => |i| theme.xtermRgb(i),
-                    else => unreachable,
-                });
-            }
-        }.of_;
-        const scrim = lum(style.bg);
-        const ground = lum(of(caps, .{}).bg);
-        const raised = lum(of(caps, .{ .background = .raised }).bg);
-        try std.testing.expect(scrim < ground);
-        try std.testing.expect(scrim < raised);
-        try std.testing.expect(if (depth == .direct) raised > ground else raised >= ground);
-    };
 }
 
 pub fn terminalGround(caps: Caps) ?view.Rgb {
@@ -161,7 +133,7 @@ pub fn colours(caps: Caps) viewport.Colours {
 }
 
 pub fn of(caps: Caps, role: view.Style) vaxis.Style {
-    var style: vaxis.Style = .{ .bold = role.bold, .reverse = role.reverse, .dim = role.dim };
+    var style: vaxis.Style = .{ .bold = role.bold, .reverse = role.reverse, .dim = role.dim, .ul_style = if (role.underline) .single else .off };
     if (caps.depth == .none) {
         style.bold = role.bold or role.background == .band;
         style.reverse = role.reverse or role.background == .band or role.background == .selection;
@@ -184,8 +156,6 @@ pub fn of(caps: Caps, role: view.Style) vaxis.Style {
         .selection => .selection,
         .hover => .hover,
         .band => .alert,
-        .raised => .raised,
-        .scrim => .scrim,
     };
     const fg: theme.Color = switch (role.colour) {
         .strong => theme.text(mode, depth, .strong, background),
@@ -239,6 +209,20 @@ test "widget styles resolve theme colours and preserve NO_COLOR" {
             try std.testing.expectEqual(dim, plain.dim);
             try std.testing.expectEqual(if (background == .hover) vaxis.Style.Underline.single else .off, plain.ul_style);
         };
+    };
+}
+
+test "underline is its own look at every depth, separate from hover and selection" {
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| for (std.enums.values(view.Background)) |background| {
+        const caps: Caps = .{ .depth = depth };
+        const plain = of(caps, .{ .background = background });
+        const underlined = of(caps, .{ .background = background, .underline = true });
+        try std.testing.expectEqual(vaxis.Style.Underline.single, underlined.ul_style);
+        try std.testing.expectEqual(plain.fg, underlined.fg);
+        try std.testing.expectEqual(plain.bg, underlined.bg);
+        try std.testing.expectEqual(plain.reverse, underlined.reverse);
+        try std.testing.expectEqual(plain.bold, underlined.bold);
+        try std.testing.expectEqual(if (depth == .none and background == .hover) vaxis.Style.Underline.single else .off, plain.ul_style);
     };
 }
 
@@ -301,7 +285,7 @@ test "widget indexed colours use nearest xterm entries and decided pins" {
             const direct = of(.{ .background = terminal }, role);
             const indexed = of(.{ .depth = .indexed, .background = terminal }, role);
             const expected_fg: u8 = if (terminal != null and colour == .attention) 58 else if (terminal == null and ground == .selection and (colour == .quiet or colour == .mark)) 249 else Check.nearest(direct.fg.rgb);
-            const expected_bg: u8 = if (terminal == null and ground == .selection) 238 else if (terminal != null and ground == .raised) Check.nearest(of(.{ .background = terminal }, .{}).bg.rgb) else Check.nearest(direct.bg.rgb);
+            const expected_bg: u8 = if (terminal == null and ground == .selection) 238 else Check.nearest(direct.bg.rgb);
             try std.testing.expectEqual(vaxis.Color{ .index = expected_fg }, indexed.fg);
             try std.testing.expectEqual(vaxis.Color{ .index = expected_bg }, indexed.bg);
         };
@@ -329,7 +313,7 @@ test "widget text meets WCAG contrast on each used ground" {
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
         for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
             const caps: Caps = .{ .depth = depth, .background = terminal };
-            for ([_]view.Background{ .ground, .bar, .input_surface, .selection, .hover, .raised }) |ground| {
+            for ([_]view.Background{ .ground, .bar, .input_surface, .selection, .hover }) |ground| {
                 for ([_]view.Colour{ .strong, .ink, .normal, .quiet, .mark, .attention, .failure }) |colour| {
                     try Check.check(caps, .{ .colour = colour, .background = ground });
                 }

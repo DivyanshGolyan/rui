@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 import tokenize
+from typing import NamedTuple
 
 import build_files
 from import_architecture import scoped_imports
@@ -37,14 +38,14 @@ HOST_MODULES = ('HostDiagnostics', 'TerminalText', 'TestObservation', 'bash', 'b
                 'named_scratch', 'os.descriptor_limit', 'os.pages', 'output_decode', 'output_format',
                 'output_retention', 'platform', 'preference_values', 'preferences', 'protocol', 'provider',
                 'server', 'server_execution', 'server_host', 'cli_grammar', 'session_work', 'signal_stack',
-                'stderr', 'store', 'transport_policy', 'h2', 'Connection', 'Engine', 'Resolver',
+                'stderr', 'store', 'transport_policy', 'http', 'Connection', 'Engine', 'Resolver',
                 'Stream', 'proxy', 'tls', 'job', 'tls_client')
 LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
 MODULES = {
-    "url": "src/url.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
-    "test_poll": "src/testing/poll.zig", "h2": "src/h2/h2.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
+    "url": "src/url.zig", "http1": "src/http1/http1.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
+    "test_poll": "src/testing/poll.zig", "http": "src/http/http.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
     "mysql_connection": "src/store/wire/mysql_connection.zig", "preferences": "src/preferences.zig",
     "codex_credentials": "src/codex_credentials.zig", "AnswerRenderer": "src/AnswerRenderer.zig",
     "openapi.json": "openapi.json", "rejections.ts": "clients/ts/src/rejections.ts",
@@ -59,7 +60,7 @@ UNIT_ROOTS = {
                     "tests/integration/answer_renderer_allocation.zig"),
     "test-store": ("src/store_tests.zig", "src/unit_test_partition.zig"),
     "test-logic": (FUNCTIONAL_CORES, "tests/integration/answer_renderer_allocation.zig"),
-    "test-h2": ("src/h2/h2.zig",),
+    "test-http": ("src/http/http.zig",),
     "test-pg": ("src/store/wire/pg.zig",),
     "mysql-wire-integration": ("tests/integration/mysql_wire_test.zig",),
 }
@@ -195,10 +196,34 @@ def uses_live_mysql(source, *, entry):
 
 
 
+SELECTOR = "tests/ci/select_tests.py"
+
+
+def module_table(source):
+    constants, table = {}, {}
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            value = _Constants(constants).visit(node.value)
+            try:
+                constants[node.targets[0].id] = ast.literal_eval(value)
+            except ValueError:
+                continue
+    return constants["MODULES"], constants["PACKAGES"]
+
+
+class _Constants(ast.NodeTransformer):
+    def __init__(self, constants):
+        self.constants = constants
+
+    def visit_Name(self, node):
+        return ast.Constant(self.constants[node.id]) if isinstance(self.constants.get(node.id), str) else node
+
+
 class Graph:
 
     def __init__(self, names, read):
         names = set(names)
+        self.modules, self.packages = module_table(read(SELECTOR)) if SELECTOR in names else (MODULES, PACKAGES)
         self.production, self.every, self.python, self.missing = {}, {}, {}, {}
         entries = {script for scripts, _, _ in FIXTURES.values() for script in scripts}
         mysql_cases = set()
@@ -261,16 +286,16 @@ class Graph:
         directory = Path(name).parent
 
         def resolve(imported):
-            if imported in MODULES:
-                return {MODULES[imported]}
-            if imported in PACKAGES:
+            if imported in self.modules:
+                return {self.modules[imported]}
+            if imported in self.packages:
                 return set()
             if not imported.endswith(".zig"):
                 raise ValueError(f"{name} imports module {imported!r}: name its file in select_tests.MODULES "
                                  "or list it in PACKAGES")
             return {os.path.normpath(directory / imported)}
 
-        embedded = {MODULES.get(path) or os.path.normpath(directory / path) for path in EMBED.findall(source)}
+        embedded = {self.modules.get(path) or os.path.normpath(directory / path) for path in EMBED.findall(source)}
         self.production[name] = embedded.union(*map(resolve, production))
         self.every[name] = self.production[name].union(*map(resolve, tested))
 
@@ -519,7 +544,7 @@ RULES = (
      ("check-full", "admission-debug-integration", "test-full"),
      ("check-full", "admission-debug-integration", "test-full"),
      "Build, dependency or bootstrap inputs"),
-    (("build.zig", "build.zig.zon", "install.sh", "src/fetch_dependencies.sh", "src/build_transport.sh", ".agents/setup",
+    (("build.zig", "build.zig.zon", "install.sh", "src/fetch_dependencies.sh", "src/build_transport*.sh", ".agents/setup",
       ".github/actions/setup/action.yml"),
      ("transport-h2-integration", "codex-h2-integration"),
      ("transport-h2-integration", "codex-h2-integration"), "Transport build and managed TLS/H2 bootstrap"),
@@ -593,7 +618,7 @@ BUILD_MODULES = {
     "build/product.zig": BUILD_HUB,
     "build/ci.zig": BUILD_HUB,
     "build/screen.zig": ("check-full", "skills-integration", "upgrade-integration"),
-    "build/unit.zig": ("test", "test-full", "test-logic", "test-h2", "test-pg", "mysql-wire-integration"),
+    "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "test-pg", "mysql-wire-integration"),
     "build/measurement.zig": ("measurement-check",),
     FIXTURE_TABLE: tuple(sorted(step for step, owner in build_files.steps().items() if owner == FIXTURE_TABLE)),
     "build/cross.zig": (),
@@ -629,7 +654,7 @@ DEEP_MODULES_ALLOWANCE_INPUTS = ("tests/ci/deep_modules.allow", "tests/ci/deep_m
                                  "tests/ci/test_deep_modules_allowance.py")
 
 CHECK_COVERS = {
-    "test", "test-native", "test-store", "test-h2", "test-pg", "admission-integration", "dispatch-integration",
+    "test", "test-native", "test-store", "test-http", "test-pg", "admission-integration", "dispatch-integration",
     "read-image-integration", "bash-owner-integration", "bash-lifecycle-integration", "bash-recovery-integration",
     "bash-integration", "bash-environment-integration", "codex-integration", "control-integration",
     "host-status-integration", "host-launch-integration", "host-stop-integration",
@@ -682,6 +707,27 @@ def setup_requirements(targets, *, compile_only=False):
     return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
+ISOLATED_EXECUTION_TARGETS = {"check", "check-full", "admission-debug-integration", "test-full",
+                              "host-launch-integration", "server-delivery-integration",
+                              "transport-h2-integration", "codex-h2-integration", "upgrade-integration"}
+
+
+class ExecutionBatch(NamedTuple):
+    args: list[str]
+    process_phase: str | None = None
+
+
+def execution_groups(batches, *, overlap_darwin_execution=False):
+    if not overlap_darwin_execution or len(batches) < 2 or batches[1][0] in ISOLATED_EXECUTION_TARGETS:
+        return [(ExecutionBatch(batch),) for batch in batches]
+    processes, shared, *remaining = batches
+    # Keep the exclusive process fixtures in the same acceptance group so they
+    # still run and diagnose failures when an overlapping peer fails.
+    initial = (ExecutionBatch([processes[0], *shared, *processes[1:]], "batch"),
+               ExecutionBatch(processes, "exclusive"))
+    return [initial, *((ExecutionBatch(batch),) for batch in remaining)]
+
+
 def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=False, execution_processes_only=False):
     if check_part != "all" and "check-full" not in targets:
         raise ValueError("A full-check part requires check-full in the selection")
@@ -702,13 +748,10 @@ def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=Fal
                                    parallel_clock_witnesses=parallel_clock_witnesses)]
     if check_part not in {"all", "callers"}:
         raise ValueError(f"Unknown full-check part: {check_part}")
-    isolated = {"check", "check-full", "admission-debug-integration", "test-full",
-                "host-launch-integration", "server-delivery-integration",
-                "transport-h2-integration", "codex-h2-integration", "upgrade-integration"}
-    shared = [target for target in targets if target not in isolated]
+    shared = [target for target in targets if target not in ISOLATED_EXECUTION_TARGETS]
     batches = ([shared] if shared else []) + [
         [target, "-Dcheck-part=callers"] if target == "check-full" and check_part == "callers" else [target]
-        for target in targets if target in isolated
+        for target in targets if target in ISOLATED_EXECUTION_TARGETS
     ]
     if parallel_clock_witnesses:
         clocks = (["server-delivery-integration"], ["test-full"])
@@ -762,7 +805,7 @@ def normalize(targets: set) -> set:
 
 
 WHOLE_SUITE_GATES = frozenset({"check", "check-full", "test", "test-full"})
-PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-h2", "test-pg"})
+PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
 
 CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIXTURE_COVERS.values() for covered in cases}
                         | set(FIXTURE_COVERS) | {"test-vaxis-clipboard"})

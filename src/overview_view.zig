@@ -10,6 +10,7 @@ const failure_class = @import("failure_class.zig");
 const state_marks = @import("marks.zig");
 const say_text = @import("testing/say_text.zig");
 const keymap = @import("keymap.zig");
+const lit = @import("widgets/lit.zig");
 const model_capability = @import("model_capability.zig");
 const model_picker = @import("model_picker.zig");
 const model_picker_view = @import("model_picker_view.zig");
@@ -54,7 +55,7 @@ pub const max_requests = 8;
 
 pub const list_interval_ms = 1000;
 
-pub const spin_interval_ms = 200;
+pub const spin_interval_ms = 120;
 
 pub const mark_column = 1;
 pub const text_column = 3;
@@ -627,6 +628,15 @@ pub const ModelsView = struct {
 };
 
 /// What the model picker may show: the menu once it was read or holds entries, whether it is ready, and the Host's limited providers.
+/// A model picker opened inside a chat or settings asks for a fresh Host list
+/// through the same transition as opening the view. The cached list stays
+/// visible while the read runs. Returns true when the caller must send list_models.
+pub fn requestModels(state: *State) bool {
+    var effects: Effects = .{};
+    state.askModels(&effects, .ask);
+    return effects.slice().len > 0;
+}
+
 pub fn models(state: *const State) ModelsView {
     return .{
         .menu = if (state.models.read == .read or state.models.menu.entries.len > 0) &state.models.menu else null,
@@ -791,7 +801,7 @@ const Models = struct {
     asking_at: ?Refresh.Read = null,
 
     const Transition = union(enum) {
-        /// A consumer opened that needs the menu.
+        /// A consumer that needs the menu was opened (the chat or the settings).
         ask,
         /// The list tick found a menu still loading.
         refresh,
@@ -855,9 +865,10 @@ const Models = struct {
         return false;
     }
 
+    /// An open always asks again, so the picker shows the Host's list as it stands now. The held menu stays on
+    /// screen until the answer replaces it; only a read already in flight is not doubled.
     fn ask(self: *Models) bool {
         if (self.asking) return false;
-        if (self.read == .read and !self.menu.loading()) return false;
         self.asking = true;
         self.asking_at = self.refresh.readTicket();
         return true;
@@ -1109,6 +1120,9 @@ const ReasoningEffort = model_capability.ReasoningEffort;
 
 pub const Observed = struct { read_version: Token, reference: Reference, work: session_work.Work, opening: bool };
 
+/// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
+pub const ChatReads = enum { own, linked, owed };
+
 pub const ConversationInput = union(enum) {
     other,
     stop: bool,
@@ -1120,6 +1134,8 @@ pub const ConversationInput = union(enum) {
         completed: struct { outcome: @import("configure_outcome.zig").Outcome, connection: ?@import("connection.zig").Name = null },
         observed: @import("configure_outcome.zig").Resolved,
     },
+    /// The chat's scan that carried host_link's ticket ended: `read` when it landed.
+    chat_read: struct { ticket: host_link.Ticket, read: bool },
 
     cancel_upgrade,
 
@@ -1242,7 +1258,8 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-pub const Laid = struct { size: Size, sidebar_rule: ?u16 = null, host_line: bool = false };
+/// `card`: the list is drawn as the sidebar card, its tabs on the top edge and Settings on the bottom edge.
+pub const Laid = struct { size: Size, card: bool = false, host_line: bool = false };
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
@@ -1438,6 +1455,9 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
+    /// The read host_link owes a chat it watches, until a scan of it starts; only the chat it was
+    /// issued for may take it.
+    chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
 
@@ -1455,7 +1475,7 @@ pub const State = struct {
     default: ?Default = null,
 
     size: Size = .{},
-    sidebar_rule: ?u16 = null,
+    card: bool = false,
     startup: Startup = .{},
 
     host_line: bool = false,
@@ -1614,16 +1634,45 @@ pub const State = struct {
                     effects.add(.{ .list = list });
                     self.askModels(effects, .refresh);
                 },
-                .chat, .command => unreachable,
+                .chat => |chat| self.chat_owed = .{ .chat = chat, .ticket = read.ticket },
+                .command => unreachable,
             },
             .read_host => |ticket| effects.add(.{ .read_host = ticket }),
             else => effects.add(.{ .link = effect }),
         };
     }
 
-    /// What the view keeps current through host_link: the roster, until the Overview is left.
+    /// What the view keeps current through host_link until the Overview is left: the roster,
+    /// and the chat open beside it.
     fn interest(self: *const State) host_link.Interest {
-        return .{ .list = !self.left };
+        var wanted: host_link.Interest = .{ .list = !self.left };
+        if (!self.left) if (self.conversing) |chat| wanted.addChat(chat);
+        return wanted;
+    }
+
+    /// Who paces the open chat's scans now: a read host_link owes is due at once; while
+    /// host_link reads the chat it paces the polls; otherwise (no chat beside the Overview, or a
+    /// link that cannot read: dialing, held, a lost Host) the chat polls on its own.
+    pub fn chatReads(self: *const State) ChatReads {
+        if (self.left or self.conversing == null) return .own;
+        if (self.owedRead() != null) return .owed;
+        return if (host_link.reads(&self.link)) .linked else .own;
+    }
+
+    /// Takes the read host_link owes the open chat, for the scan starting now to answer with
+    /// `chat_read`. A scan that started earlier read too early, so it carries none.
+    pub fn takeChatRead(self: *State) ?host_link.Ticket {
+        defer self.chat_owed = null;
+        return self.owedRead();
+    }
+
+    /// The owed read, if it was issued for the chat open now; one for a chat since closed or
+    /// left is no one's.
+    fn owedRead(self: *const State) ?host_link.Ticket {
+        if (self.left) return null;
+        const owed = self.chat_owed orelse return null;
+        const open = self.conversing orelse return null;
+        return if (std.mem.eql(u8, &owed.chat, &open)) owed.ticket else null;
     }
 
     fn started(self: *State, event: StartupEvent) void {
@@ -1985,7 +2034,6 @@ const Node = struct {
     descendants: u64 = 0,
     attention: u64 = 0,
     depth: u32 = 0,
-    last_sibling: bool = true,
     hidden: bool = false,
     old_position: ?usize = null,
     line: ?usize = null,
@@ -2195,6 +2243,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .conversed => |input| {
             switch (input.input) {
                 .other => state.notice = null,
+                .chat_read => |read| state.linked(if (read.read) .{ .read_done = read.ticket } else .{ .read_failed = read.ticket }, &effects),
                 .stop => |can_stop| stopKey(state, .{ .reference = input.reference, .work = input.work, .can_stop = can_stop }, &effects),
                 .archive => |archive| archiveIntent(state, .{ .ask = .{ .reference = input.reference, .work = input.work, .archive = archive } }, &effects),
                 .unarchive => archiveIntent(state, .{ .restore = input.reference }, &effects),
@@ -2331,7 +2380,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         },
         .layout => |frame| {
             state.size = frame.size;
-            state.sidebar_rule = frame.sidebar_rule;
+            state.card = frame.card;
             state.host_line = frame.host_line;
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
@@ -2367,6 +2416,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .conversation => |ref| {
             const selected_at = if (state.cursor.selected == .session) position(state, state.cursor.selected.session) else null;
             state.conversing = ref;
+            // host_link follows the open chat at once: a chat reopened before the next tick is
+            // watched afresh, never left behind a read its departed scan never answered.
+            state.linked(.{ .interest = state.interest() }, &effects);
             try retainRows(state);
             try arrange(state);
             selectCursor(state, .{ .conversation = .{ .was_at = selected_at } });
@@ -3143,11 +3195,8 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             const index = state.scratch.items.ptr[state.scratch.items.len];
             state.order.appendAssumeCapacity(index);
             var child = nodes[index].first_child;
-            var last = true;
             while (child) |next| {
                 nodes[next].depth = nodes[index].depth + 1;
-                nodes[next].last_sibling = last;
-                last = false;
                 state.scratch.appendAssumeCapacity(next);
                 child = nodes[next].next_sibling;
             }
@@ -3201,7 +3250,6 @@ fn arrange(state: *State) error{OutOfMemory}!void {
         const node = nodes[index];
         hash = std.hash.Wyhash.hash(hash, &rows[index].reference);
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.depth));
-        hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.last_sibling));
         const folded = isFolded(state, rows[index].reference) and node.descendants != 0;
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&folded));
         if (folded) {
@@ -3683,7 +3731,8 @@ pub const Layout = struct {
 pub fn layout(state: *const State) Layout {
     const height = state.size.height;
     if (height == 0 or state.size.width == 0) return .{};
-    const settings = state.sidebar_rule orelse (@import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height);
+    // The card's Settings row is its bottom edge; the whole overview keeps a rule above Settings on the input's top rule.
+    const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
     const top: u16 = @intCast(@min(topRows(state), settings));
     const footer_rows: u16 = @intFromBool(footerShown(state));
     const input = @max(top, settings -| (statusRows(state) + footer_rows));
@@ -3699,8 +3748,10 @@ fn statusRows(state: *const State) u16 {
     return @intCast(noticeRows(line.drawn(&drawn), state.size.width, .{}, &rows).len);
 }
 
+/// The band, then the tabs and the blank row under them; the whole overview also keeps a blank row above the tabs, which
+/// the card does not need because its tabs sit on its top edge.
 fn topRows(state: *const State) usize {
-    return @as(usize, @intFromBool(band(state) != null)) + 3;
+    return @as(usize, @intFromBool(band(state) != null)) + @as(usize, if (state.card) 2 else 3);
 }
 
 const Spans = struct {
@@ -4017,7 +4068,7 @@ pub const Line = struct {
     spins: bool = false,
 };
 
-pub const Region = struct { start: u16, end: u16, target: Target, selected: bool = false };
+pub const Region = struct { start: u16, end: u16, target: Target };
 
 pub const Lines = struct {
     const Entry = union(enum) { gap, row: usize, empty };
@@ -4120,8 +4171,9 @@ pub fn listLength(state: *const State) usize {
     return Lines.count(state);
 }
 
-fn rowSelected(state: *const State, row: *const Row) bool {
-    const ref = Lines.namedSession(state) orelse return false;
+/// The open chat's name keeps the strong ink; the cursor alone never changes a name's ink (lit SUI-246).
+fn rowOpen(state: *const State, row: *const Row) bool {
+    const ref = state.conversing orelse return false;
     return std.mem.eql(u8, &ref, &row.reference);
 }
 
@@ -4190,27 +4242,6 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const tight = folded and row_width < 2 * inset + mark_and_gap + title_floor + archived_cells + hidden_cells + attention_cells + 5;
     const end = row_width -| (if (tight) @as(usize, 0) else inset);
     const origin = if (tight and end < inset + mark_and_gap + title_floor + normal_suffix_cells) 0 else inset;
-    if (depth != 0) {
-        const path = try arena.alloc(u32, depth);
-        var current: u32 = index;
-        var remaining = depth;
-        while (remaining != 0) {
-            remaining -= 1;
-            path[remaining] = current;
-            current = state.nodes.items[current].parent orelse break;
-        }
-        const guides = try arena.alloc(u8, depth * 4);
-        var used: usize = 0;
-        for (path, 0..) |member, level| {
-            const last = state.nodes.items[member].last_sibling;
-            const segment = if (!caps.unicode) "  " else if (level + 1 == depth)
-                if (last) "╰ " else "│ "
-            else if (last) "  " else "│ ";
-            @memcpy(guides[used..][0..segment.len], segment);
-            used += segment.len;
-        }
-        _ = try built.put(origin, guides[0..used], depth * 2, .{ .colour = .quiet, .background = background, .dim = quiet });
-    }
     const mark_at = origin + depth * 2;
     const mark = marks.get(rowMark(state, row));
     const glyph = switch (activity) {
@@ -4245,8 +4276,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const show_age = age_cells != 0 and room > suffix_cells + age_cells and
         (age_room >= useful_title_cells or age_room >= built.measure(name));
     const name_room = if (show_age) age_room else room -| suffix_cells;
-    const selected = rowSelected(state, row);
-    const used = try built.put(start_name, name, name_room, .{ .colour = if (selected) .strong else .normal, .background = background, .bold = selected, .dim = quiet });
+    const used = try built.put(start_name, name, name_room, .{ .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet });
     var suffix_at = start_name + used;
     for (suffixes) |suffix| {
         if (suffix.cells == 0) continue;
@@ -4262,14 +4292,11 @@ pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: C
     return segmentsOf(arena, try providerBand(&built, trouble, state.now_ms), width, .{});
 }
 
-pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}![2]Line {
+/// The tab row: the Chats and Archived tabs, then the new-chat mark at the row's right end, which leaves when the row is short.
+pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
-    _ = try built.put(mark_column, "+", 1, .{});
-    _ = try built.put(text_column, new_session_name, width -| (text_column + 1), .{});
-    const new_session = try segmentsOf(arena, try built.finish(), width, .{});
-    built.begin();
-    var regions: [2]Region = undefined;
+    var regions: [3]Region = undefined;
     var region_count: usize = 0;
     const drop = state.carry.dropTarget(state);
     const dropping = state.carry.dropping(state);
@@ -4278,25 +4305,38 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
         const active = state.archive == tab[2];
         const focused = state.cursor.selected == tab[1];
         const target = drop != null and std.meta.eql(drop.?, tab[3]);
+        const look = lit.control(.{ .cursor = focused, .active = active, .drop = if (!target) .none else if (dropping) .armed else .near });
         try built.pad(start, .{});
         const cells = try built.put(start, tab[0], width -| 1 -| start, .{
-            .colour = if (active or focused or target) .strong else .quiet,
-            .bold = active or (target and dropping),
-            .background = if (!target) .ground else if (dropping) .selection else .hover,
+            .colour = if (look.emphasis) .strong else .quiet,
+            .bold = look.emphasis,
+            .underline = look.underline,
+            .background = switch (look.tint) {
+                .none => .ground,
+                .hover => .hover,
+                .selection => .selection,
+            },
         });
         if (cells > 0) {
-            regions[region_count] = .{ .start = @intCast(start), .end = @intCast(start + cells), .target = tab[3], .selected = focused };
+            regions[region_count] = .{ .start = @intCast(start), .end = @intCast(start + cells), .target = tab[3] };
             region_count += 1;
         }
     }
-    const hint_at = text_column + "Chats".len + 2 + "Archived".len + 2;
+    const gap = 2;
+    const hint_at = text_column + "Chats".len + gap + "Archived".len + gap;
+    var taken: usize = hint_at - gap;
     if (drop != null) {
-        _ = try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
+        taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
-    return .{
-        .{ .segments = new_session, .target = .new_session },
-        .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) },
-    };
+    const new_at = width -| 2;
+    if (new_at >= taken + gap) {
+        try built.pad(new_at, .{});
+        const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
+        _ = try built.put(new_at, "+", 1, .{ .colour = .ink, .underline = plus.underline });
+        regions[region_count] = .{ .start = @intCast(new_at), .end = @intCast(new_at + 1), .target = .new_session };
+        region_count += 1;
+    }
+    return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) };
 }
 
 pub const LaunchChoice = union(enum) { reopen: Reference, create, wait };
@@ -4719,10 +4759,8 @@ const Frame = struct {
             count += 1;
         }
         const first = count;
-        for (try controls(gpa, state, width, caps)) |control| {
-            lines[count] = control.segments;
-            count += 1;
-        }
+        lines[count] = (try controls(gpa, state, width, caps)).segments;
+        count += 1;
         var list_at: usize = 0;
         while (list_at < Lines.count(state)) : (list_at += 1) {
             lines[count] = ((try Lines.at(gpa, state, list_at, width, caps, frame)).?).segments;
@@ -4847,7 +4885,7 @@ fn projectionCase4() !void {
     try std.testing.expect(std.mem.indexOf(u8, text, " Active ·") == null);
     var screen = try Frame.of(&state, 80, 24, .{ .depth = .none }, 0);
     defer screen.deinit();
-    try std.testing.expectEqual(Style{ .colour = .quiet, .dim = true }, screen.styleAt(2, 1).?);
+    try std.testing.expectEqual(Style{ .colour = .quiet, .dim = true }, screen.styleAt(1, 1).?);
 }
 
 fn projectionCase5() !void {
@@ -4856,7 +4894,7 @@ fn projectionCase5() !void {
     const text = try screenText(&state, 80, 40, .{});
     defer std.testing.allocator.free(text);
     inline for (.{ " Needs you ·", " Yours ·", " Active ·", " Idle ·", " Finished ·", " Stopped or failed ·", " more" }) |heading| try std.testing.expect(std.mem.indexOf(u8, text, heading) == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "+ New chat") != null);
+    try std.testing.expect(std.mem.startsWith(u8, text, tab_row_80));
     try std.testing.expectEqual(mixed.len, Lines.count(&state));
 }
 
@@ -6017,6 +6055,9 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
     for (expected) |line| try std.testing.expectEqualStrings(line, std.mem.trimEnd(u8, lines.next().?, " "));
 }
 
+/// The tab row of an 80-column list: the tabs on the names' edge, the new-chat mark ending on the ages' edge.
+const tab_row_80 = "   Chats  Archived                                                            +";
+
 fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
     const text = try screenText(state, 80, 24, .{});
     defer std.testing.allocator.free(text);
@@ -6055,7 +6096,7 @@ test "a first line arriving titles its unlabelled row" {
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
     try std.testing.expectEqual(FirstLineRead.unavailable, state.find("f6g7h8".*).?.line);
     try std.testing.expectEqual(FirstLineRead.requested, state.find("p3q4r5".*).?.line);
-    try expectScreenLine(&state, position(&state, "h8q2mz".*).? + 2, "   summarize yesterday's CI failures                                        12m");
+    try expectScreenLine(&state, position(&state, "h8q2mz".*).? + 1, "   summarize yesterday's CI failures                                        12m");
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(2), &.{session("h8q2mz", .{ .working = ago(0) }, .{ .yours = true })}));
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
     const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
@@ -6099,12 +6140,12 @@ test "Host facts change only the counts line, and a row from before a restart st
     defer state.deinit();
     const before = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(before);
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
     _ = try step(&state, .{ .host = .{ .started_at = test_now_s - 20, .slots = 2, .slots_in_use = 2 } });
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
     const after = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(after);
-    try std.testing.expectEqualStrings(before[std.mem.indexOf(u8, before, " + New chat").?..], after[std.mem.indexOf(u8, after, " + New chat").?..]);
+    try std.testing.expectEqualStrings(before[std.mem.indexOf(u8, before, tab_row_80).?..], after[std.mem.indexOf(u8, after, tab_row_80).?..]);
     try std.testing.expect(std.mem.indexOf(u8, after, " ◜ Admitted before the restart") != null);
 }
 
@@ -6572,6 +6613,77 @@ fn activeRosterDuplicates() !void {
     for (&rows) |*row| try std.testing.expectEqual(row.state, state.find(row.reference).?.state);
 }
 
+test "the open chat joins host_link's interest: a poll owes it a read, answered by its scan" {
+    const ref = "c4h4t4".*;
+    {
+        // A link that cannot read yet leaves the chat to poll on its own.
+        var idle: State = undefined;
+        try idle.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+        defer idle.deinit();
+        _ = try step(&idle, .{ .conversation = ref });
+        _ = try step(&idle, .{ .tick = test_now_s * 1000 });
+        try std.testing.expectEqual(ChatReads.own, idle.chatReads());
+    }
+    var state = try testState();
+    defer state.deinit();
+    const start = state.now_ms;
+    // No chat is open: none is owed a read.
+    _ = try step(&state, .{ .tick = start });
+    try std.testing.expectEqual(ChatReads.own, state.chatReads());
+    try std.testing.expect(state.takeChatRead() == null);
+    _ = try step(&state, .{ .conversation = ref });
+    _ = try step(&state, .{ .tick = start });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    const owed = state.takeChatRead().?;
+    // One read in flight: until the chat answers, nothing more is owed and host_link paces it.
+    _ = try step(&state, .{ .tick = start + 100 });
+    try std.testing.expectEqual(ChatReads.linked, state.chatReads());
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = owed, .read = true } } } });
+    // Without a line, the chat's poll falls due every 250 ms.
+    _ = try step(&state, .{ .tick = start + 200 });
+    try std.testing.expectEqual(ChatReads.linked, state.chatReads());
+    _ = try step(&state, .{ .tick = start + 250 });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    const next = state.takeChatRead().?;
+    // A closed chat is owed nothing more, and its late answer changes nothing.
+    _ = try step(&state, .{ .conversation = null });
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = next, .read = false } } } });
+    for (0..4) |at| {
+        _ = try step(&state, .{ .tick = start + 500 + at * 1000 });
+        try std.testing.expectEqual(ChatReads.own, state.chatReads());
+        try std.testing.expect(state.takeChatRead() == null);
+    }
+    // A read owed to one chat is no other's: opening another before its scan starts drops it,
+    // and host_link owes the new chat its own read at once.
+    _ = try step(&state, .{ .conversation = ref });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    const first = state.chat_owed.?.ticket;
+    _ = try step(&state, .{ .conversation = "d5e5f5".* });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    try std.testing.expectEqualStrings("d5e5f5", &state.chat_owed.?.chat);
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = first, .read = true } } } });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    // A chat that closes with its read taken and unanswered, and reopens before the next tick,
+    // is owed a fresh read at once; the departed scan's late answer changes nothing.
+    for ([_]bool{ false, true }) |ticked| for ([_]bool{ false, true }) |answered| {
+        const taken = state.takeChatRead() orelse blk: {
+            _ = try step(&state, .{ .tick = state.now_ms + 250 });
+            break :blk state.takeChatRead().?;
+        };
+        _ = try step(&state, .{ .conversation = null });
+        if (answered) _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken, .read = false } } } });
+        if (ticked) _ = try step(&state, .{ .tick = state.now_ms });
+        _ = try step(&state, .{ .conversation = "d5e5f5".* });
+        try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+        _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken, .read = true } } } });
+        try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    };
+    // Leaving the Overview drops it too.
+    _ = try step(&state, .leave);
+    try std.testing.expectEqual(ChatReads.own, state.chatReads());
+    try std.testing.expect(state.takeChatRead() == null);
+}
+
 test "the overview says when it next needs a tick" {
     var state = try testState();
     defer state.deinit();
@@ -6612,13 +6724,13 @@ fn activeRosterRetry() !void {
     try std.testing.expect(hasEffect(try testWalk(&state), .list));
     try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
     try expectEffects(&.{.{ .read_host = some_ticket }}, try step(&state, .{ .list = .failed }));
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
     var screen = try Frame.of(&state, 80, 24, .{}, 0);
     defer screen.deinit();
-    try expectScreenLine(&state, 2, " ◌ Trace Host shutdown order                                                now");
-    try std.testing.expectEqual(Colour.quiet, screen.styleAt(2, 1).?.colour);
+    try expectScreenLine(&state, 1, " ◌ Trace Host shutdown order                                                now");
+    try std.testing.expectEqual(Colour.quiet, screen.styleAt(1, 1).?.colour);
     _ = try refresh(&state, .not_modified, testToken(1), &.{});
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
 }
 
 fn projectionCase7() !void {
@@ -6775,7 +6887,7 @@ test "the overview's rows draw each band" {
         if (segments.len == 0) continue;
         const text = try screenText(&state, 80, 24, .{});
         defer std.testing.allocator.free(text);
-        try std.testing.expect(std.mem.indexOf(u8, text, " + New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, tab_row_80) != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Host stopped") == null);
         try std.testing.expectEqual(Background.band, segments[0].style.background);
     }
@@ -6787,7 +6899,7 @@ test "the overview's rows draw an empty Store" {
     for ([_]u16{ 40, 80, 200 }) |width| {
         const text = try screenText(&state, width, 24, .{});
         defer std.testing.allocator.free(text);
-        try std.testing.expect(std.mem.startsWith(u8, text, " + New chat") and std.mem.indexOf(u8, text, "Archived\n") != null);
+        try std.testing.expect(std.mem.startsWith(u8, text, "   Chats  Archived") and std.mem.indexOf(u8, text, "New chat") == null);
         try std.testing.expectEqualStrings("", footerRight(&state));
         try std.testing.expect(std.mem.indexOf(u8, text, "new Session ·") == null);
     }
@@ -6799,7 +6911,7 @@ test "the overview's rows draw twenty mixed rows" {
     for ([_]u16{ 80, 200 }) |width| {
         var shown = try Frame.of(&state, width, 60, .{}, 0);
         defer shown.deinit();
-        try std.testing.expectEqual(@as(usize, mixed.len + 2), shown.list.len);
+        try std.testing.expectEqual(@as(usize, mixed.len + 1), shown.list.len);
         const text = try shown.text();
         defer std.testing.allocator.free(text);
         for (mixed) |row| if (row.label) |label| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, label));
@@ -6863,7 +6975,7 @@ test "bidi controls in a title cannot reorder a row" {
 test "untrusted text cannot reach the terminal as control bytes" {
     var state = try opened(&.{session("k7m2qx", .{ .working = ago(5) }, .{ .label = "Bell\x07 and \x1b[31mred" })});
     defer state.deinit();
-    try expectScreenLine(&state, 2, " ◜ Bell? and ?[31mred");
+    try expectScreenLine(&state, 1, " ◜ Bell? and ?[31mred");
 }
 
 test "overview idle rows never fold" {
@@ -7162,7 +7274,7 @@ test "a chat already being archived takes no drop, as Alt-A refuses it" {
     try std.testing.expect(state.carry.carrying and state.carry.dropTarget(&state) == null);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ((try controls(arena.allocator(), &state, 38, .{}))[1].segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
+    for ((try controls(arena.allocator(), &state, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
     for ([_]Click{ .archived, .sessions }) |over| {
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = archiving.reference } } });
         _ = try step(&state, .{ .pointer = .{ .over = over, .phase = .held } });
@@ -7218,18 +7330,46 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         const target: Click = if (archived_row) .sessions else .archived;
         _ = try step(&state, .{ .pointer = .{ .over = if (over_target) target else null, .phase = .held } });
-        const tabs = (try controls(arena.allocator(), &state, 38, caps))[1].segments;
+        const tabs = (try controls(arena.allocator(), &state, 38, caps)).segments;
         const text = try segmentText(arena.allocator(), tabs);
         try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  . drop here") != null);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
         try std.testing.expectEqual(if (over_target) Background.selection else Background.hover, shaded.background);
-        try std.testing.expectEqual(Colour.strong, shaded.colour);
+        // The open filter's tab is emphasis; a drop target is emphasis only while the pointer holds it there.
+        const shaded_is_open = state.archive == (if (archived_row) ArchiveFilter.active else ArchiveFilter.archived);
+        try std.testing.expectEqual(if (over_target or shaded_is_open) Colour.strong else Colour.quiet, shaded.colour);
         const other = try styleOf(tabs, if (archived_row) "Archived" else "Chats");
         try std.testing.expectEqual(Background.ground, other.background);
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
         _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
-        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps))[1].segments);
+        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps)).segments);
         try std.testing.expect(std.mem.indexOf(u8, after, "drop here") == null);
+    };
+}
+
+test "the tab row marks the keyboard cursor with an underline, never a shade, over every cursor and filter" {
+    const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
+    for ([_]ArchiveFilter{ .active, .archived, .all }) |filter| for ([_]Selection{ .sessions, .archived, .new_session, .settings, .{ .session = "aaaaaa".* } }) |cursor| {
+        var state = try opened(&.{a});
+        defer state.deinit();
+        state.archive = filter;
+        state.cursor.selected = cursor;
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const tabs = (try controls(arena.allocator(), &state, 38, .{})).segments;
+        for (tabs) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
+        const chats = try styleOf(tabs, "Chats");
+        const archived = try styleOf(tabs, "Archived");
+        const plus = try styleOf(tabs, "+");
+        try std.testing.expectEqual(filter == .active, chats.bold);
+        try std.testing.expectEqual(filter == .archived, archived.bold);
+        try std.testing.expectEqual(cursor == .sessions, chats.underline);
+        try std.testing.expectEqual(cursor == .archived, archived.underline);
+        try std.testing.expectEqual(cursor == .new_session, plus.underline);
+        try std.testing.expectEqual(if (filter == .active) Colour.strong else Colour.quiet, chats.colour);
+        try std.testing.expectEqual(if (filter == .archived) Colour.strong else Colour.quiet, archived.colour);
+        try std.testing.expectEqual(Colour.ink, plus.colour);
+        try std.testing.expect(!plus.bold);
     };
 }
 
@@ -7249,7 +7389,7 @@ test "archive row marker follows the whole filter and row-state domain" {
         try std.testing.expectEqual(@as(usize, @intFromBool(expected)), std.mem.count(u8, text, marker));
         try std.testing.expect(std.mem.indexOf(u8, text, "[Archived]") == null);
         try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "Archive audit"));
-        try std.testing.expectEqual(selected, (try styleOf(segments, "Archive audit")).bold);
+        try std.testing.expect(!(try styleOf(segments, "Archive audit")).bold);
         if (expected) {
             try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit . archived") != null);
             const style = try styleOf(segments, "archived");
@@ -7266,7 +7406,7 @@ test "archive row marker survives a clipped name without overlapping the age" {
     state.rows.items[0].archive_state = .archived;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try expectRow((try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments, 40, &.{ .{ "A long archived Sess…", .strong }, .{ "· archived", .quiet }, .{ "now", .quiet } });
+    try expectRow((try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments, 40, &.{ .{ "A long archived Sess…", .normal }, .{ "· archived", .quiet }, .{ "now", .quiet } });
 }
 
 const window_test_page = 5;
@@ -8505,8 +8645,8 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         defer arena.deinit();
         const first = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), width, caps, 0)).?;
         const name = try styleOf(first.segments, "Quiet row");
-        try std.testing.expectEqual(selected, name.bold);
-        try std.testing.expectEqual(if (selected) Colour.strong else Colour.normal, name.colour);
+        try std.testing.expect(!name.bold);
+        try std.testing.expectEqual(Colour.normal, name.colour);
         for (first.segments) |segment| try std.testing.expectEqual(quiet, segment.style.dim);
     };
     var empty = try opened(&.{session("newone", .{ .idle = ago(0) }, .{ .first = null })});
@@ -8526,7 +8666,7 @@ test "overview long name truncates while mark and state age remain visible" {
     try std.testing.expectEqualStrings("   abcdefghijklmnopqrstuvwxyzABCDE… now ", try segmentText(arena.allocator(), first));
     try testWalkTo(&state, true);
     const faded = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments;
-    try std.testing.expectEqual(Colour.strong, (try styleOf(faded, "abcdefghijklmnopqrstuvwxyzABCDE…")).colour);
+    try std.testing.expectEqual(Colour.normal, (try styleOf(faded, "abcdefghijklmnopqrstuvwxyzABCDE…")).colour);
 }
 
 test "overview Footer reserves the Upgrade cancellation key before clipping progress" {
@@ -8593,7 +8733,7 @@ test "shared model reads are admitted by core openings and deduplicated across f
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }));
         try std.testing.expect(models(&state).ready);
-        try expectEffects(&.{show}, try openModelConsumer(&state, opening));
+        try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         const revision = models(&state).revision;
         try expectEffects(&.{}, try step(&state, .leave));
@@ -8618,7 +8758,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
             try expectEffects(&.{}, try step(&state, .start_upgrade));
             if (hold != .checking) try std.testing.expect(!hasEffect(try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = if (hold == .blocked) .incompatible else .unchanged } } }), .list_models));
         }
-        const wanted = hold == .active and answer != .complete;
+        const wanted = hold == .active;
         try expectEffects(if (wanted) &.{ .open_settings, .list_models } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         try expectEffects(&.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         // A running Upgrade holds the Host, so the roster waits for its end.
@@ -8632,7 +8772,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         if (hold == .reobserving) {
             _ = try respond(&state, .full, testToken(2), &.{});
             try std.testing.expect(!state.holdsHost());
-            try expectEffects(if (answer == .complete) &.{.open_settings} else &.{ .open_settings, .list_models }, try step(&state, .{ .clicked = .{ .target = .settings } }));
+            try expectEffects(&.{ .open_settings, .list_models }, try step(&state, .{ .clicked = .{ .target = .settings } }));
         }
     };
 }
@@ -9266,7 +9406,7 @@ test "empty chat name and selection agree across listing arrival orders and firs
                     try std.testing.expect(std.mem.indexOf(u8, segment.text, &empty.reference) == null);
                     if (std.mem.indexOf(u8, segment.text, "New chat") != null) {
                         name_found = true;
-                        try std.testing.expect(segment.style.bold);
+                        try std.testing.expect(!segment.style.bold);
                         try std.testing.expectEqual(Colour.strong, segment.style.colour);
                     }
                 }
@@ -9911,14 +10051,13 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
                 const text = try screenText(&state, 80, 24, caps);
                 defer std.testing.allocator.free(text);
                 var lines = std.mem.splitScalar(u8, text, '\n');
-                try std.testing.expectEqualStrings(" + New chat", lines.next().?);
-                try std.testing.expectEqualStrings("   Chats  Archived", lines.next().?);
+                try std.testing.expectEqualStrings(tab_row_80, lines.next().?);
                 try std.testing.expectEqualStrings(expected, lines.next().?);
             }
             state.cursor.selected = .new_session;
             var unselected = try Frame.of(&state, 80, 24, .{}, 0);
             defer unselected.deinit();
-            try std.testing.expectEqual(case.colour, unselected.styleAt(2, 1).?.colour);
+            try std.testing.expectEqual(case.colour, unselected.styleAt(1, 1).?.colour);
         }
     }
     {
@@ -9971,8 +10110,8 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
             const age_text = if (shown.spins) "" else shown.held orelse (Age{ .elapsed = listed.state.since() }).text(&buffer, state.now_ms);
             const expected = [_][]const u8{ prefix, age_text };
             try expectLine(first, width, if (age_text.len == 0) expected[0..1] else expected[0..]);
-            try std.testing.expectEqual(Colour.strong, (try styleOf(first, "A useful Session name")).colour);
-            try std.testing.expect((try styleOf(first, "A useful Session name")).bold);
+            try std.testing.expectEqual(Colour.normal, (try styleOf(first, "A useful Session name")).colour);
+            try std.testing.expect(!(try styleOf(first, "A useful Session name")).bold);
             const first_text = try segmentText(arena.allocator(), first);
             try std.testing.expect(std.mem.startsWith(u8, first_text, " "));
             try std.testing.expect(std.mem.endsWith(u8, first_text, " "));
@@ -10072,14 +10211,16 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         }
         try std.testing.expect(std.mem.indexOf(u8, text, "✓") == null);
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
-        const action = try segmentText(arena.allocator(), ((try controls(arena.allocator(), &state, width, caps))[0]).segments);
-        try std.testing.expect(std.mem.startsWith(u8, action, " + New chat"));
-        try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, action, "New chat").?);
+        const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, width, caps)).segments);
+        try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
+        try std.testing.expect(std.mem.endsWith(u8, tabs, "+ "));
+        try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
+        try std.testing.expect(std.mem.indexOf(u8, tabs, "New chat") == null);
     };
 }
 
 test "OVM-2 overview redraw deadlines follow visible changing content" {
-    try std.testing.expectEqual(@as(u64, 200), spin_interval_ms);
+    try std.testing.expectEqual(@as(u64, 120), spin_interval_ms);
     {
         var rows: [31]Listed = undefined;
         rows[0] = session("w0rk00", .{ .working = ago(0) }, .{ .label = "Write the notes", .yours = true });
@@ -10139,7 +10280,7 @@ test "OVM-2 overview redraw deadlines follow visible changing content" {
         var expected: ?u64 = if (header) case.delay else null;
         if (ages) expected = @min(expected orelse 9_750, 9_750);
         if (working and (screen == .unicode or screen == .indexed or screen == .peer)) {
-            const delay: u64 = if (awake_ms == 1000) 200 else 1;
+            const delay: u64 = if (awake_ms == 1000) 80 else 1;
             expected = @min(expected orelse delay, delay);
         }
         try std.testing.expectEqual(if (expected) |delay| @as(?u64, awake_ms + delay) else null, nextRedrawAt(&state, drawn, caps, awake_ms));
@@ -10842,7 +10983,10 @@ fn creatorActivityWidthCase() !void {
                 };
                 const prefix = text[0..name_start];
                 try std.testing.expectEqual(expected_col, gwidth.gwidth(prefix, .unicode));
-                try std.testing.expectEqual(use_unicode and expected_col > 3, std.mem.indexOf(u8, prefix, "╰") != null);
+                // Nesting indents the mark with its row: the mark sits two cells before the name at every depth.
+                const mark_end = std.mem.trimEnd(u8, prefix, " ");
+                try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else expected_col - 1), gwidth.gwidth(mark_end, .unicode));
+                try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else 1), gwidth.gwidth(std.mem.trim(u8, prefix, " "), .unicode));
                 const trimmed_row = std.mem.trimEnd(u8, text, " ");
                 const age_text = if (use_unicode) change.age else change.ascii_age orelse change.age;
                 if (age_text.len == 0) {
@@ -11145,9 +11289,9 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                 try testWalkTo(&state, stale);
                 state.cursor.selected = selected;
                 state.conversing = conversing;
-                const bold_ref = conversing orelse selected_ref;
-                const expected_selected = D.lineOf(expected, &fixture, bold_ref);
-                const expected_highlight = D.lineOf(expected, &fixture, if (focused) selected_ref else bold_ref);
+                const named_ref = conversing orelse selected_ref;
+                const expected_selected = D.lineOf(expected, &fixture, named_ref);
+                const expected_highlight = D.lineOf(expected, &fixture, if (focused) selected_ref else named_ref);
                 try std.testing.expectEqual(@max(1, visible_count + @intFromBool(gap)), Lines.count(&state));
                 try std.testing.expectEqual(expected_selected, Lines.named(&state));
                 const highlight = Lines.highlighted(&state, focused);
@@ -11180,7 +11324,8 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                         try std.testing.expectEqual(entry.listed.pin_order == null, alternate.pin.pinned);
                         try std.testing.expectEqual(Lines.spins(&state, index, caps), row.spins);
                         const name = if (entry.listed.first == null) "New chat" else entry.listed.label.?;
-                        try std.testing.expectEqual(D.same(bold_ref, entry.listed.reference), (try styleOf(row.segments, name)).bold);
+                        try std.testing.expectEqual(if (D.same(conversing, entry.listed.reference)) Colour.strong else Colour.normal, (try styleOf(row.segments, name)).colour);
+                        try std.testing.expect(!(try styleOf(row.segments, name)).bold);
                         const text = try segmentText(arena.allocator(), row.segments);
                         const marker = if (caps.unicode) " · archived" else " . archived";
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archived and filter != .archived)), std.mem.count(u8, text, marker));
@@ -11244,7 +11389,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         try std.testing.expect(state.cursor.selected == .new_session);
     };
     try D.checkBoundaries();
-    try std.testing.expectEqual(@as(u64, 0x55abcd8ea50af260), bytes_and_styles);
+    try std.testing.expectEqual(@as(u64, 0x94f271db42f900a0), bytes_and_styles);
 }
 
 fn projectionArchivedFullWalkCase() !void {
@@ -11493,25 +11638,27 @@ test "SUI-5 stop_intent" {
 
 test "a layout event decides the reserved rows and a later one replaces them whole" {
     const default_rule = @import("draft_layout.zig").fixedBottom(30, 0, .overview).rule orelse 30;
-    const Case = struct { width: u16, rule: ?u16, host: bool };
+    const Case = struct { width: u16, card: bool, host: bool };
     var state = try opened(&.{});
     defer state.deinit();
     const revision = state.presentation_revision;
     for ([_]Case{
-        .{ .width = 0, .rule = null, .host = false },
-        .{ .width = 80, .rule = null, .host = false },
-        .{ .width = 80, .rule = null, .host = true },
-        .{ .width = 80, .rule = 22, .host = false },
-        .{ .width = 80, .rule = 26, .host = true },
-        .{ .width = 80, .rule = null, .host = false },
+        .{ .width = 0, .card = false, .host = false },
+        .{ .width = 80, .card = false, .host = false },
+        .{ .width = 80, .card = false, .host = true },
+        .{ .width = 80, .card = true, .host = false },
+        .{ .width = 80, .card = true, .host = true },
+        .{ .width = 80, .card = false, .host = false },
     }) |case| {
-        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .sidebar_rule = case.rule, .host_line = case.host } }));
+        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .card = case.card, .host_line = case.host } }));
         const rows = layout(&state);
         if (case.width == 0) {
             try std.testing.expectEqual(Layout{}, rows);
             continue;
         }
-        try std.testing.expectEqual(case.rule orelse default_rule, rows.settings.start);
+        // The card's Settings is its bottom edge, one row; the whole overview's starts at the rule above it.
+        try std.testing.expectEqual(if (case.card) @as(u16, 29) else default_rule, rows.settings.start);
+        try std.testing.expectEqual(if (case.card) @as(u16, 2) else 3, rows.top);
         try std.testing.expectEqual(@as(u16, 30), rows.settings.end);
         try std.testing.expectEqual(@intFromBool(case.host), rows.host.len());
     }
@@ -11600,7 +11747,7 @@ test "the model menu owner asks once per unanswered need and counts a revision o
             .complete => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
         }
         const revision = models(&state).revision;
-        const asks = prior != .asking and prior != .complete;
+        const asks = prior != .asking;
         const list: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
         switch (next) {
             .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .list_models } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
@@ -11617,10 +11764,39 @@ test "the model menu owner asks once per unanswered need and counts a revision o
             .loading_menu => try std.testing.expect(shown.menu != null and !shown.ready),
             .complete_menu, .invalid, .unanswered => try std.testing.expect(shown.ready),
             .leave => try std.testing.expect(shown.menu == null and !shown.ready),
-            .open => try std.testing.expectEqual(prior == .complete, shown.ready),
+            .open => try std.testing.expect(!shown.ready),
             .tick => try std.testing.expectEqual(prior == .invalid or prior == .unanswered or prior == .complete, shown.ready),
         }
     };
+}
+
+test "an open asks the model list again whether the menu is unread, held or loading, and a read in flight is not doubled" {
+    const codex = provider_route.nameOf(.codex);
+    const Held = enum { unread, held, loading };
+    for (std.enums.values(Held)) |held| {
+        var shown_models: Models = .{};
+        defer shown_models.menu.deinit(std.testing.allocator);
+        switch (held) {
+            .unread => {},
+            .held => {
+                shown_models.menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }});
+                shown_models.read = .read;
+            },
+            .loading => {
+                shown_models.menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .pending }});
+                shown_models.read = .read;
+            },
+        }
+        const read = shown_models.read;
+        const loading = shown_models.menu.loading();
+        try std.testing.expect(shown_models.apply(std.testing.allocator, .ask));
+        try std.testing.expect(shown_models.asking);
+        try std.testing.expect(!shown_models.ready());
+        try std.testing.expect(!shown_models.apply(std.testing.allocator, .ask));
+        try std.testing.expect(!shown_models.apply(std.testing.allocator, .{ .refresh = {} }));
+        try std.testing.expectEqual(read, shown_models.read);
+        try std.testing.expectEqual(loading, shown_models.menu.loading());
+    }
 }
 
 test "request status is the newest request of the kind made for the Session" {

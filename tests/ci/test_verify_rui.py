@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import site
 import shutil
@@ -453,30 +454,40 @@ class FramesTest(unittest.TestCase):
 
     def test_full_overview_rejects_blank_wide_chat_and_selects_drawn_row(self):
         is_overview = self.helper["is_full_overview"]
-        split = committed("+ New chat".ljust(40) + "│ chat\nChats  Archived\nSettings", columns=140)
+        split = committed("Chats  Archived".ljust(40) + "│ chat\n Root\nSettings", columns=140)
         self.assertFalse(is_overview(split))
-        full = committed("+ New chat".ljust(41) + " \nChats  Archived\n Root\nSettings", columns=140)
+        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
         self.assertTrue(is_overview(full))
         captured = []
-        capture = types.SimpleNamespace(style=lambda text: types.SimpleNamespace(bold=text == "Root"))
+        def painted(selected, bold):
+            # The selection is the row's tint alone: the label's cell is painted unlike the gap after the Chats tab.
+            rows = ["   Chats  Archived", " Root"]
+            def cell(data, row):
+                tinted = row == 1 and selected
+                return types.SimpleNamespace(data=data, bold=row == 1 and bold, bg=(1, 2, 3) if tinted else None, reverse=False, underline=0)
+            cells = [[cell(data, row) for data in text] for row, text in enumerate(rows)]
+            return types.SimpleNamespace(completed="\n".join(rows), completed_cells=cells,
+                                         style=lambda text: cells[1][1] if text == "Root" else None)
+        self.assertFalse(self.helper["overview_selected"](painted(False, True), "Root"))
+        capture = painted(True, False)
         terminal = types.SimpleNamespace(frame=full, status=None, write=captured.append,
                                          wait=lambda predicate, *_a, **_k: self.assertTrue(predicate(capture)))
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         keys = self.helper["KEYS"]
         self.assertEqual(captured, [keys["Home"] + keys["S-Down"] * 2])
-        gap = committed("+ New chat\nChats  Archived\n\n Root\nSettings", columns=140)
+        gap = committed("Chats  Archived\n\n Root\nSettings", columns=140)
         terminal.frame = gap
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         self.assertEqual(captured[-1], keys["Home"] + keys["S-Down"] * 2)
-        terminal.frame = committed("+ New chat\nChats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
+        terminal.frame = committed("Chats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
         with self.assertRaisesRegex(self.helper["FrameFailure"], "scrolled"):
             self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
 
     def test_full_overview_is_required_at_readiness_and_capture(self):
         state = {"name": "fold", "full_overview": True, "expect": ["Root"]}
-        full = committed("+ New chat".ljust(41) + " \nChats  Archived\n Root\nSettings", columns=140)
+        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
         for separator in ("│", "|"):
-            split = committed("+ New chat".ljust(40) + separator + " chat\nChats  Archived\n Root\nSettings", columns=140)
+            split = committed("Chats  Archived".ljust(40) + separator + " chat\n Root\nSettings", columns=140)
             observed = []
             def wait(predicate, *_args, **_kwargs):
                 for frame in (split, full):
@@ -489,6 +500,23 @@ class FramesTest(unittest.TestCase):
                 record = self.helper["frame_capture"](run, terminal, Path(temp), state, (140, 40), None)
             self.assertFalse(record["ok"])
             self.assertEqual(record["reason"], "state left full overview before capture")
+
+    def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
+        frames = {
+            "tree-unicode": ("   ● Tree root\n     ● Attached worker", "   ● Tree root\n   │ ╰ Attached worker", "   ● Tree root\n   ●   Attached worker"),
+            "tree-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
+            "sidebar-unicode": ("   ● Tree root\n     ● Attached worker", "   ● Tree root\n   │ ╰ Attached worker", "   ● Tree root\n   ●   Attached worker"),
+            "sidebar-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
+        }
+        for name, (indented, guided, mark_left_behind) in frames.items():
+            state = next(item for item in scenario["states"] if item["name"] == name)
+            wide = self.helper["frame_viewport_state"](state, 140, 40)
+            self.assertTrue(wide["expect_regex"], name)
+            for pattern in wide["expect_regex"]:
+                self.assertRegex(indented, pattern, name)
+                self.assertNotRegex(guided, pattern, name)
+                self.assertNotRegex(mark_left_behind, pattern, name)
 
     def test_edge_open_finishes_in_chat_only_on_the_new_version(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
@@ -504,7 +532,7 @@ class FramesTest(unittest.TestCase):
             self.assertEqual(narrow["expect"], ["Allow once", "Deny", "alt+i info"])
             self.assertIn("Opening", narrow["absent"])
             self.assertEqual(before["expect_viewport"], {})
-            split = committed("+ New chat".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
+            split = committed("Chats  Archived".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
             outcomes = []
             terminal = types.SimpleNamespace(frame=split, wait=lambda predicate, *_a, **_k:
                 outcomes.append(predicate(types.SimpleNamespace(frame=split, completed=split.text))))
@@ -1435,14 +1463,22 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
         wide, narrow = states["wide-launch"], states["narrow-launch"]
-        self.assertIn({"wait": "+ New chat"}, wide["steps"])
+        self.assertIn({"wait": "Chats  Archived"}, wide["steps"])
         self.assertIn({"wait": "What shall we work on?", "min_columns": 100}, wide["steps"])
         self.assertEqual(wide["expect"], ["What shall we work on?"])
         self.assertIn("enter open", wide["absent"])
         self.assertEqual(narrow["sizes"], [(46, 30)])
-        self.assertEqual(narrow["expect"], ["+ New chat", "Settings"])
+        self.assertEqual(narrow["expect"], ["Chats  Archived", "Settings"])
         self.assertIn("What shall we work on?", narrow["absent"])
         self.assertIn("enter open", narrow["absent"])
+        self.assertIn("+ New chat", narrow["absent"])
+        failure = self.helper["frame_row_failure"]
+        tabs = "╭──── Chats  Archived ────────────────── + ──╮\n╰──── Settings ─────────────────────── 10 MB ╯"
+        self.assertIsNone(failure(narrow, tabs))
+        self.assertIsNotNone(failure(narrow, " + New chat\n     Chats  Archived\n   Settings"))
+        before = {**narrow, **narrow["comparison"]["before"]}
+        self.assertNotIn("+ New chat", before["absent"])
+        self.assertIsNone(failure(before, " + New chat\n     Chats  Archived\n   Settings"))
 
     def test_settings_frame_opens_the_list_row_and_waits_for_the_page(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1450,7 +1486,7 @@ while True:
         self.assertEqual(state["open"], "overview")
         self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
         self.assertEqual(state["steps"], [
-            {"wait": "+ New chat"},
+            {"wait": "Chats  Archived"},
             {"wait": "What shall we work on?", "min_columns": 100},
             {"keys": ["Esc"]},
             {"gone": "What shall we work on?"},
@@ -1515,7 +1551,7 @@ while True:
                 self.assertEqual(states[name]["steps"], [{"wait": words}])
                 self.assertEqual(states[name]["expect"], [words])
         self.assertEqual(states["tools-running"]["expect"],
-                         ["◝ Build the docs", "Run the slow tests", "\u25aa stop"])
+                         ["◝ Run the slow tests", "\u25aa stop"])
 
     def test_default_frames_cover_keys_reference(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1852,34 +1888,77 @@ while True:
                 build(types.SimpleNamespace())
             self.assertIn("RUI_BUILD_JOBS must be a positive integer", err.getvalue())
 
-    def test_no_screen_build_skips_emulator_and_records_null(self):
+    def test_pinned_build_without_screen_records_null_and_drops_checkout_caches(self):
         build = self.helper["cmd_build"]
-        sha = "a" * 40
         calls = []
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "source"
-            (source / "zig-out/bin").mkdir(parents=True)
-            (source / "zig-out/bin/rui").write_bytes(b"pinned binary")
+            source.mkdir()
+            git = ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+            subprocess.check_call(["git", "init", "-q", str(source)])
+            subprocess.check_call(git + ["commit", "-q", "--allow-empty", "-m", "pinned"])
+            sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+
+            def scratch(*outputs):
+                (source / ".zig-cache/o").mkdir(parents=True, exist_ok=True)
+                for name in outputs:
+                    (source / "zig-out/bin").mkdir(parents=True, exist_ok=True)
+                    (source / "zig-out/bin" / name).write_bytes(name.encode())
 
             def command(argv, **_kwargs):
                 calls.append(argv)
                 if argv[0] == "git":
                     text = "" if "status" in argv else "tree\n" if "HEAD^{tree}" in argv else sha + "\n"
                 else:
+                    if argv[:3] == ["zig", "build", "-Doptimize=ReleaseSafe"]:
+                        scratch("rui")
+                    if argv[:3] == ["zig", "build", "upgrade-fixture"]:
+                        scratch("rui-upgrade-release-fixture")
                     text = "0.17.1\n" if argv[-1] == "version" else ""
                 return types.SimpleNamespace(returncode=0, stdout=text)
 
+            def leftovers():
+                return [name for name in (".zig-cache", "zig-out") if (source / name).exists()]
+
             args = types.SimpleNamespace(sha=sha, source=str(source), repo=None, force=False, pkg_dir=None, no_screen=True)
+            manifest_path = root / "cache/builds" / sha / "manifest.json"
             with patch.dict(os.environ, {"RUI_BUILD_JOBS": "2"}), patch.dict(build.__globals__, {"CACHE": root / "cache"}), patch("subprocess.run", command), \
                     contextlib.redirect_stdout(io.StringIO()):
                 build(args)
-            manifest = json.loads((root / "cache/builds" / sha / "manifest.json").read_text())
-            self.assertIsNone(manifest["screen_library"])
-            self.assertIsNone(manifest["screen_library_sha256"])
-            self.assertEqual([c for c in calls if c[:2] == ["zig", "build"]],
-                             [["zig", "build", "-Doptimize=ReleaseSafe", "-j2", "--summary", "all"]])
-            self.assertTrue(Path(manifest["binary"]).exists())
+                manifest = json.loads(manifest_path.read_text())
+                self.assertIsNone(manifest["screen_library"])
+                self.assertIsNone(manifest["screen_library_sha256"])
+                self.assertEqual([c for c in calls if c[:2] == ["zig", "build"]],
+                                 [["zig", "build", "-Doptimize=ReleaseSafe", "-j2", "--summary", "all"]])
+                self.assertTrue(Path(manifest["binary"]).exists())
+                self.assertEqual(leftovers(), [], "a fresh pinned build drops its scratch")
+                self.assertTrue(source.exists())
+
+                # A later --upgrade request on the cached build compiles its actor in the recorded checkout, even when
+                # it names another clean checkout of the same commit, and that recorded checkout is the one cleaned.
+                other = root / "other"
+                subprocess.check_call(["git", "clone", "-q", str(source), str(other)])
+                args.upgrade = True
+                args.source = str(other)
+                build(args)
+                manifest = json.loads(manifest_path.read_text())
+                self.assertEqual(manifest["source"], str(source))
+                self.assertTrue(Path(manifest["upgrade_actor"]["binary"]).exists())
+                self.assertEqual(leftovers(), [], "a cached --upgrade build drops the scratch its actor compile made")
+
+                # A cached request with nothing to drop is quiet; scratch that cannot be removed is reported and the
+                # usable build still succeeds.
+                args.upgrade = False
+                with contextlib.redirect_stderr(io.StringIO()) as quiet:
+                    build(args)
+                self.assertEqual(quiet.getvalue(), "")
+                (source / ".zig-cache").write_bytes(b"not a directory")
+                with contextlib.redirect_stderr(io.StringIO()) as noisy:
+                    build(args)
+                self.assertIn(f"could not remove build scratch {source / '.zig-cache'}", noisy.getvalue())
+                self.assertTrue(manifest_path.exists())
+                self.assertTrue(Path(manifest["binary"]).exists())
 
     def test_screen_dependent_commands_refuse_before_opening_terminal(self):
         for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
@@ -1930,6 +2009,21 @@ while True:
                                                  "launch_host": restore, "upgrade_actor": lambda _build: None,
                                                  "require_upgrade_fixture_user": lambda: None})
         self.assertEqual(events, ["parent paused", "child entered", "child retired", "child entered", "child retired", "parent restored"])
+
+    def test_single_build_frames_read_the_pinned_commits_recipe(self):
+        source = self.helper["recipe_source"]
+        local = self.helper["HERE"].with_name("frames.json")
+        sha = "b" * 40
+        cases = (
+            ("pinned sha, no scenario", sha, None, ("revision", sha)),
+            ("pinned sha, explicit scenario", sha, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("tree build, no scenario", "tree-" + "c" * 64, None, ("file", local)),
+            ("tree build, explicit scenario", "tree-" + "c" * 64, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("short sha", "b" * 7, None, ("file", local)),
+        )
+        for label, build, scenario, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(source(build, scenario), expected)
 
     def run_frames_scenario(self, scenario, sizes=None, capture_ok=True, only=None, failing_state=None,
                             initial_frames=(COMPOSER,), real_steps=False, hooks=None):
@@ -2071,7 +2165,7 @@ while True:
                 self.assertTrue(records[0]["ok"])
 
     def test_initial_readiness_accepts_editorless_list_and_legacy_prompt(self):
-        listed = " + New chat\n   Settings"
+        listed = "     Chats  Archived\n   Settings"
         self.assertNotIn("What shall we work on?", listed)
         def accepts_list(predicate, _description, **_kwargs):
             self.assertTrue(predicate(types.SimpleNamespace(completed=listed)),
@@ -2079,7 +2173,7 @@ while True:
         self.helper["frame_initial_ready"](types.SimpleNamespace(wait=accepts_list))
         cases = [
             ([listed], None, 1),
-            ([listed.replace("+ New chat", ""), listed], None, 2),
+            ([listed.replace("Chats  Archived", ""), listed], None, 2),
             ([listed.replace("Settings", ""), listed], None, 2),
             ([listed + " Opening…", listed], None, 2),
             ([listed, listed + " Ready"], "Ready", 2),
@@ -2100,7 +2194,7 @@ while True:
 
     def test_initial_readiness_accepts_before_and_after_wording(self):
         def check(predicate, _description, **_kwargs):
-            for label in ("+ New Session", "+ New chat"):
+            for label in ("Sessions  Archived", "Chats  Archived"):
                 with self.subTest(label=label):
                     self.assertTrue(predicate(types.SimpleNamespace(completed=f" {label}\n Settings")))
                     self.assertFalse(predicate(types.SimpleNamespace(completed=f" {label}")))
@@ -2153,7 +2247,7 @@ while True:
                              ("What shall we work on?", "Type a task"),
                              ("Welcome to Rui", "Sign in to Rui")):
             def wait(predicate, _description, **_kwargs):
-                self.assertTrue(predicate(types.SimpleNamespace(completed=f" + New Session\n Settings\n {shown}")))
+                self.assertTrue(predicate(types.SimpleNamespace(completed=f" + New Session\n Sessions  Archived\n Settings\n {shown}")))
             self.helper["frame_initial_ready"](types.SimpleNamespace(wait=wait), first)
         for expected, displayed in (("No chats yet.", "No unarchived Sessions."),
                                     ("What shall we work on?", "Type a task")):
@@ -2177,7 +2271,8 @@ while True:
         )
         cases = [("", False), ("Welcome to Rui", False), (modal, True),
                  (modal + "Opening…", False),
-                 (" + New chat\n   Settings", True), (COMPOSER, True), (" › What shall we work on?", False)]
+                 ("     Chats  Archived\n   Settings", True), (" + New chat\n   Settings", False),
+                 (COMPOSER, True), (" › What shall we work on?", False)]
         cases.extend((modal.replace(label, ""), False) for label in
                      ("Welcome to Rui", "ChatGPT", "API key", "Close"))
 
@@ -2546,7 +2641,7 @@ while True:
         self.assertIsNotNone(failure(state, wrong))
         self.assertIsNone(failure(state, wrong.replace("Old completed answer", "Stopped")))
 
-    def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_above_the_inset(self):
+    def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_on_the_last_row(self):
         states = {state["name"]: state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]}
         for name in ("chat-no-new-session", "chat-sidebar-rows"):
             state = states[name]
@@ -2562,11 +2657,10 @@ while True:
             state = states[name]
             for _, height in state["sizes"]:
                 with self.subTest(state=name, height=height):
-                    footer = "\n" * (height - 2) + "gpt-6.1-sol · high"
-                    self.assertIsNone(failure(state, footer + "\n"))
-                    self.assertIsNotNone(failure(state, "\n" + footer))
-                    self.assertIsNotNone(failure(state, footer + "\n   Settings  │"))
-                    self.assertIsNotNone(failure(state, footer + "\n\n"))
+                    footer = "\n" * (height - 1) + "gpt-6.1-sol · high"
+                    self.assertIsNone(failure(state, footer))
+                    self.assertIsNotNone(failure(state, footer[1:] + "\n   Settings  │"))
+                    self.assertIsNotNone(failure(state, footer[1:] + "\n "))
 
     def test_chat_footer_frames_hide_permanent_info_and_unused_context(self):
         states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
@@ -3275,7 +3369,7 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertFalse(ready(chat("Other chat", ("Upgrade witness",)), "Upgrade witness"))
                         if rule != "┄":
                             # Without its right side the box is not a composer.
-                            broken = chat().replace("retained draft" + " " * 15 + ("|" if rule == "-" else "│"), "no composer")
+                            broken = re.sub("retained draft +" + re.escape("|" if rule == "-" else "│"), "no composer", chat())
                             self.assertNotEqual(broken, chat())
                             self.assertFalse(ready(broken))
                         if split:

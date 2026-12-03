@@ -30,7 +30,7 @@ test "an engine OutOfMemory under configure, a skills reload or a catalog read a
         var create = try store_testing.completeConfiguration("engine-oom", "", workspace, "model-a");
         create.configuration.tools = try .of(&.{"skill"});
         const session = (try storage.configureWithInitialSkills(&create, null, &initial, .{})).accepted.session;
-        const candidate: skills_domain.Capture = .{ .reload = .{ .entries = &.{} } };
+        const candidate: skills_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} } } };
         const binding = if (door == .tool) binding: {
             try store_testing.submitTestMessage(&storage, &tmp, "engine-oom-input", "engine-oom-message", session.slice(), "reload");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

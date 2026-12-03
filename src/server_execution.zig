@@ -34,11 +34,13 @@ const protocol = @import("protocol.zig");
 const ScratchBudget = @import("ScratchBudget.zig");
 const wire_request = @import("wire_request.zig");
 const retry_policy = @import("retry_policy.zig");
+const transport_policy = @import("transport_policy.zig");
 const store_module = @import("store.zig");
 const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const model_refusals = @import("model_refusals.zig");
 const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
 const host_drain = @import("host_drain.zig");
@@ -51,7 +53,7 @@ const environment = @import("environment.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const child_environment = @import("child_environment.zig");
 const find_tools = @import("find_tools.zig");
-const h2 = @import("h2");
+const http = @import("http");
 const read_transcript = @import("read_transcript.zig");
 const session_skills = @import("session_skills.zig");
 const agents_md = @import("agents_md.zig");
@@ -223,7 +225,99 @@ const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
     purpose: store_module.ModelOperationKind = undefined,
+    model: model_refusals.Model = .{},
 };
+
+const model_unavailable_code = "provider_model_unavailable";
+
+// What one turn's outcome says about its model. Every outcome reaches the memory through noteModelOutcome,
+// whether it arrived as an HTTP failure or as a decoded stream rejection (HTTP 200 with response.failed).
+// `none` is no evidence: the output was never decoded (acquisition failure, retained cleanup, schema rejection).
+const ModelOutcome = enum { served, refused, unrelated, none };
+
+fn modelOutcome(code: []const u8) ModelOutcome {
+    return if (std.mem.eql(u8, code, model_unavailable_code)) .refused else .unrelated;
+}
+
+// Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
+// Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
+fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
+    const turn = routed orelse return;
+    switch (outcome) {
+        .served => usage.succeedModel(turn.provider, model.slice(), turn.epoch),
+        .refused => usage.refuseModel(turn.provider, model.slice(), turn.epoch),
+        .unrelated, .none => {},
+    }
+}
+
+test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    noteModelOutcome(&usage, null, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, null, model, .refused);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .refused);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelated rejection leaves the memory as it was; a served turn clears a refusal at its epoch" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    // Both encodings carry the same code: an HTTP 404 model_not_found and a streamed response.failed model_not_found.
+    const http_refusal = modelOutcome(model_unavailable_code);
+    const streamed_refusal = modelOutcome(model_unavailable_code);
+    try std.testing.expectEqual(ModelOutcome.refused, http_refusal);
+    try std.testing.expectEqual(http_refusal, streamed_refusal);
+
+    noteModelOutcome(&usage, routed, model, http_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("malformed_provider_output"));
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, streamed_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "MRF-14 a completion that never decoded its output records no evidence, so a remembered refusal survives acquisition failure, retained cleanup and schema rejection; accepted output clears it" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    // Each non-serving path of completeSuccessfulTransfer returns `.none` (or a decoded non-refusal) before any memory write.
+    const undecoded_paths = [_]ModelOutcome{
+        .none, // response metadata or event data acquisition failed after HTTP 200 (cleanup)
+        .none, // response metadata or event data unlink failed (named_scratch retained for cleanup)
+        .none, // output schema rejection before decoding (cleanup)
+        .none, // contradictory envelope rejected at settlement, after decoding (cleanup)
+        .unrelated, // decoded rejection with a code other than a refusal
+    };
+    for (undecoded_paths) |outcome| {
+        usage.refuseModel(codex, "gpt-6.1-sol", 4);
+        noteModelOutcome(&usage, routed, model, outcome);
+        try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    }
+    // A decoded refusal records the refusal at its epoch; accepted output is the only outcome that clears it.
+    noteModelOutcome(&usage, routed, model, modelOutcome(model_unavailable_code));
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
 
 const ProviderSlot = struct {
     owner: AttemptOwner,
@@ -279,6 +373,7 @@ const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     purpose: ?store_module.ModelOperationKind = null,
+    model: model_refusals.Model = .{},
 };
 
 const ModelAuthenticatingSlot = struct {
@@ -312,7 +407,7 @@ const PendingFailure = struct {
         self.report = failure.report().*;
         if (failure.diagnostic()) |detail| self.diagnostic.set(detail) catch unreachable;
         switch (failure) {
-            .uncorrelated => {},
+            .uncorrelated, .unanswered => {},
             .correlated => |record| self.request_id = record.request_id,
             .rejected => |record| self.request_id = record.request_id,
         }
@@ -322,6 +417,7 @@ const PendingFailure = struct {
     fn value(self: *const PendingFailure) store_module.ModelFailure {
         return switch (self.kind) {
             .uncorrelated => .{ .uncorrelated = self.code.slice() },
+            .unanswered => .{ .unanswered = .{ .code = self.code.slice(), .report = self.report } },
             .correlated => .{ .correlated = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report } },
             .rejected => .{ .rejected = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report, .diagnostic = self.diagnostic.slice() } },
         };
@@ -451,8 +547,8 @@ fn moveSlot(
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
-const testing_parts = if (@import("builtin").is_test) struct {
-    fn sharedOf(host: *Fixture) Shared {
+pub const testing_parts = if (@import("builtin").is_test) struct {
+    pub fn sharedOf(host: *Fixture) Shared {
         return .{
             .io = host.io,
             .allocator = host.allocator,
@@ -468,7 +564,7 @@ const testing_parts = if (@import("builtin").is_test) struct {
         };
     }
 
-    fn settingsOf(host: *const Fixture) Settings {
+    pub fn settingsOf(host: *const Fixture) Settings {
         return .{
             .limits = host.limits,
             .providers = host.providers,
@@ -863,6 +959,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
+                run.shared.store.settleForLines() catch |err| {
+                    run.shared.lifecycle.fenceDispatch("live line settlement", err);
+                    break;
+                };
                 if (heap_release.due(slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
                 const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
                 const kind_ms: u32 = switch (kind) {
@@ -1337,15 +1437,15 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     var headers: providers.Headers = .{};
     defer headers.deinit();
     var source: ?store_module.ModelCatalogSource = null;
-    var fields: [1]h2.Field = undefined;
-    const request_fields: []const h2.Field = if (listingCredential(run, kind)) |credential| fields: {
+    var fields: [1]http.Field = undefined;
+    const request_fields: []const http.Field = if (listingCredential(run, kind)) |credential| fields: {
         try credential.fields(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
         work.credential = headers.takeCredential();
         break :fields headers.fields();
     } else fields: {
         source = try run.shared.store.readModelCatalogSource();
         if (source) |*saved| if (saved.etag) |*etag| {
-            fields[0] = h2.Field{ .name = "if-none-match", .value = etag.slice() };
+            fields[0] = http.Field{ .name = "if-none-match", .value = etag.slice() };
             break :fields &fields;
         };
         break :fields &.{};
@@ -2415,6 +2515,7 @@ fn advanceModelPreparation(
         },
         .prepared => |request| {
             owner.purpose = preparation.settings.operation;
+            owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
             const leased = run.settings.providers.get(request.provider).?.credential.leased();
@@ -2606,7 +2707,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.? },
+        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
         .rejection = served.credential.rejection(lease),
     });
     const active = &slot.provider;
@@ -2729,10 +2830,13 @@ fn completeTransfer(
             .request_id = active.transfer.requestId(),
         });
     }
+    // Capture the routed turn while the transfer is live: completeSuccessfulTransfer retires it.
+    const routed = active.transfer.routedTurn();
     switch (decision) {
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
-            switch (completed) {
+            noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
+            switch (completed.next) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
                 .named_scratch => |scratch| {
@@ -2747,6 +2851,7 @@ fn completeTransfer(
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
+            noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
@@ -2778,13 +2883,29 @@ fn completeTransfer(
                     .length = response.length,
                     .transfer = if (completion.outcome == .response_capture_failed) .capture_failed else .interrupted,
                 }, .{ .binding = owner.binding, .code = code, .request_id = active.transfer.requestId() });
-                settleFailure(run, owner.token, owner.binding, .{ .uncorrelated = code }, disposition);
+                const unanswered: store_module.ModelFailure = if (transport_policy.unansweredWords(completion.outcome)) |words|
+                    .{ .unanswered = .{ .code = code, .report = unansweredReport(if (routed) |key| key.provider.slice() else null, words) } }
+                else
+                    .{ .uncorrelated = code };
+                settleFailure(run, owner.token, owner.binding, unanswered, disposition);
             }
         },
     }
     active.transfer.deinit();
     retireAnsweredResponse(&answered_response);
     finishCustodyNow(run, slot);
+}
+
+/// The turn's report names the connection that failed, so a later change of the chat's connection cannot rename it.
+fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_report.Report {
+    var line: [@import("connection.zig").max_name_bytes + 2 + 64]u8 = undefined;
+    const text = if (connection_name) |name| std.fmt.bufPrint(&line, "{s}: {s}", .{ name, words }) catch words else words;
+    return .ofMessage(text);
+}
+
+test "an unanswered failure's report names the connection that failed" {
+    try std.testing.expectEqualStrings("openai: connection refused", unansweredReport("openai", "connection refused").message.text.slice());
+    try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
 fn failureClass(
@@ -2810,11 +2931,23 @@ const RejectedCompletion = struct {
     request_id: protocol.Bounded(256),
 };
 
-const SuccessfulCompletion = union(enum) {
-    cleanup,
-    rejected: RejectedCompletion,
-    named_scratch: named_scratch.Owner,
+// One owner decides both halves of a successful transfer's completion, from the same point in the flow:
+// `model` is what the output proves about the model (see ModelOutcome), and `next` is where the attempt goes.
+// The disposition never implies the outcome, so a cleanup after an undecoded stream records no evidence.
+const SuccessfulCompletion = struct {
+    model: ModelOutcome,
+    next: union(enum) {
+        cleanup,
+        rejected: RejectedCompletion,
+        named_scratch: named_scratch.Owner,
+    },
 };
+
+/// The disposition that hands a retained named scratch owner to the lifecycle, shared by every acquisition that can
+/// retain one, so each site names the same arm the same way.
+fn retainedScratchNext(retained: named_scratch.Owner) @FieldType(SuccessfulCompletion, "next") {
+    return @unionInit(@FieldType(SuccessfulCompletion, "next"), "named_scratch", retained);
+}
 
 noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rejected: *RejectedCompletion, http_status: u16) void {
     const owner = slot.provider.owner;
@@ -2857,7 +2990,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     const rejected: failed_responses.Source = .{ .file = response.file, .length = response.length, .transfer = .complete };
     if (model_adapter.outputSchemaRejection(structured_output, response.length)) |rejection| {
         rejectOutputSchema(run, rejected, &answered, rejection, http_status);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     }
 
     var metadata_name_buffer: [96]u8 = undefined;
@@ -2881,12 +3014,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     ) catch |err| {
         if (retained_metadata) |retained| {
             run.shared.lifecycle.retainDispatchFence("response metadata unlink", err);
-            return .{ .named_scratch = retained };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response metadata acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_metadata_exhausted", null, http_status));
         answered.fail("response_metadata_exhausted", .empty, .ordinary);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     };
     defer metadata.deinit();
     var data_name_buffer: [96]u8 = undefined;
@@ -2896,12 +3029,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err| {
         if (retained_data) |retained| {
             run.shared.lifecycle.retainDispatchFence("response data unlink", err);
-            return .{ .named_scratch = retained };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response data acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_data_exhausted", null, http_status));
         answered.fail("response_data_exhausted", .empty, .ordinary);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     };
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
@@ -2914,14 +3047,17 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .accepted => |*value| value,
         .rejected => {
             response_owned = false;
-            return .{ .rejected = .{ .response = response, .request_id = answered.request_id } };
+            return .{
+                .model = modelOutcome(workspace.interpretation.rejected.code),
+                .next = .{ .rejected = .{ .response = response, .request_id = answered.request_id } },
+            };
         },
     };
     const validated = &accepted.output;
     run.shared.probes.traceOperation("validation_completed", owner.binding);
     if (comptime test_pause.enabled) reachModel(run, .model_result_ready, owner.binding);
     run.shared.probes.holdAt(.{ .model_result = owner.binding });
-    if (!run.custody.claimTerminalDelivery(owner.token)) return .cleanup;
+    if (!run.custody.claimTerminalDelivery(owner.token)) return .{ .model = .served, .next = .cleanup };
     var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
     workspace.settlement = .{
         .source = validated.source,
@@ -2944,10 +3080,11 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         } else {
             run.shared.lifecycle.fenceDispatch("model output import", err);
         }
-        return .cleanup;
+        // A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
+        return .{ .model = if (err == error.InvalidProviderEnvelope) .none else .served, .next = .cleanup };
     };
     run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
-    return .cleanup;
+    return .{ .model = .served, .next = .cleanup };
 }
 
 noinline fn rejectOutputSchema(
@@ -3383,7 +3520,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     const models_url = "http://127.0.0.1:1/v1/models";
     var served: providers.Providers = .{};
     served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:1/responses", .credential = .{ .chatgpt_device = .{ .path = path, .refresh = .synthetic } } }) catch unreachable;
-    served.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:1/v1/responses", .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .live_list = true }) catch unreachable;
+    served.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:1/v1/responses", .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .list = .chatgpt_plan }) catch unreachable;
     const plan_source = served.get(provider_route.nameOf(.chatgpt)).?.credential.signIn().?;
     const device_source = served.get(provider_route.nameOf(.codex)).?.credential.signIn().?;
     var records: [1]execution.CustodyRecord = @splat(.{});
@@ -3659,7 +3796,7 @@ test "HTTP error capture retires before execution custody" {
         errdefer if (slot == .provider) slot.provider.transfer.deinit();
         const body = if (kind == 2) "{\"error\":{\"code\":\"invalid_api_key\"}}" else "{\"error\":{\"code\":\"context_length_exceeded\"}}";
         const response = &slot.provider.transfer.response;
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
         try response.file.writeStreamingAll(io, body);
         try response.seal(io, false, body.len);
         Boundary.response_fd = response.file.handle;
@@ -3801,7 +3938,7 @@ test "forced refresh captures retire before custody publication across Store cla
         const body = "{\"error\":{\"code\":\"invalid_api_key\"}}";
         const response = &fixture.slot.provider.transfer.response;
         try std.testing.expectEqual(@as(usize, @sizeOf(PendingFailure)), response.workspace.len);
-        try std.testing.expectEqual(h2.Verdict.accept, fixture.reactor.observe(&fixture.slot.provider.transfer.stream, .{ .body = body.len }));
+        try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&fixture.slot.provider.transfer.stream, .{ .body = body.len }));
         try response.file.writePositionalAll(io, body, 0);
         try response.seal(io, false, body.len);
         try std.testing.expectEqual(@as(u64, @max(@sizeOf(PendingFailure), body.len)), response.charged);
@@ -3936,7 +4073,7 @@ test "cleanup publication follows complete execution retirement" {
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try store_module.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
     const arguments = "{\"description\":\"Print test marker\",\"cmd\":\"printf x\",\"timeout_ms\":1000}";
     const content = try store_module.testingPublicProjection(&storage, &tmp, &.{.{
@@ -4397,7 +4534,7 @@ test "compound admission preflight releases transient custody and cancels its re
         var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite3", .{root});
         var storage: store_module.Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try store_module.opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         const session = try store_module.testing.configureTestSession(&storage, "preflight-config");
         try store_module.testing.answerTestTurn(&storage, &tmp, session.slice(), "preflight-prior", &.{.{ .encoded = "prior", .decoded = "prior" }});
@@ -4521,7 +4658,7 @@ test "no-work admission restores only its temporary custody reservation" {
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite3", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
 
     const Kind = enum { bash, retry, message, tool_continuation };
@@ -4598,7 +4735,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
             const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
             var storage: store_module.Store = undefined;
-            try storage.open(std.testing.io, database, root);
+            try store_module.opening.open(&storage, std.testing.io, database, root);
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
@@ -4825,7 +4962,7 @@ test "preparing slots belong to their live preparations" {
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try store_module.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
@@ -5140,7 +5277,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
 
 test "an encode failure settles unanswered and releases request scratch" {
     const CountedEndpoint = struct {
-        peer: *h2.testing.Peer,
+        peer: *http.testing.Peer,
         reactor: provider.Reactor,
         credentials: provider.Credentials,
         requests: usize,
@@ -5148,10 +5285,10 @@ test "an encode failure settles unanswered and releases request scratch" {
         fn init(self: *@This(), root: []const u8, budget: ScratchBudget) !void {
             self.requests = 0;
             const Counter = @This();
-            self.peer = try h2.testing.Peer.start(std.testing.allocator, .{
+            self.peer = try http.testing.Peer.start(std.testing.allocator, .{
                 .context = self,
                 .on_request = struct {
-                    fn received(peer: *h2.testing.Peer, stream: *h2.testing.Peer.Stream) void {
+                    fn received(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
                         const counter: *Counter = @ptrCast(@alignCast(peer.options.context.?));
                         counter.requests += 1;
                         peer.respond(stream, 200, "ok");
@@ -5237,7 +5374,7 @@ test "an encode failure settles unanswered and releases request scratch" {
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
         var storage: store_module.Store = undefined;
-        try storage.open(std.testing.io, database, root);
+        try store_module.opening.open(&storage, std.testing.io, database, root);
         defer storage.close() catch unreachable;
         var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
         var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
@@ -5557,7 +5694,7 @@ test "catalog answer slims saves and a 304 keeps its generation and facts" {
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/catalog.sqlite3", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     const fixture = "{\"openai\":{\"models\":{\"catalog-test\":{\"limit\":{\"context\":123}}}}}";
     var work: ListingWork = .{ .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };
@@ -6293,7 +6430,7 @@ test "pending compound overflow advances round robin while another completion se
     try transfer.start(&reactor, &request, normal.binding, .{ .response_workspace_bytes = body.len }, &retained);
     moveSlot(&fixture.run, &fixture.slots[2], .provider, .{ .owner = normal, .transfer = transfer });
     try fixture.slots[2].provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&fixture.slots[2].provider.transfer.stream, .{ .body = body.len }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fixture.slots[2].provider.transfer.stream, .{ .body = body.len }));
     try fixture.slots[2].provider.transfer.response.seal(std.testing.io, false, body.len);
     completeTransfer(&fixture.run, work, &fixture.slots[2], .{ .transfer = &fixture.slots[2].provider.transfer, .outcome = .{ .transport_finished = .{ .disposition = .success, .http_status = 200 } }, .queued_after = 0 });
     try std.testing.expect(fixture.slots[2] == .free);
@@ -6405,12 +6542,12 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
         try transfer.start(&reactor, &request, owner.binding, .{ .response_workspace_bytes = @sizeOf(PendingFailure) }, &retained);
         const slot = &fixture.slots[0];
         moveSlot(&fixture.run, slot, .provider, .{ .owner = owner, .transfer = transfer });
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
             .kind = .final,
             .status = status,
             .fields = &.{.{ .name = "x-request-id", .value = correlation }},
         } }));
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
         try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
         try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
         const response_fd = slot.provider.transfer.response.file.handle;

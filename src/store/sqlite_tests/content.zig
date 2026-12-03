@@ -1,6 +1,7 @@
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
+const test_poll = @import("test_poll");
 const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const store_access = @import("../access.zig");
@@ -62,8 +63,8 @@ test "interleaved large content readers bound repeated SQLite page reads" {
     try importCommittedForTesting(&storage, first);
     try importCommittedForTesting(&storage, second);
     var readers: [2]ContentReader = undefined;
-    readers[0].open(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(first) }));
-    readers[1].open(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(second) }));
+    readers[0].openStream(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(first) }));
+    readers[1].openStream(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(second) }));
     defer for (&readers) |*reader| reader.close();
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     readers[0].window.allocator = failing.allocator();
@@ -221,4 +222,134 @@ test "real SQLite full during import publishes no canonical prefix" {
     try std.testing.expect((try store_testing.observeCommandForTesting(&reopened, "full-import")).status == .absent);
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&reopened, "SELECT count(*) FROM session", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&reopened, "SELECT count(*) FROM content WHERE byte_length=131072", .{}));
+}
+
+test "a corrupt final content window fences a writer already waiting on the Store" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const bytes = "expected";
+    try importCommittedForTesting(&storage, bytes);
+    var reader: ContentReader = undefined;
+    reader.open(try storage.openContent(.{ .length = bytes.len, .digest = protocol.contentDigest(bytes) }));
+    defer reader.close();
+    var result: [bytes.len]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try reader.readRange(0, result[0..3]));
+    try sqlite.exec(storage.sqliteDatabase(), "UPDATE content SET payload=zeroblob(byte_length)");
+    const generation = storage.commit_generation.load(.acquire);
+    const rows = try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT count(*) FROM content");
+    const Contention = struct {
+        storage: *Store,
+        go: std.Io.Event = .unset,
+        waiting: bool = false,
+        failure: ?anyerror = null,
+
+        fn write(self: *@This()) void {
+            self.go.waitUncancelable(std.testing.io);
+            self.storage.queue().write(importCommittedForTesting, .{ self.storage, "writer-behind-corrupt-content" }) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn writerQueued(self: *const @This()) bool {
+            return self.storage.queue().writeWaiting();
+        }
+
+        fn duringBlobOpen(context: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.waiting) return 0;
+            const clock_io = std.testing.io;
+            std.debug.assert(self.storage.queue().owned());
+            self.go.set(clock_io);
+            test_poll.waitUntil(clock_io, test_poll.after(clock_io, .fromSeconds(5)), self, writerQueued) catch return 1;
+            self.waiting = true;
+            return 0;
+        }
+    };
+    var contention: Contention = .{ .storage = &storage };
+    {
+        const writer = try std.Thread.spawn(.{}, Contention.write, .{&contention});
+        defer {
+            contention.go.set(io);
+            writer.join();
+            c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
+        }
+        c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, Contention.duringBlobOpen, &contention);
+        try std.testing.expectError(error.CorruptStore, reader.readRange(3, result[3..]));
+    }
+    try std.testing.expect(contention.waiting);
+    try std.testing.expectEqual(@as(?anyerror, error.StoreFenced), contention.failure);
+    try std.testing.expectEqual(generation, storage.commit_generation.load(.acquire));
+    try std.testing.expectEqual(rows, try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT count(*) FROM content"));
+    try std.testing.expect(storage.isFenced());
+}
+
+test "content prefetch follows read intent and strict logical or encoded extent threshold" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const threshold = 1024 * 1024;
+    const source = try std.testing.allocator.alloc(u8, threshold + 1);
+    defer std.testing.allocator.free(source);
+    for (source, 0..) |*byte, index| byte.* = @truncate(index);
+    for ([_]struct { length: usize, intent: content_domain.ReadIntent, copied: u64 }{
+        .{ .length = 512, .intent = .{ .stream = null }, .copied = 32 },
+        .{ .length = threshold, .intent = .{ .stream = null }, .copied = 32 },
+        .{ .length = threshold + 1, .intent = .range, .copied = 32 },
+        .{ .length = threshold + 1, .intent = .{ .stream = null }, .copied = 128 * 1024 },
+        .{ .length = 512, .intent = .{ .stream = threshold + 1 }, .copied = 495 },
+    }, 0..) |test_case, index| {
+        const bytes = source[0..test_case.length];
+        if (index < 3) try importCommittedForTesting(&storage, bytes);
+        const location = try storage.openContent(.{ .length = bytes.len, .digest = protocol.contentDigest(bytes) });
+        const start = 17;
+        var read: ContentReader = .{ .store = location.store, .window = .of(location.content_id, location.reference, test_case.intent) };
+        const before = storage.testing_content_work.blob.load(.monotonic);
+        const closes = storage.testing_content_work.closes.load(.monotonic);
+        var scratch: [16]u8 = undefined;
+        for ([_]usize{ start, start + scratch.len }) |at| {
+            try std.testing.expectEqual(scratch.len, try read.read(at, &scratch));
+            try std.testing.expectEqualSlices(u8, bytes[at..][0..scratch.len], &scratch);
+        }
+        read.close();
+        try std.testing.expectEqual(test_case.copied, storage.testing_content_work.blob.load(.monotonic) - before);
+        try std.testing.expectEqual(closes + 1, storage.testing_content_work.closes.load(.monotonic));
+    }
+}
+
+test "empty canonical content receives its digest verdict without source reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    try importCommittedForTesting(&storage, "");
+    const good = protocol.contentDigest("");
+    const bad = protocol.contentDigest("different bytes");
+    const before = storage.testing_content_work.blob.load(.monotonic);
+    {
+        var reader: ContentReader = undefined;
+        reader.openStream(try storage.openContent(.{ .length = 0, .digest = good }));
+        defer reader.close();
+        try std.testing.expectEqual(@as(usize, 0), try reader.read(0, &.{}));
+    }
+    {
+        const raw = storage.sqliteDatabase();
+        const update = try sqlite.prepare(raw, "UPDATE content SET digest=?1 WHERE digest=?2 AND byte_length=0");
+        defer _ = c.sqlite3_finalize(update);
+        try sqlite.bindBlob(update, 1, &bad);
+        try sqlite.bindBlob(update, 2, &good);
+        try sqlite.expectDone(update);
+    }
+    var reader: ContentReader = undefined;
+    reader.open(try storage.openContent(.{ .length = 0, .digest = bad }));
+    defer reader.close();
+    try std.testing.expectError(error.CorruptStore, reader.read(0, &.{}));
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectEqual(before, storage.testing_content_work.blob.load(.monotonic));
 }

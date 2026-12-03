@@ -561,8 +561,8 @@ pub const Replies = struct {
             self.lifecycle.fenceDispatch("model catalog", err);
             return refuse(fd, 500, .invocation_error, "canonical_store_failure");
         };
-        if (request.mode == .list) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts), renderModelList, .{ self.lists, facts });
-        return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts), renderModelRefresh, .{ self.lists, self.instance, request, generation, facts });
+        if (request.mode == .list) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts), renderModelList, .{ self.lists, self.usage, facts });
+        return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts), renderModelRefresh, .{ self.lists, self.usage, self.instance, request, generation, facts });
     }
 
     pub fn readSkillSuggestions(self: *Replies, allocator: std.mem.Allocator, scope: @import("skill_suggestions.zig").Scope, prefix: []const u8) !@import("skill_suggestions.zig").Page {
@@ -735,6 +735,54 @@ test "CM-67 host info reads each served connection's usage by its name, in serve
     try std.testing.expectEqual(@as(u64, 9), readings[1].?.observed_at);
 }
 
+test "MRF-10 the model-list reply marks a model under the connection that refused it, a success clears the mark, and a newer epoch ends it" {
+    const io = std.testing.io;
+    const providers_module = @import("providers.zig");
+    const catalog = @import("model_catalog.zig");
+    const work = connection.Name.parse("work").?;
+    const home = connection.Name.parse("home").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
+    try served.table.set(home, .{ .endpoint = "https://home.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-home" } } });
+    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    defer lists.deinit();
+    var usage: ConnectionUsage = .init(io);
+    const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
+    const sol = "{\"id\":\"gpt-6-sol\",\"known\":true,\"refused\":";
+    var bytes: [8192]u8 = undefined;
+
+    usage.begin(work, 1);
+    usage.begin(home, 1);
+    usage.refuseModel(work, "gpt-6-sol", 1);
+    {
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try std.testing.expectEqualStrings(
+            protocol.model_list_reply.head ++
+                "[{\"connection\":\"work\",\"source\":\"catalog\",\"models\":[" ++ sol ++ "[\"work\"]}]}," ++
+                "{\"connection\":\"home\",\"source\":\"catalog\",\"models\":[" ++ sol ++ "[]}]}]" ++
+                protocol.model_list_reply.tail,
+            out.buffered(),
+        );
+    }
+
+    usage.succeedModel(work, "gpt-6-sol", 1);
+    {
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"refused\":[\"work\"]") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), sol ++ "[]") != null);
+    }
+
+    usage.refuseModel(work, "gpt-6-sol", 1);
+    usage.begin(work, 2);
+    {
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"refused\":[\"work\"]") == null);
+    }
+}
+
 test "preset overlay retains or replaces the whole preferences object" {
     var base: wire_request.Configuration = .{ .preferences = .{} };
     base.preferences.?.reasoning_effort.state = .value;
@@ -800,13 +848,13 @@ test "settings readiness discovers the canonical Store only through host info" {
     }
 }
 
-fn renderModelList(out: protocol.JsonOut, lists: *ModelLists, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
+fn renderModelList(out: protocol.JsonOut, lists: *ModelLists, usage: *ConnectionUsage, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     out.writer.writeAll(protocol.model_list_reply.head) catch return error.BufferTooLarge;
-    _ = lists.render(out.writer, facts, null) catch return error.BufferTooLarge;
+    _ = lists.render(out.writer, facts, usage, null) catch return error.BufferTooLarge;
     out.writer.writeAll(protocol.model_list_reply.tail) catch return error.BufferTooLarge;
 }
 
-fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, instance_id: protocol.InstanceId, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
+fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *ConnectionUsage, instance_id: protocol.InstanceId, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     const writer = out.writer;
     writer.writeAll(protocol.model_refresh_reply.head) catch return error.BufferTooLarge;
     var status: []const u8 = "accepted";
@@ -815,7 +863,7 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, instance_id: pr
             status = "stale_instance";
             writer.writeAll("[]") catch return error.BufferTooLarge;
         } else {
-            const result = lists.render(writer, facts, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
+            const result = lists.render(writer, facts, usage, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
             status = @tagName(result);
             if (result != .succeeded and result != .failed) writer.writeAll("[]") catch return error.BufferTooLarge;
         }
@@ -853,7 +901,7 @@ test "INS-5 activity content stream native delivery reads each byte once and clo
     var path_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     const expected = @as([8189]u8, @splat('x')) ++ @as([257 * "é中🙂\n\\\"/".len]u8, @bitCast(@as([257]["é中🙂\n\\\"/".len]u8, @splat("é中🙂\n\\\"/".*)))) ++ "tail";
     const projected = try store_module.testingPublicProjection(&storage, &tmp, &.{
@@ -951,7 +999,7 @@ test "presets seed configure before Store validation and idempotency" {
     var path_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
@@ -1392,7 +1440,7 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     const configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
     const configured = try storage.configure(&configure, .{});
@@ -1626,7 +1674,7 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
     try lease.paths.scratch.set(root);
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
     var host_parts: TestParts = undefined;

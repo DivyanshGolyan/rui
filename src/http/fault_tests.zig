@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const c = @import("h2_c");
 const Peer = @import("testing/Peer.zig");
 const Faults = @import("testing/Faults.zig");
@@ -15,7 +15,7 @@ const max_rounds = 3000;
 const max_idle_ready_drives = 40;
 
 const Request = struct {
-    stream: h2.Stream = .idle,
+    stream: http.Stream = .idle,
     id_text: [4]u8 = undefined,
     id_len: usize = 0,
     body: []u8 = &.{},
@@ -175,7 +175,7 @@ const Run = struct {
         self.counts.goaway += 1;
     }
 
-    pub fn observe(self: *Run, stream: *h2.Stream, event: h2.Event) h2.Verdict {
+    pub fn observe(self: *Run, stream: *http.Stream, event: http.Event) http.Verdict {
         const request: *Request = @fieldParentPtr("stream", stream);
         _ = self;
         if (request.cancelled) request.events_after_cancel += 1;
@@ -253,7 +253,7 @@ fn runSeed(seed: u64, totals: *Totals) !void {
     });
     defer peer.stop();
 
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(allocator, std.testing.io, .{
         .stream_capacity = capacity,
         .inactivity_ns = 60 * std.time.ns_per_s,
@@ -269,9 +269,9 @@ fn runSeed(seed: u64, totals: *Totals) !void {
         .cut = percents[random.uintLessThan(usize, percents.len)],
         .cut_span = spans[random.uintLessThan(usize, spans.len)],
     });
-    h2.test_access.engineOf(&client).env.faults = &faults;
+    http.test_access.engineOf(&client).env.faults = &faults;
     defer for (requests[0..count]) |*request| {
-        if (h2.test_access.recordOf(&request.stream).state != .idle) client.cancel(&request.stream);
+        if (http.test_access.recordOf(&request.stream).state != .idle) client.cancel(&request.stream);
         request.stream.deinit();
     };
     const endpoint = try client.addEndpoint(peer.url());
@@ -355,11 +355,11 @@ fn attemptsBefore(peer: *const Peer, stream: *const Peer.Stream) usize {
     return count;
 }
 
-fn progress(client: *h2.Client, faults: *const Faults) u64 {
-    return faults.counts.moved +% client.finishedCount() +% h2.test_access.engineOf(client).connection_serial;
+fn progress(client: *http.Client, faults: *const Faults) u64 {
+    return faults.counts.moved +% client.finishedCount() +% http.test_access.engineOf(client).connection_serial;
 }
 
-fn readyNow(client: *h2.Client) bool {
+fn readyNow(client: *http.Client) bool {
     const armed = client.armWait(1);
     if (armed.timeout_ms == 0) return true;
     return std.c.poll(armed.pollfds.ptr, @intCast(armed.pollfds.len), 0) > 0;
@@ -418,10 +418,10 @@ fn check(seed: u64, run: *Run, peer: *Peer) !void {
             else => {},
         }
     }
-    if (peer.seen.max_stream_window > h2.stream_window_bytes)
+    if (peer.seen.max_stream_window > http.stream_window_bytes)
         return fail(seed, "a stream window opened to {d}", .{peer.seen.max_stream_window});
     const carried: i32 = @intCast(@max(@min(run.max_streams, capacity), 1));
-    const connection_limit = @max(65_535, h2.stream_window_bytes * carried);
+    const connection_limit = @max(65_535, http.stream_window_bytes * carried);
     if (peer.seen.max_connection_window > connection_limit)
         return fail(seed, "a connection window opened to {d}, past {d}", .{ peer.seen.max_connection_window, connection_limit });
 }
@@ -464,10 +464,10 @@ test "seeded faults: a stream the peer reads after queueing GOAWAY above its las
     defer run.goaways.deinit(allocator);
     const peer = try Peer.start(allocator, .{ .on_request = Run.onRequest, .context = &run });
     defer peer.stop();
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(allocator, std.testing.io, .{ .stream_capacity = 4, .inactivity_ns = 60 * std.time.ns_per_s, .connect_timeout_ns = 30 * std.time.ns_per_s });
     defer client.deinit();
-    defer if (h2.test_access.recordOf(&requests[0].stream).state != .idle) {
+    defer if (http.test_access.recordOf(&requests[0].stream).state != .idle) {
         client.cancel(&requests[0].stream);
         requests[0].stream.deinit();
     };
@@ -481,14 +481,14 @@ test "seeded faults: a stream the peer reads after queueing GOAWAY above its las
     client.launch(&requests[0].stream);
 
     var steps: u32 = 0;
-    while (h2.test_access.engineOf(&client).connections_len == 0 or h2.test_access.engineOf(&client).connections[0].streams == 0) : (steps += 1) {
+    while (http.test_access.engineOf(&client).connections_len == 0 or http.test_access.engineOf(&client).connections[0].inFlight() == 0) : (steps += 1) {
         if (steps > 2000) return error.Timeout;
         try client.drive(&run);
-        if (h2.test_access.engineOf(&client).connections_len > 0 and h2.test_access.engineOf(&client).connections[0].streams > 0) break;
+        if (http.test_access.engineOf(&client).connections_len > 0 and http.test_access.engineOf(&client).connections[0].inFlight() > 0) break;
         try peer.pump();
         try client.wait(1);
     }
-    try Peer.awaitSocketDelivery(h2.test_access.engineOf(&client).connections[0].socket);
+    try Peer.awaitSocketDelivery(http.test_access.engineOf(&client).connections[0].wire.socket);
     try std.testing.expectEqual(@as(usize, 0), peer.streams.items.len);
     run.goaway(peer, peer.connections.items[0]);
     try std.testing.expectEqual(@as(i32, 0), run.goaways.items[0].last);

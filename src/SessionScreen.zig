@@ -177,7 +177,6 @@ fn step(self: *Self, event: ViewEvent, source: ?Source) !void {
 fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
     const length = (try file.stat(io)).size;
     document.clear();
-    document.sidenotes = false;
     document.quotes = false;
     var buffer: [4096]u8 = undefined;
     var offset: u64 = 0;

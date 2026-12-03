@@ -1,11 +1,11 @@
 const std = @import("std");
-const Http1Parser = @import("http1/Parser.zig");
+const Http1Parser = @import("http1").Parser;
 const EventStream = @import("mcp/EventStream.zig");
 const reply = @import("mcp/reply.zig");
 const json = @import("codecs/json.zig");
 const protocol = @import("protocol.zig");
 const mysql = @import("store/wire/mysql.zig");
-const proxy = @import("h2/proxy.zig");
+const proxy = @import("http/proxy.zig");
 
 const Smith = std.testing.Smith;
 

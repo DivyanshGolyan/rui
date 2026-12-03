@@ -42,7 +42,7 @@ failed command: ./.zig-cache/o/abc/frame-gate
 ZIG_TEST = """\
 3/40 h2.test.settings ack...FAIL (TestUnexpectedResult)
 error: process exited with code 1
-failed command: ./.zig-cache/o/abc/test-h2
+failed command: ./.zig-cache/o/abc/test-http
 """
 
 
@@ -133,7 +133,7 @@ class RunSelectedTest(unittest.TestCase):
         runs = list(runs)
         calls = []
 
-        def execute(batch, artifacts, *, in_place=False, build_options=()):
+        def execute(batch, artifacts, *, in_place=False, build_options=(), process_phase=None):
             self.assertFalse(in_place)
             calls.append(batch)
             return runs.pop(0)

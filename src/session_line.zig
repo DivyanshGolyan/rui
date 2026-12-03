@@ -87,6 +87,8 @@ pub const Facts = struct {
     home: []const u8 = "",
     effort: ?ReasoningEffort = null,
     context: ?Context = null,
+    /// Running background Actions; the bottom edge counts them.
+    background: u64 = 0,
 };
 
 pub const max_name_bytes = max_line_bytes;

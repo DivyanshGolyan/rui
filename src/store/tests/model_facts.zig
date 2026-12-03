@@ -73,18 +73,18 @@ fn runtimeCatalogListing(storage: *Store, expected: []const u8) !void {
     try @import("../../model_list.zig").writeProviders(&out.writer, facts, &.{
         .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
         .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6.1-sol\ngpt-6.1-terra\nruntime-only\nruntime-null\nruntime-private\n" } } },
-    });
+    }, @import("../../model_list.zig").unrefused);
     try std.testing.expectEqualStrings(expected, out.written());
 }
 
 const runtime_catalog_listing = "[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[" ++
-    "{\"id\":\"gpt-6.1-sol\",\"known\":true},{\"id\":\"runtime-null\",\"known\":true},{\"id\":\"runtime-only\",\"known\":true}]}," ++
-    "{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6.1-sol\",\"known\":true},{\"id\":\"gpt-6.1-terra\",\"known\":false}," ++
-    "{\"id\":\"runtime-only\",\"known\":true},{\"id\":\"runtime-null\",\"known\":true},{\"id\":\"runtime-private\",\"known\":true}]}]";
+    "{\"id\":\"gpt-6.1-sol\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-null\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-only\",\"known\":true,\"refused\":[]}]}," ++
+    "{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6.1-sol\",\"known\":true,\"refused\":[]},{\"id\":\"gpt-6.1-terra\",\"known\":false,\"refused\":[]}," ++
+    "{\"id\":\"runtime-only\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-null\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-private\",\"known\":true,\"refused\":[]}]}]";
 
 const runtime_catalog_empty_listing = "[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[]}," ++
-    "{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6.1-sol\",\"known\":false},{\"id\":\"gpt-6.1-terra\",\"known\":false}," ++
-    "{\"id\":\"runtime-only\",\"known\":false},{\"id\":\"runtime-null\",\"known\":false},{\"id\":\"runtime-private\",\"known\":false}]}]";
+    "{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6.1-sol\",\"known\":false,\"refused\":[]},{\"id\":\"gpt-6.1-terra\",\"known\":false,\"refused\":[]}," ++
+    "{\"id\":\"runtime-only\",\"known\":false,\"refused\":[]},{\"id\":\"runtime-null\",\"known\":false,\"refused\":[]},{\"id\":\"runtime-private\",\"known\":false,\"refused\":[]}]}]";
 
 test "runtime catalog model list selects one owned generation and survives reopen" {
     try store_testing.forEachEngine(struct {
@@ -105,7 +105,7 @@ test "runtime catalog model list selects one owned generation and survives reope
             try @import("../../model_list.zig").writeProviders(&expected.writer, runtime_catalog.shipped, &.{
                 .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
                 .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6.1-sol\ngpt-6.1-terra\nruntime-only\nruntime-null\nruntime-private\n" } } },
-            });
+            }, @import("../../model_list.zig").unrefused);
             try runtimeCatalogListing(&storage, expected.written());
             try storage.saveModelFacts(runtime_catalog_facts, "\"runtime\"");
             const selected = try storage.readModelCatalog(arena.allocator());
@@ -244,8 +244,8 @@ test "runtime catalog failed publication retains the selected generation for con
             const facts = try storage.readModelCatalog(arena.allocator());
             try std.testing.expect(rounds.taken() <= 1);
             var out: std.Io.Writer.Allocating = .init(arena.allocator());
-            try @import("../../model_list.zig").writeProviders(&out.writer, facts, &.{.{ .provider = provider_route.nameOf(.codex), .list = .catalog }});
-            try std.testing.expectEqualStrings("[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[{\"id\":\"kept\",\"known\":true}]}]", out.written());
+            try @import("../../model_list.zig").writeProviders(&out.writer, facts, &.{.{ .provider = provider_route.nameOf(.codex), .list = .catalog }}, @import("../../model_list.zig").unrefused);
+            try std.testing.expectEqualStrings("[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[{\"id\":\"kept\",\"known\":true,\"refused\":[]}]}]", out.written());
             try runtimeCatalogCreation(&storage, "runtime-rollback-accept", "kept", null, "100", null);
             try runtimeCatalogCreation(&storage, "runtime-rollback-refuse", "kept", null, "101", .compact_at_too_large);
             try runtimeCatalogCreation(&storage, "runtime-rollback-effort", "kept", "low", "100", .unsupported_reasoning_effort);

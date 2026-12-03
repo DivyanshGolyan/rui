@@ -63,9 +63,9 @@ import model_fixture as fixture
 from session_list_fixture import session_values
 import codex_fixture
 import os_semantics
-from terminal_screen import (composer_bounds, composer_box, composer_drawing, composer_ready,
-                             composer_text, footer_text)
-from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from terminal_screen import (BOX_TEXT_INSET, composer_bounds, composer_box, composer_drawing, composer_ready,
+                             composer_text, footer_text, overview_selected)
+from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -416,7 +416,7 @@ def command_wait_oracles():
 
     def frame(page, draft=""):
         # The cursor sits after the draft on the box's one typing row.
-        return terminal_frame([*page, *composer_drawing(30, [draft])], (len(page) + 2, len(draft) + 1))
+        return terminal_frame([*page, *composer_drawing(30, [draft])], (len(page) + 2, BOX_TEXT_INSET + len(draft) + 1))
 
     old, new = ["Saved.", "Model: old"], ["Saved.", "Model: new"]
     for accept, refused in ((lambda shown: "Saved." in shown, True), (lambda shown: "new" in shown, False)):
@@ -472,9 +472,9 @@ def conversation_wait_oracles():
         def rows(answer, draft="", listed=marker):
             chat = ["", answer, "◝ Waiting" if answer != marker else "", *composer_drawing(30, [draft])]
             lines = ([f"{left:40}│ {right}" for left, right in zip(
-                ("+ New chat", listed) + ("",) * (len(chat) - 2), chat)] if wide else [" " + row for row in chat])
+                ("    Chats  Archived", listed) + ("",) * (len(chat) - 2), chat)] if wide else [" " + row for row in chat])
             # The cursor sits after the draft on the box's one typing row.
-            return terminal_frame(lines, (len(lines) - 1, (43 if wide else 2) + len(draft)))
+            return terminal_frame(lines, (len(lines) - 1, (43 if wide else 2) + BOX_TEXT_INSET + len(draft)))
 
         pending, complete = rows("edited 1"), rows(marker)
         for mode in ("shown", "fresh", "await"):
@@ -634,21 +634,11 @@ def clipboard_paste_case(*, protocol_only=False):
     def reopen_fixture(master):
         capture = terminal_capture(master)
 
-        def highlighted(label):
-            cell = capture.style(label)
-            for row, cells in zip(capture.completed.splitlines(), capture.completed_cells):
-                start = row.find("Chats")
-                if start >= 0 and "Archived" in row:
-                    ground = cells[start + len("Chats")]
-                    assert ground.data == " ", "overview tab gap was not rendered"
-                    return cell is not None and (cell.bg, cell.reverse) != (ground.bg, ground.reverse)
-            return False
-
-        if not highlighted("Clipboard fixture"):
-            if not highlighted("+ New chat"):
-                keyed_frame(master, b"\x1b[H", lambda screen, x, y: highlighted("+ New chat"))
-            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: highlighted("Chats"))
-            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: highlighted("Clipboard fixture"))
+        if not overview_selected(capture, "Clipboard fixture"):
+            if not overview_selected(capture, "+"):
+                keyed_frame(master, b"\x1b[H", lambda screen, x, y: overview_selected(capture, "+"))
+            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: overview_selected(capture, "Chats"))
+            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: overview_selected(capture, "Clipboard fixture"))
         return keyed_frame(master, b"\x1b[C", lambda screen, x, y: composer_ready(screen, x, y) and "Image received." in conversation_text(screen))
 
     try:
@@ -865,7 +855,7 @@ def chatgpt_method(master):
 
 def sign_in_focus(master, keys, previous, target):
     capture = terminal_capture(master)
-    items = [row.lstrip().removeprefix("▕") for row in capture.completed.splitlines()]
+    items = [row.lstrip().removeprefix("│").removeprefix("▕") for row in capture.completed.splitlines()]
     rows = [item for item in items if item.lstrip().startswith(previous + " ")]
     assert len(rows) == 1, (previous, capture.completed)
     column = len(rows[0]) - len(rows[0].lstrip())
@@ -876,13 +866,17 @@ def sign_in_focus(master, keys, previous, target):
     selected = style(previous)
     assert selected is not None, (previous, capture.completed)
     selection = selected.bg, selected.reverse
+
+    # The keyboard cursor lights a row with the selection tint and a control (a button) with an underline.
+    def lit(cell):
+        return cell is not None and ((cell.bg, cell.reverse) == selection or cell.underline != 0)
+
+    assert lit(selected), (previous, capture.completed)
     before = style(target)
-    assert before is not None and (before.bg, before.reverse) != selection, (
-        "focus must move", previous, target, capture.completed)
+    assert before is not None and not lit(before), ("focus must move", previous, target, capture.completed)
 
     def focused(_screen, _x, _y):
-        cell = style(target)
-        return cell is not None and (cell.bg, cell.reverse) == selection
+        return lit(style(target))
 
     return keyed_frame(master, keys, focused)
 
@@ -1392,8 +1386,8 @@ def renderer_cases():
             tty = Terminal(master, None, None)
             frames = tty.every_frame()
             listener = tty.capture.listener
-            os.write(writer, b"\x1b[?1049h" + terminal_frame(["m" * 40, *composer_drawing(20)], (3, 1))
-                     + terminal_frame(["REPLY-04399", *composer_drawing(20)], (3, 1)))
+            os.write(writer, b"\x1b[?1049h" + terminal_frame(["m" * 40, *composer_drawing(20)], (3, BOX_TEXT_INSET + 1))
+                     + terminal_frame(["REPLY-04399", *composer_drawing(20)], (3, BOX_TEXT_INSET + 1)))
             os.close(writer)
             writer = None
             observed = tty.wait(predicate=lambda: tty.capture.draft("", 0) and "m" * 40 in tty.capture.completed,
@@ -1406,7 +1400,7 @@ def renderer_cases():
         master, writer = os.pipe()
         try:
             tty = Terminal(master, None, None)
-            sidebar = ("   + New chat".ljust(40), "    edited 2".ljust(40), " " * 40)
+            sidebar = ("     Chats  Archived".ljust(40), "    edited 2".ljust(40), " " * 40)
             os.write(writer, terminal_frame([f"{sidebar[0]}│", f"{sidebar[1]}│ edited 1", f"{sidebar[2]}│ ◝ Waiting"])
                 + terminal_frame([f"{sidebar[0]}│", f"{sidebar[1]}│ edited 2", f"{sidebar[2]}│"]))
             observed = tty.wait("edited 2", after=0)
@@ -2993,7 +2987,7 @@ def main(selected="all"):
             terminal_gate(entered, master, observation_held, "accepted Message before activity loss", timeout=8)
             optimistic = await_screen(master, "observe after Host loss", composer=True)
             assert "Sending" not in optimistic, optimistic
-            assert conversation_text(optimistic).count("◌ observe after Host loss") == 1, optimistic
+            assert "observe after Host loss" in faded_text(terminal_capture(master)).values(), optimistic
             assert conversation_text(optimistic).count("observe after Host loss") == 1, optimistic
             after = set(json.loads(run(home, "request", "list")))
             assert len(after - before) == 1, (before, after)

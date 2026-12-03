@@ -118,7 +118,7 @@ fn read(settings: *SessionSettings) void { _ = settings.tools; }
                          'src/session_view.zig', 'clients/ts/src/client.ts'):
             self.assertIn(expected, paths)
         self.assertNotIn('src/host_settings.zig', paths)
-        self.assertNotIn('src/h2/Engine.zig', paths)
+        self.assertNotIn('src/http/Engine.zig', paths)
         self.assertNotIn('clients/ts/src/settings.ts', paths)
 
     def test_host_environment_allowlist_and_mutation(self):

@@ -41,6 +41,7 @@ test {
     _ = @import("AppScreen.zig");
     _ = @import("PermissionCard.zig");
     _ = @import("widget_style.zig");
+    _ = @import("card_box.zig");
     _ = @import("InputArea.zig");
     _ = @import("GroupedList.zig");
     _ = @import("GroupedList_press_tests.zig");
@@ -100,7 +101,7 @@ test {
     _ = @import("start_report.zig");
     _ = @import("mysql_url.zig");
     _ = @import("openapi.zig");
-    _ = @import("http1/Exchange.zig");
+    _ = @import("mcp/Exchange.zig");
     _ = @import("mcp/Call.zig");
     _ = @import("mcp/result_text.zig");
     _ = @import("mcp/result_text_golden_test.zig");

@@ -13,7 +13,7 @@ pub const UnitRoot = struct {
     filter: ?[]const u8 = null,
     filtered_only: bool = false,
 
-    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, h2, pg, mysql, native_pair };
+    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, http, pg, mysql, native_pair };
 };
 
 pub const roots = [_]UnitRoot{
@@ -24,7 +24,7 @@ pub const roots = [_]UnitRoot{
     .{ .id = .logic, .name = "test", .source = "src/logic_tests.zig", .target = "test-logic-only" },
     .{ .id = .parser_seed, .name = "parser-fuzz", .source = "src/parser_fuzz_tests.zig", .target = "fuzz-parsers" },
     .{ .id = .parser_llvm, .name = "parser-fuzz-llvm", .source = "src/parser_fuzz_tests.zig", .target = "fuzz-parsers" },
-    .{ .id = .h2, .name = "test", .source = "src/h2/h2.zig", .target = "test-h2" },
+    .{ .id = .http, .name = "test", .source = "src/http/http.zig", .target = "test-http" },
     .{ .id = .pg, .name = "test", .source = "src/store/wire/pg.zig", .target = "test-pg" },
     .{ .id = .mysql, .name = "rui-mysql-wire-test", .source = "tests/integration/mysql_wire_test.zig", .target = "mysql-wire-integration" },
 };
@@ -44,11 +44,11 @@ pub const compositions = [_]Composition{
     .{ .gate = "test-logic", .items = &.{ .logic, .parser_seed }, .parts = &.{.all} },
     .{ .gate = "test-logic-only", .items = &.{.logic}, .parts = &.{.all} },
     .{ .gate = "fuzz-parsers", .items = &.{.parser_llvm}, .parts = &.{.all} },
-    .{ .gate = "test-h2", .items = &.{.h2}, .parts = &.{.all} },
+    .{ .gate = "test-http", .items = &.{.http}, .parts = &.{.all} },
     .{ .gate = "test-pg", .items = &.{.pg}, .parts = &.{.all} },
     .{ .gate = "mysql-wire-integration", .items = &.{.mysql}, .parts = &.{.all} },
-    .{ .gate = "check", .items = &.{ .native_pair, .h2, .pg }, .parts = &.{.all} },
-    .{ .gate = "check-full", .items = &.{ .native_pair, .h2, .pg }, .parts = &.{ .all, .execution } },
+    .{ .gate = "check", .items = &.{ .native_pair, .http, .pg }, .parts = &.{.all} },
+    .{ .gate = "check-full", .items = &.{ .native_pair, .http, .pg }, .parts = &.{ .all, .execution } },
 };
 
 pub fn root(id: UnitRoot.Id) UnitRoot {
@@ -243,6 +243,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     product.configurePauses(b, logic_tests, false);
     product.configureTerminalEditor(b, logic_tests);
     logic_tests.root_module.addImport("url", product.addUrl(b));
+    logic_tests.root_module.addImport("http1", product.addHttp1(b));
     logic_tests.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     const run_logic_tests = ci.run(logic_tests);
     run_logic_tests.has_side_effects = true;
@@ -274,6 +275,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .test_runner = runner,
         });
         parser_fuzz.root_module.addImport("url", product.addUrl(b));
+        parser_fuzz.root_module.addImport("http1", product.addHttp1(b));
         parser_fuzz.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
         const run = ci.run(parser_fuzz);
         run.has_side_effects = true;
@@ -331,6 +333,22 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     run_os_tests.has_side_effects = true;
     test_step.dependOn(&run_os_tests.step);
     native_step.dependOn(&run_os_tests.step);
+
+    // Value modules shared with other build modules are modules of their own,
+    // so no other root runs their tests either; they run with the logic cores.
+    for ([_]struct { []const u8, *std.Build.Module }{
+        .{ "unit-http1", product.addHttp1Root(b, target) },
+        .{ "unit-url", product.addUrlRoot(b, target) },
+    }) |entry| {
+        const run_value_tests = ci.run(b.addTest(.{
+            .name = entry[0],
+            .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
+            .root_module = entry[1],
+        }));
+        run_value_tests.has_side_effects = true;
+        logic_test_step.dependOn(&run_value_tests.step);
+        logic_only_step.dependOn(&run_value_tests.step);
+    }
 
     for ([_]struct { []const u8, *std.Build.Step }{
         .{ root(.native).target, native_step },

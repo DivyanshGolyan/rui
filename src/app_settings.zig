@@ -9,7 +9,6 @@ const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
 const ModelChoice = @import("model_choice.zig");
 const picker = @import("model_picker.zig");
-const Footer = @import("widgets/Footer.zig");
 const keys_panel = @import("keys_panel.zig");
 const connections_panel = @import("connections_panel.zig");
 const connections_refresh = @import("connections_refresh.zig");
@@ -59,7 +58,6 @@ reference_list: Panel.KeyList = .{},
 values: preferences.Values = .{},
 read_failed: bool = false,
 panel: Panel = .{},
-footer: Footer = .{ .left = "Settings", .right = "esc", .left_inset = 1 },
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
 saving_row: ?Row = null,
@@ -73,10 +71,9 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-pub fn footerWidget(self: *Self) vxfw.Widget {
-    self.footer.style = widget_style.of(if (self.backend) |backend| backend.caps(backend.context) else .{}, .{ .colour = .quiet, .background = .raised });
-    return self.footer.widget();
-}
+/// The labels on the Settings dialog's box: its name on the top edge and the key that closes it on the bottom edge. Keys
+/// and Connections open inside Settings and keep them, since esc steps back toward it.
+pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = "esc" };
 
 pub fn hasChoice(self: *const Self) bool {
     return self.panel.choice != null or self.model_choice.active;
@@ -224,7 +221,6 @@ fn bind(self: *Self) void {
             .hover = look.hover,
             .title = look.title,
             .quiet = look.quiet,
-            .rule = look.rule(.horizontal),
         },
     });
 }
@@ -662,7 +658,6 @@ test "App settings and nested Keys share Composer input lines and preserve the d
     var input: @import("InputArea.zig") = .{
         .composer = .{ .editor = &editor, .caret = false },
         .panel = .{ .full = page.widget() },
-        .facts = page.footerWidget(),
         .status = null,
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -674,35 +669,18 @@ test "App settings and nested Keys share Composer input lines and preserve the d
             const composer = shown.children[0].surface;
             try std.testing.expect(composer.widget.eql(input.composer.widget()));
             try std.testing.expectEqual(@as(i17, 1), composer.children[0].origin.row);
+            try std.testing.expectEqual(@as(i17, 2), composer.children[0].origin.col);
             try std.testing.expect(composer.children[0].surface.widget.eql(page.widget()));
-            // The open line box: rules across the top and bottom, and the draft text starting at the box's left edge.
-            try std.testing.expectEqualStrings("─", composer.readCell(0, 0).char.grapheme);
+            // The closed line box: rounded corners on the top and bottom rules, and the draft text starting two columns in, past the side line and its ground.
+            try std.testing.expectEqualStrings("╭", composer.readCell(0, 0).char.grapheme);
             try std.testing.expectEqualStrings("─", composer.readCell(1, 0).char.grapheme);
+            try std.testing.expectEqualStrings("╰", composer.readCell(0, composer.size.height - 1).char.grapheme);
             try std.testing.expectEqualStrings("─", composer.readCell(1, composer.size.height - 1).char.grapheme);
-            try std.testing.expectEqualStrings("r", composer.readCell(0, composer.size.height - 2).char.grapheme);
-            try std.testing.expectEqualStrings("S", shown.children[1].surface.readCell(1, 0).char.grapheme);
+            try std.testing.expectEqualStrings("r", composer.readCell(2, composer.size.height - 2).char.grapheme);
             try std.testing.expectEqualStrings("retained draft", editor.text());
             try std.testing.expectEqual(@as(usize, 4), editor.cursor());
         }
     }
-}
-
-test "App settings footer stays quiet on the dialog ground in both themes and widths" {
-    var fixture: Fixture = .{};
-    var page: Self = .{ .backend = fixture.backend() };
-    try page.refresh();
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for ([_]u16{ 140, 46 }) |width| {
-        fixture.background = background;
-        const surface = try page.footerWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
-        const plain = widget_style.of(fixture.backend().caps(&fixture), .{ .colour = .quiet, .background = .raised });
-        for (surface.buffer, 0..) |cell, col| {
-            try std.testing.expectEqual(plain, cell.style);
-            const expected = if (col >= 1 and col < 1 + "Settings".len) "Settings"[col - 1] else if (col >= width - 3) "esc"[col - (width - 3)] else ' ';
-            try std.testing.expectEqual(expected, cell.char.grapheme[0]);
-        }
-    };
 }
 
 test "App settings page text and ground at 99x20 and 46x20" {
@@ -734,7 +712,7 @@ test "App settings page text and ground at 99x20 and 46x20" {
         try std.testing.expect(std.ascii.findIgnoreCase(text, "codex") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Version         0.60.0 · up to date") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Rui") != null);
-        const ground = widget_style.of(.{}, .{ .background = .raised });
+        const ground = widget_style.of(.{}, .{});
         try std.testing.expectEqual(ground.bg, screen.readCell(0, surface.size.height - 1).?.style.bg);
         try std.testing.expectEqual(widget_style.of(.{}, .{ .background = .selection }).bg, screen.readCell(0, 1).?.style.bg);
     }
@@ -776,7 +754,7 @@ test "App settings sign-in and effort choices reflect saved values without assum
     fixture.values.reasoning_effort = .max;
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(@as(?usize, null), page.panel.choice.?.current);
+    try std.testing.expectEqual(@as(?usize, null), page.panel.choice.?.current.one);
     page.cancelChoice();
 }
 
@@ -822,7 +800,7 @@ test "App settings Permissions choices save both modes and display the saved wor
     for ([_]protocol.PermissionMode{ .ask, .bypass }) |mode| {
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.hasChoice());
-        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.choice.?.current);
+        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.choice.?.current.one);
         try std.testing.expectEqualStrings("run without asking", page.panel.choice.?.labels[0]);
         try std.testing.expectEqualStrings("ask first", page.panel.choice.?.labels[1]);
         page.panel.choice.?.selected = if (mode == .bypass) 0 else 1;
@@ -894,7 +872,7 @@ test "App settings Model shares the provider list at full width and preserves ma
     try std.testing.expectEqualStrings("future-chat", fixture.last_edit.?.model.set);
 }
 
-test "App settings shared ASCII capability reaches the panel model choice tails and footer" {
+test "App settings shared ASCII capability reaches the panel and model choice tails" {
     const Check = struct {
         fn ascii(surface: vxfw.Surface) !void {
             for (surface.buffer) |cell| for (cell.char.grapheme) |byte| try std.testing.expect(byte < 0x80);
@@ -923,9 +901,6 @@ test "App settings shared ASCII capability reaches the panel model choice tails 
             const surface = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
             try Check.ascii(surface);
             try std.testing.expect(!page.panel.props.unicode and !page.model_choice.props.unicode);
-            const footer = try page.footerWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
-            try Check.ascii(footer);
-            try std.testing.expectEqualStrings("S", footer.readCell(1, 0).char.grapheme);
         }
     }
 }
@@ -1161,7 +1136,6 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
         var input: @import("InputArea.zig") = .{
             .composer = .{ .editor = &editor, .caret = false },
             .panel = .{ .full = page.widget() },
-            .facts = page.footerWidget(),
             .status = null,
         };
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };

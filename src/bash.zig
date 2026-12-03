@@ -861,7 +861,7 @@ pub const Preparation = struct {
             .faults = faults,
             .source = .{ .length = input.arguments.length },
         };
-        self.source.reader.open(arguments);
+        self.source.reader.openStream(arguments);
         if (faults.preparation) return self.fail(error.BashPreparationFailed);
         for ([_]struct { *?OwnedFile, named_scratch.NumericName }{
             .{ &self.cleanup.stdout_capture, .@"bash-stdout" },

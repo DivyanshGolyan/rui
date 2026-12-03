@@ -9,7 +9,6 @@ pub const Disposition = enum {
     permanent_transport,
     tls_verification_failure,
     invalid_headers,
-    unsupported_http_version,
 
     pub fn answered(self: Disposition) bool {
         return switch (self) {
@@ -25,6 +24,7 @@ pub const Disposition = enum {
 
 pub const Evidence = struct {
     disposition: Disposition,
+    cause: Cause = .complete,
     http_status: u16 = 0,
     retry_after_ms: ?u64 = null,
     retry_after_deadline_ms: ?i64 = null,
@@ -101,7 +101,6 @@ pub const Cause = enum {
     body_failed,
     rejected_headers,
     encoded_response,
-    h2_refused,
     untrusted_peer,
     proxy_auth_required,
     proxy_refused,
@@ -135,7 +134,6 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
         .complete => return .{ .transport_finished = try answered(finished) },
         .rejected_headers => if (finished.headers_local_failure) .permanent_transport else .invalid_headers,
         .encoded_response => .invalid_headers,
-        .h2_refused => .unsupported_http_version,
         .untrusted_peer => .tls_verification_failure,
         .proxy_auth_required, .proxy_refused => .permanent_transport,
         .proxy_failed,
@@ -152,12 +150,44 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
         => .temporary_connection,
         .local_failure => .permanent_transport,
     };
-    if (disposition == .unsupported_http_version) return .{ .transport_finished = .{ .disposition = disposition } };
     return .{ .transport_finished = .{
         .disposition = disposition,
+        .cause = finished.cause,
         .retry_after_ms = finished.retry_after_ms,
         .retry_after_deadline_ms = finished.retry_after_deadline_ms,
     } };
+}
+
+/// What a person reads after "unreachable" to learn why the provider was not reached.
+fn causeWords(cause: Cause) []const u8 {
+    return switch (cause) {
+        .complete => "",
+        .sink_refused, .sink_failed, .body_failed, .local_failure => "local failure",
+        .rejected_headers => "headers rejected",
+        .encoded_response => "unreadable response encoding",
+        .untrusted_peer => "certificate not trusted",
+        .proxy_auth_required => "proxy needs sign-in",
+        .proxy_refused => "proxy refused",
+        .proxy_failed => "proxy failed",
+        .resolve_failed => "name not found",
+        .connect_failed => "could not connect",
+        .connect_timeout => "connect timed out",
+        .tls_failed => "TLS failed",
+        .connection_lost => "connection dropped",
+        .protocol_error => "protocol error",
+        .reset_by_peer => "connection reset",
+        .refused => "connection refused",
+        .peer_silent => "no reply in time",
+        .inactive => "no activity",
+    };
+}
+
+/// Why the provider was not reached, in words; null when it answered or the transfer failed locally.
+pub fn unansweredWords(finished: TransferOutcome) ?[]const u8 {
+    return switch (finished) {
+        .transport_finished => |evidence| if (evidence.disposition.answered() or evidence.disposition == .success) null else causeWords(evidence.cause),
+        .response_capture_failed, .request_source_failed => null,
+    };
 }
 
 fn answered(finished: Finished) error{InvalidHttpEvidence}!Evidence {
@@ -363,23 +393,31 @@ test "h2 endings retry only temporary connection loss and keep their Retry-After
         });
         try std.testing.expectEqual(TransferOutcome{ .transport_finished = .{
             .disposition = case.expected,
+            .cause = case.cause,
             .retry_after_ms = 7_000,
             .retry_after_deadline_ms = 1_700_000_001_000,
         } }, result);
+        try std.testing.expectEqualStrings(causeWords(case.cause), unansweredWords(result).?);
     }
+}
+
+test "every cause has words, an answered transfer has no unanswered cause" {
+    for (std.enums.values(Cause)) |cause| {
+        const words = causeWords(cause);
+        try std.testing.expect((words.len == 0) == (cause == .complete));
+        try std.testing.expect(words.len <= 40);
+    }
+    const answered_ok = try outcome(.{ .cause = .complete, .status = 200 });
+    try std.testing.expectEqual(@as(?[]const u8, null), unansweredWords(answered_ok));
+    const refused_answer = try outcome(.{ .cause = .complete, .status = 403 });
+    try std.testing.expectEqual(@as(?[]const u8, null), unansweredWords(refused_answer));
+    try std.testing.expectEqual(@as(?[]const u8, null), unansweredWords(.request_source_failed));
 }
 
 test "local capture and request failures come before transport evidence" {
     try std.testing.expectEqual(TransferOutcome{ .response_capture_failed = .scratch_exhausted }, try outcome(.{ .cause = .sink_refused, .status = 200 }));
     try std.testing.expectEqual(TransferOutcome{ .response_capture_failed = .write_failed }, try outcome(.{ .cause = .sink_failed, .status = 200 }));
     try std.testing.expectEqual(TransferOutcome.request_source_failed, try outcome(.{ .cause = .body_failed, .status = null }));
-}
-
-test "a peer that does not speak HTTP/2 is refused without a retry constraint" {
-    try std.testing.expectEqual(
-        TransferOutcome{ .transport_finished = .{ .disposition = .unsupported_http_version } },
-        try outcome(.{ .cause = .h2_refused, .status = null, .retry_after_ms = 3_000 }),
-    );
 }
 
 test "HTTP status classes and their Retry-After constraints" {

@@ -1,6 +1,6 @@
 const std = @import("std");
-const http1 = @import("../http1/request.zig");
-const Parser = @import("../http1/Parser.zig");
+const http1 = @import("http1").request;
+const Parser = @import("http1").Parser;
 const document = @import("../codecs/json_document.zig");
 
 pub const max_value_bytes = 1024;

@@ -18,6 +18,7 @@ const ActionConsent = @import("ActionConsent.zig");
 const PermissionCard = @import("PermissionCard.zig");
 const Palette = @import("Palette.zig");
 const SessionChrome = @import("SessionChrome.zig");
+const ActivityBlock = @import("ActivityBlock.zig");
 const viewport = @import("ConversationViewport.zig");
 const style = @import("widget_style.zig");
 const session_chrome = @import("session_chrome.zig");
@@ -37,6 +38,7 @@ const Screen = @import("SessionScreen.zig");
 const keymap = @import("keymap.zig");
 const keypress = @import("keypress.zig");
 const overview_view = @import("overview_view.zig");
+const host_link = @import("host_link.zig");
 const test_poll = @import("test_poll");
 const View = @import("session_view.zig");
 const departure = @import("session_departure.zig");
@@ -126,6 +128,8 @@ skill_read: SkillRead = clientSkills,
 upgrade_stale: bool = false,
 job: Job = .{},
 poll_at: i96 = 0,
+/// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
+answering_read: ?host_link.Ticket = null,
 reading: struct {
     phase: ReadPhase = .activity,
     opening: bool = true,
@@ -155,6 +159,7 @@ live: struct {
     queued_line: ?queued_line.Shown = null,
 } = .{},
 new_below: usize = 0,
+open_group: @import("activity_group.zig").OpenGroup = .{},
 expansion: struct {
     queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
     reading: ?OpenRequest = null,
@@ -224,6 +229,11 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     if (phase == .activity or phase == .permission) {
         self.reading.feed_read = if (self.reading.opening and phase == .activity) .opening else .scan;
         job.feed_page = FeedPolicy.request(self.reading.feed_read, self.feedState());
+    }
+    // A catch-up page reads only up to the end frozen when its sweep began, so it cannot answer
+    // news that came after; the owed read waits for the sweep to finish and starts a fresh one.
+    if (phase == .activity and self.reading.feed_read == .scan and self.live.scan.catchup == null) {
+        if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
 }
@@ -341,6 +351,11 @@ pub const Lender = struct {
     configure_keys: ?*const fn (*anyopaque, *[overview_view.max_requests]@import("configure_outcome.zig").Original) usize = null,
     configure_latest: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
+    ask_models: ?*const fn (*anyopaque) void = null,
+    /// Who paces this chat's scans now; null when nothing links it, so it paces them itself.
+    chat_reads: ?*const fn (*anyopaque) overview_view.ChatReads = null,
+    /// Takes the read host_link owes this chat, for the scan starting now to answer.
+    take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
 
     pub const Said = struct {
         notice: ?Say = null,
@@ -632,6 +647,10 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const frontend = owner(raw);
             return if (frontend.lender.models) |read_models| read_models(frontend.lender.context) else .{};
         }
+        fn askModels(raw: *anyopaque) void {
+            const frontend = owner(raw);
+            if (frontend.lender.ask_models) |ask| ask(frontend.lender.context);
+        }
         fn copied(raw: *anyopaque) bool {
             const frontend = owner(raw);
             return frontend.shown_notice.showsPanelCopy(frontend.nowMs());
@@ -640,7 +659,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             return owner(raw).viewCaps();
         }
     };
-    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .caps = Backend.caps, .copied = Backend.copied };
+    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .caps = Backend.caps, .copied = Backend.copied };
 }
 
 pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
@@ -888,6 +907,14 @@ fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !
         self.dropMessageRequest();
         self.foldOpen(hit);
     }
+    ctx.redraw = true;
+    try self.afterInput(ctx);
+}
+
+fn appGroup(raw: *anyopaque, ctx: *vxfw.EventContext, operation: u64) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
+    self.open_group = self.open_group.clicked(operation);
     ctx.redraw = true;
     try self.afterInput(ctx);
 }
@@ -1258,7 +1285,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
-    self.app_card.present(caps);
     const pages = screen.frame();
     self.app_preview.present(.{ .caps = caps, .document = pages.preview });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
@@ -1277,12 +1303,13 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const menu_frame = self.menu.frame(self.menuSource());
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
+    self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.app_input.composer.present(.{
         .caps = caps,
         .image_attached = self.input.image() != null,
         .caret = keyboard,
-        .title = if (list_visible) "" else session_chrome.name(&name_buffer, self.titleName()),
+        .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "",
         .editor = &self.input.editors[self.input.active],
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
@@ -1309,7 +1336,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .tail = chrome.activityWidget(),
         .latest_ending = self.live.latest_ending,
         .retry_actionable = self.retryable() != null,
-        .steps_running = self.live.work.state.progress() != null,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
@@ -1322,8 +1348,10 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .queued = self.queueWaiting(presentation.durable),
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
+            .open_group = self.open_group,
+            .on_group = .{ .userdata = self, .on_group = appGroup },
             .method = caps.width,
-            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.colour, .colours = style.colours(caps) },
         },
         .list_visible = list_visible,
         .keyboard = keyboard,
@@ -1509,7 +1537,7 @@ test "App Session approval keeps typed abc through Esc and Allow once with its c
     }
 }
 
-test "Settings over an approval keeps the faded chat inert to the wheel and clicks around the dialog" {
+test "Settings over an approval hides the chat and keeps it inert to the wheel and clicks around the dialog" {
     for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| {
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -1522,10 +1550,10 @@ test "Settings over an approval keeps the faded chat inert to the wheel and clic
         var ctx = held.context();
         try held.root.openSettings(&ctx);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = size, .cell_size = .{} });
-        const faded = frame.children[0].surface;
+        const cleared = frame.children[0].surface;
         var text: std.Io.Writer.Allocating = .init(held.arena.allocator());
-        for (faded.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
-        try std.testing.expect(std.mem.indexOf(u8, text.written(), "Allow") != null);
+        for (cleared.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), "Allow") == null);
         const anchor = held.screen.anchor;
         const fills = self.reading.fills;
         const request = self.app_consent.request;
@@ -1876,6 +1904,9 @@ pub fn stop(self: *Self) void {
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
     const reader = self.joinReader();
+    // The departing chat leaves host_link's interest, which drops its read; answering it here
+    // would step the Overview, and start its jobs, while the chat is going away.
+    self.answering_read = null;
     if (self.info_effect == .configure) {
         if (reader != .absent and self.reading.phase == .inspection and self.configureJob()) {
             self.settleConfigure() catch |err| {
@@ -2906,7 +2937,7 @@ fn converse(self: *Self, input: overview_view.ConversationInput) !void {
 
 fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
     const host_intent = switch (input) {
-        .other, .configure, .cancel_upgrade, .upgrade_failed => false,
+        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
         .stop, .archive, .unarchive, .pin => true,
     };
     if (host_intent and self.hostHeld()) return .refused;
@@ -3041,7 +3072,7 @@ fn feedState(self: *Self) FeedPolicy.State {
     const screen = self.screen;
     return .{
         .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds,
-        .scan_due_ns = self.poll_at,
+        .scan_due_ns = self.scanDueNs(),
         .opening = self.reading.opening,
         .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
         .at_end = screen.feed.at_end,
@@ -3213,8 +3244,31 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failure.?) {
     return if (failure.state == held.state and std.mem.eql(u8, &failure.key, &held.key)) failure else null;
 }
 
+/// When the next scan is due. An unfinished catch-up sweep goes on the chat's own pace. Otherwise
+/// a read host_link owes is due at once, and while host_link reads this chat it paces the polls,
+/// so only a scan asked for now (`poll_at` 0) goes on the chat's own; when no Overview links the
+/// chat, or the link cannot read (dialing, held, a lost Host), the chat polls on its own schedule.
+fn scanDueNs(self: *const Self) i96 {
+    const pacing: overview_view.ChatReads = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
+    // A catch-up sweep the last scan left unfinished keeps its own pace, even when a read is owed.
+    if (self.live.scan.catchup != null) return self.poll_at;
+    return switch (pacing) {
+        .owed => 0,
+        .linked => if (self.poll_at == 0) self.poll_at else std.math.maxInt(i96),
+        .own => self.poll_at,
+    };
+}
+
+/// Answers host_link's ticket the ended scan carried, whether it ended in the feed or on departure.
+fn answerChatRead(self: *Self, end: ReadEnd) !void {
+    const ticket = self.answering_read orelse return;
+    self.answering_read = null;
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
+}
+
 fn settleReader(self: *Self) !void {
     const end = self.joinReader();
+    try self.answerChatRead(end);
     const fenced = if (self.reading.pending_diagnostic) |pending|
         pending.failure.status == 503 and std.mem.eql(u8, pending.failure.diagnostic.code.slice(), "dispatch_fenced")
     else
@@ -3367,7 +3421,7 @@ fn showStaged(self: *Self) !void {
 }
 
 fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document) !void {
-    document.* = .{ .sidenotes = true, .quotes = true, .width_method = self.screen.vx.caps.unicode };
+    document.* = .{ .quotes = true, .width_method = self.screen.vx.caps.unicode };
     var buffer: [4096]u8 = undefined;
     var copied: u64 = 0;
     while (copied < row.length) {
@@ -3418,7 +3472,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
 fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     const document = try std.testing.allocator.create(viewport.Document);
     defer std.testing.allocator.destroy(document);
-    document.* = .{ .sidenotes = true, .width_method = screen.vx.caps.unicode };
+    document.* = .{ .width_method = screen.vx.caps.unicode };
     try document.append(bytes);
     try document.prepare();
     const key: feed_window.Key = .{ .position = if (screen.feed.high) |high| high.position + 1 else 1 };
@@ -3902,7 +3956,11 @@ const HeldFrontend = struct {
         try surface.render(window, held.self.app_input.composer.widget());
         var text: std.Io.Writer.Allocating = .init(gpa);
         for (0..height) |row| {
-            for (0..width) |col| try text.writer.writeAll(screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
+            const faded = fadedColumn(&screen, @intCast(row));
+            for (0..width) |col| {
+                if (faded == col) try text.writer.writeAll(faded_tag);
+                try text.writer.writeAll(screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
+            }
             try text.writer.writeByte('\n');
         }
         return text.written();
@@ -3936,7 +3994,8 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
                 const before = try held.shown();
                 if (typing) try std.testing.expect(std.mem.indexOf(u8, before, "kept draft") != null);
                 try std.testing.expect(std.mem.indexOf(u8, before, "shift+") == null);
-                const expected = if (size.height.? == 30) "… 15 more lines" else "… 5 more lines";
+                // The footer sits on the box's bottom edge, so the request keeps that row: 14 lines hidden at 30 rows, 4 at 40.
+                const expected = if (size.height.? == 30) "… 14 more lines" else "… 4 more lines";
                 try std.testing.expect(std.mem.indexOf(u8, before, expected) != null);
                 try std.testing.expect(std.mem.indexOf(u8, before, "row 039") == null);
                 try std.testing.expectEqual(.action, held.screen.view);
@@ -4451,6 +4510,21 @@ fn finishReader(held: *HeldFrontend, ctx: *vxfw.EventContext, worker: Task.Run) 
     try held.deliver(ctx, .tick);
 }
 
+/// Settles, on a scratch context, every read the last settle launched, so the next tick finds no worker result.
+fn settleFollowUps(held: *HeldFrontend) !void {
+    var scratch = held.context();
+    var settled: usize = 0;
+    while (held.self.reader.thread != null) : (settled += 1) {
+        if (settled == 8) return error.TestUnexpectedResult;
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.reader, struct {
+            fn done(reader: *Task) bool {
+                return reader.completed();
+            }
+        }.done);
+        try held.deliver(&scratch, .tick);
+    }
+}
+
 test "SUI-232 a Session frame is requested exactly when input was handled or a worker result reached the screen" {
     const Pointer = @import("testing/app_events.zig");
     const Row = enum {
@@ -4544,6 +4618,8 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
             .idle_worker => {
                 armActivityRead(held);
                 try finishReader(held, &ctx, RowWorkers.ok);
+                // The settle tick launches the next feed read on a real thread; settle it, so the measured tick is idle.
+                try settleFollowUps(held);
                 ctx.redraw = false;
                 try held.deliver(&ctx, .tick);
             },
@@ -5271,7 +5347,8 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     self.line.read = .{ .revision = 1, .end = 1 };
     try self.line.model.set("gpt-5.5");
     try held.frame();
-    try held.keys("\t\t");
+    // The way back to the feed's end sits on the composer's top edge, so Tab reaches it before the footer.
+    try held.keys("\t\t\t");
     try std.testing.expectEqual(@as(usize, 1), held.self.menu.shown.?.highlight);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
@@ -5609,8 +5686,8 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         const panel = try held.drawnPanel(base);
         const input = try held.drawnInput(base);
         try std.testing.expectEqual(input.origin.row + 1, panel.origin.row);
-        // The panel sits inside the open box: its columns are the feed column less the │ that closes each row.
-        try std.testing.expectEqual(viewport.composerColumn(width, held.self.app_screen.content_gutter).width - 1, panel.surface.size.width);
+        // The panel sits inside the closed box: its columns are the feed column less the │ and one cell of ground on each side.
+        try std.testing.expectEqual(held.self.app_screen.column.?.width - 4, panel.surface.size.width);
         try std.testing.expect(panel.surface.size.height > 0);
         try std.testing.expectEqual(input.surface.children[1].origin.row - 2, panel.surface.size.height);
         try std.testing.expect((try rowWith(held, "Fix retry deadline")) != null);
@@ -6089,7 +6166,7 @@ const ArchiveOverview = struct {
     fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         switch (input) {
-            .other, .configure, .cancel_upgrade, .upgrade_failed => {},
+            .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => {},
             .stop, .archive, .unarchive, .pin => self.host_inputs += 1,
         }
         const effects = try overview_view.step(&self.state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
@@ -7002,6 +7079,19 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     }
 }
 
+/// Rendered test text tags a Message the model has not read yet: `faded_tag` goes before the first faint text cell on a User-message band
+/// (tinted, or reversed without colour).
+const faded_tag = "(faded) ";
+
+fn fadedColumn(screen: *const vaxis.Screen, row: u16) ?usize {
+    var col: u16 = 0;
+    while (screen.readCell(col, row)) |cell| : (col += 1) {
+        const text = cell.char.grapheme.len != 0 and !std.mem.eql(u8, cell.char.grapheme, " ");
+        if (text and cell.style.dim and (cell.style.reverse or !std.meta.eql(cell.style.bg, vaxis.Color.default))) return col;
+    }
+    return null;
+}
+
 const ChromeFixture = struct {
     var overview_says: ?Say = null;
 
@@ -7104,8 +7194,10 @@ const ChromeFixture = struct {
         var result: [24][]const u8 = undefined;
         for (&result, 0..) |*line, row| {
             var out: std.Io.Writer.Allocating = .init(arena);
+            const faded = fadedColumn(&screen, @intCast(row));
             var col: u16 = 0;
             while (screen.readCell(col, @intCast(row))) |cell| : (col += 1) {
+                if (faded == col) try out.writer.writeAll(faded_tag);
                 if (cell.char.width == 0 and cell.char.grapheme.len == 0) continue;
                 try out.writer.writeAll(if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
                 if (cell.char.width == 2) col += 1;
@@ -7149,22 +7241,17 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     const anchor = fixture.screen.anchor;
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     const arena = fixture.arena.allocator();
-    // Hand-computed absolute column.x and text_x for the sent bubble "Build the docs…" (15 cells, so a 19-wide band): the split pane
-    // starts at col 41 when wide and app_screen insets its content by content_gutter (2 wide, 1 narrow). box(content, 7, message) centres the
-    // column in that content: 140 -> content 97 at col 43, x 6 w 84; 100 -> content 57 at col 43, x 0 w 50; 99 -> content 98 at col 1, x 7 w 84;
-    // 46 -> content 45 at col 1, x 0 w 38. The bubble hugs the column's right edge, so its band starts at column.x + w - 19 (relative) and its
-    // text is 2 cells in: 140 -> band 114, text 116; 100 -> band 74, text 76; 99 -> band 73, text 75; 46 -> band 20, text 22. The untinted
-    // checkmark line stays at column.x. The column's last cell (right_x) is where the bubble's band ends and the composer's right side sits:
-    // 140 -> 132; 46 -> 38; 100 -> 92; 99 -> 91. At 40 the content is 39, below the sidenote width, so it has no gutter: the column is all
-    // 39 cells at col 1 (right_x 39) and the 19-wide band starts at 21, text at 23.
+    // Hand-computed absolute column.x, text_x and right_x for the sent bubble "Build the docs…" (15 cells, so a 19-wide band). The feed
+    // is a view exactly as wide as its column: the split pane starts at col 41 when wide, and the column is at most 84 wide, centred in
+    // the room left after the inset (2 with the list, 1 without). The bubble hugs the column's right edge with its text 2 cells in:
+    // 140 -> column 49..132, text 116; 100 -> column 43..99, text 83; 99 -> column 8..91, text 75; 46 -> column 1..45, text 29; 40 -> column
+    // 1..39, text 23. The untinted checkmark line stays at column.x. The composer's box spans the same column.
     for ([_]struct { width: u16, column_x: u16, text_x: u16, right_x: u16 }{
         .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
-        .{ .width = 46, .column_x = 1, .text_x = 22, .right_x = 38 },
-        .{ .width = 100, .column_x = 43, .text_x = 76, .right_x = 92 },
+        .{ .width = 46, .column_x = 1, .text_x = 29, .right_x = 45 },
+        .{ .width = 100, .column_x = 43, .text_x = 83, .right_x = 99 },
         .{ .width = 99, .column_x = 8, .text_x = 75, .right_x = 91 },
         .{ .width = 40, .column_x = 1, .text_x = 23, .right_x = 39 },
-        .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
-        .{ .width = 46, .column_x = 1, .text_x = 22, .right_x = 38 },
     }) |case| {
         const width = case.width;
         const frame = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 26 }, .cell_size = .{} });
@@ -7185,20 +7272,19 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         }
         for (start..case.column_x) |col| try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent + 2).?.char.grapheme);
         try std.testing.expectEqualStrings("✓", screen.readCell(case.column_x, sent + 2).?.char.grapheme);
-        // The footer is the composer's bottom row, on the feed column: "── " then the back chip (hidden list) and the model, closed by ─╯.
-        const column = viewport.composerColumn(width - start, if (wide) 2 else 1);
-        const left = start + column.x;
-        const right = left + column.width - 1;
-        // The box lines up with what the feed drew: its left edge on the checkmark line's column, its right side on the bubble's last cell.
-        try std.testing.expectEqual(case.column_x, left);
-        try std.testing.expectEqual(case.right_x, right);
+        // The footer is inline on the composer's bottom edge: "╰" closes the box on the feed column, then "─ " and the back chip
+        // (hidden list) and the model, closed by ─╯. The box's left edge is the checkmark line's column and its right side is the
+        // bubble's last cell.
+        const left = case.column_x;
+        const right = case.right_x;
         var bottom: u16 = 0;
         while (bottom < 26 and !std.mem.eql(u8, screen.readCell(right, bottom).?.char.grapheme, "╯")) bottom += 1;
         try std.testing.expect(bottom < 26);
+        try std.testing.expectEqualStrings("╰", screen.readCell(left, bottom).?.char.grapheme);
         try std.testing.expectEqualStrings(if (wide) "g" else "‹", screen.readCell(left + 3, bottom).?.char.grapheme);
         var facts: std.Io.Writer.Allocating = .init(arena);
-        for (left..right + 1) |footer_col| try facts.writer.writeAll(screen.readCell(@intCast(footer_col), bottom).?.char.grapheme);
-        try std.testing.expect(std.mem.startsWith(u8, facts.written(), if (wide) "── gpt-5.5 · low" else "── ‹ gpt-5.5 · low"));
+        for (left + 1..right + 1) |footer_col| try facts.writer.writeAll(screen.readCell(@intCast(footer_col), bottom).?.char.grapheme);
+        try std.testing.expect(std.mem.startsWith(u8, facts.written(), if (wide) "─ gpt-5.5 · low" else "─ ‹ gpt-5.5 · low"));
         try std.testing.expect(std.mem.endsWith(u8, facts.written(), "─╯"));
         try std.testing.expect(fixture.root.session.?.eql(fixture.widget));
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
@@ -7210,24 +7296,25 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     }
 }
 
-test "App Session shows running calls in order above the input, with +N more running and the work line below them" {
+test "App Session shows one tail row above the input: while the model thinks, calls still running stay off it" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.live.view.entries = .{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
-    self.live.view.count = 3;
+    const running = [_]View.Live.Entry{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
+    for (running, 0..) |entry, index| self.live.view.entries[index] = entry;
+    self.live.view.count = running.len;
     self.live.view.total = 5;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 - 12 } };
     self.live.work.actions.stop = true;
     const shown = try fixture.rows();
-    const first = ChromeFixture.find(&shown, "◝ Read src/overview_view.zig").?;
-    try std.testing.expectEqualStrings("◝ Run zig build test", shown[first + 1]);
-    try std.testing.expectEqualStrings("◝ Read docs/using-rui.md", shown[first + 2]);
-    try std.testing.expectEqualStrings("+2 more running · info", shown[first + 3]);
-    try std.testing.expect(std.mem.eql(u8, shown[first + 4], "◝ Thinking · 12s") or std.mem.eql(u8, shown[first + 4], "◝ Thinking · 13s"));
-    try std.testing.expectEqualStrings("", shown[first + 5]);
-    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "─") and std.mem.endsWith(u8, shown[first + 6], "─╮"));
+    // The model is thinking, so the calls still running run in the background: the work line is the only tail row, uncounted.
+    const first = ChromeFixture.find(&shown, "◝ Thinking").?;
+    try std.testing.expect(std.mem.eql(u8, shown[first], "◝ Thinking · 12s") or std.mem.eql(u8, shown[first], "◝ Thinking · 13s"));
+    for ([_][]const u8{ "Read src/overview_view.zig", "Run zig build test", "Read docs/using-rui.md", "more running" }) |gone| {
+        for (shown) |line| try std.testing.expect(std.mem.indexOf(u8, line, gone) == null);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, shown[first + 1], "╭") and std.mem.endsWith(u8, shown[first + 1], "╮"));
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);
@@ -7236,6 +7323,42 @@ test "App Session shows running calls in order above the input, with +N more run
     self.live.work.actions.stop = false;
     const idle = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&idle, "◝") == null and ChromeFixture.find(&idle, "+") == null);
+}
+
+test "App Session tail click opens its batch group and a click on the group closes it" {
+    var fixture: ChromeFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const self = fixture.self;
+    const calls = [_]View.Live.Entry{ ChromeFixture.call(9, 1, "Grep other"), ChromeFixture.call(7, 2, "Read a.zig"), ChromeFixture.call(7, 3, "Read b.zig") };
+    for (calls, 0..) |entry, index| self.live.view.entries[index] = entry;
+    self.live.view.count = calls.len;
+    self.live.view.total = calls.len;
+    const Rows = struct {
+        fn has(shown: *const [24][]const u8, text: []const u8) bool {
+            for (shown) |line| if (std.mem.indexOf(u8, line, text) != null) return true;
+            return false;
+        }
+    };
+    const closed = try fixture.rows();
+    try std.testing.expect(Rows.has(&closed, "Read b.zig"));
+    try std.testing.expect(!Rows.has(&closed, "Read a.zig"));
+    const arena = fixture.arena.allocator();
+    const Pointer = @import("testing/app_events.zig");
+    const tail_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
+    const tail = screenTextPoint(tail_frame, "Read b.zig", 0, 0) orelse return error.MissingTailRow;
+    try Pointer.mouse(&fixture.ctx, tail_frame, .{ .col = tail.col, .row = tail.row, .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expectEqual(@as(?u64, 7), self.open_group.operation);
+    const open = try fixture.rows();
+    try std.testing.expect(Rows.has(&open, "Read a.zig"));
+    try std.testing.expect(Rows.has(&open, "Read b.zig"));
+    const group_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
+    const member = screenTextPoint(group_frame, "Read a.zig", 0, 0) orelse return error.MissingGroupRow;
+    try Pointer.mouse(&fixture.ctx, group_frame, .{ .col = member.col, .row = member.row, .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expectEqual(@as(?u64, null), self.open_group.operation);
+    const reclosed = try fixture.rows();
+    try std.testing.expect(!Rows.has(&reclosed, "Read a.zig"));
+    try std.testing.expect(Rows.has(&reclosed, "Read b.zig"));
 }
 
 fn queuedPresentation() !void {
@@ -7249,17 +7372,18 @@ fn queuedPresentation() !void {
     self.live.queued_line = .{ .admission = 9, .line = .{} };
     try self.live.queued_line.?.line.set("also update docs/using-rui.md");
     const three = try fixture.rows();
-    const row = ChromeFixture.find(&three, "◌").?;
-    try std.testing.expectEqualStrings("◌ 3 · also update docs/using-rui.md", three[row]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row - 1], "◝ Thinking"));
-    try std.testing.expectEqualStrings("", three[row + 1]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "─") and std.mem.endsWith(u8, three[row + 2], "─╮"));
+    const row = ChromeFixture.find(&three, "(faded)").?;
+    try std.testing.expectEqualStrings("(faded) 3 · also update docs/using-rui.md", three[row]);
+    // The bubble is the User band the Message becomes: a ground row and a tinted row above its line, a tinted row below it.
+    try std.testing.expect(std.mem.startsWith(u8, three[row - 3], "◝ Thinking"));
+    for ([_]usize{ row - 2, row - 1, row + 1 }) |blank| try std.testing.expectEqualStrings("", three[blank]);
+    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "╭") and std.mem.endsWith(u8, three[row + 2], "╮"));
     for (three) |line| try std.testing.expect(std.ascii.findIgnoreCase(line, "queued") == null);
     self.live.queued.count = 1;
     self.live.queued.oldest_position = 70;
-    try std.testing.expectEqualStrings("◌ also update docs/using-rui.md", (try fixture.rows())[row]);
+    try std.testing.expectEqualStrings("(faded) also update docs/using-rui.md", (try fixture.rows())[row]);
     self.live.queued_line.?.admission = 8;
-    try std.testing.expect(ChromeFixture.find(&(try fixture.rows()), "◌") == null);
+    try std.testing.expect(ChromeFixture.find(&(try fixture.rows()), "(faded)") == null);
 }
 
 fn optimisticInputRows() !void {
@@ -7273,31 +7397,32 @@ fn optimisticInputRows() !void {
         self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .submitting, .key = @splat('K') };
         defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
         const pending = try fixture.rowsAtWidth(width);
-        try std.testing.expect(ChromeFixture.find(&pending, "◌ original model input") != null);
+        try std.testing.expect(ChromeFixture.find(&pending, "(faded) original model input") != null);
         var messages: usize = 0;
         for (pending) |line| {
             messages += std.mem.count(u8, line, "original model input");
             try std.testing.expect(std.mem.indexOf(u8, line, "Sending") == null);
         }
         try std.testing.expectEqual(@as(usize, 1), messages);
-        try std.testing.expect(std.mem.startsWith(u8, idle[21], "─") and std.mem.endsWith(u8, idle[21], "─╮"));
-        for (idle[20..24], pending[20..24]) |before, during| try std.testing.expectEqualStrings(before, during);
+        try std.testing.expect(std.mem.startsWith(u8, idle[21], "╭") and std.mem.endsWith(u8, idle[21], "╮"));
+        // From the box's top edge down nothing moves; the feed above it ends one row lower now that no row is reserved for the way back.
+        for (idle[21..24], pending[21..24]) |before, during| try std.testing.expectEqualStrings(before, during);
         self.submission.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
         errdefer for (unconfirmed, 0..) |line, row| std.debug.print("optimistic width={d} row={d}: {s}\n", .{ width, row, line });
-        const message_row = ChromeFixture.find(&unconfirmed, "◌ original model input");
+        const message_row = ChromeFixture.find(&unconfirmed, "(faded) original model input");
         const note_row = ChromeFixture.find(&unconfirmed, "Not confirmed · ctrl+r retries original");
         try std.testing.expect(message_row != null);
         try std.testing.expect(note_row != null);
         try std.testing.expect(note_row.? > message_row.?);
-        for (idle[20..23], unconfirmed[20..23]) |before, after| try std.testing.expectEqualStrings(before, after);
+        for (idle[21..23], unconfirmed[21..23]) |before, after| try std.testing.expectEqualStrings(before, after);
         try std.testing.expectEqualStrings("original model input", try self.input.message(original));
         self.submission.state = .rejected;
         const rejected = try fixture.rowsAtWidth(width);
-        try std.testing.expect(ChromeFixture.find(&rejected, "◌ original model input") != null);
+        try std.testing.expect(ChromeFixture.find(&rejected, "(faded) original model input") != null);
         const rejected_note = ChromeFixture.find(&rejected, "Rejected · /discard");
         try std.testing.expect(rejected_note != null);
-        for (idle[20..23], rejected[20..23]) |before, after| try std.testing.expectEqualStrings(before, after);
+        for (idle[21..23], rejected[21..23]) |before, after| try std.testing.expectEqualStrings(before, after);
         _ = self.input.append("next draft");
         _ = try fixture.rowsAtWidth(width);
         try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
@@ -7329,7 +7454,7 @@ test "App Session accepted message refresh keeps the next draft intact without p
     try std.testing.expectEqualStrings("accepted original", self.submission.messageText().?);
     try std.testing.expect(self.submission.retry == null);
     const shown = try fixture.rows();
-    try std.testing.expect(ChromeFixture.find(&shown, "◌ accepted original") != null);
+    try std.testing.expect(ChromeFixture.find(&shown, "(faded) accepted original") != null);
 }
 
 test "SUI-165 a refresh asks the Host about a held accepted Message and settles it on the answer" {
@@ -7391,7 +7516,7 @@ fn optimisticEnteredFrame() !void {
     try fixture.press(.{ .codepoint = vaxis.Key.enter });
     const shown = try fixture.rows();
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expect(ChromeFixture.find(&shown, "◌ hi") != null);
+    try std.testing.expect(ChromeFixture.find(&shown, "(faded) hi") != null);
     for (shown) |line| try std.testing.expect(std.mem.indexOf(u8, line, "Sending") == null);
     try std.testing.expectEqual(session_chrome.Tone.quiet, self.chrome.status.bar.tone);
 }
@@ -7401,7 +7526,7 @@ test "App Session's status bar never says Sent: an accepted Message's row is its
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    try std.testing.expect(std.mem.startsWith(u8, (try fixture.rows())[23], "── ‹"));
+    try std.testing.expect(std.mem.startsWith(u8, (try fixture.rows())[23], "╰─ ‹"));
     try std.testing.expect(std.mem.indexOf(u8, (try fixture.rows())[23], "k7m2qx") == null);
     try std.testing.expect(std.mem.indexOf(u8, (try fixture.rows())[23], "alt+i info") == null);
     ChromeFixture.overview_says = Say.quiet("Port overview to vxfw finished");
@@ -7414,11 +7539,11 @@ test "App Session's status bar never says Sent: an accepted Message's row is its
     self.live.queued_line = .{ .admission = 9, .line = .{} };
     try self.live.queued_line.?.line.set("also update docs/using-rui.md");
     const latest = try fixture.rows();
-    try std.testing.expect(ChromeFixture.find(&latest, "◌ also update docs/using-rui.md") != null);
+    try std.testing.expect(ChromeFixture.find(&latest, "(faded) also update docs/using-rui.md") != null);
     for (latest) |row| try std.testing.expect(std.mem.indexOf(u8, row, "Sent") == null);
     try fixture.press(.{ .codepoint = vaxis.Key.up, .mods = .{ .shift = true } });
     const browsing = try fixture.rows();
-    try std.testing.expect(ChromeFixture.find(&browsing, "◌") == null);
+    try std.testing.expect(ChromeFixture.find(&browsing, "(faded)") == null);
     for (browsing) |row| try std.testing.expect(std.mem.indexOf(u8, row, "Sent") == null);
 }
 
@@ -7466,7 +7591,7 @@ test "App Session's facts row ends with the archive badge while the Session is a
     defer fixture.deinit();
     const self = fixture.self;
     const facts = struct {
-        // The facts sit on the composer's bottom row: "── ‹ facts … status ─╯".
+        // The facts sit on the composer's bottom row: "─ ‹ facts … status ─╯".
         fn row(shown: *const [24][]const u8) []const u8 {
             for (shown) |line| if (std.mem.indexOf(u8, line, "‹ ") != null) return line;
             return "";
@@ -7495,8 +7620,8 @@ test "App Session Footer never shows the chat name and clips its facts in termin
     try self.line.label.?.set("Port the overview to vxfw and keep its key table");
     try self.line.model.set("gpt-6-sol");
     const shown = try fixture.rows();
-    // The footer is the box's bottom rule with its facts inline: the "── " lead, then the back chip and the model and effort.
-    try std.testing.expect(std.mem.startsWith(u8, shown[23], "── ‹ gpt-6-sol · low"));
+    // The footer is inline on the box's bottom edge after the "╰": the "─ " lead, then the back chip and the model and effort.
+    try std.testing.expect(std.mem.startsWith(u8, shown[23], "╰─ ‹ gpt-6-sol · low"));
     try std.testing.expect(std.mem.indexOf(u8, shown[23], "Port the overview") == null);
     try std.testing.expectEqualStrings("Port the overview to vxfw and keep its key table", self.titleName());
     try std.testing.expect(session_line.cells(shown[23], .unicode) <= 80);
@@ -7513,7 +7638,7 @@ test "App Session Footer notice replaces the stop hint without changing stoppabi
     defer ChromeFixture.overview_says = null;
     const shown = try fixture.rows();
     try std.testing.expect(ChromeFixture.findEnding(&shown, "Port overview to vxfw finished ─╯") != null);
-    try std.testing.expect(std.mem.startsWith(u8, shown[23], "── ‹"));
+    try std.testing.expect(std.mem.startsWith(u8, shown[23], "╰─ ‹"));
     try std.testing.expect(std.mem.indexOf(u8, shown[23], "k7m2qx") == null);
     try std.testing.expect(std.mem.endsWith(u8, shown[23], "Port overview to vxfw finished ─╯"));
     try std.testing.expect(std.mem.indexOf(u8, shown[23], "ctrl+x stop") == null);
@@ -7574,7 +7699,7 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     const rejected = try fixture.rows();
     const note = ChromeFixture.find(&rejected, "! Input rejected: message_too_long");
     try std.testing.expect(note != null);
-    try std.testing.expect(note.? < 20);
+    try std.testing.expect(note.? < 21);
     try std.testing.expect(std.mem.endsWith(u8, rejected[note.?], "/discard"));
     try std.testing.expectEqualStrings("", self.chrome.status.bar.left.words);
     try std.testing.expectEqualStrings("", self.chrome.status.key.label);
@@ -7634,7 +7759,7 @@ test "SessionFrontend submission presentation domain keeps Message notes separat
             .rejected => "Rejected",
         };
         if (kind == .message) {
-            const message_row = ChromeFixture.find(&shown, "◌ matrix original");
+            const message_row = ChromeFixture.find(&shown, "(faded) matrix original");
             try std.testing.expect(message_row != null);
             var copies: usize = 0;
             for (shown) |line| {
@@ -7958,9 +8083,16 @@ test "App Session keeps its real draft browsing anchor and focused composer acro
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 26, .screen = &screen };
         try surface.render(window, focused);
         try std.testing.expect(screen.cursor_vis);
-        // The caret sits after the four typed cells, which start on the feed column of the pane it is in.
-        const pane: u16 = if (width >= 100) width - 41 else width;
-        try std.testing.expectEqual(viewport.composerColumn(pane, if (width >= 100) 2 else 1).x + "kept".len, screen.cursor.col - @as(u16, if (width >= 100) 41 else 0));
+        // The caret sits after the four typed cells, which start two cells in from the box's left │ on the feed column's left edge in the absolute frame: col 49 at 140
+        // (the 99-cell pane at 41, column x 8), col 43 at 100 (the 59-cell pane, column x 2), col 8 at 99 and col 1 at 46.
+        const column_x: u16 = switch (width) {
+            140 => 49,
+            46 => 1,
+            99 => 8,
+            100 => 43,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(column_x + 2 + "kept".len, screen.cursor.col);
     }
 }
 
@@ -7969,27 +8101,28 @@ test "App Session footer takes list visibility from Root across desktop and phon
     try fixture.init();
     defer fixture.deinit();
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
-    for ([_]struct { width: u16, list: bool }{
-        .{ .width = 140, .list = true },
-        .{ .width = 46, .list = false },
-        .{ .width = Root.split_at, .list = true },
-        .{ .width = Root.split_at - 1, .list = false },
-        .{ .width = 140, .list = true },
+    const height = 30;
+    // The feed column's right edge in the absolute frame: 132 at 140 (column 49..132), 99 at 100 (43..99), 91 at 99 (8..91), 45 at 46 (1..45).
+    for ([_]struct { width: u16, list: bool, right: u16 }{
+        .{ .width = 140, .list = true, .right = 132 },
+        .{ .width = 46, .list = false, .right = 45 },
+        .{ .width = Root.split_at, .list = true, .right = 99 },
+        .{ .width = Root.split_at - 1, .list = false, .right = 91 },
+        .{ .width = 140, .list = true, .right = 132 },
     }) |case| {
         const arena = fixture.arena.allocator();
-        const surface = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = case.width, .height = 30 }, .cell_size = .{} });
+        const surface = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = case.width, .height = height }, .cell_size = .{} });
         try std.testing.expectEqual(case.list, fixture.root.listVisible());
-        var screen: vaxis.Screen = try .init(arena, .{ .rows = 30, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
-        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = 30, .screen = &screen };
+        var screen: vaxis.Screen = try .init(arena, .{ .rows = height, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = height, .screen = &screen };
         try surface.render(window, fixture.self.app_input.composer.widget());
         const chat_col: u16 = if (case.list) Root.list_width + 1 else 0;
         var row: std.Io.Writer.Allocating = .init(arena);
-        for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), 28).?.char.grapheme);
+        for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), height - 1).?.char.grapheme);
         try std.testing.expectEqual(@as(usize, if (case.list) 0 else 1), std.mem.count(u8, row.written(), "‹"));
         try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row.written(), "k7m2qx"));
-        // The open line box has no left side; its right side closes the typing row at the feed column's right edge.
-        const column = viewport.composerColumn(case.width - chat_col, if (case.list) 2 else 1);
-        try std.testing.expectEqualStrings("│", screen.readCell(chat_col + column.x + column.width - 1, 27).?.char.grapheme);
+        // The typing row sits immediately above the footer and closes at the feed column's right edge.
+        try std.testing.expectEqualStrings("│", screen.readCell(case.right, height - 2).?.char.grapheme);
         try std.testing.expect(std.mem.trim(u8, row.written(), " ").len != 0);
     }
 }
@@ -8054,6 +8187,102 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
         try self.jumpToEnd();
         try std.testing.expect(self.reading.fills.blocked == null);
     }
+}
+
+/// A lender that records the answers the chat gives host_link.
+const ChatLink = struct {
+    count: usize = 0,
+    last: @FieldType(overview_view.ConversationInput, "chat_read") = undefined,
+    reads: bool = true,
+    owed: ?host_link.Ticket = null,
+
+    fn chatReads(raw: *anyopaque) overview_view.ChatReads {
+        const link: *ChatLink = @ptrCast(@alignCast(raw));
+        if (link.owed != null) return .owed;
+        return if (link.reads) .linked else .own;
+    }
+
+    fn take(raw: *anyopaque) ?host_link.Ticket {
+        const link: *ChatLink = @ptrCast(@alignCast(raw));
+        defer link.owed = null;
+        return link.owed;
+    }
+
+    fn step(raw: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+        const link: *ChatLink = @ptrCast(@alignCast(raw));
+        if (input == .chat_read) {
+            link.count += 1;
+            link.last = input.chat_read;
+        }
+        return .refused;
+    }
+
+    fn lender(link: *ChatLink) Lender {
+        var lent = quiet_overview;
+        lent.context = link;
+        lent.step = ChatLink.step;
+        lent.chat_reads = ChatLink.chatReads;
+        lent.take_chat_read = ChatLink.take;
+        return lent;
+    }
+};
+
+test "a scan answers the read host_link owes only if it started after host_link asked and is no catch-up page, a departing chat drops it, and the next scan waits for host_link while it reads" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const self = &fixture.held.self;
+    var link: ChatLink = .{};
+    self.lender = link.lender();
+    try fixture.page(.opening, &.{}, true, true);
+    // A scan nobody owed answers nothing, and no scan falls due after it on the chat's own clock.
+    try fixture.page(.scan, &.{}, true, true);
+    try std.testing.expectEqual(@as(usize, 0), link.count);
+    try std.testing.expect((FeedPolicy.nextRead(self.feedState()) orelse .permission) != .scan);
+    // host_link asks while a scan is under way: that scan carries nothing.
+    const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 2 };
+    try self.launch(self.freeze(.activity), struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+    }.complete);
+    link.owed = ticket;
+    try self.settleReader();
+    try std.testing.expectEqual(@as(usize, 0), link.count);
+    // The next scan is due at once and answers the ticket, once.
+    try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedState()).?);
+    try fixture.page(.scan, &.{}, true, true);
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expectEqualDeep(ticket, link.last.ticket);
+    try std.testing.expect(link.last.read);
+    try fixture.page(.scan, &.{}, true, true);
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expectEqual(@as(i96, std.math.maxInt(i96)), self.feedState().scan_due_ns);
+    // A scan that left a catch-up unfinished keeps sweeping on the chat's own pace, owed or not.
+    self.live.scan.catchup = .{ .end = 40, .novelty_after = null };
+    try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
+    try std.testing.expect(self.poll_at < std.math.maxInt(i96));
+    // Its pages read only up to the end frozen before the news, so they leave an owed read owed
+    // until the sweep finishes and a fresh scan takes it.
+    link.owed = .{ .slot = .target0, .epoch = 3 };
+    try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
+    try self.launch(self.freeze(.activity), struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+    }.complete);
+    try self.settleReader();
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expect(link.owed != null);
+    self.live.scan.catchup = null;
+    try std.testing.expectEqual(@as(i96, 0), self.feedState().scan_due_ns);
+    // A chat that departs while a scan carries the ticket drops it: leaving host_link's interest
+    // drops the read, and the Overview is not stepped while the chat goes away.
+    try self.launch(self.freeze(.activity), struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+    }.complete);
+    try std.testing.expect(link.owed == null);
+    _ = self.settle({});
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expect(self.answering_read == null);
+    // When host_link stops reading (dialing, held, a lost Host), the chat's own poll is due again.
+    link.reads = false;
+    try std.testing.expect(self.feedState().scan_due_ns < std.math.maxInt(i96));
 }
 
 const FeedFixture = struct {
@@ -8227,11 +8456,11 @@ fn queuedAndTakenAcrossWork() !void {
         self.live.work.state = .{ .working = .{ .since = 1 } };
         const queued = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued, "waiting one"));
-        try std.testing.expect(std.mem.indexOf(u8, queued, "◌ waiting one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, queued, "(faded) waiting one") != null);
         self.live.work.state = .{ .working = .{ .since = 1, .compaction = true } };
         const compacting = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, compacting, "waiting one"));
-        try std.testing.expect(std.mem.indexOf(u8, compacting, "◌ waiting one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, compacting, "(faded) waiting one") != null);
         try std.testing.expect(std.mem.indexOf(u8, compacting, "Compacting") != null);
         try fixture.page(.scan, &.{.{ .key = 11, .text = "× Tool call · rejected\n" }}, true, true);
         self.live.queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 1, .newest_position = 10 };
@@ -8241,7 +8470,7 @@ fn queuedAndTakenAcrossWork() !void {
         const rejected = try fixture.held.shown();
         try std.testing.expect(std.mem.indexOf(u8, rejected, "Tool call · rejected") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rejected, "waiting one"));
-        try std.testing.expect(std.mem.indexOf(u8, rejected, "◌ waiting one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rejected, "(faded) waiting one") != null);
         try fixture.page(.scan, &.{.{ .key = 12, .text = "waiting one\n", .message_key = @splat('K') }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
         self.live.queued = .{ .count = 1, .oldest_position = 13, .newest_admission = 2, .newest_position = 13 };
@@ -8250,8 +8479,8 @@ fn queuedAndTakenAcrossWork() !void {
         const taken = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting one"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting two"));
-        try std.testing.expect(std.mem.indexOf(u8, taken, "◌ waiting one") == null);
-        try std.testing.expect(std.mem.indexOf(u8, taken, "◌ waiting two") != null);
+        try std.testing.expect(std.mem.indexOf(u8, taken, "(faded) waiting one") == null);
+        try std.testing.expect(std.mem.indexOf(u8, taken, "(faded) waiting two") != null);
     }
 
     const assertFrame = struct {
@@ -8262,7 +8491,7 @@ fn queuedAndTakenAcrossWork() !void {
             try std.testing.expect(std.mem.indexOf(u8, shown, "Tool call · rejected") != null);
             try std.testing.expect(std.mem.indexOf(u8, shown, "Thinking") != null);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "MIDTURN-HI"));
-            try std.testing.expect((std.mem.indexOf(u8, shown, "◌ MIDTURN-HI") != null) == queued);
+            try std.testing.expect((std.mem.indexOf(u8, shown, "(faded) MIDTURN-HI") != null) == queued);
         }
     }.check;
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ true, false }) |rejection_first| {
@@ -8291,7 +8520,7 @@ fn queuedAndTakenAcrossWork() !void {
             const queued = try held.shown();
             try std.testing.expect(std.mem.indexOf(u8, queued, "Thinking") != null);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued, "MIDTURN-HI"));
-            try std.testing.expect(std.mem.indexOf(u8, queued, "◌ MIDTURN-HI") != null);
+            try std.testing.expect(std.mem.indexOf(u8, queued, "(faded) MIDTURN-HI") != null);
         }
         if (!rejection_first) {
             try fixture.page(.scan, &.{
@@ -8350,30 +8579,30 @@ fn localQueueHandoff() !void {
         try self.live.queued_line.?.line.set("unrelated queued");
         _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = self.queueFacts() } });
         const local = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, local, "◌ unrelated queued") != null);
-        try std.testing.expect(std.mem.indexOf(u8, local, "◌ 2 ·") == null);
-        try std.testing.expect(std.mem.indexOf(u8, local, "◌ queued original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, local, "(faded) unrelated queued") != null);
+        try std.testing.expect(std.mem.indexOf(u8, local, "(faded) 2 ·") == null);
+        try std.testing.expect(std.mem.indexOf(u8, local, "(faded) queued original") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, local, "queued original"));
         self.live.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 9, .newest_position = 2 };
         self.live.queued_line = .{ .admission = 9, .line = .{} };
         try self.live.queued_line.?.line.set("queued original");
         const ambiguous = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, ambiguous, "◌ 2 · in Host queue") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ambiguous, "(faded) 2 · in Host queue") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ambiguous, "queued original"));
         try fixture.page(.scan, &.{.{ .key = 2, .text = "", .provisional = true, .message_key = @splat('K') }}, true, true);
         const partial = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, partial, "◌ queued original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, partial, "(faded) queued original") != null);
         try std.testing.expect(self.submission.queueView(null, true).held);
         self.live.queued = .{ .count = 1, .oldest_position = 2, .newest_admission = 9, .newest_position = 2 };
         self.live.queued_line = .{ .admission = 9, .line = .{} };
         try self.live.queued_line.?.line.set("queued original");
         const pending = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, pending, "◌ queued original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pending, "(faded) queued original") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, pending, "queued original"));
         self.live.queued = .{};
         try fixture.page(.opening, &.{.{ .key = 3, .text = "queued original\n", .message_key = @splat('K') }}, true, true);
         const applied = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, applied, "◌ queued original") == null);
+        try std.testing.expect(std.mem.indexOf(u8, applied, "(faded) queued original") == null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, applied, "queued original"));
     }
 }
@@ -8395,8 +8624,8 @@ fn localAppliedFill() !void {
     try fixture.page(.fill_below, &.{.{ .key = 3, .text = "local input\n", .message_key = @splat('K') }}, false, true);
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "local input"));
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ local input") == null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ in Host queue") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) local input") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) in Host queue") != null);
 }
 
 fn constrainedQueueRecovery() !void {
@@ -8483,7 +8712,7 @@ fn localQueueImage() !void {
     }
     try fixture.page(.opening, &.{}, true, true);
     const shown = try fixture.held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ [Image 1] caption") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) [Image 1] caption") != null);
     _ = self.input.append("next draft");
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
     try std.testing.expect((try self.input.messageImage(ticket)) != null);
@@ -8500,7 +8729,7 @@ fn newerQueueHandoff() !void {
     defer self.submission.disposeMessage();
     try fixture.page(.opening, &.{}, true, true);
     const before = try fixture.held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, before, "◌ local original") != null);
+    try std.testing.expect(std.mem.indexOf(u8, before, "(faded) local original") != null);
     var other: queued_line.Line = .{};
     try other.set("newer input");
     try fixture.pageWithQueue(.scan, &.{
@@ -8512,7 +8741,7 @@ fn newerQueueHandoff() !void {
     });
     try std.testing.expect(!self.submission.messageHeld());
     const after = try fixture.held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, after, "◌ 2 · newer input") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "(faded) 2 · newer input") != null);
     try std.testing.expect(std.mem.indexOf(u8, after, "local original") == null);
     _ = self.input.append("next draft");
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
@@ -8558,7 +8787,7 @@ fn queuedAdmissionRecovery() !void {
     try self.live.queued_line.?.line.set("uncertain queued input");
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "uncertain queued input"));
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ uncertain queued input") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) uncertain queued input") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "Not confirmed") != null);
     try std.testing.expectEqualStrings("uncertain queued input", self.submission.messageText().?);
 }
@@ -9758,16 +9987,16 @@ test "SessionFrontend history physical feed geometry" {
     try words.writeAll("TD4 history end\n");
     try fixture.page(.opening, &.{.{ .key = 1, .text = words.buffered() }}, true, true);
     const initial = try held.shown();
-    try std.testing.expectEqual(@as(u16, 20), held.screen.height);
+    try std.testing.expectEqual(@as(u16, 21), held.screen.height);
     var initial_rows = std.mem.splitScalar(u8, initial, '\n');
-    for (81..100) |line| {
+    for (80..100) |line| {
         var expected: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, " History line{d:0>3}", .{line}), std.mem.trimEnd(u8, initial_rows.next().?, " "));
     }
     try std.testing.expectEqualStrings(" TD4 history end", std.mem.trimEnd(u8, initial_rows.next().?, " "));
     try held.keys("\x1b[5~");
     var older_rows = std.mem.splitScalar(u8, try held.shown(), '\n');
-    for (71..91) |line| {
+    for (70..91) |line| {
         var expected: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, " History line{d:0>3}", .{line}), std.mem.trimEnd(u8, older_rows.next().?, " "));
     }
@@ -9846,7 +10075,7 @@ fn retryCellForTest(self: *Self) !struct { row: i16, col: i16 } {
     const text = "× The model's reply didn't come through · ctrl+r retries\n";
     const start = std.mem.indexOf(u8, text, "ctrl+r retries").?;
     const width = self.app_content.drawn.width;
-    var expected: viewport.Sized(128, true) = .{ .sidenotes = true, .quotes = true };
+    var expected: viewport.Sized(128, true) = .{ .quotes = true };
     try expected.append(text);
     try expected.prepare();
     const height = expected.lineRows(.{ .width = width, .method = self.app_content.props.caps.width }, 0);
@@ -10492,7 +10721,8 @@ test "SessionFrontend huge person source keeps the following short answer bottom
         while (rows.next()) |line| : (row += 1) {
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " "), " " ++ answer)) answer_line = row;
         }
-        try std.testing.expectEqual(@as(?usize, held.screen.height - 1), answer_line);
+        // The feed's one blank row under the answer follows it, so the answer sits one row above the bottom-anchored end.
+        try std.testing.expectEqual(@as(?usize, held.screen.height - 2), answer_line);
         // The open composer box is drawn below the answer: its top rule closes at ╮ and its footer row at ╯.
         try std.testing.expect(std.mem.indexOf(u8, frame, "─╮") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "─╯") != null);
@@ -11230,16 +11460,20 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         const rows: u16 = if (draft.len == 0) 1 else 3;
                         const first = size.height - rows - 1;
                         // The box sits on the feed column; its rules and right side use the same glyphs and ink as the composer.
-                        // The session draws alone here, so its feed column is the whole width.
-                        const column = viewport.composerColumn(size.width, held.self.app_screen.content_gutter);
-                        const left = column.x;
-                        const right = left + column.width - 1;
+                        // The session draws alone here, so the box spans exactly the feed column the chrome placed.
+                        const column = held.self.app_screen.column.?;
+                        const left: u16 = column.x;
+                        const right: u16 = column.x + column.width - 1;
                         // The top rule runs from the left corner to ╮ at the right; │ closes each typing row; ╯ closes the footer row.
-                        try std.testing.expectEqualStrings(style.frame(held.caps, .horizontal, lit).char.grapheme, rendered.readCell(left, first - 1).?.char.grapheme);
+                        try std.testing.expectEqualStrings(style.frame(held.caps, .top_left, lit).char.grapheme, rendered.readCell(left, first - 1).?.char.grapheme);
+                        try std.testing.expectEqualStrings(style.frame(held.caps, .horizontal, lit).char.grapheme, rendered.readCell(left + 1, first - 1).?.char.grapheme);
                         try std.testing.expectEqualStrings(style.frame(held.caps, .top_right, lit).char.grapheme, rendered.readCell(right, first - 1).?.char.grapheme);
                         try std.testing.expectEqualStrings(style.frame(held.caps, .bottom_right, lit).char.grapheme, rendered.readCell(right, size.height - 1).?.char.grapheme);
-                        for (first..first + rows) |row| try std.testing.expectEqualStrings(style.frame(held.caps, .vertical, lit).char.grapheme, rendered.readCell(right, @intCast(row)).?.char.grapheme);
-                        try std.testing.expectEqual(style.frame(held.caps, .horizontal, lit).style.fg, rendered.readCell(left, first - 1).?.style.fg);
+                        for (first..first + rows) |row| {
+                            try std.testing.expectEqualStrings(style.frame(held.caps, .vertical, lit).char.grapheme, rendered.readCell(left, @intCast(row)).?.char.grapheme);
+                            try std.testing.expectEqualStrings(style.frame(held.caps, .vertical, lit).char.grapheme, rendered.readCell(right, @intCast(row)).?.char.grapheme);
+                        }
+                        try std.testing.expectEqual(style.frame(held.caps, .top_left, lit).style.fg, rendered.readCell(left, first - 1).?.style.fg);
                         try std.testing.expectEqual(style.frame(held.caps, .bottom_right, lit).style.fg, rendered.readCell(right, size.height - 1).?.style.fg);
                         if (!list_focused) {
                             try std.testing.expectEqual(@as(u16, size.height - 2), rendered.cursor.row);
@@ -11249,8 +11483,8 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         for (0..size.width) |col| {
                             for (first - 1..size.height) |row| try std.testing.expectEqual(plain.bg, rendered.readCell(@intCast(col), @intCast(row)).?.style.bg);
                         }
-                        // The text starts at the box's left edge and keeps its ink in both focus states. This fixture has no placeholder, so an empty draft leaves that cell blank.
-                        const first_text = rendered.readCell(left, first).?;
+                        // The text starts two cells in, after the box's left "│" and one padding cell, and keeps its ink in both focus states. This fixture has no placeholder, so an empty draft leaves that cell blank.
+                        const first_text = rendered.readCell(left + 2, first).?;
                         if (draft.len != 0) {
                             try std.testing.expectEqual(ink.fg, first_text.style.fg);
                         } else {
@@ -11306,10 +11540,12 @@ test "chat info supplies the one bottom footer after the input and both dividers
                 try std.testing.expectEqual(true, std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), "╮"));
             }
             if (std.mem.indexOf(u8, line, "Rename     Archive") != null) {
-                // The panel sits inside the open box: its blank row above the actions has no left side and closes with the box's │.
-                const inside = std.mem.trimEnd(u8, previous, " ");
+                // The panel sits inside the closed box: its blank row above the actions opens and closes with the box's │ and holds nothing between them.
+                const inside = std.mem.trim(u8, previous, " ");
+                try std.testing.expect(inside.len >= 2 * "│".len);
+                try std.testing.expectEqual(true, std.mem.startsWith(u8, inside, "│"));
                 try std.testing.expectEqual(true, std.mem.endsWith(u8, inside, "│"));
-                try std.testing.expectEqualStrings("", std.mem.trim(u8, inside[0 .. inside.len - "│".len], " "));
+                try std.testing.expectEqualStrings("", std.mem.trim(u8, inside["│".len .. inside.len - "│".len], " "));
             }
             previous = line;
         }
@@ -12714,11 +12950,8 @@ test "consent and full panels compose across adoption, nested choices, and draft
             }
         }
         fn consentShown(held: *HeldFrontend, panel: PanelCase) !bool {
-            const drawn = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
-            if (panel == .info) return std.mem.indexOf(u8, try held.rendered(drawn), "Allow once") != null;
-            var text: std.Io.Writer.Allocating = .init(held.arena.allocator());
-            for (drawn.children[0].surface.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
-            return std.mem.indexOf(u8, text.written(), "Allow once") != null;
+            _ = panel;
+            return std.mem.indexOf(u8, try held.shownThroughRoot(), "Allow once") != null;
         }
         fn closeChoice(held: *HeldFrontend, panel: PanelCase) !void {
             switch (panel) {
@@ -12751,11 +12984,11 @@ test "consent and full panels compose across adoption, nested choices, and draft
         if (!adopt_before) file = try held.adopt(3);
         try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
         try std.testing.expect(held.self.app_input.permission == &held.self.app_card);
-        const selector_shown = panel == .settings and !(adopt_before and draft);
-        try std.testing.expectEqual(selector_shown, try Steps.consentShown(held, panel));
+        // An open panel covers the approval: Settings clears the screen, and chat info takes the composer's place.
+        try std.testing.expect(!try Steps.consentShown(held, panel));
         try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), if (panel == .settings) "ask first" else "run without asking") != null);
         try Steps.closeChoice(held, panel);
-        try std.testing.expectEqual(selector_shown, try Steps.consentShown(held, panel));
+        try std.testing.expect(!try Steps.consentShown(held, panel));
         try Steps.close(held, panel);
         if (!adopt_before and draft) {
             try held.keys("draft");

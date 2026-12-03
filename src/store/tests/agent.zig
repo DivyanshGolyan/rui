@@ -1,3 +1,4 @@
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const failure_report = @import("../../failure_report.zig");
@@ -267,7 +268,7 @@ test "start_agent narrows configured tool names including unloaded MCP members" 
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
-            try storage.saveHostToolSet(&host_tool_set);
+            try opening.saveHostToolSet(&storage, &host_tool_set);
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             var create = try completeConfiguration("names-agent-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
             create.configuration.tools = try .of(&.{ "fetch_page", "find_tools", "start_agent" });
@@ -302,7 +303,7 @@ test "start_agent narrows configured tool names including unloaded MCP members" 
             };
             var started: u64 = 0;
             for (cases) |entry| {
-                if (entry.remove_tool_set) try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+                if (entry.remove_tool_set) try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
                 const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                 var spec = try testingAgentSpec(entry.names, "ask");
                 var capture: Capture = .{};

@@ -7,7 +7,7 @@ import threading
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from terminal_screen import chat_footer_shown, names_chat
+from terminal_screen import card_inside, chat_footer_shown, names_chat
 
 MODEL = "gpt-6-luna"
 WIDTH = 99
@@ -50,7 +50,8 @@ def finished(report):
 
 
 def row_of(frame, label):
-    found = [n + 1 for n, line in enumerate(frame.split("\n")) if re.match(rf"   (?:[│╰ ] )*. {re.escape(label)}( |$)", line)]
+    found = [n + 1 for n, line in enumerate(frame.split("\n"))
+             if re.match(rf"   . (?:  )*{re.escape(label)}( |$)", card_inside(line))]
     assert len(found) == 1, (label, found, frame)
     return found[0]
 
@@ -61,13 +62,19 @@ def line_of(frame, predicate, description):
     return found[0]
 
 
+def click_new_chat(screen, frame):
+    """Click the `+` new-chat mark at the right end of the tab row."""
+    row = line_of(frame, lambda line: "Chats  Archived" in line, "tab row")
+    screen.click(frame.split("\n")[row - 1].rindex("+") + 1, row)
+
+
 def click_label(screen, frame, label):
     row = row_of(frame, label)
     screen.click(frame.split("\n")[row - 1].index(label) + 1, row)
 
 
 def is_overview(frame):
-    return "+ New chat" in frame and "Settings" in frame and "enter open" not in frame and "What shall we work on?" not in frame and not chat_footer_shown(frame)
+    return "Chats  Archived" in frame and "Settings" in frame and "enter open" not in frame and "What shall we work on?" not in frame and not chat_footer_shown(frame)
 
 
 def conversation_of(screen, label):
@@ -124,19 +131,21 @@ def opening_and_views():
             screen.keys(b"\x1b[B" * 6 + b"\r")
             panel = screen.wait(lambda frame: "earlier message" in frame and "tool output" in frame, "the keys panel")
             assert all(stale not in panel for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice")), panel
+            # The dialog clears the screen: the list is not shown, but clicking where its row was must still do nothing.
+            assert "alpha" not in panel and "bravo" not in panel, panel
             under = panel.split("\n")[alpha_row - 1]
-            edges = [col for col, char in enumerate(under) if char in "\u2595\u258f\u2506|"]
-            assert len(edges) == 2 and "alpha" in under[:edges[0]], (under, panel)
+            edges = [col for col, char in enumerate(under) if char in "\u2502|"]
+            assert len(edges) == 2, (under, panel)
             inside = under[edges[0] + 1:edges[1]]
             assert inside.strip(), (under, panel)
-            screen.click(under.index("alpha") + 1, alpha_row)
+            screen.click(listed.split("\n")[alpha_row - 1].index("alpha") + 1, alpha_row)
             screen.click(edges[0] + 1 + len(inside) - len(inside.lstrip()) + 1, alpha_row)
             screen.keys(b"\x1b")
             settings = screen.wait(lambda frame: "Notifications" in frame and "Version" in frame, "Esc closes only Keys after inert clicks")
             assert "earlier message" not in settings, settings
             screen.keys(b"\x1b")
             screen.wait(lambda frame: is_overview(frame) and "   alpha" in frame, "Esc returns from Settings to the overview")
-        print("overview clicks: neither the faded screen nor a line of the Settings dialog over a Session's row opens it", flush=True)
+        print("overview clicks: neither the cleared screen nor a line of the Settings dialog where a Session's row was opens it", flush=True)
 
 
 def flat_list():
@@ -154,15 +163,16 @@ def flat_list():
         with w.overview(columns=WIDTH, rows=30) as screen:
             listed = screen.wait(lambda frame: all(f"   {label}" in frame for label in peers_by_label),
                                  "every finished peer without folding")
-            lines = listed.split("\n")
+            lines = [card_inside(line) for line in listed.split("\n")]
             assert any(re.fullmatch(r"     (?:lead|peer-[0-6]) +(?:now|\d+[mhd])", line) for line in lines), listed
             assert not any(re.fullmatch(r"   \S.* · \d+", line) for line in lines), listed
             assert " more" not in listed, listed
-            screen.click(4, line_of(listed, lambda line: "+ New chat" in line, "New chat"))
+            click_new_chat(screen, listed)
             screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), "New Session opens chat")
             listed = back_to_overview(screen, *peers_by_label)
-            lines = listed.split("\n")
-            assert all(re.match(r"   [│╰]   peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
+            lines = [card_inside(line) for line in listed.split("\n")]
+            # Nesting is indent only: no guide glyph, and the mark moves in two cells with its name.
+            assert all(re.match(r"     [^│╰] peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
             label = max(peers_by_label, key=lambda peer: row_of(listed, peer))
             click_label(screen, listed, label)
             screen.wait(lambda frame: conversation_of(screen, label)(frame) and "peer done" in frame,
@@ -174,7 +184,7 @@ def flat_list():
 def empty_list():
     for columns in (46, 140):
         with world("clicks-empty", {"first task": answer("new", "first task answered")}) as w, w.overview(columns=columns, rows=30) as screen:
-            frame = screen.wait(lambda frame: "+ New chat" in frame and "No chats yet." in frame,
+            frame = screen.wait(lambda frame: "Chats  Archived" in frame and "No chats yet." in frame,
                                 "listed empty view")
             assert "What shall we work on?" not in frame, frame
             known = {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]}
@@ -183,7 +193,7 @@ def empty_list():
             for gesture in ("click", "Enter"):
                 before = set((w.home / ".config/rui/requests").glob("*.json"))
                 if gesture == "click":
-                    screen.click(4, line_of(frame, lambda line: "+ New chat" in line, "New Session"))
+                    click_new_chat(screen, frame)
                 else:
                     screen.keys(b"\x1b[H\r")
                 chat = screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), f"{gesture} opens an empty chat")

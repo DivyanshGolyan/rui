@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2");
+const http = @import("http");
 const named_scratch = @import("named_scratch.zig");
 const protocol = @import("protocol.zig");
 const connection = @import("connection.zig");
@@ -16,10 +16,10 @@ const codecs = @import("codecs.zig");
 const pages = @import("os/pages.zig");
 const child_exit_wake = @import("child_exit_wake.zig");
 
-pub const nghttp2_version = h2.nghttp2_version;
-pub const openssl_version = h2.openssl_version;
+pub const nghttp2_version = http.nghttp2_version;
+pub const openssl_version = http.openssl_version;
 pub const max_endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
-pub const checkLibraries = h2.checkLibraries;
+pub const checkLibraries = http.checkLibraries;
 
 pub const ScratchBudget = @import("ScratchBudget.zig");
 
@@ -41,10 +41,10 @@ pub const PreparedRequest = struct {
 
 pub const hostField = host_headers.hostField;
 
-const content_type: h2.Field = .{ .name = host_headers.content_type, .value = "application/json", .borrowed = true };
+const content_type: http.Field = .{ .name = host_headers.content_type, .value = "application/json", .borrowed = true };
 
 test "the host-owned header list agrees with its owners" {
-    for (h2.owned_fields) |owned| try std.testing.expect(host_headers.hostField(owned));
+    for (http.owned_fields) |owned| try std.testing.expect(host_headers.hostField(owned));
     for (std.enums.values(protocol.Codec)) |codec| {
         const name = codecs.manifest(codec).observe.turn_state;
         if (name.len != 0) try std.testing.expect(host_headers.hostField(name));
@@ -164,7 +164,7 @@ pub const Options = struct {
 };
 
 pub const ListingFetch = struct {
-    stream: h2.Stream,
+    stream: http.Stream,
     finished: bool,
     etag: ?protocol.Bounded(512) = null,
 };
@@ -274,27 +274,27 @@ pub const Credentials = struct {
 pub const Reactor = struct {
     comptime {
         const required_endpoints = connection.max_served + ListingSlot.count;
-        if (h2.max_endpoints < required_endpoints)
+        if (http.max_endpoints < required_endpoints)
             @compileError("provider request and independent listing URLs exceed H2 endpoint capacity");
     }
 
-    client: h2.Client,
-    endpoints: connection_names.NameArray(h2.Endpoint),
+    client: http.Client,
+    endpoints: connection_names.NameArray(http.Endpoint),
     io: std.Io,
     observation: HeaderObservation,
     scratch_path: []const u8,
     budget: ScratchBudget,
     credentials: *Credentials,
-    listing_endpoints: ListingArray(?h2.Endpoint),
-    catalog_endpoint_error: ?h2.EndpointError,
+    listing_endpoints: ListingArray(?http.Endpoint),
+    catalog_endpoint_error: ?http.EndpointError,
     listings: ListingArray(?*ListingFetch),
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
-    failure: ?h2.DriveError = null,
+    failure: ?http.DriveError = null,
     wake: ?child_exit_wake.Wake,
 
     pub fn init(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
-        return self.initWithProxy(allocator, io, options, h2.proxyFromEnvironment());
+        return self.initWithProxy(allocator, io, options, http.proxyFromEnvironment());
     }
 
     pub fn initForTesting(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
@@ -302,7 +302,7 @@ pub const Reactor = struct {
         return self.initWithProxy(allocator, io, options, null);
     }
 
-    fn initWithProxy(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options, proxy: ?h2.Proxy) !void {
+    fn initWithProxy(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options, proxy: ?http.Proxy) !void {
         if (options.inactivity_seconds <= 0) return error.InvalidTransportTimeout;
         const interval_ns = std.math.mul(u64, @intCast(options.inactivity_seconds), std.time.ns_per_s) catch
             return error.InvalidTransportTimeout;
@@ -345,7 +345,7 @@ pub const Reactor = struct {
         }
     }
 
-    pub fn startListing(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const h2.Field, response: []u8) !void {
+    pub fn startListing(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const http.Field, response: []u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.unlockWaking();
         std.debug.assert(self.listings.get(kind) == null);
@@ -408,7 +408,7 @@ pub const Reactor = struct {
         }
     }
 
-    fn fail(self: *Reactor, err: h2.DriveError) void {
+    fn fail(self: *Reactor, err: http.DriveError) void {
         self.failure = err;
         self.signalFinished();
     }
@@ -423,7 +423,7 @@ pub const Reactor = struct {
         self.stopping = true;
     }
 
-    pub fn failed(self: *Reactor) ?h2.DriveError {
+    pub fn failed(self: *Reactor) ?http.DriveError {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.failure;
@@ -471,7 +471,7 @@ pub const Reactor = struct {
         return .{ .transfer = transfer, .outcome = outcome, .queued_after = self.client.finishedCount() };
     }
 
-    pub fn observe(self: *Reactor, stream: *h2.Stream, event: h2.Event) h2.Verdict {
+    pub fn observe(self: *Reactor, stream: *http.Stream, event: http.Event) http.Verdict {
         for (self.listings.values, ListingSlot.all) |listing, kind| {
             if (listing) |fetch| if (stream == &fetch.stream) {
                 if (kind == .catalog and event == .head and event.head.kind == .final) {
@@ -586,7 +586,7 @@ pub const ResponseCapture = struct {
         return .{ .file = file, .readonly = readonly, .charged = reserve_bytes, .workspace = workspace };
     }
 
-    fn sink(self: *const ResponseCapture, fail_write: bool) h2.Sink {
+    fn sink(self: *const ResponseCapture, fail_write: bool) http.Sink {
         return .{ .file = if (fail_write) self.readonly.?.handle else self.file.handle };
     }
 
@@ -653,7 +653,7 @@ const HeaderContext = struct {
         return if (self.has_retry_after_deadline_ms) self.retry_after_deadline_ms else null;
     }
 
-    fn block(self: *HeaderContext, kind: @FieldType(h2.Head, "kind"), status: u16) void {
+    fn block(self: *HeaderContext, kind: @FieldType(http.Head, "kind"), status: u16) void {
         self.successful_block = kind == .final and status >= 200 and status < 300;
     }
 
@@ -730,7 +730,7 @@ pub const AttemptTiming = @import("model_timing.zig").Attempt;
 
 pub const Transfer = struct {
     timing: ?*AttemptTiming = null,
-    stream: h2.Stream,
+    stream: http.Stream,
     reactor: *Reactor,
     observe: *const codec_abi.ObservedHeaders,
     request: RetainedRequest,
@@ -743,7 +743,7 @@ pub const Transfer = struct {
     allowance: ?AllowanceObservation = null,
 
     pub const StartOptions = struct {
-        fields: []const h2.Field = &.{},
+        fields: []const http.Field = &.{},
         credential: ?*SharedCredential = null,
         routing: ?Routing = null,
         faults: Faults = .{},
@@ -769,8 +769,8 @@ pub const Transfer = struct {
     ) !void {
         errdefer if (options.credential) |shared| reactor.credentials.release(shared);
         var count = 1 + request.headers.count + options.fields.len;
-        if (count + @intFromBool(options.routing != null) > h2.max_fields) return error.TooManyProviderHeaders;
-        var fields: [h2.max_fields]h2.Field = undefined;
+        if (count + @intFromBool(options.routing != null) > http.max_fields) return error.TooManyProviderHeaders;
+        var fields: [http.max_fields]http.Field = undefined;
         fields[0] = content_type;
         for (fields[1..][0..request.headers.count], 0..) |*field, index|
             field.* = .{ .name = codecs.headerName(request.codec, request.headers.name(index)), .value = request.headers.value(index) };
@@ -886,6 +886,11 @@ pub const Transfer = struct {
         return self.headers.observed.get(.request_id);
     }
 
+    // The connection and epoch this attempt was routed under; null when the attempt carried no routing.
+    pub fn routedTurn(self: *const Transfer) ?TurnStateKey {
+        return self.headers.turn_state;
+    }
+
     pub fn protocolObservation(self: *const Transfer) ProtocolObservation {
         return .{
             .new_connections = @intFromBool(self.stream.openedConnection()),
@@ -910,14 +915,14 @@ pub const Transfer = struct {
     }
 };
 
-fn policyCause(cause: h2.Cause) transport_policy.Cause {
+fn policyCause(cause: http.Cause) transport_policy.Cause {
     return switch (cause) {
         inline else => |tag| @field(transport_policy.Cause, @tagName(tag)),
     };
 }
 
 comptime {
-    for (std.meta.fieldNames(transport_policy.Cause)) |name| _ = @field(h2.Cause, name);
+    for (std.meta.fieldNames(transport_policy.Cause)) |name| _ = @field(http.Cause, name);
 }
 
 pub const validateEndpoint = @import("endpoint_value.zig").validateEndpoint;
@@ -941,7 +946,7 @@ test "idle reactor reports zero finished transfers and no completion" {
     try std.testing.expectEqual(@as(?Completion, null), try reactor.nextCompletion(false));
     reactor.stop();
     transport.join();
-    try std.testing.expectEqual(@as(?h2.DriveError, null), reactor.failed());
+    try std.testing.expectEqual(@as(?http.DriveError, null), reactor.failed());
 }
 
 test "EXR-109 Reactor signals the dispatch wake it was given when a failure is recorded, and no other" {
@@ -963,7 +968,7 @@ test "EXR-109 Reactor signals the dispatch wake it was given when a failure is r
         defer reactor.deinit();
         reactor.fail(error.PollFailed);
         try std.testing.expectEqual(given, event.isSet());
-        try std.testing.expectEqual(@as(?h2.DriveError, error.PollFailed), reactor.failed());
+        try std.testing.expectEqual(@as(?http.DriveError, error.PollFailed), reactor.failed());
     }
 }
 
@@ -1000,7 +1005,7 @@ test "Reactor registers every provider and independent listing subset without en
         }
         try reactor.init(std.testing.allocator, std.testing.io, options);
         defer reactor.deinit();
-        try std.testing.expectEqual(@as(?h2.EndpointError, null), reactor.catalog_endpoint_error);
+        try std.testing.expectEqual(@as(?http.EndpointError, null), reactor.catalog_endpoint_error);
         for (provider_route.built_in_names, 0..) |name, bit| {
             try std.testing.expectEqual(served_mask & (@as(usize, 1) << @intCast(bit)) != 0, reactor.endpoints.get(name) != null);
         }
@@ -1040,7 +1045,7 @@ test "EXR-102 Reactor registers every served connection's request and listing en
     var reactor: Reactor = undefined;
     try reactor.init(std.testing.allocator, std.testing.io, options);
     defer reactor.deinit();
-    try std.testing.expectEqual(@as(?h2.EndpointError, null), reactor.catalog_endpoint_error);
+    try std.testing.expectEqual(@as(?http.EndpointError, null), reactor.catalog_endpoint_error);
     try std.testing.expectEqual(@as(usize, connection.max_served), reactor.endpoints.len);
     for (ListingSlot.all) |slot| try std.testing.expect(reactor.listing_endpoints.get(slot) != null);
 }
@@ -1071,7 +1076,7 @@ test "EXR-102 Reactor holds an endpoint for every name of a full served set" {
         const name = try std.fmt.bufPrint(&names[index], "c{d}", .{index});
         try std.testing.expect(reactor.endpoints.get(connection.Name.parse(name).?) != null);
     }
-    try std.testing.expectEqual(@as(?h2.Endpoint, null), reactor.endpoints.get(connection.Name.parse("absent").?));
+    try std.testing.expectEqual(@as(?http.Endpoint, null), reactor.endpoints.get(connection.Name.parse("absent").?));
 }
 
 pub fn builtInEndpoints(fields: anytype) connection_names.NameArray([]const u8) {
@@ -1158,7 +1163,7 @@ test "a Transfer's credential use ends at its first response head, once" {
     transfer.headers = .{};
     transfer.credential = try reactor.credentials.share("token", "account");
     const sibling = try reactor.credentials.share("token", "account");
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .interim, .status = 100, .fields = &.{} } }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .interim, .status = 100, .fields = &.{} } }));
     try std.testing.expectEqual(@as(?*SharedCredential, null), transfer.credential);
     try std.testing.expectEqual(@as(u32, 1), sibling.users);
     _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &.{} } });
@@ -1179,7 +1184,7 @@ test "a Transfer that fails to start releases its credential use" {
     request.codec = .@"openai-responses/1";
     const settings: codec_abi.Settings = .{ .effort = null, .session_affinity = @splat(0), .model_length = 0 };
     codecs.requestHeaders(request.codec, &settings, &request.headers);
-    const too_many: [h2.max_fields - 1]h2.Field = @splat(.{ .name = "x-field", .value = "" });
+    const too_many: [http.max_fields - 1]http.Field = @splat(.{ .name = "x-field", .value = "" });
     try std.testing.expectError(error.TooManyProviderHeaders, transfer.start(&reactor, &request, undefined, .{
         .fields = &too_many,
         .credential = try reactor.credentials.share("token", "account"),
@@ -1325,17 +1330,17 @@ test "catalog listing captures a bounded ETag and rejects duplicates without obs
     reactor.listings = .initFill(null);
     var fetch: ListingFetch = .{ .stream = .idle, .finished = false };
     reactor.listings.set(.catalog, &fetch);
-    const head: h2.Event = .{ .head = .{
+    const head: http.Event = .{ .head = .{
         .kind = .final,
         .status = 200,
         .fields = &.{.{ .name = "etag", .value = "W/\"catalog\"" }},
     } };
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&fetch.stream, head));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fetch.stream, head));
     try std.testing.expectEqualStrings("W/\"catalog\"", fetch.etag.?.slice());
-    try std.testing.expectEqual(h2.Verdict.refuse, reactor.observe(&fetch.stream, head));
+    try std.testing.expectEqual(http.Verdict.refuse, reactor.observe(&fetch.stream, head));
     fetch.etag = null;
     const oversized: [513]u8 = @splat('x');
-    try std.testing.expectEqual(h2.Verdict.refuse, reactor.observe(&fetch.stream, .{ .head = .{
+    try std.testing.expectEqual(http.Verdict.refuse, reactor.observe(&fetch.stream, .{ .head = .{
         .kind = .final,
         .status = 200,
         .fields = &.{.{ .name = "etag", .value = &oversized }},
@@ -1343,7 +1348,7 @@ test "catalog listing captures a bounded ETag and rejects duplicates without obs
     try std.testing.expect(fetch.etag == null);
     reactor.listings.set(.catalog, null);
     reactor.listings.set(ListingSlot.ofConnection(1), &fetch);
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&fetch.stream, head));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fetch.stream, head));
     try std.testing.expect(fetch.etag == null);
 }
 
@@ -1411,12 +1416,12 @@ test "model timings start at handoff and capture only the first HTTP response ev
                 _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .interim, .status = 100, .fields = &.{} } });
                 Clock.awake_ns = sent_at + 9 * std.time.ns_per_ms;
                 _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &.{} } });
-                try std.testing.expectEqual(h2.Verdict.refuse, reactor.observe(&transfer.stream, .{ .body = 1 }));
+                try std.testing.expectEqual(http.Verdict.refuse, reactor.observe(&transfer.stream, .{ .body = 1 }));
                 try std.testing.expectEqual(@as(?u64, 5), transfer.timing.?.firstEventMs());
             },
             1 => {
                 Clock.awake_ns = sent_at + 7 * std.time.ns_per_ms;
-                try std.testing.expectEqual(h2.Verdict.refuse, reactor.observe(&transfer.stream, .{ .body = 1 }));
+                try std.testing.expectEqual(http.Verdict.refuse, reactor.observe(&transfer.stream, .{ .body = 1 }));
                 Clock.awake_ns = sent_at + 11 * std.time.ns_per_ms;
                 _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 503, .fields = &.{} } });
                 try std.testing.expectEqual(@as(?u64, 7), transfer.timing.?.firstEventMs());
@@ -1455,7 +1460,7 @@ test "response continuation reservation accounts for bodies below and above its 
         try std.testing.expectEqual(@as(u64, 17 + reserve), used.load(.acquire));
         const body: [200]u8 = @splat('r');
         if (body_length != 0) {
-            try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&transfer.stream, .{ .body = @intCast(body_length) }));
+            try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .body = @intCast(body_length) }));
             try transfer.response.file.writePositionalAll(std.testing.io, body[0..body_length], 0);
         }
         try transfer.response.seal(std.testing.io, false, body_length);
@@ -1523,7 +1528,7 @@ test "response continuation reservation rejects a mismatched semantic body lengt
     reactor.listings = .initFill(null);
     var transfer: Transfer = .{ .stream = .idle, .reactor = &reactor, .observe = &.{}, .request = undefined, .response = capture, .headers = .{}, .credential = null };
     defer transfer.response.deinit(std.testing.io, budget);
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&transfer.stream, .{ .body = 3 }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .body = 3 }));
     try transfer.response.file.writePositionalAll(std.testing.io, "abc", 0);
     for ([_]u64{ 2, 5 }) |reported| {
         try std.testing.expectError(error.ResponseSealFailed, transfer.response.seal(std.testing.io, false, reported));
@@ -1559,7 +1564,7 @@ test "CM-50 allowance final head stays bound to its issued attempt" {
     a.allowance_source = .{ .binding = issued, .provider = provider_route.nameOf(.codex) };
     issued.operation_id = 99;
     b.allowance_source = .{ .binding = .{ .turn_id = 2, .operation_id = 22, .attempt_ordinal = 2 }, .provider = provider_route.nameOf(.chatgpt) };
-    const fields = [_]h2.Field{
+    const fields = [_]http.Field{
         .{ .name = "x-codex-primary-used-percent", .value = "25.5" },
         .{ .name = "x-codex-primary-window-minutes", .value = "300" },
         .{ .name = "x-codex-primary-reset-at", .value = "1700000000" },
@@ -1569,12 +1574,12 @@ test "CM-50 allowance final head stays bound to its issued attempt" {
         .{ .name = "x-codex-secondary-reset-at", .value = "8" },
         .{ .name = "unrelated", .value = "private" },
     };
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .interim, .status = 100, .fields = &fields } }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .interim, .status = 100, .fields = &fields } }));
     try std.testing.expect(a.allowance == null);
-    const other_fields = [_]h2.Field{ .{ .name = "x-codex-primary-used-percent", .value = "99" }, .{ .name = "example-usage", .value = "12" } };
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&b.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &other_fields } }));
+    const other_fields = [_]http.Field{ .{ .name = "x-codex-primary-used-percent", .value = "99" }, .{ .name = "example-usage", .value = "12" } };
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&b.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &other_fields } }));
     try std.testing.expectEqual(@as(f64, 12), b.allowance.?.primary.used.value);
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .final, .status = 429, .fields = &fields } }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .final, .status = 429, .fields = &fields } }));
     try std.testing.expectEqual(@as(u64, 11), a.allowance.?.binding.operation_id);
     try std.testing.expect(provider_route.nameOf(.codex).eql(a.allowance.?.provider));
     try std.testing.expectEqual(@as(u64, 22), b.allowance.?.binding.operation_id);
@@ -1584,16 +1589,16 @@ test "CM-50 allowance final head stays bound to its issued attempt" {
     try std.testing.expectEqual(@as(f64, 101), a.allowance.?.secondary.used.value);
     try std.testing.expect(a.allowance.?.secondary.minutes == .invalid);
     try std.testing.expect(a.allowance.?.secondary.reset_at == .invalid);
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .trailers, .status = 0, .fields = &.{} } }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .trailers, .status = 0, .fields = &.{} } }));
     try std.testing.expectEqual(@as(u16, 429), a.allowance.?.status);
     const original_time = a.allowance.?.observed_at;
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .final, .status = 201, .fields = &.{} } }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .final, .status = 201, .fields = &.{} } }));
     try std.testing.expectEqual(@as(u16, 429), a.allowance.?.status);
     try std.testing.expectEqual(original_time, a.allowance.?.observed_at);
     try std.testing.expectEqual(@as(f64, 25.5), a.allowance.?.primary.used.value);
     a.allowance_source = null;
     a.allowance = null;
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&a.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
     try std.testing.expect(a.allowance == null);
 }
 
@@ -1612,7 +1617,7 @@ test "CM-51 allowance numeric fields reject invalid and conflicting values witho
     transfer.observe = &codecs.manifest(.@"openai-responses/2").observe;
     transfer.allowance = null;
     transfer.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
-    const fields = [_]h2.Field{
+    const fields = [_]http.Field{
         .{ .name = "x-codex-primary-used-percent", .value = "NaN" },
         .{ .name = "x-codex-primary-used-percent", .value = "4" },
         .{ .name = "x-codex-primary-window-minutes", .value = "0" },
@@ -1620,7 +1625,7 @@ test "CM-51 allowance numeric fields reject invalid and conflicting values witho
         .{ .name = "x-codex-secondary-used-percent", .value = "3" },
         .{ .name = "x-codex-secondary-used-percent", .value = "3" },
     };
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
     const observed = transfer.allowance.?;
     try std.testing.expect(observed.primary.used == .invalid and observed.primary.minutes == .invalid and observed.primary.reset_at == .invalid);
     try std.testing.expectEqual(@as(f64, 3), observed.secondary.used.value);
@@ -1681,8 +1686,8 @@ test "CM-52 allowance Transfer start freezes native attempt and defaults off" {
         defer transfer.deinit();
         request.provider = provider_route.nameOf(.openai);
         binding.operation_id = 999;
-        const fields = [_]h2.Field{.{ .name = "x-codex-primary-used-percent", .value = "14" }};
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
+        const fields = [_]http.Field{.{ .name = "x-codex-primary-used-percent", .value = "14" }};
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
         try std.testing.expectEqual(case.expected, transfer.allowance != null);
         if (transfer.allowance) |snapshot| {
             try std.testing.expect(case.served.eql(snapshot.provider));
@@ -1714,8 +1719,8 @@ test "CM-53 allowance callback handles extreme and sparse final heads" {
         transfer.observe = &codecs.manifest(.@"openai-responses/2").observe;
         transfer.allowance = null;
         transfer.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
-        const fields = [_]h2.Field{.{ .name = "x-codex-primary-used-percent", .value = case.value }};
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
+        const fields = [_]http.Field{.{ .name = "x-codex-primary-used-percent", .value = case.value }};
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
         try std.testing.expectEqual(case.invalid, transfer.allowance.?.primary.used == .invalid);
         if (!case.invalid) try std.testing.expectEqual(std.math.floatMax(f64), transfer.allowance.?.primary.used.value);
     }
@@ -1727,8 +1732,8 @@ test "CM-53 allowance callback handles extreme and sparse final heads" {
     sparse.observe = &codecs.manifest(.@"openai-responses/2").observe;
     sparse.allowance = null;
     sparse.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.chatgpt) };
-    const reset = [_]h2.Field{.{ .name = "x-codex-primary-reset-at", .value = "42" }};
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&sparse.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &reset } }));
+    const reset = [_]http.Field{.{ .name = "x-codex-primary-reset-at", .value = "42" }};
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&sparse.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &reset } }));
     try std.testing.expect(sparse.allowance.?.primary.used == .missing);
     try std.testing.expect(sparse.allowance.?.primary.minutes == .missing);
     try std.testing.expectEqual(@as(u64, 42), sparse.allowance.?.primary.reset_at.value);

@@ -53,6 +53,17 @@ pub const LatestEnding = @import("feed_reads.zig").Ending(Key);
 pub const RetryHit = union(enum) { link: Key, padding };
 /// A click on a fold: a group's header toggles the group, a step row toggles that step's detail.
 pub const FoldHit = union(enum) { group: Key, step: Key };
+/// A message the feed can reveal, as the window holds it.
+pub const Said = struct {
+    kind: viewport.Said,
+    /// "HH:MM": a sent message's concealed time, or an answer's acceptance time; null when the window holds none.
+    time: ?[5]u8,
+    /// Whether the window holds all of its text: a collapsed message holds only its first lines.
+    whole: bool,
+    /// Its text in the window's document, without the trailing newlines.
+    from: usize,
+    to: usize,
+};
 pub const message_note_capacity = 64 + 4 * @import("outcome_code.zig").max_bytes;
 pub const MessageNote = struct { key: [36]u8, say: Say };
 pub const Presentation = struct {
@@ -61,8 +72,6 @@ pub const Presentation = struct {
     message_note: ?MessageNote = null,
     /// Whether the terminal draws the Unicode fold glyphs (ASCII stand-ins otherwise).
     unicode: bool = true,
-    /// Whether a run is still going: its trailing steps stay unfolded until it settles.
-    steps_running: bool = false,
 };
 
 const NoteLine = struct {
@@ -85,7 +94,7 @@ const EndingLine = struct {
     key_start: usize = 0,
     key_end: usize = 0,
     copied: Copied = .{ .at = 0, .source = 0, .len = 0 },
-    document: viewport.Sized(512, true) = .{ .sidenotes = true, .quotes = true },
+    document: viewport.Sized(512, true) = .{ .quotes = true },
 
     fn init(self: *EndingLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
         if (!presentation.retry_actionable) return false;
@@ -171,7 +180,7 @@ pub const Window = struct {
         step: ?tool_fold.Outcome = null,
     };
 
-    document: Document = .{ .escaped = .{}, .sidenotes = true, .quotes = true },
+    document: Document = .{ .escaped = .{}, .quotes = true },
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
@@ -344,25 +353,24 @@ pub const Window = struct {
     /// through here, so an anchor on an entry this presentation folds away first moves to its run's header (line 0,
     /// row 0): the view stays on the run instead of jumping past it.
     pub fn anchored(self: *Window, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
-        if (anchor.anchor == .at) if (self.indexOf(anchor.anchor.at.key)) |index| if (self.foldedInto(index, presentation)) |head| {
+        if (anchor.anchor == .at) if (self.indexOf(anchor.anchor.at.key)) |index| if (self.foldedInto(index)) |head| {
             anchor.anchor = .{ .at = .{ .key = self.entries[head].key } };
         };
         return self.layoutEntriesWith(layout, presentation);
     }
 
-    /// The first entry of the closed run that hides entry `index` under `presentation`, if one does.
-    fn foldedInto(self: *const Window, index: usize, presentation: Presentation) ?usize {
-        return switch (self.roleOf(index, presentation)) {
+    /// The first entry of the closed run that hides entry `index`, if one does.
+    fn foldedInto(self: *const Window, index: usize) ?usize {
+        return switch (self.roleOf(index)) {
             .hidden => |head| head,
             else => null,
         };
     }
 
-    /// Reserves the tail's rows: a gap after a user message when the tail has height, then the tail's height.
-    /// Returns the gap so the caller can place the tail below it.
+    /// Reserves the tail's rows: one blank row under a last sent message or answer, then the tail's height.
+    /// Returns the gap so the caller can place the tail below it; the reveal draws in that row.
     pub fn placeTail(self: *Window, height: u16) u1 {
-        const last = if (self.count == 0) null else self.entries[self.count - 1];
-        const gap: u1 = if (last) |entry| @intFromBool(height != 0 and self.document.endsUserMessage(entry.offset + entry.length)) else 0;
+        const gap: u1 = if (self.count != 0 and self.sayingKind(self.entries[self.count - 1]) != null) 1 else 0;
         self.tail_rows = @as(u32, gap) + height;
         return gap;
     }
@@ -374,7 +382,7 @@ pub const Window = struct {
         var at = first.offset;
         var anchor_row = row;
         // A hidden line anchors to the run's header, line 0, row 0.
-        if (self.foldedInto(index, presentation)) |head| {
+        if (self.foldedInto(index)) |head| {
             index = head;
             at = 0;
             anchor_row = 0;
@@ -459,6 +467,33 @@ pub const Window = struct {
                 return target.target;
         }
         return null;
+    }
+
+    /// The kind of message the stored entry holds, if it is a sent message or an answer: the one test that `said` and
+    /// the blank row under the last message (`placeTail`) both use.
+    fn sayingKind(self: *const Window, entry: Stored) ?viewport.Said {
+        if (entry.length == 0) return null;
+        return self.document.saidAt(entry.offset);
+    }
+
+    /// The message the entry `key` holds, if it is a sent message or an answer.
+    pub fn said(self: *const Window, key: Key) ?Said {
+        const entry = self.entries[self.indexOf(key) orelse return null];
+        const kind = self.sayingKind(entry) orelse return null;
+        var to = entry.offset + entry.length;
+        while (to > entry.offset and self.document.bytes[to - 1] == '\n') to -= 1;
+        var time: ?[5]u8 = null;
+        switch (kind) {
+            .sent => if (self.document.sidenote(entry.offset, self.document.lineEnd(entry.offset))) |note| if (note.len == 5) {
+                time = note[0..5].*;
+            },
+            // An answer carries no time in its text; the Host's acceptance stamp is its time, and 0 is no stamp.
+            .answer => if (entry.at != 0) {
+                var buffer: [5]u8 = undefined;
+                if (View.clock(entry.at, &buffer)) |clock| time = clock[0..5].*;
+            },
+        }
+        return .{ .kind = kind, .time = time, .whole = self.document.collapsed(entry.offset, to).last == null, .from = entry.offset, .to = to };
     }
 
     pub fn retryAt(self: *const Window, position: viewport.Position, cells: []vaxis.Cell, col: usize, presentation: Presentation) ?RetryHit {
@@ -667,8 +702,8 @@ pub const Window = struct {
     }
 
     /// The gap after an entry's last shown line, derived from its fold role.
-    pub fn gapAfter(self: *const Window, index: usize, presentation: Presentation) u1 {
-        return gapFor(self, index, self.roleOf(index, presentation));
+    pub fn gapAfter(self: *const Window, index: usize) u1 {
+        return gapFor(self, index, self.roleOf(index));
     }
 
     fn gapFor(self: *const Window, index: usize, role: Role) u1 {
@@ -700,29 +735,20 @@ pub const Window = struct {
     }
 
     /// What a row is in a fold run, derived from the window's facts at draw time.
-    fn roleOf(self: *const Window, index: usize, presentation: Presentation) Role {
+    fn roleOf(self: *const Window, index: usize) Role {
         const entry = self.entries[index];
         if (entry.length == 0 or entry.step == null) return .plain;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return .plain;
-        if (presentation.steps_running and self.reachesEnd(group.last)) return .plain;
         const open = self.groupOpen(self.entries[group.first].key);
         if (index == group.first) return .{ .first = .{ .group = group, .open = open } };
         if (!open) return .{ .hidden = group.first };
         return .{ .member = .{ .last = index == group.last } };
     }
 
-    /// Whether no step text follows `last` in the window: a trailing run is still the live one.
-    fn reachesEnd(self: *const Window, last: usize) bool {
-        for (self.entries[last + 1 .. self.count]) |entry| {
-            if (entry.length != 0) return false;
-        }
-        return true;
-    }
-
     /// The fold an entry draws, from its role. Every line count and every draw reads this one value.
     fn foldFor(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) Fold {
         const entry = self.entries[index];
-        const role = self.roleOf(index, presentation);
+        const role = self.roleOf(index);
         const gap = gapFor(self, index, role);
         const end = entry.offset + entry.length;
         return switch (role) {
@@ -749,9 +775,9 @@ pub const Window = struct {
         return self.buildHeader(presentation, group, open, false);
     }
 
-    /// An empty fold line laid out as the window's own lines are: the same column and sidenote gutter.
+    /// An empty fold line laid out as the window's own lines are: the same width and quotes.
     fn foldDoc(self: *const Window) FoldDoc {
-        return .{ .sidenotes = self.document.sidenotes, .quotes = self.document.quotes };
+        return .{ .quotes = self.document.quotes };
     }
 
     fn buildHeader(self: *const Window, presentation: Presentation, group: tool_fold.Group, open: bool, timed: bool) FoldDoc {
@@ -781,16 +807,16 @@ pub const Window = struct {
     }
 
     /// The step row's heading keeps its marker, so an open step reads as an open heading wherever lines are drawn.
-    /// The duration pads to the right edge of the column the row is drawn in.
+    /// The duration pads to the right edge of the view the row is drawn in.
     fn stepLine(self: *const Window, index: usize, start: usize, end: usize, marker: []const u8, layout: viewport.Layout, timed: bool) FoldLine {
         var doc = self.foldDoc();
         var seconds: [8]u8 = undefined;
         const duration: []const u8 = if (timed) tool_fold.span(tool_fold.stepSeconds(self.foldRows(), index), &seconds) else "";
         const used = marker_cells + self.document.cellsBetween(start, end) + duration.len;
-        const pad = @as(usize, doc.textWidth(layout.width)) -| used;
+        const pad = @as(usize, layout.width) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
         const tail: []const []const u8 = if (fits) &.{ fold_pad[0..pad], duration } else &.{};
-        const at = doc.copyHeading(&self.document, self.entries[index].offset, &.{marker}, tail);
+        const at = doc.copyHeading(&self.document, self.entries[index].offset, marker, tail);
         return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start } };
     }
 
@@ -813,7 +839,7 @@ pub const Window = struct {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.length == 0 or entry.offset != position.offset) continue;
             const fold = self.foldFor(i, layout, presentation);
-            switch (self.roleOf(i, presentation)) {
+            switch (self.roleOf(i)) {
                 .first => |head| {
                     if (!head.open) return .{ .group = self.entries[head.group.first].key };
                     if (fold.prefix) |*prefix| {
@@ -1168,24 +1194,37 @@ test "feed_window showTool leaves the open state unchanged when the text does no
     try testing.expectEqualStrings("tool\n", window.text(.{ .position = 30 }).bytes);
 }
 
-test "feed_window placeTail reserves a gap only after a user message" {
+test "feed_window placeTail puts one blank row under a last sent message or answer, at every tail height" {
     const terminal = @import("TerminalText.zig");
-    var user: viewport.Sized(128, true) = .{};
-    try user.append(terminal.user_message_on ++ "hello\n" ++ terminal.user_message_off);
-    try user.prepare();
-    var window: Window = .{};
-    try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&user) }});
-    try testing.expectEqual(@as(u1, 1), window.placeTail(1));
-    const entries = window.layoutEntries(test_layout);
-    try testing.expectEqual(@as(usize, 2), entries.len);
-    try testing.expectEqualDeep(tail_key, entries[1].key);
-    try testing.expectEqualSlices(u32, &.{2}, entries[1].lines);
-    var assistant: Window = .{};
-    try assistant.append(&.{testEntry(10, "assistant\n")});
-    try testing.expectEqual(@as(u1, 0), assistant.placeTail(1));
-    try testing.expectEqualSlices(u32, &.{1}, assistant.layoutEntries(test_layout)[1].lines);
-    try testing.expectEqual(@as(u1, 0), window.placeTail(0));
-    try testing.expectEqual(@as(usize, 1), window.layoutEntries(test_layout).len);
+    var sent: viewport.Sized(128, true) = .{};
+    try sent.append(terminal.user_message_on ++ "hello\n" ++ terminal.user_message_off);
+    try sent.prepare();
+    var answer: viewport.Sized(128, true) = .{};
+    try answer.append(terminal.body_on ++ "answer\n" ++ terminal.body_off);
+    try answer.prepare();
+    const Last = enum { none, sent, answer, other };
+    for (std.enums.values(Last)) |last| {
+        for ([_]u16{ 0, 1, 3 }) |height| {
+            var window: Window = .{};
+            switch (last) {
+                .none => {},
+                .sent => try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&sent) }}),
+                .answer => try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&answer) }}),
+                .other => try window.append(&.{testEntry(10, "tool\n")}),
+            }
+            const gap: u1 = if (last == .sent or last == .answer) 1 else 0;
+            try testing.expectEqual(gap, window.placeTail(height));
+            try testing.expectEqual(@as(u32, gap) + height, window.tail_rows);
+            const entries = window.layoutEntries(test_layout);
+            if (gap + height == 0) {
+                try testing.expectEqual(window.count, entries.len);
+            } else {
+                try testing.expectEqual(window.count + 1, entries.len);
+                try testing.expectEqualDeep(tail_key, entries[window.count].key);
+                try testing.expectEqualSlices(u32, &.{@as(u32, gap) + height}, entries[window.count].lines);
+            }
+        }
+    }
 }
 
 test "feed_window topOf and visibleFrom round-trip a scroll point through the entries" {
@@ -1715,8 +1754,8 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
             try window.prepend(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "" }, .provisional = true }});
             try window.prepend(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&first), .tight = a == .succeeded }});
             try window.append(&.{.{ .key = .{ .position = 40 }, .text = Text.fromDocument(&second), .tight = b == .succeeded }});
-            try testing.expectEqual(@as(u1, 0), window.gapAfter(0, .{}));
-            try testing.expectEqual(@as(u1, 0), window.gapAfter(2, .{}));
+            try testing.expectEqual(@as(u1, 0), window.gapAfter(0));
+            try testing.expectEqual(@as(u1, 0), window.gapAfter(2));
             _ = window.heights(.{ .width = 40, .method = .unicode });
             var screen: TestScreen = .{};
             window.draw(.{ .first = 0 }, screen.window(40, 8), false, .{}, .{}, null);
@@ -1738,8 +1777,8 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
             .{ .key = .{ .position = 2 }, .text = Text.fromDocument(&tool) },
             .{ .key = .{ .position = 3 }, .text = .{ .bytes = message } },
         });
-        try testing.expectEqual(@as(u1, 1), window.gapAfter(0, .{}));
-        try testing.expectEqual(@as(u1, 1), window.gapAfter(1, .{}));
+        try testing.expectEqual(@as(u1, 1), window.gapAfter(0));
+        try testing.expectEqual(@as(u1, 1), window.gapAfter(1));
     }
 }
 
@@ -1770,8 +1809,8 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     var window: Window = .{};
     try window.append(&entries);
     _ = window.heights(.{ .width = 40, .method = .unicode });
-    try testing.expectEqual(@as(u1, 0), window.gapAfter(1, .{}));
-    try testing.expectEqual(@as(u1, 0), window.gapAfter(2, .{}));
+    try testing.expectEqual(@as(u1, 0), window.gapAfter(1));
+    try testing.expectEqual(@as(u1, 0), window.gapAfter(2));
 
     var screen: TestScreen = .{};
     var storage: [128]u8 = undefined;
@@ -1783,18 +1822,18 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     // Clicking the header (or Ctrl-O on it) opens the group: one row per step, each with its own duration when it fits.
     try window.toggleGroup(.{ .position = 20 });
     try testing.expect(window.groupOpen(.{ .position = 20 }));
-    try window.drawWith(.{ .first = 0 }, screen.window(48, 7), false, .{}, .{}, .{}, arena.allocator());
+    try window.drawWith(.{ .first = 0 }, screen.window(42, 7), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", screen.row(0, &storage));
     try testing.expectEqualStrings("▾ 3 steps · 1m · 1 failed", screen.row(1, &storage));
-    // A 48-cell pane has a 41-cell column beside the 7-cell gutter. 4 + 35 cells of heading, a space and the 3-cell
-    // duration is 43, over the column, so this row has no duration.
+    // A 42-cell view: 4 + 35 cells of heading and the 3-cell duration are 42, leaving no space before the duration,
+    // so this row has no duration.
     try testing.expectEqualStrings("  › Read the project configuration file", screen.row(2, &storage));
     const run = screen.row(3, &storage);
-    try testing.expectEqual(@as(usize, 41), try std.unicode.utf8CountCodepoints(run)); // cells: the marker and the duration are single-width
+    try testing.expectEqual(@as(usize, 42), try std.unicode.utf8CountCodepoints(run)); // cells: the marker and the duration are single-width
     try testing.expect(std.mem.startsWith(u8, run, "  › Run zig build "));
     try testing.expect(std.mem.endsWith(u8, run, " 5s"));
     const edited = screen.row(4, &storage);
-    try testing.expectEqual(@as(usize, 41), try std.unicode.utf8CountCodepoints(edited)); // cells: the marker and the duration are single-width
+    try testing.expectEqual(@as(usize, 42), try std.unicode.utf8CountCodepoints(edited)); // cells: the marker and the duration are single-width
     try testing.expect(std.mem.startsWith(u8, edited, "  › Edit b.zig "));
     try testing.expect(std.mem.endsWith(u8, edited, " 45s"));
     try testing.expectEqualStrings("assistant", screen.row(5, &storage));
@@ -1805,7 +1844,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expectEqualStrings("user", narrow.row(0, &storage));
     try testing.expectEqualStrings("▾ 3 steps · 1 failed", narrow.row(1, &storage));
 
-    // Wide enough for every step's duration: each one ends in the last cell of the 77-cell column, and the header keeps its text.
+    // Wide enough for every step's duration: each one ends in the last cell of the 84-cell view, and the header keeps its text.
     var wide: TestScreen = .{};
     try window.drawWith(.{ .first = 0 }, wide.window(84, 6), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("▾ 3 steps · 1m · 1 failed", wide.row(1, &storage));
@@ -1813,7 +1852,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expect(std.mem.startsWith(u8, wide_read, "  › Read the project configuration file "));
     try testing.expect(std.mem.endsWith(u8, wide_read, " 10s"));
     const wide_run = wide.row(3, &storage);
-    try testing.expectEqual(@as(usize, 77), try std.unicode.utf8CountCodepoints(wide_run));
+    try testing.expectEqual(@as(usize, 84), try std.unicode.utf8CountCodepoints(wide_run));
     try testing.expect(std.mem.endsWith(u8, wide_run, " 5s"));
 
     // Header colour: the grey count and the red failure part differ, so a failed run reads at a glance.
@@ -1825,22 +1864,21 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     const red = coloured.screen.readCell(14, 1).?;
     try testing.expect(!std.meta.eql(grey.style.fg, red.style.fg));
 
-    // A run still going (steps_running) stays unfolded: its steps draw as plain rows.
+    // The live run, with nothing after it yet, folds as soon as it has two steps, and a new step joins its row.
     var live: Window = .{};
-    try live.append(entries[0..4]);
+    try live.append(entries[0..3]);
     _ = live.heights(.{ .width = 40, .method = .unicode });
     var running: TestScreen = .{};
-    try live.drawWith(.{ .first = 0 }, running.window(40, 5), false, .{}, .{}, .{ .steps_running = true }, arena.allocator());
-    // Plain rows keep the timestamp margin, so the first step wraps at width 40; the steps still have no group row.
+    try live.drawWith(.{ .first = 0 }, running.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", running.row(0, &storage));
-    try testing.expectEqualStrings("Read the project configuration", running.row(1, &storage));
-    try testing.expectEqualStrings("file", running.row(2, &storage));
-    try testing.expectEqualStrings("Run zig build", running.row(3, &storage));
-    try testing.expectEqualStrings("Edit b.zig", running.row(4, &storage));
-    // Once the run settles it folds again.
-    var settled: TestScreen = .{};
-    try live.drawWith(.{ .first = 0 }, settled.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
-    try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", settled.row(1, &storage));
+    try testing.expectEqualStrings("✓ 2 steps · 15s · 1 failed", running.row(1, &storage));
+    try testing.expectEqualStrings("", running.row(2, &storage));
+    try live.append(entries[3..4]);
+    _ = live.heights(.{ .width = 40, .method = .unicode });
+    var grown: TestScreen = .{};
+    try live.drawWith(.{ .first = 0 }, grown.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
+    try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", grown.row(1, &storage));
+    try testing.expectEqualStrings("", grown.row(2, &storage));
 }
 
 test "feed_window steps fold matrix: rows agree at every width and open level, and headers keep their text" {
@@ -1868,7 +1906,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
     defer arena.deinit();
     const presentation: Presentation = .{};
     var storage: [128]u8 = undefined;
-    for ([_]u16{ 20, 48, 84 }) |width| {
+    for ([_]u16{ 20, 42, 84 }) |width| {
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         for ([_]bool{ false, true }) |group_open| for ([_]bool{ false, true }) |step_open| {
             var window: Window = .{};
@@ -1899,14 +1937,15 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             };
             try testing.expectEqualStrings(header, screen.row(1, &storage));
             try testing.expectEqualStrings("assistant", screen.row(@intCast(total - 1), &storage));
-            if (group_open and width == 48) {
+            if (group_open and width == 42) {
+                // 4 + 35 cells of heading, a space and the 3-cell duration is 43, one over the view, so the row has no duration.
                 try testing.expectEqualStrings(if (step_open) "  ▾ Read the project configuration file" else "  › Read the project configuration file", screen.row(2, &storage));
             }
             if (group_open and width == 84) {
                 const read_row = screen.row(2, &storage);
                 try testing.expect(std.mem.startsWith(u8, read_row, if (step_open) "  ▾ Read the project configuration file " else "  › Read the project configuration file "));
                 try testing.expect(std.mem.endsWith(u8, read_row, " 10s"));
-                try testing.expectEqual(@as(usize, 77), try std.unicode.utf8CountCodepoints(read_row));
+                try testing.expectEqual(@as(usize, 84), try std.unicode.utf8CountCodepoints(read_row));
             }
         };
     }
@@ -1923,27 +1962,16 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
     var edit_open: viewport.Sized(256, true) = .{};
     try edit_open.append(fold.heading_marker ++ "Edit b.zig\n" ++ fold.output_marker ++ "    edited\n");
     try edit_open.prepare();
-    // Hand-computed from the contract: a column of at most 84 cells, a 7-cell sidenote gutter from 40 cells, centred.
-    // The band spans the column and its gutter.
-    const Column = struct { width: u16, x: u16, end: u16, band_end: u16 };
-    const columns = [_]Column{
-        .{ .width = 20, .x = 0, .end = 20, .band_end = 20 },
-        .{ .width = 40, .x = 0, .end = 33, .band_end = 40 },
-        .{ .width = 48, .x = 0, .end = 41, .band_end = 48 },
-        .{ .width = 84, .x = 0, .end = 77, .band_end = 84 },
-        .{ .width = 90, .x = 0, .end = 83, .band_end = 90 },
-        .{ .width = 100, .x = 8, .end = 92, .band_end = 99 },
-        .{ .width = 140, .x = 28, .end = 112, .band_end = 119 },
-        .{ .width = 160, .x = 38, .end = 122, .band_end = 129 },
-    };
+    // A view is exactly as wide as its column, so the step row and its open band span the whole view.
+    const widths = [_]u16{ 20, 40, 48, 84, 90, 100, 140, 160 };
     const colours: viewport.Colours = .{ .quiet = .{ .rgb = .{ 120, 120, 120 } }, .band = .{ .rgb = .{ 30, 30, 50 } }, .selection = .{ .rgb = .{ 48, 55, 79 } } };
     const edit_key: Key = .{ .position = 30 };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const cells = try arena.allocator().alloc(vaxis.Cell, 160 * 8);
     var storage: [512]u8 = undefined;
-    for (columns) |column| for ([_]bool{ false, true }) |step_open| for ([_]bool{ false, true }) |colour| {
-        const layout: viewport.Layout = .{ .width = column.width, .method = .unicode };
+    for (widths) |width| for ([_]bool{ false, true }) |step_open| for ([_]bool{ false, true }) |colour| {
+        const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         const edit = if (step_open) Text.fromDocument(&edit_open) else Text.fromDocument(&edit_shut);
         var window: Window = .{};
         try window.append(&.{
@@ -1959,14 +1987,14 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
         if (step_open) plain.setOpen(edit_key, true);
 
-        var screen: vaxis.Screen = .{ .width = column.width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, column.width) * 8] };
-        const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = column.width, .height = 8, .screen = &screen };
+        var screen: vaxis.Screen = .{ .width = width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * 8] };
+        const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 8, .screen = &screen };
         _ = window.heights(layout);
         try window.drawWith(.{ .first = 0 }, target, colour, .{}, colours, .{}, arena.allocator());
         var reference_cells: [160]vaxis.Cell = undefined;
-        var reference: vaxis.Screen = .{ .width = column.width, .height = 1, .width_method = .unicode, .buf = reference_cells[0..column.width] };
+        var reference: vaxis.Screen = .{ .width = width, .height = 1, .width_method = .unicode, .buf = reference_cells[0..width] };
         _ = plain.heights(layout);
-        plain.draw(.{ .first = 0 }, .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = column.width, .height = 1, .screen = &reference }, colour, .{}, colours, arena.allocator());
+        plain.draw(.{ .first = 0 }, .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 1, .screen = &reference }, colour, .{}, colours, arena.allocator());
 
         var walk = window.rowsWith(.{ .first = 0 }, layout, .{});
         var step_row: ?u16 = null;
@@ -1980,16 +2008,15 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         const step = step_row.?;
         var line: TestScreen = .{ .screen = screen };
         const shown = line.row(step, &storage);
-        try testing.expect(std.mem.startsWith(u8, shown[column.x..], if (step_open) "  ▾ Edit b.zig " else "  › Edit b.zig "));
-        // The duration's last cell is the column's last cell.
+        try testing.expect(std.mem.startsWith(u8, shown, if (step_open) "  ▾ Edit b.zig " else "  › Edit b.zig "));
+        // The duration's last cell is the view's last cell.
         try testing.expectEqualStrings("15s", shown[shown.len - 3 ..]);
-        try testing.expectEqualStrings("s", screen.readCell(column.end - 1, step).?.char.grapheme);
-        if (column.end < column.width) try testing.expectEqualStrings(" ", screen.readCell(column.end, step).?.char.grapheme);
-        for (0..column.width) |col| {
+        try testing.expectEqualStrings("s", screen.readCell(width - 1, step).?.char.grapheme);
+        for (0..width) |col| {
             const drawn = screen.readCell(@intCast(col), step).?.style.bg;
             const ordinary = reference.readCell(@intCast(col), 0).?.style.bg;
             try testing.expectEqual(ordinary, drawn);
-            try testing.expectEqual(colour and step_open and col >= column.x and col < column.band_end, std.meta.eql(drawn, colours.selection));
+            try testing.expectEqual(colour and step_open, std.meta.eql(drawn, colours.selection));
         }
         try testing.expectEqual(step_open, plain.toolOpenAt(.{ .offset = 0 }, layout, .{}));
     };
@@ -2054,7 +2081,6 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
     };
     const answer: Entry = .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 };
     const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
-    const Change = enum { running_to_finished, open_to_closed };
     // Each pin: the first step's heading and output, a later step's heading and output, and the last step.
     const pins = [_]Feed.Pin{
         .{ .key = .{ .position = 20 } },
@@ -2067,29 +2093,18 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var storage: [128]u8 = undefined;
-    for (std.enums.values(Change)) |change| for (pins) |pin| {
+    for (pins) |pin| {
         var window: Window = .{};
         try window.append(&.{user});
         try window.append(&steps);
-        var presentation: Presentation = .{};
-        switch (change) {
-            .running_to_finished => presentation.steps_running = true,
-            .open_to_closed => {
-                try window.append(&.{answer});
-                try window.toggleGroup(.{ .position = 20 });
-            },
-        }
+        try window.append(&.{answer});
+        try window.toggleGroup(.{ .position = 20 });
+        const presentation: Presentation = .{};
         var feed: Feed = .{ .anchor = .{ .at = pin } };
         const shown = feed.visible(window.anchored(&feed, layout, presentation), 4);
         try testing.expectEqualDeep(Feed.Anchor{ .at = pin }, feed.anchor);
         try testing.expectEqual(window.indexOf(pin.key).?, shown.first);
-        switch (change) {
-            .running_to_finished => {
-                try window.append(&.{answer});
-                presentation.steps_running = false;
-            },
-            .open_to_closed => try window.toggleGroup(.{ .position = 20 }),
-        }
+        try window.toggleGroup(.{ .position = 20 });
         const entries = window.anchored(&feed, layout, presentation);
         const visible = feed.visible(entries, 4);
         try testing.expectEqual(Feed.Visible{ .first = 1 }, visible);
@@ -2098,7 +2113,7 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
         try window.drawWith(visible, screen.window(40, 2), false, .{}, .{}, presentation, arena.allocator());
         try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", screen.row(0, &storage));
         try testing.expectEqualStrings("assistant", screen.row(1, &storage));
-    };
+    }
 }
 
 test "feed message identity survives display replacement and trimming" {

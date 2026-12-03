@@ -5,7 +5,7 @@ Archiving removes a chat from the usual list and keeps its conversation availabl
 ## Sub-features
 
 - Alt-A on a selected or open chat, `/archive`, or **Archive** in Chat info requests archive.
-- **Sessions** and **Archived** sit below the separate **+ New chat** action. Archived remains available even when empty.
+- **Chats** and **Archived** share the list's top row with the **+** new-chat mark. Archived remains available even when empty.
 - Home then Down selects the tabs. Right selects Archived; Left returns to Sessions; Enter opens the selected view.
 - Clicking **Archived** opens that list. Esc returns to the usual list.
 - Pressing a chat row and dragging it onto **Archived** archives it; dragging an archived chat onto **Chats** restores it. While carried, the target tab is shaded and the tabs line says **· drop here**. Needs the list beside a chat (100 columns or more).

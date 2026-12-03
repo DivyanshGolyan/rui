@@ -7,10 +7,12 @@ const overview_view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const List = @import("widgets/List.zig").List(overview_view.Target);
 const RowInset = @import("widgets/RowInset.zig");
+const lit = @import("widgets/lit.zig");
+const Background = @import("overview_style.zig").Background;
 
 pub const Segment = overview_view.Segment;
 pub const Target = overview_view.Target;
-pub const Region = struct { start: u16, end: u16, target: Target, selected: bool = false };
+pub const Region = struct { start: u16, end: u16, target: Target };
 pub const Row = struct {
     segments: []const Segment,
     heading: bool = false,
@@ -48,7 +50,8 @@ pub const Held = List.Held;
 pub const Props = struct {
     rows: Rows = .none,
     selected: ?u32 = null,
-    selection_background: @import("overview_style.zig").Background = .selection,
+    /// The selected row is a cursor kept while the keyboard is elsewhere (the sidebar's open chat while typing).
+    kept: bool = false,
     edges: ?List.Edges = null,
     caps: Caps = .{},
     tail: ?Tail = null,
@@ -99,18 +102,31 @@ const Frame = struct {
         const built = try owner.props.rows.rowFn(owner.props.rows.userdata, index, arena);
         const selected = owner.props.selected != null and owner.props.selected.? == index;
         std.debug.assert(!(selected and built.heading));
-        const segments = try widget_style.segments(arena, owner.props.caps, built.segments, if (selected) owner.props.selection_background else null);
-        if (selected) for (built.segments, segments) |segment, *dest| {
+        // The pointer's tint is the inner List's: it covers only the pointed region. This is the row's own look.
+        const cursor: lit.Cursor = if (!selected) .none else if (owner.props.kept) .kept else .enter;
+        const shown = tint(lit.row(.{ .live = .{ .cursor = cursor } }));
+        const segments = try widget_style.segments(arena, owner.props.caps, built.segments, shown);
+        if (shown != null) for (built.segments, segments) |segment, *dest| {
             if (segment.style.background == .hover) dest.style.bold = true;
         };
         const regions = try arena.alloc(List.Region, built.regions.len);
         for (built.regions, regions) |region, *dest| {
-            dest.* = .{ .start = region.start +| RowInset.left, .end = region.end +| RowInset.left, .target = region.target, .selected = region.selected };
+            dest.* = .{ .start = region.start +| RowInset.left, .end = region.end +| RowInset.left, .target = region.target };
         }
         const lines = try arena.dupe(List.Line, &.{segments});
         return .{ .lines = lines, .target = built.target, .alternate_target = built.alternate_target, .regions = regions };
     }
 };
+
+/// The background each look paints; a plain row keeps its segments' own.
+fn tint(look: lit.Look) ?Background {
+    return switch (look) {
+        .plain => null,
+        .cursor => .selection,
+        .hover => .hover,
+        .kept => .bar,
+    };
+}
 
 pub fn widget(self: *Self) vxfw.Widget {
     self.list = &self.inner.list;
@@ -195,11 +211,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.inner.indicator_align = .center;
     self.inner.indicator_style = widget_style.of(self.props.caps, .{ .colour = .quiet });
     self.inner.selected = self.props.selected;
+    self.inner.kept = self.props.kept;
     self.inner.on_press = if (self.props.on_press != null) .{ .userdata = self, .pressed = reportPress } else null;
     self.inner.on_pointer = self.props.on_pointer;
     self.inner.base_style = widget_style.of(self.props.caps, .{});
-    self.inner.selection_style = widget_style.of(self.props.caps, .{ .background = self.props.selection_background });
-    self.inner.hover_style = widget_style.of(self.props.caps, .{ .background = .hover });
+    self.inner.looks = .{
+        .cursor = widget_style.of(self.props.caps, .{ .background = tint(.cursor).? }),
+        .hover = widget_style.of(self.props.caps, .{ .background = tint(.hover).? }),
+        .kept = widget_style.of(self.props.caps, .{ .background = tint(.kept).? }),
+    };
     const size = ctx.max.size();
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
@@ -307,7 +327,7 @@ test "GroupedList quiet rows normalize whole lines before selection and hover in
             try std.testing.expectEqual(highlight.ul_style, cell.style.ul_style);
             if (depth == .none) try std.testing.expectEqual(vaxis.Color.default, cell.style.fg);
         }
-        try std.testing.expectEqual(selected, surface.children[0].surface.readCell(5, 0).style.bold);
+        try std.testing.expect(!surface.children[0].surface.readCell(5, 0).style.bold);
     };
 }
 
@@ -481,17 +501,20 @@ test "GroupedList markers count Sessions not the New Session entry and stay quie
     };
 }
 
-test "GroupedList selected row uses the owner's focused or inactive background" {
-    const row = [_]Row{.{ .segments = &.{.{ .text = "Open chat", .style = .{} }} }};
+test "SUI-246 GroupedList lights the row Enter acts on with the selection tint and a kept cursor with the bar tint" {
+    const row = [_]Row{.{ .segments = &.{.{ .text = "Open chat", .style = .{ .colour = .strong } }} }};
     const rows: []const Row = &row;
     var list: Self = .{ .props = .{ .rows = .of(&rows), .selected = 0, .caps = .{ .depth = .direct } } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-    for ([_]@import("overview_style.zig").Background{ .selection, .bar }) |background| {
-        list.props.selection_background = background;
-        _ = try list.widget().draw(ctx);
-        try std.testing.expectEqual(widget_style.of(list.props.caps, .{ .background = background }).bg, list.inner.selection_style.bg);
+    for ([_]bool{ false, true }) |kept| {
+        list.props.kept = kept;
+        const surface = try list.widget().draw(ctx);
+        const background: Background = if (kept) .bar else .selection;
+        const cell = surface.children[0].surface.readCell(RowInset.left, 0);
+        try std.testing.expectEqual(widget_style.of(list.props.caps, .{ .background = background }).bg, cell.style.bg);
+        try std.testing.expect(!cell.style.bold and !cell.style.reverse);
     }
 }
 
@@ -799,7 +822,7 @@ test "SUI-194 a grouped list uses the inputs it was last given and drops a selec
     try std.testing.expectEqual(selected_bg, valid.children[1].surface.readCell(0, 0).style.bg);
     try std.testing.expect(!std.meta.eql(selected_bg, valid.children[0].surface.readCell(0, 0).style.bg));
 
-    list.present(.{ .rows = .of(&rows), .selected = 1, .selection_background = .bar, .caps = .{ .depth = .direct } });
+    list.present(.{ .rows = .of(&rows), .selected = 1, .kept = true, .caps = .{ .depth = .direct } });
     const barred = try list.widget().draw(ctx);
     try std.testing.expectEqual(bar_bg, barred.children[1].surface.readCell(0, 0).style.bg);
     list.present(.{ .rows = .of(&rows), .selected = 1, .caps = .{ .depth = .none } });

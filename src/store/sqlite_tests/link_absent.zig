@@ -174,3 +174,46 @@ test "a Turn ending under a gone parent queues no forward" {
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
 }
+
+// 0 stands for no obligation, which the column stores as NULL.
+fn obligationOf(storage: *Store, session: []const u8) !u64 {
+    return store_testing.sqlite_only.queryU64(storage, "SELECT coalesce(obligation_since,0) FROM session WHERE session_ref=?1", .{session});
+}
+
+test "a pending forward from a gone child no longer holds its target's obligation" {
+    for (std.enums.values(ForwardKind)) |kind| {
+        errdefer std.debug.print("kind={s}\n", .{@tagName(kind)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const pair = try forwardPair(&storage, &tmp, kind, "link-absent-owed");
+        try tests.refreshFrontierForTesting(&storage, pair.parent.slice());
+        try std.testing.expect(try obligationOf(&storage, pair.parent.slice()) > 0);
+        try deleteSessionRow(&storage, pair.child.slice());
+        try tests.refreshFrontierForTesting(&storage, pair.parent.slice());
+        try std.testing.expectEqual(@as(u64, 0), try obligationOf(&storage, pair.parent.slice()));
+        try std.testing.expectEqual(false, storage.isFenced());
+    }
+}
+
+test "a delivered forward from a gone child stays in its target's feed" {
+    for (std.enums.values(ForwardKind)) |kind| {
+        errdefer std.debug.print("kind={s}\n", .{@tagName(kind)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const pair = try forwardPair(&storage, &tmp, kind, "link-absent-feed");
+        try deliverEndings(&storage);
+        try expectOnlyForwardsThenIdle(&storage);
+        const before = try store_core.activityPageForTesting(&storage, .{ .session = pair.parent });
+        try deleteSessionRow(&storage, pair.child.slice());
+        const after = try store_core.activityPageForTesting(&storage, .{ .session = pair.parent });
+        try std.testing.expect(before.count > 0);
+        try std.testing.expectEqual(before.count, after.count);
+        try std.testing.expectEqual(false, storage.isFenced());
+    }
+}

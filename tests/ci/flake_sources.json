@@ -42,7 +42,7 @@
       ]
     }
   },
-  "src/h2/tests.zig": {
+  "src/http/tests.zig": {
     "fixed_sleep": {
       "PeerThread": [
         1,
@@ -299,7 +299,7 @@
     "unsignaled_poll": 1
   },
   "tests/qualification/direct-pty/test_driver.py": {
-    "test_double": 19
+    "test_double": 18
   },
   "tests/qualification/linux-memory/measured_run.py": {
     "fixed_sleep": {

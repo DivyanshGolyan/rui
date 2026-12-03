@@ -27,9 +27,21 @@ pub const Header = struct {
     }
 };
 
+/// A row drawn as an edge of the sidebar card: its blank ground becomes the box's line, indigo while `lit`.
+pub const Edge = struct { lit: bool };
+
+/// Draws row `row` of a drawn surface tree as a card edge, in every buffer that covers it.
+fn edgeRow(surface: vxfw.Surface, row: i32, caps: Caps, edge: Edge) void {
+    if (row < 0 or row >= surface.size.height) return;
+    if (surface.buffer.len != 0) @import("card_box.zig").edge(surface, @intCast(row), caps, edge.lit);
+    for (surface.children) |child| edgeRow(child.surface, row - child.origin.row, caps, edge);
+}
+
 pub const SessionControls = struct {
     state: *const overview_view.State,
     caps: Caps = .{},
+    /// Set while the tabs are the sidebar card's top edge.
+    edge: ?Edge = null,
     userdata: *anyopaque,
     on_click: *const fn (*anyopaque, *vxfw.EventContext, overview_view.Click) anyerror!void,
     on_pointer: ?@import("GroupedList.zig").Pointer = null,
@@ -37,6 +49,12 @@ pub const SessionControls = struct {
 
     pub fn widget(self: *SessionControls) vxfw.Widget {
         return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
+    }
+
+    /// Sets how the next frame draws the tabs: the terminal's capabilities, and whether they are the list card's top edge.
+    pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge) void {
+        self.caps = caps;
+        self.edge = edge;
     }
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, value: vxfw.Event) !void {
@@ -49,25 +67,20 @@ pub const SessionControls = struct {
         const self: *SessionControls = @ptrCast(@alignCast(raw));
         const GroupedList = @import("GroupedList.zig");
         const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
-        const lines = try overview_view.controls(ctx.arena, self.state, width, self.caps);
+        const line = try overview_view.controls(ctx.arena, self.state, width, self.caps);
+        const regions = try ctx.arena.alloc(GroupedList.Region, line.regions.len);
+        for (line.regions, regions) |region, *target| target.* = .{ .start = region.start, .end = region.end, .target = region.target };
         const rows = try ctx.arena.create([]const GroupedList.Row);
-        const projected = try ctx.arena.alloc(GroupedList.Row, lines.len + 1);
-        for (lines, projected[0..lines.len]) |line, *row| {
-            const regions = try ctx.arena.alloc(GroupedList.Region, line.regions.len);
-            for (line.regions, regions) |region, *target| target.* = .{ .start = region.start, .end = region.end, .target = region.target, .selected = region.selected };
-            row.* = .{ .segments = line.segments, .target = line.target, .regions = regions };
-        }
-        projected[lines.len] = .{ .segments = &.{} };
-        rows.* = projected;
+        rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = regions }, .{ .segments = &.{} } });
         self.row.present(.{
             .rows = .of(rows),
-            .selected = if (self.state.cursor.selected == .new_session) 0 else null,
             .caps = self.caps,
             .on_press = .{ .userdata = self.userdata, .pressed = self.on_click },
             .on_pointer = self.on_pointer,
         });
-        var surface = try self.row.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width.?, .height = @min(3, ctx.max.height.?) }));
+        var surface = try self.row.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width.?, .height = @min(2, ctx.max.height.?) }));
         surface.widget = self.widget();
+        if (self.edge) |edge| edgeRow(surface, 0, self.caps, edge);
         return surface;
     }
 };
@@ -110,6 +123,8 @@ pub const Settings = struct {
         available: ?@import("upgrade_status.zig").Version = null,
         run: ?@import("upgrade_status.zig").Run = null,
         caps: Caps = .{},
+        /// Set while Settings is the sidebar card's bottom edge: one row, the card's line instead of a rule above it.
+        edge: ?Edge = null,
     };
 
     props: Props = .{},
@@ -151,27 +166,36 @@ pub const Settings = struct {
     fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Settings = @ptrCast(@alignCast(raw));
         const size = ctx.max.size();
-        const height = @min(2, size.height);
+        const word_row: u16 = if (self.props.edge != null) 0 else 1;
+        const height = @min(word_row + 1, size.height);
         self.size = .{ .width = size.width, .height = height };
         self.settings_target = null;
         self.update_target = null;
         self.update_identity = .{ .available = self.props.available, .run = self.props.run };
-        const target: Hover.Rect = .{ .row = 1, .col = @min(5, size.width), .width = @min(13, size.width -| 2) -| @min(5, size.width) };
+        const target: Hover.Rect = .{ .row = word_row, .col = @min(5, size.width), .width = @min(13, size.width -| 2) -| @min(5, size.width) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), self.size);
         @memset(surface.buffer, .{ .style = widget_style.of(self.props.caps, .{ .colour = .quiet }) });
         self.hover.targets = &.{};
         if (height == 0 or size.width == 0) return surface;
-        for (0..size.width) |column| surface.writeCell(@intCast(column), 0, widget_style.line(self.props.caps, .horizontal));
-        if (height < 2) return surface;
+        if (word_row == 1) for (0..size.width) |column| surface.writeCell(@intCast(column), 0, widget_style.line(self.props.caps, .horizontal));
+        if (height <= word_row) return surface;
+        const line = surface.buffer[@as(usize, word_row) * size.width ..][0..size.width];
         self.settings_target = target;
-        const ground: overview_view.Background = if (self.props.selected) .selection else if (self.hover.contains(target)) .hover else .ground;
+        const lit = @import("widgets/lit.zig");
+        const ground: overview_view.Background = switch (lit.row(.{ .live = .{ .cursor = if (self.props.selected) .enter else .none, .hovered = self.hover.contains(target) } })) {
+            .plain => .ground,
+            .cursor => .selection,
+            .hover => .hover,
+            .kept => .bar,
+        };
         const row_style = widget_style.of(self.props.caps, .{});
-        @memset(surface.buffer[size.width .. 2 * size.width], .{ .style = row_style });
-        try @import("widgets/RowInset.zig").draw(ctx, surface, 1, &.{ .{ .text = "   ", .style = row_style }, .{ .text = "Settings", .style = widget_style.of(self.props.caps, .{ .colour = if (self.props.selected) .strong else .normal, .bold = self.props.selected, .background = ground }) } }, row_style);
+        const word_style = widget_style.of(self.props.caps, .{ .background = ground });
+        @memset(line, .{ .style = row_style });
+        try @import("widgets/RowInset.zig").draw(ctx, surface, word_row, &.{ .{ .text = "   ", .style = row_style }, .{ .text = "Settings", .style = word_style } }, row_style);
         for (0..size.width) |col| {
-            if (!target.contains(@intCast(col), 1)) surface.buffer[size.width + col].style = row_style;
+            if (!target.contains(@intCast(col), word_row)) line[col].style = row_style;
         }
-        for (@as(usize, @intCast(target.col))..@as(usize, @intCast(target.col)) + target.width) |col| surface.buffer[size.width + col].style = widget_style.of(self.props.caps, .{ .colour = if (self.props.selected) .strong else .normal, .bold = self.props.selected, .background = ground });
+        for (@as(usize, @intCast(target.col))..@as(usize, @intCast(target.col)) + target.width) |col| line[col].style = word_style;
         self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{target});
         const status = @import("upgrade_status.zig");
         var buffer: [status.max_line_bytes]u8 = undefined;
@@ -193,13 +217,14 @@ pub const Settings = struct {
             const stable = try ctx.arena.dupe(u8, text);
             const label: vxfw.RichText = .{ .text = &.{.{ .text = stable, .style = style }}, .softwrap = false, .width_basis = .parent };
             const drawn = try label.draw(ctx.withConstraints(.{}, .{ .width = @intCast(text_width), .height = 1 }));
-            @memcpy(surface.buffer[size.width + start ..][0..text_width], drawn.buffer[0..text_width]);
+            @memcpy(line[start..][0..text_width], drawn.buffer[0..text_width]);
             if (show_update and update.enabled) {
-                const hit: Hover.Rect = .{ .row = 1, .col = start, .width = @intCast(text_width) };
+                const hit: Hover.Rect = .{ .row = word_row, .col = start, .width = @intCast(text_width) };
                 self.update_target = hit;
                 self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{ target, hit });
             }
         }
+        if (self.props.edge) |edge| @import("card_box.zig").edge(surface, 0, self.props.caps, edge.lit);
         return surface;
     }
 };
@@ -217,34 +242,37 @@ fn sui45TabsGeometry() !void {
         var clicks: Clicks = .{};
         var controls: SessionControls = .{ .state = &state, .caps = .{ .unicode = unicode }, .userdata = &clicks, .on_click = Clicks.take };
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
-        _ = try controls.widget().draw(draw.withConstraints(.{}, .{ .width = 140, .height = 2 }));
+        _ = try controls.widget().draw(draw.withConstraints(.{}, .{ .width = 140, .height = 1 }));
         const shown = try controls.widget().draw(draw);
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         try shown.render(window, controls.widget());
-        if (height >= 2) for (0..width) |col| {
+        const new_col: ?usize = if (width >= 26) width - 4 else null;
+        if (height >= 1) for (0..width) |col| {
             const chat_end = @min(10, width -| 3);
             const archive_end = @min(20, width -| 3);
             const expected: []const u8 = if (col >= 5 and col < chat_end)
                 (if (chat_end < 10 and col + 1 == chat_end) (if (unicode) "…" else ".") else "Chats"[col - 5 ..][0..1])
             else if (col >= 12 and col < archive_end)
                 (if (archive_end < 20 and col + 1 == archive_end) (if (unicode) "…" else ".") else "Archived"[col - 12 ..][0..1])
+            else if (new_col == col)
+                "+"
             else
                 " ";
-            try std.testing.expectEqualStrings(expected, screen.readCell(@intCast(col), 1).?.char.grapheme);
+            try std.testing.expectEqualStrings(expected, screen.readCell(@intCast(col), 0).?.char.grapheme);
         };
-        if (height >= 3) for (0..width) |col| try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), 2).?.char.grapheme);
+        if (height >= 2) for (0..width) |col| try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), 1).?.char.grapheme);
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        if (height >= 3) {
+        if (height >= 2) {
             clicks.got = null;
-            try controls.widget().handleEvent(&events, .{ .mouse = .{ .col = 5, .row = 2, .button = .left, .type = .press, .mods = .{} } });
+            try controls.widget().handleEvent(&events, .{ .mouse = .{ .col = 5, .row = 1, .button = .left, .type = .press, .mods = .{} } });
             try std.testing.expectEqual(null, clicks.got);
         }
         for (0..141) |col| {
             clicks.got = null;
             events.consume_event = false;
-            try controls.widget().handleEvent(&events, .{ .mouse = .{ .col = @intCast(col), .row = 1, .button = .left, .type = .press, .mods = .{} } });
-            const expected: ?overview_view.Click = if (height < 2 or col >= width) null else if (col >= 5 and col < @min(10, width -| 3)) .sessions else if (col >= 12 and col < @min(20, width -| 3)) .archived else null;
+            try controls.widget().handleEvent(&events, .{ .mouse = .{ .col = @intCast(col), .row = 0, .button = .left, .type = .press, .mods = .{} } });
+            const expected: ?overview_view.Click = if (height < 1 or col >= width) null else if (col >= 5 and col < @min(10, width -| 3)) .sessions else if (col >= 12 and col < @min(20, width -| 3)) .archived else if (new_col == col) .new_session else null;
             try std.testing.expectEqual(expected, clicks.got);
         }
     };
@@ -383,12 +411,14 @@ fn sui45TabsTint() !void {
     var clicks: Clicks = .{};
     var controls: SessionControls = .{ .state = &state, .userdata = &clicks, .on_click = Clicks.take };
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    for ([_]u16{ 46, 140 }) |width| for ([_]overview_view.ArchiveFilter{ .active, .archived }) |filter| for ([_]overview_view.Selection{ .sessions, .archived }) |focus| for ([_]i16{ 4, 5, 9, 10, 11, 12, 19, 20, 30 }) |pointer| {
+    for ([_]u16{ 46, 140 }) |width| for ([_]overview_view.ArchiveFilter{ .active, .archived }) |filter| for ([_]overview_view.Selection{ .sessions, .archived, .new_session, .settings }) |focus| for ([_]i16{ 4, 5, 9, 10, 11, 12, 19, 20, 30, -8, -7, -6, -5, -4, -3 }) |offset| {
+        const pointer: i16 = if (offset < 0) @as(i16, @intCast(width)) + offset else offset;
+        const new_col = width - 4;
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };
         state.archive = filter;
         state.cursor.selected = focus;
         _ = try controls.widget().draw(draw);
-        try controls.widget().handleEvent(&events, .{ .mouse = .{ .col = pointer, .row = 1, .button = .none, .type = .motion, .mods = .{} } });
+        try controls.widget().handleEvent(&events, .{ .mouse = .{ .col = pointer, .row = 0, .button = .none, .type = .motion, .mods = .{} } });
         const shown = try controls.widget().draw(draw);
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .cols = width, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 2, .screen = &screen };
@@ -396,13 +426,22 @@ fn sui45TabsTint() !void {
         for (0..width) |column| {
             const chat = column >= 5 and column < 10;
             const archived = column >= 12 and column < 20;
-            const selected = if (focus == .sessions) chat else archived;
-            const hovered = (chat and pointer >= 5 and pointer < 10) or (archived and pointer >= 12 and pointer < 20);
-            const ground: overview_view.Background = if (selected) .selection else if (hovered) .hover else .ground;
-            try std.testing.expectEqual(widget_style.of(.{}, .{ .background = ground }).bg, screen.readCell(@intCast(column), 1).?.style.bg);
+            const new = column == new_col;
+            const cursor = switch (focus) {
+                .sessions => chat,
+                .archived => archived,
+                .new_session => new,
+                else => false,
+            };
+            const hovered = (chat and pointer >= 5 and pointer < 10) or (archived and pointer >= 12 and pointer < 20) or (new and pointer == new_col);
+            const ground: overview_view.Background = if (hovered) .hover else .ground;
+            const cell = screen.readCell(@intCast(column), 0).?.style;
+            try std.testing.expectEqual(widget_style.of(.{}, .{ .background = ground }).bg, cell.bg);
+            try std.testing.expectEqual(if (cursor) vaxis.Style.Underline.single else .off, cell.ul_style);
         }
-        try std.testing.expectEqual(filter == .active, screen.readCell(5, 1).?.style.bold);
-        try std.testing.expectEqual(filter == .archived, screen.readCell(15, 1).?.style.bold);
+        try std.testing.expectEqual(filter == .active, screen.readCell(5, 0).?.style.bold);
+        try std.testing.expectEqual(filter == .archived, screen.readCell(15, 0).?.style.bold);
+        try std.testing.expect(!screen.readCell(new_col, 0).?.style.bold);
         try std.testing.expectEqual(focus, state.cursor.selected);
         try std.testing.expectEqual(filter, state.archive);
     };

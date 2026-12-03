@@ -306,9 +306,9 @@ while True:
         break
 os.set_blocking(1, True)
 os.write(held, str(count).encode())
-# Main-screen bytes, then the committed frame of the input's choice row.
+# Main-screen bytes, then the committed frame of the choice row inside the composer's box, below the first line.
 tail = (b't' * 65536 + b'\\x1b[?2026h\\x1b[H\\x1b[2J? probe\\r\\n'
-        b' \\xe2\\x80\\xba Allow once    Deny\\r\\n\\x1b[?2026l')
+        b'\\xe2\\x94\\x82  Allow once    Deny  \\xe2\\x94\\x82\\r\\n\\x1b[?2026l')
 while tail:
     tail = tail[os.write(1, tail):]
 termios.tcdrain(1)
@@ -357,6 +357,8 @@ os.read(release, 1)
         else:
             raise AssertionError("collector renewed its deadline")
         waited.assert_called_once_with([456, 123], [], [], 2)
+    for screen in ("? probe\n \u203a Allow once    Deny\n", "? probe\n\u2502  Allow once    Deny  \u2502\n"):
+        assert owner.CHOICE_ROW.search(screen), screen
     print("action-ready credit: exact final transcript, one notification and original deadline passed")
 
 

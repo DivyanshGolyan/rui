@@ -16,6 +16,11 @@ pub const Waker = struct {
         _ = std.c.send(self.pipe, "x", 1, socket_flags);
     }
 
+    fn hasLines(context: *anyopaque) bool {
+        const self: *Waker = @ptrCast(@alignCast(context));
+        return self.open.load(.seq_cst);
+    }
+
     fn notifyContext(context: *anyopaque) void {
         const self: *Waker = @ptrCast(@alignCast(context));
         self.notify();
@@ -39,7 +44,7 @@ pub const Pool = struct {
     pub fn attach(self: *Pool, pipe: std.posix.fd_t, capacity: usize) void {
         self.waker.pipe = pipe;
         self.capacity = capacity;
-        self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext };
+        self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext, .has_lines = Waker.hasLines };
     }
 
     pub fn subscribe(self: *Pool, slot: *std.atomic.Value(?*const store.CommitSubscriber)) void {
@@ -104,11 +109,11 @@ pub const Pool = struct {
         self.view.?.capture(ring);
     }
 
-    pub fn onWake(self: *Pool) void {
+    pub fn onWake(self: *Pool, settled: u64) void {
         const view = self.view orelse return;
         for (self.slots) |maybe| {
             const slot = maybe orelse continue;
-            slot.line.catchUp(view);
+            slot.line.catchUp(view, settled);
         }
     }
 
@@ -289,7 +294,7 @@ fn record(ring: *change_ring.Ring, generation: u64, session: []const u8) void {
 fn wakeIntake(pool: *Pool, ring: *const change_ring.Ring) void {
     pool.rearm();
     pool.capture(ring);
-    pool.onWake();
+    pool.onWake(ring.newest);
 }
 
 test "an upgrade answers 101 and hello, and a watched change nudges only that line once" {

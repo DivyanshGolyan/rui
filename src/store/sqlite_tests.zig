@@ -1,3 +1,4 @@
+const opening = @import("opening.zig");
 const tests = @import("tests.zig");
 const std = @import("std");
 const named_scratch = @import("../named_scratch.zig");
@@ -404,7 +405,7 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
 
 pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
     var storage: Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     try storage.close();
     {
         const raw = try openRaw(path);
@@ -416,7 +417,7 @@ pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
         defer _ = c.sqlite3_finalize(violations);
         try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(violations));
     }
-    try storage.open(std.testing.io, path, root);
+    try opening.open(&storage, std.testing.io, path, root);
     try storage.close();
 }
 

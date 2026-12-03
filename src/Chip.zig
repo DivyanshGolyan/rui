@@ -2,6 +2,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Hover = @import("widgets/Hover.zig");
+const lit = @import("widgets/lit.zig");
 const Self = @This();
 
 label: []const u8,
@@ -62,8 +63,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const max = ctx.max.size();
     const size: vxfw.Size = .{ .width = @min(self.width(), max.width), .height = @min(1, max.height) };
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
-    var style = if (self.hovered) self.hover else self.style;
-    if (self.focused) style.reverse = true;
+    // A chip is a control: its keyboard focus is an underline, never reverse video (lit.control SUI-247).
+    const control = lit.control(.{ .cursor = self.focused, .hovered = self.hovered });
+    var style = if (control.tint == .hover) self.hover else self.style;
+    if (control.underline) style.ul_style = .single;
     @memset(surface.buffer, .{ .style = style });
     _ = print(surface, self.method, 0, 0, self.label, style, size.width);
     return surface;
@@ -118,4 +121,23 @@ test "a Chip runs its action on press and release over it, and not when the poin
     try std.testing.expectEqual(@as(u16, 4), hovered.size.width);
     try std.testing.expect(hovered.readCell(0, 0).style.ul_style == .single);
     try std.testing.expectEqual(@as(usize, 1), count.clicks);
+}
+
+test "SUI-247 a focused Chip is underlined and never reversed, and hover still tints it" {
+    const Nothing = struct {
+        fn click(_: *anyopaque, _: *vxfw.EventContext) !void {}
+    };
+    var chip: Self = .{ .label = "stop", .style = .{ .fg = .{ .index = 8 } }, .userdata = undefined, .on_click = Nothing.click };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const size: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 20, .height = 1 }, .cell_size = .{} };
+    chip.focused = true;
+    const focused = try chip.widget().draw(size);
+    try std.testing.expect(!focused.readCell(0, 0).style.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.single, focused.readCell(0, 0).style.ul_style);
+    try std.testing.expectEqual(chip.style.fg, focused.readCell(0, 0).style.fg);
+    chip.focused = false;
+    const plain = try chip.widget().draw(size);
+    try std.testing.expect(!plain.readCell(0, 0).style.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.off, plain.readCell(0, 0).style.ul_style);
 }

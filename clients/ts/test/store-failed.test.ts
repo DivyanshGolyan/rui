@@ -39,18 +39,31 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 		}
 	});
 
-	await t.test("a call in flight when another signal latches rejects with the latch, not its own non-fence error", async () => {
-		const { rui, close } = await openScripted([
+	await t.test("a Store fence closes pending exchanges and preserves completed replies", async (caseTest) => {
+		const { rui, close, receipt } = await openScripted([
+			{ kind: "reply", status: 200, body: "finished" },
+			{ kind: "hold", status: 200, body: "pending", receipt: "headers" },
+			{ kind: "hold", status: 200, body: "pending", receipt: "body", partial: true },
+			{ kind: "hold", status: 500, body: unrelatedInvocation, receipt: "refusal" },
 			{ kind: "reply", status: 500, body: canonical },
-			{ kind: "hold", status: 500, body: unrelatedInvocation },
 		]);
+		const deadline = AbortSignal.any([caseTest.signal, AbortSignal.timeout(5_000)]);
 		try {
-			const latched = failureOf(info(rui));
-			const inFlight = failureOf(info(rui));
-			const first = await latched;
-			assert.ok(first instanceof RuiStoreFailedError);
-			process.kill(rui.pid!, "SIGUSR2");
-			assert.equal(await inFlight, first);
+			assert.equal((await info(rui)).toString(), "finished");
+			const headers = failureOf(info(rui));
+			await receipt("headers", "held", deadline);
+			const body = failureOf(rui.exchange("/v1/scripted", () => "{}"));
+			await receipt("body", "held", deadline);
+			const refusal = failureOf(info(rui));
+			await receipt("refusal", "held", deadline);
+			const fence = await failureOf(info(rui));
+			assert.ok(fence instanceof RuiStoreFailedError);
+			await Promise.all(["headers", "body", "refusal"].map((name) => receipt(name, "closed", deadline)));
+			assert.equal(await headers, fence);
+			assert.equal(await body, fence);
+			assert.equal(await refusal, fence);
+			await rui.close();
+			assert.equal(await failureOf(info(rui)), fence);
 		} finally {
 			await close();
 		}
@@ -197,19 +210,57 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 		}
 	});
 
-	await t.test("an unrelated 500 or 503 reply does not latch: the next call still reaches the Host", async () => {
+	await t.test("a retry keeps its built body and sends it to the newly ready Host instance", async () => {
+		const { rui, close } = await openScripted([{ kind: "exit" }], [{ kind: "echo" }]);
+		try {
+			const before = rui.hostInfo?.instance;
+			let builds = 0;
+			const reply = await rui.exchange("/v1/scripted", (store) => JSON.stringify({ store, key: ++builds }));
+			const restarted = rui.hostInfo;
+			assert.ok(restarted);
+			assert.notEqual(restarted.instance, before);
+			assert.equal(builds, 1);
+			assert.deepEqual(JSON.parse(reply.toString()), {
+				sentInstance: restarted.instance,
+				body: JSON.stringify({ store: restarted.store, key: 1 }),
+			});
+		} finally {
+			await close();
+		}
+	});
+
+	await t.test("only a current-wire HTTP fence with unique root authority fields latches", async () => {
+		const storeCode = "canonical_store_failure";
+		const dispatchCode = "dispatch_fenced";
+		const fields = canonical.slice(1, -1);
+		const ordinary = [
+			{ status: 500, body: unrelatedInvocation, code: "invalid_arguments" },
+			{ status: 503, body: unrelatedBusy, code: "ordinary_capacity_exhausted" },
+			{ status: 503, body: canonical, code: storeCode },
+			{ status: 500, body: canonical.replace(`"${WIRE_VERSION}"`, '"0"'), code: storeCode },
+			{ status: 500, body: `{${fields},"co\\u0064e":"${storeCode}"}`, code: storeCode },
+			{ status: 500, body: `{"vers\\u0069on":"0",${fields}}`, code: storeCode },
+			{ status: 500, body: `{"ty\\u0070e":"busy",${fields}}`, code: storeCode },
+			{ status: 500, body: JSON.stringify({ version: WIRE_VERSION, type: "invocation_error", answer: { status: "invocation_error", code: storeCode } }), code: storeCode },
+			{ status: 500, body: `{${fields},"extra":[}`, code: "http_500" },
+			{ status: 500, body: dispatched, code: dispatchCode },
+			{ status: 503, body: dispatched.replace(`"${WIRE_VERSION}"`, '"0"'), code: dispatchCode },
+		];
+		const steps = ordinary.map(({ status, body }): Step => ({ kind: "reply", status, body }));
+		const extended = `{${fields.replace('"code"', '"co\\u0064e"')},"extra":"\\\"}","extra":{"code":"other"}}`;
 		const { rui, close } = await openScripted([
-			{ kind: "reply", status: 500, body: unrelatedInvocation },
-			{ kind: "reply", status: 503, body: unrelatedBusy },
+			...steps,
+			{ kind: "reply", status: 200, body: "{}" },
+			{ kind: "reply", status: 500, body: extended },
 		]);
 		try {
-			const first = await failureOf(info(rui));
-			assert.ok(first instanceof RuiRequestError);
-			assert.equal(first.code, "invalid_arguments");
-			const second = await failureOf(info(rui));
-			assert.ok(second instanceof RuiRequestError);
-			assert.equal(second.code, "ordinary_capacity_exhausted");
+			for (const { code } of ordinary) {
+				const failure = await failureOf(info(rui));
+				assert.ok(failure instanceof RuiRequestError, `expected an ordinary refusal with ${code}`);
+				assert.equal(failure.code, code);
+			}
 			assert.ok(Buffer.isBuffer(await info(rui)));
+			assert.ok(await failureOf(info(rui)) instanceof RuiStoreFailedError);
 		} finally {
 			await close();
 		}

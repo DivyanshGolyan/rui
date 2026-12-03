@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const Store = @import("Store.zig").Store;
+const Target = @import("Store.zig").Target;
 const testing = @import("testing.zig");
 const schema = @import("schema.zig");
 const validStoreId = @import("../store_id.zig").valid;
@@ -11,7 +12,6 @@ const Bounded = @import("../bounded.zig").Bounded;
 const rsql = @import("rsql.zig");
 const protocol = @import("../protocol.zig");
 const os = @import("os");
-const change_ring = @import("../change_ring.zig");
 const dialect = @import("mysql_dialect_check.zig");
 pub var mutex: std.Io.Mutex = .init;
 var root: wire.Connection = undefined;
@@ -87,15 +87,8 @@ fn use(storage: *Store) !void {
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{database(storage)}));
 }
 
-pub fn open(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: testing.TestingStoreOptions) !void {
-    var path_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const length = try tmp.dir.realPath(io, &path_buffer);
-    const path = path_buffer[0..length];
-    const name = try acquireDatabase(path, io);
-    try openBuilt(storage, io, std.mem.sliceTo(&name, 0), options.identity orelse path, options);
-}
-
-fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
+/// Claim the pooled database for the test directory at `path`, creating or emptying it as needed.
+pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     _ = try connection();
@@ -143,8 +136,9 @@ fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     return fresh_name;
 }
 
-/// Copy a committed, current-schema fixture into an independent pooled database.
-pub fn forkCurrent(source: *Store, selector: []const u8, dest: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
+/// Copy a committed, current-schema fixture into an independent pooled database
+/// for the test directory `tmp`, and return that database's name.
+pub fn forkCurrent(source: *Store, tmp: *std.testing.TmpDir, io: std.Io) ![40]u8 {
     var path_buffer: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(io, &path_buffer);
     const name_buffer = try acquireDatabase(path_buffer[0..length], io);
@@ -170,7 +164,7 @@ pub fn forkCurrent(source: *Store, selector: []const u8, dest: *Store, tmp: *std
         errdefer run("ROLLBACK;SET foreign_key_checks=1") catch @panic("could not restore the MySQL fixture session");
         try run(text.written());
     }
-    try openBuilt(dest, io, name, selector, .{});
+    return name_buffer;
 }
 
 fn installFixture(name: []const u8) !void {
@@ -202,12 +196,10 @@ pub fn installBuiltFixture(io: std.Io, name: []const u8) !void {
     try installFixture(name);
 }
 
-pub fn openBuilt(storage: *Store, io: std.Io, name: []const u8, selector: []const u8, options: testing.TestingStoreOptions) !void {
+/// The MySQL target that opens the pooled database `name` as the conformance user.
+pub fn target(name: []const u8) !Target {
     const config = (try dialect.rootConfig()).?;
-    try storage.openTarget(io, .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set });
-    var name_buffer: [40]u8 = @splat(0);
-    @memcpy(name_buffer[0..name.len], name);
-    storage.engine.mysql.state.testing_database = name_buffer;
+    return .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } };
 }
 
 fn empty(name: []const u8) !void {
@@ -286,38 +278,17 @@ fn readU64(source: *wire.Connection) !u64 {
     return result orelse error.QueryFailed;
 }
 
-pub fn clearTouchOracleForTesting(storage: *Store) void {
-    mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    _ = connection() catch @panic("touch oracle connection failed");
-    var buffer: [128]u8 = undefined;
-    run(std.fmt.bufPrint(&buffer, "DELETE FROM {s}_oracle.touched_oracle", .{database(storage)}) catch unreachable) catch @panic("touch oracle clear failed");
+/// The engine-side touch oracle (`engine/Mysql.zig`) queries through this root connection under this lock.
+pub fn touchOracle() @import("Store.zig").TestingOracle {
+    return .{ .lock = lockRoot, .unlock = unlockRoot, .connection = connection };
 }
 
-pub fn untouchedForTesting(storage: *Store, touched: *const change_ring.Touched) ?change_ring.Id {
+fn lockRoot() void {
     mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    _ = connection() catch @panic("touch oracle connection failed");
-    var buffer: [160]u8 = undefined;
-    root.query(std.fmt.bufPrint(&buffer, "SELECT DISTINCT session_ref FROM {s}_oracle.touched_oracle WHERE session_ref IS NOT NULL", .{database(storage)}) catch unreachable) catch @panic("touch oracle query failed");
-    const Row = struct { session: @import("../bounded.zig").Bounded(6) };
-    var columns: rows.Columns(Row) = undefined;
-    var missing: ?change_ring.Id = null;
-    while (!root.isReady()) switch (root.next() catch @panic("touch oracle read failed")) {
-        .columns => |n| columns = rows.readColumns(Row, &root, n) catch @panic("touch oracle columns failed"),
-        .row => {
-            var row: Row = undefined;
-            rows.decodeRow(Row, &columns, &root, &row) catch @panic("touch oracle row failed");
-            if (!touched.contains(row.session.slice())) {
-                var id: change_ring.Id = @splat('?');
-                @memcpy(id[0..row.session.len], row.session.slice());
-                missing = id;
-            }
-        },
-        .err => @panic("touch oracle refused"),
-        else => {},
-    };
-    return missing;
+}
+
+fn unlockRoot() void {
+    mutex.unlock(std.testing.io);
 }
 
 pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
@@ -561,9 +532,7 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
         defer mutex.unlock(io);
         try run(try std.fmt.bufPrint(&sql, "INSERT INTO {s}.store_owner SELECT * FROM {s}.store_owner", .{ name, database(&source) }));
     }
-    var dest: Store = undefined;
-    const selector = path[0..try source_tmp.dir.realPath(io, &path)];
-    try std.testing.expectError(error.MysqlFixtureFailed, forkCurrent(&source, selector, &dest, &tmp, io));
+    try std.testing.expectError(error.MysqlFixtureFailed, forkCurrent(&source, &tmp, io));
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     try root.query(try std.fmt.bufPrint(&sql, "SELECT @@foreign_key_checks=1 AND (SELECT COUNT(*) FROM {s}.store_meta)=0 AND (SELECT COUNT(*) FROM {s}.store_owner)=1", .{ name, name }));
@@ -849,7 +818,7 @@ test "store.mysql live admission checks the index plan domain without pinning ge
             {
                 defer index(name, table, restoration) catch @panic("cannot restore index plan property");
                 var refused: Store = undefined;
-                const admission = open(&refused, tmp, std.testing.io, .{});
+                const admission = testing.openMysql(&refused, tmp, std.testing.io, .{});
                 if (admission) |_| try refused.close() else |_| {}
                 try std.testing.expectError(error.StoreCatalogMismatch, admission);
                 mutex.lockUncancelable(std.testing.io);
@@ -942,7 +911,7 @@ pub const live_insert = rsql.Write(.{
 
 pub fn openLive(storage: *Store, tmp: *std.testing.TmpDir) !void {
     if (!try available()) return error.SkipZigTest;
-    try open(storage, tmp, std.testing.io, .{});
+    try testing.openMysql(storage, tmp, std.testing.io, .{});
 }
 
 test "store.mysql owned connection permits every legal creator depth" {
@@ -1091,7 +1060,7 @@ test "Store target MySQL owns admitted identity routes and neutral diagnostics" 
     const id = storage.engine.mysql.state.store_id;
     try std.testing.expectEqualStrings(&id, storage.storeId());
     try std.testing.expect(validStoreId(storage.storeId()));
-    const diagnostic = storage.diagnostic();
+    const diagnostic = try storage.diagnostic();
     try std.testing.expect(diagnostic == .mysql);
     try std.testing.expectEqualStrings(diagnostic.mysql.doublewrite.slice(), storage.admissionDiagnostic().doublewrite.?);
     try std.testing.expect(storage.hostTools().set_id != 0);
@@ -1105,7 +1074,7 @@ test "Store target MySQL tail failure releases the connection and ownership lock
     defer tmp.cleanup();
     const empty_tool_set: @import("../tool_record.zig").HostToolSet = .{ .records = &.{}, .digests = &.{} };
     var refused: Store = undefined;
-    try std.testing.expectError(error.InvalidHostToolSet, open(&refused, &tmp, std.testing.io, .{ .host_tool_set = &empty_tool_set }));
+    try std.testing.expectError(error.InvalidHostToolSet, testing.openMysql(&refused, &tmp, std.testing.io, .{ .host_tool_set = &empty_tool_set }));
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
@@ -1601,6 +1570,8 @@ test "store.mysql live a carried survey whose read fails fences as the Host's ow
     try storage.queue().write(insertHeld, .{ &storage, 9000950 });
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(generation + 1, storage.commitGeneration());
+    try std.testing.expectEqual(generation, storage.settledGeneration());
+    try std.testing.expectError(error.StoreFenced, storage.diagnostic());
     try rawExec(&storage, "RENAME TABLE session_stop_owed_gone TO session_stop_owed");
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000950", .{}));
 }

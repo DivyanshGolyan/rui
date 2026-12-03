@@ -39,7 +39,7 @@ A clock that ticks every second is motion with no news, so times read "now" for 
 ## 5. Tint is what you said, lines are where you act
 
 A tinted message band means a message the person sent. List selection and hover use tint to show where the person can act.
-The open input box at the bottom of a chat holds the live area on the page ground: its top and bottom rules are the lines, its text sits between them with a `│` at the right, and the rules turn indigo while the keyboard is on the input.
+The input at the bottom of a chat is a closed rounded box on the page ground, and the sidebar beside it is the same box: labels live on its edges (the chat name on the input's top edge, the tabs and `+` on the sidebar's top edge, Settings and memory on its bottom edge), both boxes end on the same row, and a box's line turns indigo while the keyboard is inside it, so one box at a time is indigo.
 Panels opened from the input appear between those two rules, with no box of their own and no tint.
 So a glance answers two questions: what did I say (tint), and where do I type or choose (between the lines).
 
@@ -47,7 +47,7 @@ Tint never touches text: leave at least two columns before it and at least one, 
 
 ## 6. One edge, one grammar
 
-Rows share one left edge: marks sit in one column and every word starts on the next.
+Rows share one left edge per nesting level: a mark sits just before its row's text, so a nested row's mark moves in with its words.
 The same kind of thing looks and reads the same on every screen: a mark means the same state in the list and in a chat, a tool row reads the same whether it ran a second ago or yesterday, and every panel footer has the same shape.
 Consecutive rows of the same kind sit together, without blank rows between them; space separates different kinds of thing. Consecutive finished tool steps fold into one group row rather than a run of rows.
 
@@ -62,7 +62,7 @@ The chat footer carries only news about that chat; app news, such as an upgrade,
 Rui means cotton, and the screens should feel like cloth, friendly and warm, not like a hacker's console.
 Grounds are cotton or dyed cotton: the night theme is indigo cloth, the day theme undyed cotton.
 Lines are solid: rules and dividers are solid lines in the thread colour (`─` horizontally, `│` vertically), quieter than any text. ASCII uses `-` and `|`; without colour the line remains uncoloured.
-A dialog above the screen is a card laid on the cloth: the screen behind fades in place onto a darker ground, the card is a lighter one, and the card's edge is drawn on the cell boundary, with eighth blocks in the cells outside the card's fill, so the line and the fill meet.
+A dialog is the only thing on screen while it is open: the screen behind is cleared to the page ground, and the dialog sits in the same closed box as the composer and the list card, lit because the keyboard is in it, with its name and the key that leaves it on its edges. One box style serves every container.
 Accents are dyes: indigo for links and names, turmeric for what needs the person, madder for what failed.
 Nothing glows: no neon, no pure black or pure white grounds, no reverse-video highlight.
 Words are warm too: a person has chats, not Sessions, and the screen speaks to them plainly ("No chats yet.").

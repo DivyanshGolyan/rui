@@ -763,7 +763,17 @@ test "logout says how it left each ChatGPT login, and fails while either may rem
         try std.testing.expect(!seen.get(row[0]).contains(row[1]));
         seen.getPtr(row[0]).insert(row[1]);
     }
-    for (std.enums.values(Readiness)) |state| try std.testing.expectEqual(std.enums.values(Readiness).len, seen.get(state).count());
+    const signInState = struct {
+        fn includes(state: Readiness) bool {
+            return switch (state) {
+                .configured, .renewal_due, .missing, .refresh_required, .credential_error => true,
+                .deferred_command => false,
+            };
+        }
+    }.includes;
+    for (std.enums.values(Readiness)) |browser| for (std.enums.values(Readiness)) |device| {
+        try std.testing.expectEqual(signInState(browser) and signInState(device), seen.get(browser).contains(device));
+    };
     for (rows) |row| {
         const said = logoutReceipt(.{ .browser = row[2], .device_code = row[3] });
         const lines = [_]?[]const u8{ said.done, said.browser, said.device_code };

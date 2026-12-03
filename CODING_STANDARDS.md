@@ -58,6 +58,7 @@ Obtain independent opinions on material design questions.
 
 Every PR body has a visible goal line naming an issue by number or full GitHub issue URL, with at least three explanation words.
 Use `Fixes #123 <how this change finishes the issue>` when merging the PR completes the issue, so GitHub closes it on merge; nobody closes it by hand afterwards.
+Outside that goal line a body names no issue or PR after a closing word (`close`, `fix`, `resolve` and their forms, with an optional colon), so `pr_shape.py` refuses `the fix: #2723`; write `#2723's job failed` instead.
 Use `Goal: #123 <how this change serves the issue>` for an issue that stays open, such as a workstream, a parent or a multi-PR issue.
 A PR can carry both, and one line per finished issue.
 For housekeeping, red-main reverts, model trials or similar work without an issue, use `No issue: <reason>` instead.

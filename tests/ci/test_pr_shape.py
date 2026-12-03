@@ -154,6 +154,52 @@ class PrShapeTest(unittest.TestCase):
                     self.assertIsNone(refusal(paths, body))
 
 
+class ClosingReferenceTest(unittest.TestCase):
+    def test_only_the_goal_line_may_name_a_closing_reference(self):
+        refused = (
+            ("Failure before the fix: #2723's linux job", "fix: #2723"),
+            ("Closes #5 as well", "Closes #5"),
+            ("Context: fixed: owner/repo#7 was the cause", "fixed: owner/repo#7"),
+            ("Also resolves https://github.com/owner/repo/issues/9 soon", "resolves https://github.com/owner/repo/issues/9"),
+            ("Also closed https://github.com/owner/repo/pull/10 earlier", "closed https://github.com/owner/repo/pull/10"),
+            ("Fixes #12 makes the thing finish, and fixes #9 too", "fixes #9"),
+            ("- Fixes #12 makes the thing finish", "Fixes #12"),
+            ("Fixes: #12 makes the thing finish", "Fixes: #12"),
+            ("fixes #12 makes the thing finish", "fixes #12"),
+            ("Resolve #4", "Resolve #4"),
+        )
+        allowed = (
+            "Fixes #12 makes the thing finish",
+            "Fixes https://github.com/owner/repo/issues/123 by restoring the binding",
+            "fixture #3 is unchanged",
+            "prefix #4 stays",
+            "fix the #9 flake",
+            "This change does not close anything here.",
+        )
+        for line, offending in refused:
+            with self.subTest(line=line):
+                reason = refusal(["docs/guide.md"], line + "\n")
+                self.assertIsNotNone(reason)
+                self.assertIn(offending, reason)
+                self.assertIn("Reword it without the closing word", reason)
+                self.assertIn("Body edits do not re-trigger", reason)
+                self.assertIn("re-run the failed jobs", reason)
+        for line in allowed:
+            with self.subTest(line=line):
+                self.assertIsNone(refusal(["docs/guide.md"], line + "\n"))
+
+    def test_closing_words_in_fences_and_comments_follow_visible_lines(self):
+        # GitHub's own handling of hidden text may differ; visible_lines decides what this check sees.
+        hidden = (
+            "```text\nFailure before the fix: #2723's linux job\n```\n",
+            "<!-- Closes #5 -->\n",
+            "<!--\nFixes #12 makes the thing finish\n-->\n",
+        )
+        for body in hidden:
+            with self.subTest(body=body):
+                self.assertIsNone(refusal(["docs/guide.md"], body))
+
+
 class ScreenEvidenceTest(unittest.TestCase):
     def test_ui_sketch_does_not_require_screens(self):
         self.assertIsNone(refusal(["src/overview_view.zig"], SKETCH))
@@ -225,10 +271,12 @@ class ScreenEvidenceTest(unittest.TestCase):
 
     def test_base_archive_preserves_deleted_ui_edges_and_binary_embeds(self):
         archive = io.BytesIO()
-        sources = {"src/Overview.zig": b'const view = @import("removed_screen.zig");\n',
+        sources = {"src/Overview.zig": b'const view = @import("removed_screen.zig");\nconst old = @import("old");\n',
                    "src/removed_screen.zig": b'const image = @embedFile("image.bin");\n',
                    "src/image.bin": b"\xff\x80",
-                   "src/logic_tests.zig": b"const cores = .{\n};\n"}
+                   "src/old/old.zig": b"",
+                   "src/logic_tests.zig": b"const cores = .{\n};\n",
+                   "tests/ci/select_tests.py": b'OLD = "src/old/old.zig"\nMODULES = {"old": OLD}\nPACKAGES = {"std"}\n'}
         with tarfile.open(fileobj=archive, mode="w") as tree:
             for name, data in sources.items():
                 entry = tarfile.TarInfo(name)
@@ -238,6 +286,7 @@ class ScreenEvidenceTest(unittest.TestCase):
             paths = pr_shape.revision_ui_paths.__wrapped__("deleted-ui-base")
         self.assertIn("src/removed_screen.zig", paths)
         self.assertIn("src/image.bin", paths)
+        self.assertIn("src/old/old.zig", paths)
 
 
 class PrShapeMainTest(unittest.TestCase):
@@ -309,6 +358,8 @@ class PrShapeMainTest(unittest.TestCase):
         cases = (
             ("github-actions[bot]", f"{marker}\nHead: `{head}`  \n{image}", 0),
             ("github-actions[bot]", f"{marker}\nHead: `{'b' * 40}`\n{image}", 1),
+            # An earlier head stands when the PR head only adds commits that touch no UI path.
+            ("github-actions[bot]", f"{marker}\nHead: `{'c' * 40}`\n{image}", 0),
             ("other-user", f"{marker}\nHead: `{head}`\n{image}", 1),
             ("github-actions[bot]", f"{marker}\nHead: `{head}`\nNo images", 1),
             ("github-actions[bot]", f"Head: `{head}`\n{image}", 1),
@@ -318,6 +369,9 @@ class PrShapeMainTest(unittest.TestCase):
             def api(method, path):
                 if "/pulls/" in path:
                     return {"body": "", "head": {"sha": head}}
+                if "/compare/" in path:
+                    linear = path.endswith(f"/compare/{'c' * 40}...{head}")
+                    return {"status": "ahead" if linear else "diverged", "files": [{"filename": "tests/ci/x.py"}]}
                 return [{"user": {"login": author}, "body": comment_body}]
 
             with self.subTest(author=author, body=comment_body), \
@@ -326,6 +380,24 @@ class PrShapeMainTest(unittest.TestCase):
                  patch.object(pr_shape, "github", side_effect=api), \
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(pr_shape.main(), expected)
+
+    def test_screens_from_an_earlier_head_stand_while_later_commits_touch_no_source(self):
+        tests_only = [{"filename": "tests/integration/session_chrome_cases.py"}, {"filename": "README.md"}]
+        cases = (
+            ("ahead", tests_only, True),
+            ("ahead", [*tests_only, {"filename": "src/Overview.zig"}], False),
+            # Any source file needs a new capture, UI or not: admission's sparse checkout cannot tell them apart.
+            ("ahead", [{"filename": "src/cli.zig"}], False),
+            ("ahead", [{"filename": "tests/ci/moved.py", "previous_filename": "src/Overview.zig"}], False),
+            ("ahead", [{"filename": ".claude/skills/verify-rui/scripts/frames.json"}], False),
+            ("diverged", tests_only, False),
+            ("behind", tests_only, False),
+            ("ahead", tests_only * 150, False),
+            ("ahead", None, False),
+        )
+        for status, files, expected in cases:
+            with self.subTest(status=status, files=(files or [])[:3]):
+                self.assertEqual(pr_shape.screens_unchanged({"status": status, "files": files}), expected)
 
     def _screens_mode_accepts_rendered_screenshot_table(self):
         head = "a" * 40

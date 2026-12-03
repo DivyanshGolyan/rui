@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const Peer = @import("testing/Peer.zig");
 const Proxy = @import("testing/Proxy.zig");
 const Engine = @import("Engine.zig");
@@ -22,7 +22,7 @@ const Receiver = struct {
     content_type_seen: bool = false,
     refuse_heads: bool = false,
 
-    pub fn observe(self: *Receiver, _: *h2.Stream, event: h2.Event) h2.Verdict {
+    pub fn observe(self: *Receiver, _: *http.Stream, event: http.Event) http.Verdict {
         switch (event) {
             .head => |head| {
                 switch (head.kind) {
@@ -43,20 +43,20 @@ const Receiver = struct {
 };
 
 const Harness = struct {
-    client: h2.Client,
+    client: http.Client,
     peer: *Peer,
     receiver: Receiver,
-    endpoint: h2.Endpoint,
+    endpoint: http.Endpoint,
     limit_ns: u64,
 
     const Config = struct {
         peer: Peer.Options = .{},
         capacity: u32 = 8,
         inactivity_ns: u64 = 10 * std.time.ns_per_s,
-        liveness: h2.Liveness = .{},
+        liveness: http.Liveness = .{},
         connect_timeout_ns: u64 = 5 * std.time.ns_per_s,
         url: ?[]const u8 = null,
-        trust: ?h2.Trust = null,
+        trust: ?http.Trust = null,
         io: std.Io = std.testing.io,
     };
 
@@ -86,7 +86,7 @@ const Harness = struct {
         std.testing.allocator.destroy(self);
     }
 
-    fn launch(self: *Harness, stream: *h2.Stream, request: h2.Request) !void {
+    fn launch(self: *Harness, stream: *http.Stream, request: http.Request) !void {
         try self.client.prepare(stream, request);
         self.client.launch(stream);
     }
@@ -130,13 +130,13 @@ const Harness = struct {
         while (std.Io.Clock.awake.now(std.testing.io).nanoseconds - start < ns) try self.step();
     }
 
-    fn collect(self: *Harness, stream: *h2.Stream) !h2.End {
+    fn collect(self: *Harness, stream: *http.Stream) !http.End {
         try std.testing.expectEqual(stream, self.client.nextFinished().?);
         return stream.end().?;
     }
 };
 
-fn bytesRequest(endpoint: h2.Endpoint, body: []const u8, sink: []u8) h2.Request {
+fn bytesRequest(endpoint: http.Endpoint, body: []const u8, sink: []u8) http.Request {
     return .{ .endpoint = endpoint, .fields = &.{}, .body = .{ .bytes = body }, .sink = .{ .buffer = sink } };
 }
 
@@ -145,7 +145,7 @@ fn hold(_: *Peer, _: *Peer.Stream) void {}
 test "a request and its response round trip" {
     const harness = try Harness.create(.{});
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
     try harness.launch(&stream, .{
         .endpoint = harness.endpoint,
@@ -157,7 +157,7 @@ test "a request and its response round trip" {
         .sink = .{ .buffer = &sink },
     });
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqual(@as(?u16, 200), stream.status());
     try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
     try std.testing.expect(stream.openedConnection());
@@ -170,14 +170,14 @@ test "a request and its response round trip" {
     try std.testing.expectEqualStrings("11", seen.content_length.items);
     try std.testing.expectEqualStrings("Bearer secret", seen.authorization.items);
     try std.testing.expectEqualStrings("{\"input\":1}", seen.body.items);
-    try std.testing.expectEqual(@as(?*h2.Stream, null), harness.client.nextFinished());
+    try std.testing.expectEqual(@as(?*http.Stream, null), harness.client.nextFinished());
     stream.deinit();
 }
 
 test "a GET sends no body and no length, and a GET with a body is refused" {
     const harness = try Harness.create(.{});
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     var refused = bytesRequest(harness.endpoint, "x", &sink);
     refused.method = .get;
@@ -186,7 +186,7 @@ test "a GET sends no body and no length, and a GET with a body is refused" {
     request.method = .get;
     try harness.launch(&stream, request);
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
     stream.deinit();
     const seen = harness.peer.streams.items[0];
@@ -198,19 +198,19 @@ test "a GET sends no body and no length, and a GET with a body is refused" {
 test "requests accept only identity, and the peer is told the header limit" {
     const harness = try Harness.create(.{});
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
     stream.deinit();
     try std.testing.expectEqualStrings("identity", harness.peer.streams.items[0].accept_encoding.items);
     const session = harness.peer.connections.items[0].session;
-    try std.testing.expectEqual(@as(u32, h2.max_field_block_bytes), c.nghttp2_session_get_remote_settings(session, c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE));
+    try std.testing.expectEqual(@as(u32, http.max_field_block_bytes), c.nghttp2_session_get_remote_settings(session, c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE));
 }
 
 test "a response in any content coding but identity is refused at its head" {
-    for ([_]struct { coding: []const u8, cause: h2.Cause }{
+    for ([_]struct { coding: []const u8, cause: http.Cause }{
         .{ .coding = "gzip", .cause = .encoded_response },
         .{ .coding = "identity, br", .cause = .encoded_response },
         .{ .coding = "Identity", .cause = .complete },
@@ -218,11 +218,11 @@ test "a response in any content coding but identity is refused at its head" {
     }) |case| {
         const harness = try Harness.create(.{ .peer = .{ .content_encoding = case.coding } });
         defer harness.destroy();
-        var stream: h2.Stream = .idle;
+        var stream: http.Stream = .idle;
         var sink: [8]u8 = undefined;
         try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
         try harness.runUntilFinished(1);
-        try std.testing.expectEqual(h2.End{ .cause = case.cause, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expectEqual(http.End{ .cause = case.cause, .request_sent = true }, try harness.collect(&stream));
         try std.testing.expectEqual(@as(u32, if (case.cause == .complete) 1 else 0), harness.receiver.heads);
         try std.testing.expectEqual(@as(u64, if (case.cause == .complete) 2 else 0), stream.responseLength());
         stream.deinit();
@@ -232,8 +232,8 @@ test "a response in any content coding but identity is refused at its head" {
 test "a borrowed field is sent from the caller's bytes and a copied one from prepare's copy" {
     const harness = try Harness.create(.{});
     defer harness.destroy();
-    var borrowed_stream: h2.Stream = .idle;
-    var copied_stream: h2.Stream = .idle;
+    var borrowed_stream: http.Stream = .idle;
+    var copied_stream: http.Stream = .idle;
     var sinks: [2][64]u8 = undefined;
     var shared = "Bearer first".*;
     var own = "Bearer first".*;
@@ -252,7 +252,7 @@ test "a borrowed field is sent from the caller's bytes and a copied one from pre
     shared = "Bearer later".*;
     own = "Bearer later".*;
     try harness.runUntilFinished(2);
-    for (0..2) |_| try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, harness.client.nextFinished().?.end().?);
+    for (0..2) |_| try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, harness.client.nextFinished().?.end().?);
     try std.testing.expectEqualStrings("Bearer later", harness.peer.streams.items[0].authorization.items);
     try std.testing.expectEqualStrings("Bearer first", harness.peer.streams.items[1].authorization.items);
     borrowed_stream.deinit();
@@ -282,7 +282,7 @@ test "request bodies come from a file and responses go to one" {
     Respond.bytes = &response;
     const harness = try Harness.create(.{ .peer = .{ .on_request = Respond.handle } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     try harness.launch(&stream, .{
         .endpoint = harness.endpoint,
         .fields = &.{},
@@ -290,20 +290,20 @@ test "request bodies come from a file and responses go to one" {
         .sink = .{ .file = sink_file.handle },
     });
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqualSlices(u8, &body, harness.peer.streams.items[0].body.items);
     try std.testing.expectEqual(@as(u64, response.len), stream.responseLength());
     var written: [256 * 1024]u8 = undefined;
     try std.testing.expectEqual(written.len, try sink_file.readPositionalAll(io, &written, 0));
     try std.testing.expectEqualSlices(u8, &response, &written);
-    try std.testing.expect(harness.peer.seen.max_stream_window <= h2.stream_window_bytes);
+    try std.testing.expect(harness.peer.seen.max_stream_window <= http.stream_window_bytes);
     stream.deinit();
 }
 
 test "a peer allowing one stream gets one connection per stream" {
     const harness = try Harness.create(.{ .peer = .{ .max_concurrent_streams = 1, .on_request = hold } });
     defer harness.destroy();
-    var streams: [3]h2.Stream = @splat(.idle);
+    var streams: [3]http.Stream = @splat(.idle);
     var sinks: [3][8]u8 = undefined;
     for (&streams, &sinks) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.runUntilPeerStreams(3);
@@ -312,7 +312,7 @@ test "a peer allowing one stream gets one connection per stream" {
     try harness.runUntilFinished(3);
     for (0..3) |_| {
         const stream = harness.client.nextFinished().?;
-        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, stream.end().?);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, stream.end().?);
         try std.testing.expect(stream.openedConnection());
         stream.deinit();
     }
@@ -333,8 +333,8 @@ test "a stream above GOAWAY's last stream id is sent again elsewhere" {
     };
     const harness = try Harness.create(.{ .peer = .{ .on_request = Script.handle } });
     defer harness.destroy();
-    var first: h2.Stream = .idle;
-    var second: h2.Stream = .idle;
+    var first: http.Stream = .idle;
+    var second: http.Stream = .idle;
     var first_sink: [8]u8 = undefined;
     var second_sink: [8]u8 = undefined;
     try harness.launch(&first, bytesRequest(harness.endpoint, "1", &first_sink));
@@ -342,7 +342,7 @@ test "a stream above GOAWAY's last stream id is sent again elsewhere" {
     try harness.runUntilFinished(2);
     for (0..2) |_| {
         const stream = harness.client.nextFinished().?;
-        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, stream.end().?);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, stream.end().?);
     }
     try std.testing.expectEqualStrings("first", first_sink[0..5]);
     try std.testing.expectEqualStrings("again", second_sink[0..5]);
@@ -363,7 +363,7 @@ test "a GOAWAY that carries an error code, then a dropped connection, fails the 
     };
     const harness = try Harness.create(.{ .peer = .{ .on_request = Script.handle } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     // The PING sent after the GOAWAY is acknowledged only once the client has read the GOAWAY,
@@ -375,7 +375,7 @@ test "a GOAWAY that carries an error code, then a dropped connection, fails the 
     }.done);
     harness.peer.closeConnection(harness.peer.connections.items[0]);
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .protocol_error, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .protocol_error, .request_sent = true }, try harness.collect(&stream));
     stream.deinit();
 }
 
@@ -387,7 +387,7 @@ test "REFUSED_STREAM is sent again at most four times" {
     };
     const harness = try Harness.create(.{ .peer = .{ .on_request = Refuse.handle } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, .{
         .endpoint = harness.endpoint,
@@ -396,7 +396,7 @@ test "REFUSED_STREAM is sent again at most four times" {
         .sink = .{ .buffer = &sink },
     });
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .refused, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .refused, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqual(@as(u8, 4), stream.replays());
     try std.testing.expectEqual(@as(usize, 5), harness.peer.streams.items.len);
     for (harness.peer.streams.items) |seen| try std.testing.expectEqualStrings("Bearer shared", seen.authorization.items);
@@ -412,7 +412,7 @@ test "a reset after a response began is not sent again" {
     };
     const harness = try Harness.create(.{ .peer = .{ .on_request = Respond.handle } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntil({}, struct {
@@ -422,7 +422,7 @@ test "a reset after a response began is not sent again" {
     }.done);
     harness.peer.reset(harness.peer.streams.items[0], 0x7);
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .reset_by_peer, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .reset_by_peer, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqual(@as(usize, 1), harness.peer.streams.items.len);
     stream.deinit();
 }
@@ -430,8 +430,8 @@ test "a reset after a response began is not sent again" {
 test "cancel resets one stream and keeps its connection and siblings" {
     const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
     defer harness.destroy();
-    var first: h2.Stream = .idle;
-    var second: h2.Stream = .idle;
+    var first: http.Stream = .idle;
+    var second: http.Stream = .idle;
     var first_sink: [8]u8 = undefined;
     var second_sink: [8]u8 = undefined;
     try harness.launch(&first, bytesRequest(harness.endpoint, "1", &first_sink));
@@ -446,7 +446,7 @@ test "cancel resets one stream and keeps its connection and siblings" {
     }.done);
     harness.peer.respond(harness.peer.streams.items[1], 200, "ok");
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&second));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&second));
     try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.connections);
     try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.rst_received);
     try std.testing.expectEqual(@as(u32, 1), harness.receiver.retired);
@@ -457,7 +457,7 @@ test "cancel resets one stream and keeps its connection and siblings" {
 test "a connection outlives its last stream's cancel, which only drive sends" {
     const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try std.testing.expect(!harness.client.hasConnections());
     try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
@@ -478,7 +478,7 @@ test "retireConnections closes idle TLS state and the endpoint reconnects" {
     const harness = try Harness.create(.{ .peer = .{ .tls = .h2 } });
     defer harness.destroy();
     for (0..2) |index| {
-        var stream: h2.Stream = .idle;
+        var stream: http.Stream = .idle;
         var sink: [128]u8 = undefined;
         try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
         try harness.runUntilFinished(1);
@@ -494,7 +494,7 @@ test "retireConnections closes idle TLS state and the endpoint reconnects" {
 test "retireConnections closes abandoned setup before the peer answers" {
     const harness = try Harness.create(.{ .peer = .{ .tls = .h2 } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [128]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
     try harness.client.drive(&harness.receiver);
@@ -508,8 +508,8 @@ test "retireConnections closes abandoned setup before the peer answers" {
 test "retireConnections drains shared siblings without cancelling them" {
     const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
     defer harness.destroy();
-    var first: h2.Stream = .idle;
-    var second: h2.Stream = .idle;
+    var first: http.Stream = .idle;
+    var second: http.Stream = .idle;
     var first_sink: [8]u8 = undefined;
     var second_sink: [8]u8 = undefined;
     try harness.launch(&first, bytesRequest(harness.endpoint, "1", &first_sink));
@@ -546,11 +546,11 @@ test "small DATA frames decoded from one read reach the sink in one write" {
     };
     const harness = try Harness.create(.{ .peer = .{ .data_chunk_bytes = 10, .on_request = Chunked.handle } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [256]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqualStrings(&Chunked.body, sink[0..200]);
     try std.testing.expectEqual(@as(u32, 1), harness.receiver.bodies);
     stream.deinit();
@@ -568,15 +568,15 @@ test "a stream that closes mid-read leaves its siblings one write each" {
     };
     const harness = try Harness.create(.{ .peer = .{ .data_chunk_bytes = 10, .interleave = true, .on_request = Both.handle } });
     defer harness.destroy();
-    var long: h2.Stream = .idle;
-    var short: h2.Stream = .idle;
+    var long: http.Stream = .idle;
+    var short: http.Stream = .idle;
     var long_sink: [256]u8 = undefined;
     var short_sink: [32]u8 = undefined;
     try harness.launch(&long, bytesRequest(harness.endpoint, "x", &long_sink));
     try harness.launch(&short, bytesRequest(harness.endpoint, "x", &short_sink));
     try harness.runUntilFinished(2);
     while (harness.client.nextFinished()) |stream| {
-        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, stream.end().?);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, stream.end().?);
     }
     try std.testing.expectEqualSlices(u8, &Both.long, long_sink[0..@intCast(long.responseLength())]);
     try std.testing.expectEqualSlices(u8, &Both.short, short_sink[0..@intCast(short.responseLength())]);
@@ -592,22 +592,22 @@ test "a refused sink returns connection credit, so siblings keep flowing" {
     };
     const harness = try Harness.create(.{ .peer = .{ .on_request = Both.handle } });
     defer harness.destroy();
-    var small: h2.Stream = .idle;
-    var large: h2.Stream = .idle;
+    var small: http.Stream = .idle;
+    var large: http.Stream = .idle;
     var small_sink: [8]u8 = undefined;
     var large_sink: [64 * 1024]u8 = undefined;
     try harness.launch(&small, bytesRequest(harness.endpoint, "x", &small_sink));
     try harness.launch(&large, bytesRequest(harness.endpoint, "x", &large_sink));
     try harness.runUntilFinished(2);
-    try std.testing.expectEqual(h2.End{ .cause = .sink_refused, .request_sent = true }, try harness.collect(&small));
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&large));
+    try std.testing.expectEqual(http.End{ .cause = .sink_refused, .request_sent = true }, try harness.collect(&small));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&large));
     try std.testing.expectEqual(@as(u64, Both.big.len), large.responseLength());
 }
 
 test "a peer allowing 100 streams gets a second connection for the 101st" {
     const harness = try Harness.create(.{ .peer = .{ .on_request = hold }, .capacity = 101 });
     defer harness.destroy();
-    var streams: [101]h2.Stream = @splat(.idle);
+    var streams: [101]http.Stream = @splat(.idle);
     var sinks: [101][8]u8 = undefined;
     for (&streams, &sinks) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.runUntilPeerStreams(101);
@@ -615,26 +615,51 @@ test "a peer allowing 100 streams gets a second connection for the 101st" {
     for (harness.peer.streams.items) |stream| harness.peer.respond(stream, 200, "ok");
     try harness.runUntilFinished(101);
     while (harness.client.nextFinished()) |stream| {
-        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, stream.end().?);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, stream.end().?);
     }
 }
 
-test "trailers arrive as their own block" {
-    const Trailed = struct {
-        fn handle(peer: *Peer, stream: *Peer.Stream) void {
-            peer.respondWith(stream, 200, "body", true);
+test "HTTP/2 refuses an invalid response status and preserves the sibling's final status through trailers" {
+    // nghttp2 passes 600 through, rejects 101 while decoding, and rejects a missing status at the end of the head.
+    for ([_]?u16{ 600, 101, null }) |status| {
+        const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
+        defer harness.destroy();
+        var refused: http.Stream = .idle;
+        defer refused.deinit();
+        var sibling: http.Stream = .idle;
+        defer sibling.deinit();
+        var refused_sink: [8]u8 = undefined;
+        var sibling_sink: [8]u8 = undefined;
+        try harness.launch(&refused, bytesRequest(harness.endpoint, "1", &refused_sink));
+        errdefer harness.client.cancel(&refused);
+        try harness.launch(&sibling, bytesRequest(harness.endpoint, "2", &sibling_sink));
+        errdefer harness.client.cancel(&sibling);
+        try harness.runUntilPeerStreams(2);
+        try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.connections);
+
+        const refused_peer_stream = harness.peer.streams.items[0];
+        if (status) |code| {
+            harness.peer.respond(refused_peer_stream, code, "");
+        } else {
+            harness.peer.respondWithoutStatus(refused_peer_stream);
         }
-    };
-    const harness = try Harness.create(.{ .peer = .{ .on_request = Trailed.handle } });
-    defer harness.destroy();
-    var stream: h2.Stream = .idle;
-    var sink: [8]u8 = undefined;
-    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
-    try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
-    try std.testing.expectEqual(@as(u32, 1), harness.receiver.heads);
-    try std.testing.expectEqual(@as(u32, 1), harness.receiver.trailers);
-    stream.deinit();
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .protocol_error, .request_sent = true }, try harness.collect(&refused));
+        try std.testing.expectEqual(@as(?u16, null), refused.status());
+        try std.testing.expectEqual(@as(u32, 0), harness.receiver.interims);
+        try std.testing.expectEqual(@as(u32, 0), harness.receiver.heads);
+        try std.testing.expectEqual(@as(u32, 0), harness.receiver.trailers);
+        try std.testing.expectEqual(@as(?*http.Stream, null), harness.client.nextFinished());
+
+        harness.peer.respondWith(harness.peer.streams.items[1], 200, "body", true);
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&sibling));
+        try std.testing.expectEqual(@as(?u16, 200), sibling.status());
+        try std.testing.expectEqualStrings("body", sibling_sink[0..@intCast(sibling.responseLength())]);
+        try std.testing.expectEqual(@as(u32, 1), harness.receiver.heads);
+        try std.testing.expectEqual(@as(u32, 1), harness.receiver.trailers);
+        try std.testing.expectEqual(@as(?*http.Stream, null), harness.client.nextFinished());
+    }
 }
 
 test "local refusals end the stream and reset it" {
@@ -642,21 +667,21 @@ test "local refusals end the stream and reset it" {
         const harness = try Harness.create(.{});
         defer harness.destroy();
         harness.receiver.refuse_heads = true;
-        var stream: h2.Stream = .idle;
+        var stream: http.Stream = .idle;
         var sink: [8]u8 = undefined;
         try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
         try harness.runUntilFinished(1);
-        try std.testing.expectEqual(h2.End{ .cause = .rejected_headers, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expectEqual(http.End{ .cause = .rejected_headers, .request_sent = true }, try harness.collect(&stream));
         stream.deinit();
     }
     {
         const harness = try Harness.create(.{});
         defer harness.destroy();
-        var stream: h2.Stream = .idle;
+        var stream: http.Stream = .idle;
         var sink: [1]u8 = undefined;
         try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
         try harness.runUntilFinished(1);
-        try std.testing.expectEqual(h2.End{ .cause = .sink_refused, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expectEqual(http.End{ .cause = .sink_refused, .request_sent = true }, try harness.collect(&stream));
         try std.testing.expectEqual(@as(u64, 0), stream.responseLength());
         stream.deinit();
     }
@@ -671,7 +696,7 @@ test "a short request body file ends the stream" {
     try body_file.writePositionalAll(io, "only ten b", 0);
     const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, .{
         .endpoint = harness.endpoint,
@@ -680,18 +705,18 @@ test "a short request body file ends the stream" {
         .sink = .{ .buffer = &sink },
     });
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .body_failed, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .body_failed, .request_sent = true }, try harness.collect(&stream));
     stream.deinit();
 }
 
 test "an inactive stream ends and is reset" {
     const harness = try Harness.create(.{ .peer = .{ .on_request = hold }, .inactivity_ns = 100 * ns_per_ms });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&stream));
     try harness.runUntil({}, struct {
         fn done(h: *Harness, _: void) bool {
             return h.peer.seen.rst_received == 1;
@@ -724,17 +749,17 @@ const TestClock = struct {
 test "an overdue pending stream ends before it is sent, even with room on a warm connection" {
     const harness = try Harness.create(.{ .inactivity_ns = 100 * ns_per_ms, .io = TestClock.start() });
     defer harness.destroy();
-    var warm: h2.Stream = .idle;
+    var warm: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&warm, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&warm));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&warm));
 
-    var late: h2.Stream = .idle;
+    var late: http.Stream = .idle;
     try harness.launch(&late, bytesRequest(harness.endpoint, "x", &sink));
     TestClock.advance(150 * ns_per_ms);
     try harness.client.drive(&harness.receiver);
-    try std.testing.expectEqual(h2.End{ .cause = .inactive, .request_sent = false }, try harness.collect(&late));
+    try std.testing.expectEqual(http.End{ .cause = .inactive, .request_sent = false }, try harness.collect(&late));
     try harness.runFor(20 * ns_per_ms);
     try std.testing.expectEqual(@as(usize, 1), harness.peer.streams.items.len);
 }
@@ -746,10 +771,10 @@ test "a read cap defers expiry only for streams on that connection" {
     defer quiet.stop();
     const quiet_endpoint = try harness.client.addEndpoint(quiet.url());
 
-    var busy: [5]h2.Stream = @splat(.idle);
+    var busy: [5]http.Stream = @splat(.idle);
     var sinks: [5][32 * 1024]u8 = undefined;
     for (&busy, &sinks) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
-    var silent: h2.Stream = .idle;
+    var silent: http.Stream = .idle;
     var silent_sink: [8]u8 = undefined;
     try harness.launch(&silent, bytesRequest(quiet_endpoint, "x", &silent_sink));
     const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
@@ -767,30 +792,30 @@ test "a read cap defers expiry only for streams on that connection" {
     const Busy = struct {
         fn queued(socket: std.posix.fd_t) !bool {
             const bytes = os.socket.unreadBytes(socket) orelse return error.Unexpected;
-            return bytes >= h2.read_allowance_bytes;
+            return bytes >= http.read_allowance_bytes;
         }
     };
-    const busy_socket = for (h2.test_access.engineOf(&harness.client).connections[0..h2.test_access.engineOf(&harness.client).connections_len]) |*connection| {
-        if (connection.streams == busy.len) break connection.socket;
+    const busy_socket = for (http.test_access.engineOf(&harness.client).connections[0..http.test_access.engineOf(&harness.client).connections_len]) |*connection| {
+        if (connection.inFlight() == busy.len) break connection.wire.socket;
     } else return error.TestUnexpectedResult;
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), busy_socket, Busy.queued);
     try harness.client.drive(&harness.receiver);
     try std.testing.expectEqual(@as(usize, 1), harness.client.finishedCount());
-    try std.testing.expectEqual(h2.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&silent));
+    try std.testing.expectEqual(http.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&silent));
 
     try harness.runUntilFinished(5);
     while (harness.client.nextFinished()) |stream| {
-        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, stream.end().?);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, stream.end().?);
         try std.testing.expectEqual(@as(u64, response.len), stream.responseLength());
     }
 }
 
 test "a quiet connection is pinged, and one that never answers is dead" {
-    const liveness: h2.Liveness = .{ .ping_after_quiet_ns = 50 * ns_per_ms, .ping_timeout_ns = 100 * ns_per_ms };
+    const liveness: http.Liveness = .{ .ping_after_quiet_ns = 50 * ns_per_ms, .ping_timeout_ns = 100 * ns_per_ms };
     {
         const harness = try Harness.create(.{ .peer = .{ .on_request = hold }, .liveness = liveness });
         defer harness.destroy();
-        var stream: h2.Stream = .idle;
+        var stream: http.Stream = .idle;
         var sink: [8]u8 = undefined;
         try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
         try harness.runFor(400 * ns_per_ms);
@@ -798,40 +823,49 @@ test "a quiet connection is pinged, and one that never answers is dead" {
         try std.testing.expect(harness.peer.seen.pings_received >= 2);
         harness.peer.respond(harness.peer.streams.items[0], 200, "ok");
         try harness.runUntilFinished(1);
-        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
         stream.deinit();
     }
     {
         const harness = try Harness.create(.{ .peer = .{ .on_request = hold, .ignore_ping = true }, .liveness = liveness });
         defer harness.destroy();
-        var stream: h2.Stream = .idle;
+        var stream: http.Stream = .idle;
         var sink: [8]u8 = undefined;
         try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
         try harness.runUntilFinished(1);
-        try std.testing.expectEqual(h2.End{ .cause = .peer_silent, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expectEqual(http.End{ .cause = .peer_silent, .request_sent = true }, try harness.collect(&stream));
         try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.pings_received);
         stream.deinit();
     }
 }
 
-test "a request that never left is settled once, as never sent" {
-    const harness = try Harness.create(.{ .peer = .{ .speak_http11 = true } });
-    defer harness.destroy();
-    var streams: [2]h2.Stream = @splat(.idle);
-    var sinks: [2][8]u8 = undefined;
-    for (&streams, &sinks) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
-    try harness.runUntilFinished(2);
-    for (&streams) |*stream| {
-        try std.testing.expectEqual(h2.End{ .cause = .h2_refused, .request_sent = false }, try harness.collect(stream));
-        stream.deinit();
+test "EXR-124 a cleartext peer that answers the h2c preface in HTTP/1 is redialled as HTTP/1.1 and keeps it" {
+    const keep_alive = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const refusal = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    const Row = struct { peer: Peer.Options, streams: u32, status: u16, connections: u32 };
+    const rows = [_]Row{
+        .{ .peer = .{}, .streams = 1, .status = 200, .connections = 1 },
+        .{ .peer = .{ .tls = .none, .http1_reply = keep_alive }, .streams = 2, .status = 200, .connections = 2 },
+        .{ .peer = .{ .tls = .none, .http1_reply = refusal }, .streams = 1, .status = 403, .connections = 2 },
+    };
+    for (rows) |row| {
+        const harness = try Harness.create(.{ .peer = row.peer });
+        defer harness.destroy();
+        for (0..row.streams) |_| {
+            var stream: http.Stream = .idle;
+            var sink: [8]u8 = undefined;
+            try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
+            try harness.runUntilFinished(1);
+            try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+            try std.testing.expectEqual(@as(?u16, row.status), stream.status());
+            stream.deinit();
+        }
+        try std.testing.expectEqual(row.connections, harness.peer.seen.connections);
     }
-    try std.testing.expectEqual(@as(u32, 2), harness.receiver.retired);
-    try harness.runFor(20 * ns_per_ms);
-    try std.testing.expectEqual(@as(?*h2.Stream, null), harness.client.nextFinished());
 }
 
 test "a refused connection fails its streams as never sent" {
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(std.testing.allocator, std.testing.io, .{
         .stream_capacity = 2,
         .inactivity_ns = std.time.ns_per_s,
@@ -846,7 +880,7 @@ test "a refused connection fails its streams as never sent" {
     const url = try std.fmt.bufPrint(&url_buffer, "{s}", .{peer.url()});
     peer.stop();
     const endpoint = try client.addEndpoint(url);
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try client.prepare(&stream, bytesRequest(endpoint, "x", &sink));
     client.launch(&stream);
@@ -858,14 +892,14 @@ test "a refused connection fails its streams as never sent" {
         try client.wait(1);
     }
     try std.testing.expectEqual(&stream, client.nextFinished().?);
-    try std.testing.expectEqual(h2.End{ .cause = .connect_failed, .request_sent = false }, stream.end().?);
+    try std.testing.expectEqual(http.End{ .cause = .connect_failed, .request_sent = false }, stream.end().?);
     stream.deinit();
 }
 
 test "a prepared stream that is never launched opens nothing" {
     const harness = try Harness.create(.{});
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.client.prepare(&stream, .{
         .endpoint = harness.endpoint,
@@ -882,9 +916,9 @@ test "a prepared stream that is never launched opens nothing" {
 test "requests the client cannot send are refused before anything opens" {
     const harness = try Harness.create(.{});
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
-    for ([_]h2.Field{
+    for ([_]http.Field{
         .{ .name = "Authorization", .value = "x" },
         .{ .name = ":path", .value = "/" },
         .{ .name = "content-length", .value = "1" },
@@ -913,7 +947,7 @@ test "a wait with the largest timeout still returns on wake" {
 test "https: a request completes over TLS with ALPN h2" {
     const harness = try Harness.create(.{ .peer = .{ .tls = .h2 } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
     try harness.launch(&stream, .{
         .endpoint = harness.endpoint,
@@ -922,7 +956,7 @@ test "https: a request completes over TLS with ALPN h2" {
         .sink = .{ .buffer = &sink },
     });
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
     try std.testing.expectEqualStrings("Bearer secret", harness.peer.streams.items[0].authorization.items);
     try std.testing.expectEqualStrings("{\"input\":1}", harness.peer.streams.items[0].body.items);
@@ -942,24 +976,40 @@ test "https: large bodies both ways stay within the stream window" {
     Respond.bytes = &response;
     const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .on_request = Respond.handle } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [300 * 1024]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, &body, &sink));
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
     try std.testing.expectEqualSlices(u8, &body, harness.peer.streams.items[0].body.items);
     try std.testing.expectEqualSlices(u8, &response, sink[0..@intCast(stream.responseLength())]);
-    try std.testing.expect(harness.peer.seen.max_stream_window <= h2.stream_window_bytes);
+    try std.testing.expect(harness.peer.seen.max_stream_window <= http.stream_window_bytes);
 }
 
 test "https by name: the lookup runs, every address is tried, and the name is verified" {
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" } });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
-    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
+    // A loopback port whose listener just closed answers first and refuses, so the peer is reached only by trying the next address.
+    try launchRacing(harness, &stream, &sink, &.{try refusedAddress()});
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+}
+
+/// A loopback address whose listener just closed, so a connect to it is
+/// refused at once on Linux and on Darwin (as socket_fixture.refusedPort,
+/// which the h2 module cannot import).
+fn refusedAddress() !Resolver.Address {
+    var address = Resolver.Address.literal("127.0.0.1", 0).?;
+    const listener = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (listener < 0) return error.SocketFailed;
+    defer _ = std.c.close(listener);
+    if (std.c.bind(listener, @ptrCast(&address.storage), address.length) != 0) return error.BindFailed;
+    if (!os.socket.listen(listener, 1)) return error.ListenFailed;
+    var length = address.length;
+    if (std.c.getsockname(listener, @ptrCast(&address.storage), &length) != 0) return error.SocketFailed;
+    return address;
 }
 
 /// A loopback listener whose accept queue is full, so a further connect to
@@ -998,10 +1048,10 @@ const BlackHole = struct {
     }
 };
 
-fn launchRacing(harness: *Harness, stream: *h2.Stream, sink: []u8, before_peer: []const Resolver.Address) !void {
+fn launchRacing(harness: *Harness, stream: *http.Stream, sink: []u8, before_peer: []const Resolver.Address) !void {
     try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.client.drive(&harness.receiver);
-    const engine = h2.test_access.engineOf(&harness.client);
+    const engine = http.test_access.engineOf(&harness.client);
     try std.testing.expectEqual(Connection.State.resolving, engine.connections[0].state);
     var addresses: [Resolver.max_addresses]Resolver.Address = undefined;
     @memcpy(addresses[0..before_peer.len], before_peer);
@@ -1014,13 +1064,13 @@ fn launchRacing(harness: *Harness, stream: *h2.Stream, sink: []u8, before_peer: 
 test "https by name: an address that never answers does not keep the next from connecting" {
     var hole = try BlackHole.open();
     defer hole.close();
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
     try launchRacing(harness, &stream, &sink, &.{hole.address});
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
 }
 
 test "https by name: two addresses that never answer do not keep the third from its turn" {
@@ -1028,19 +1078,19 @@ test "https by name: two addresses that never answer do not keep the third from 
     defer holes[0].close();
     holes[1] = try BlackHole.open();
     defer holes[1].close();
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
     try launchRacing(harness, &stream, &sink, &.{ holes[0].address, holes[1].address });
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
 }
 
 test "https: a partial TLS record waits for the socket instead of spinning" {
     const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .on_request = hold } });
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilPeerStreams(1);
@@ -1066,14 +1116,14 @@ test "https: a partial TLS record waits for the socket instead of spinning" {
     harness.client.cancel(&stream);
 }
 
-fn expectSetupFailure(config: Harness.Config, cause: h2.Cause) !void {
+fn expectSetupFailure(config: Harness.Config, cause: http.Cause) !void {
     const harness = try Harness.create(config);
     defer harness.destroy();
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [64]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
     try harness.runUntilFinished(1);
-    try std.testing.expectEqual(h2.End{ .cause = cause, .request_sent = false }, try harness.collect(&stream));
+    try std.testing.expectEqual(http.End{ .cause = cause, .request_sent = false }, try harness.collect(&stream));
     try std.testing.expectEqual(@as(usize, 0), harness.peer.streams.items.len);
 }
 
@@ -1094,8 +1144,8 @@ test "https: an untrusted peer that does not choose h2 is untrusted" {
     try expectSetupFailure(.{ .peer = .{ .tls = .no_alpn }, .trust = .system }, .untrusted_peer);
 }
 
-fn liveEnd(url: []const u8) !h2.End {
-    var client: h2.Client = undefined;
+fn liveEnd(url: []const u8) !http.End {
+    var client: http.Client = undefined;
     try client.init(std.testing.allocator, std.testing.io, .{
         .stream_capacity = 1,
         .inactivity_ns = 30 * std.time.ns_per_s,
@@ -1103,7 +1153,7 @@ fn liveEnd(url: []const u8) !h2.End {
     });
     defer client.deinit();
     const endpoint = try client.addEndpoint(url);
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [4096]u8 = undefined;
     try client.prepare(&stream, bytesRequest(endpoint, "", &sink));
     client.launch(&stream);
@@ -1122,7 +1172,7 @@ test "https live: system trust verifies a public server" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
     const url = environ.get("RUI_H2_LIVE_URL") orelse return error.SkipZigTest;
-    try std.testing.expectEqual(h2.Cause.complete, (try liveEnd(url)).cause);
+    try std.testing.expectEqual(http.Cause.complete, (try liveEnd(url)).cause);
 }
 
 // badssl.com's broken certificates, and an IP literal its certificate
@@ -1141,13 +1191,91 @@ test "https live: system trust refuses broken certificates and unnamed IPs" {
         "https://untrusted-root.badssl.com/",
         "https://104.154.89.105/",
     } ++ if (os.sec_trust) [_][]const u8{"https://revoked.badssl.com/"} else [_][]const u8{}) |url| {
-        try std.testing.expectEqual(h2.End{ .cause = .untrusted_peer, .request_sent = false }, try liveEnd(url));
+        try std.testing.expectEqual(http.End{ .cause = .untrusted_peer, .request_sent = false }, try liveEnd(url));
     }
-    try std.testing.expectEqual(h2.Cause.complete, (try liveEnd("https://1.1.1.1/")).cause);
+    try std.testing.expectEqual(http.Cause.complete, (try liveEnd("https://1.1.1.1/")).cause);
 }
 
-test "https: a peer that does not choose h2 is refused" {
-    try expectSetupFailure(.{ .peer = .{ .tls = .no_alpn } }, .h2_refused);
+test "EXR-120 an https peer is spoken to in the protocol it selects by ALPN" {
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const peers = [_]Peer.Options{
+        .{ .tls = .h2 },
+        .{ .tls = .http1, .http1_reply = reply },
+        .{ .tls = .no_alpn, .http1_reply = reply },
+    };
+    for (peers) |options| {
+        const harness = try Harness.create(.{ .peer = options });
+        defer harness.destroy();
+        var stream: http.Stream = .idle;
+        var sink: [8]u8 = undefined;
+        try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expectEqual(@as(?u16, 200), stream.status());
+        try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
+        stream.deinit();
+    }
+}
+
+test "EXR-121 an HTTP/1.1 response reaches the receiver under every framing, and the connection is reused only when the exchange allows it" {
+    const Row = struct { reply: []const u8, status: u16, body: []const u8, reusable: bool };
+    const rows = [_]Row{
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok", .status = 200, .body = "ok", .reusable = true },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: t\r\n\r\n", .status = 200, .body = "ok", .reusable = true },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: t\r\n\r\n", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\n\r\nok", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nok", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\n\r\n", .status = 204, .body = "", .reusable = true },
+        .{ .reply = "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n", .status = 204, .body = "", .reusable = false },
+    };
+    for (rows) |row| {
+        const harness = try Harness.create(.{ .peer = .{ .tls = .no_alpn, .http1_reply = row.reply } });
+        defer harness.destroy();
+        var streams: [2]http.Stream = .{ .idle, .idle };
+        var sinks: [2][8]u8 = undefined;
+        for (&streams, &sinks) |*stream, *sink| {
+            try harness.launch(stream, bytesRequest(harness.endpoint, "1", sink));
+            try harness.runUntilFinished(1);
+            try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(stream));
+            try std.testing.expectEqual(@as(?u16, row.status), stream.status());
+            try std.testing.expectEqualStrings(row.body, sink[0..@intCast(stream.responseLength())]);
+        }
+        try std.testing.expect(harness.receiver.content_type_seen);
+        try std.testing.expectEqual(@as(u32, 2), harness.peer.seen.requests);
+        try std.testing.expectEqual(@as(u32, if (row.reusable) 1 else 2), harness.peer.seen.connections);
+        for (&streams) |*stream| stream.deinit();
+    }
+}
+
+test "EXR-122 a cancelled HTTP/1.1 exchange closes its connection" {
+    const partial_replies = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n",
+    };
+    for (partial_replies) |partial| {
+        const harness = try Harness.create(.{ .peer = .{ .tls = .no_alpn, .http1_reply = partial } });
+        defer harness.destroy();
+        var first: http.Stream = .idle;
+        var first_sink: [16]u8 = undefined;
+        try harness.launch(&first, bytesRequest(harness.endpoint, "1", &first_sink));
+        try harness.runUntil({}, struct {
+            fn done(h: *Harness, _: void) bool {
+                return h.receiver.bodies >= 1;
+            }
+        }.done);
+        harness.client.cancel(&first);
+        harness.peer.options.http1_reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        var second: http.Stream = .idle;
+        var second_sink: [16]u8 = undefined;
+        try harness.launch(&second, bytesRequest(harness.endpoint, "2", &second_sink));
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&second));
+        try std.testing.expectEqualStrings("ok", second_sink[0..@intCast(second.responseLength())]);
+        try std.testing.expectEqual(@as(u32, 2), harness.peer.seen.connections);
+        first.deinit();
+        second.deinit();
+    }
 }
 
 test "https: a name that does not resolve fails the setup" {
@@ -1159,15 +1287,15 @@ test "https: a name that does not resolve fails the setup" {
 }
 
 test "every endpoint up to max_endpoints registers before the bounded refusal" {
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(std.testing.allocator, std.testing.io, .{
         .stream_capacity = 1,
         .inactivity_ns = std.time.ns_per_s,
         .connect_timeout_ns = std.time.ns_per_s,
     });
     defer client.deinit();
-    var registered: [h2.max_endpoints]h2.Endpoint = undefined;
-    var text: [h2.max_endpoints][48]u8 = undefined;
+    var registered: [http.max_endpoints]http.Endpoint = undefined;
+    var text: [http.max_endpoints][48]u8 = undefined;
     for (&registered, 0..) |*endpoint, index| {
         const url = try std.fmt.bufPrint(&text[index], "http://127.0.0.1:{d}/endpoint-{d}", .{ index + 1, index });
         endpoint.* = try client.addEndpoint(url);
@@ -1177,7 +1305,7 @@ test "every endpoint up to max_endpoints registers before the bounded refusal" {
 }
 
 test "https: trust is loaded by the first https endpoint, and a missing CA file fails it" {
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(std.testing.allocator, std.testing.io, .{
         .stream_capacity = 1,
         .inactivity_ns = std.time.ns_per_s,
@@ -1231,7 +1359,7 @@ const PeerThread = struct {
     }
 };
 
-fn exchangeRequest(url: []const u8, response: []u8) h2.Exchange {
+fn exchangeRequest(url: []const u8, response: []u8) http.Exchange {
     return .{
         .url = url,
         .fields = &.{.{ .name = "content-type", .value = "application/x-www-form-urlencoded" }},
@@ -1247,7 +1375,7 @@ test "exchange: one request and its whole answer" {
     try peer.start(.{});
     defer peer.stop();
     var response: [64]u8 = undefined;
-    const outcome = try h2.exchange(std.testing.io, exchangeRequest(peer.peer.url(), &response));
+    const outcome = try http.exchange(std.testing.io, exchangeRequest(peer.peer.url(), &response));
     try peer.join();
     try std.testing.expectEqual(@as(u16, 200), outcome.answered.status);
     try std.testing.expectEqualStrings("ok", outcome.answered.body);
@@ -1264,10 +1392,39 @@ test "exchange: https against a CA file" {
     var response: [64]u8 = undefined;
     var request = exchangeRequest(peer.peer.url(), &response);
     request.trust = .{ .ca_file = peer.peer.caPath() };
-    const outcome = try h2.exchange(std.testing.io, request);
+    const outcome = try http.exchange(std.testing.io, request);
     try peer.join();
     try std.testing.expectEqual(@as(u16, 200), outcome.answered.status);
     try std.testing.expectEqualStrings("ok", outcome.answered.body);
+}
+
+test "an HTTP/2-only exchange keeps the POST unsent to a peer without HTTP/2" {
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    for ([_]Peer.Options{
+        .{ .tls = .h2 },
+        .{ .tls = .http1, .http1_reply = reply },
+        .{ .tls = .no_alpn, .http1_reply = reply },
+        .{ .http1_reply = reply },
+    }) |options| {
+        var peer: PeerThread = undefined;
+        try peer.start(options);
+        defer peer.stop();
+        var response: [64]u8 = undefined;
+        var request = exchangeRequest(peer.peer.url(), &response);
+        if (options.tls != .none) request.trust = .{ .ca_file = peer.peer.caPath() };
+        request.protocol_requirement = .h2_required;
+        const outcome = try http.exchange(std.testing.io, request);
+        try peer.join();
+        if (options.tls == .h2) {
+            try std.testing.expect(outcome == .answered);
+            try std.testing.expectEqual(@as(u16, 200), outcome.answered.status);
+            try std.testing.expectEqualStrings("grant_type=refresh_token", peer.streams()[0].body.items);
+        } else {
+            try std.testing.expect(outcome == .failed);
+            try std.testing.expectEqual(http.End{ .cause = .protocol_error, .request_sent = false }, outcome.failed);
+            try std.testing.expectEqual(@as(u32, 0), peer.peer.seen.requests);
+        }
+    }
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -1308,20 +1465,20 @@ const TrustVariables = struct {
     }
 };
 
-fn systemTrustExchange(peer: ?*PeerThread) !h2.ExchangeOutcome {
+fn systemTrustExchange(peer: ?*PeerThread) !http.ExchangeOutcome {
     var response: [64]u8 = undefined;
     const request = exchangeRequest(if (peer) |running| running.peer.url() else "https://127.0.0.1:9/v1", &response);
-    const outcome = h2.exchange(std.testing.io, request);
+    const outcome = http.exchange(std.testing.io, request);
     if (peer) |running| try running.join();
     return outcome;
 }
 
-fn proxiedExchange(peer: ?*PeerThread, url: []const u8, proxy_url: []const u8, no_proxy: []const u8) !h2.ExchangeOutcome {
+fn proxiedExchange(peer: ?*PeerThread, url: []const u8, proxy_url: []const u8, no_proxy: []const u8) !http.ExchangeOutcome {
     var response: [64]u8 = undefined;
     var request = exchangeRequest(url, &response);
     if (peer) |running| request.trust = .{ .ca_file = running.peer.caPath() };
     request.proxy = .{ .url = proxy_url, .no_proxy = no_proxy };
-    const outcome = h2.exchange(std.testing.io, request);
+    const outcome = http.exchange(std.testing.io, request);
     if (peer) |running| try running.join();
     return outcome;
 }
@@ -1354,7 +1511,7 @@ test "exchange: on Linux, SSL_CERT_FILE and SSL_CERT_DIR replace the bundle prob
         try TrustVariables.set("SSL_CERT_FILE", "");
         try TrustVariables.set("SSL_CERT_DIR", "");
         if (systemTrustExchange(&peer)) |outcome| {
-            try std.testing.expectEqual(h2.Cause.untrusted_peer, outcome.failed.cause);
+            try std.testing.expectEqual(http.Cause.untrusted_peer, outcome.failed.cause);
         } else |err| {
             try std.testing.expectEqual(error.TrustUnavailable, err);
         }
@@ -1413,7 +1570,7 @@ test "exchange: macOS trusts SecTrust and ignores SSL_CERT_FILE and SSL_CERT_DIR
     defer variables.restore();
     try TrustVariables.set("SSL_CERT_FILE", "/nonexistent/h2-ca.pem");
     try TrustVariables.set("SSL_CERT_DIR", "/nonexistent/h2-certs");
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(std.testing.allocator, std.testing.io, .{ .stream_capacity = 1, .inactivity_ns = std.time.ns_per_s, .connect_timeout_ns = std.time.ns_per_s });
     defer client.deinit();
     _ = try client.addEndpoint("https://127.0.0.1:9/v1");
@@ -1435,7 +1592,7 @@ test "exchange: https through a proxy's CONNECT tunnel, with its credentials" {
 }
 
 test "exchange: a proxy's 407, 403 or other refusal ends the setup before any request byte" {
-    const Case = struct { status: u16, cause: h2.Cause };
+    const Case = struct { status: u16, cause: http.Cause };
     for ([_]Case{
         .{ .status = 407, .cause = .proxy_auth_required },
         .{ .status = 403, .cause = .proxy_refused },
@@ -1445,7 +1602,7 @@ test "exchange: a proxy's 407, 403 or other refusal ends the setup before any re
         defer proxy.stop();
         var proxy_url: [96]u8 = undefined;
         const outcome = try proxiedExchange(null, "https://proxied.test/v1", try proxy.url(&proxy_url, ""), "");
-        try std.testing.expectEqual(h2.End{ .cause = case.cause, .request_sent = false }, outcome.failed);
+        try std.testing.expectEqual(http.End{ .cause = case.cause, .request_sent = false }, outcome.failed);
         try std.testing.expectEqualStrings("CONNECT proxied.test:443 HTTP/1.1\r\nHost: proxied.test:443\r\n\r\n", proxy.firstRequest().?);
     }
 }
@@ -1455,7 +1612,7 @@ test "exchange: bytes after the proxy's answer fail the tunnel" {
     defer proxy.stop();
     var proxy_url: [96]u8 = undefined;
     const outcome = try proxiedExchange(null, "https://proxied.test/v1", try proxy.url(&proxy_url, ""), "");
-    try std.testing.expectEqual(h2.End{ .cause = .proxy_failed, .request_sent = false }, outcome.failed);
+    try std.testing.expectEqual(http.End{ .cause = .proxy_failed, .request_sent = false }, outcome.failed);
 }
 
 test "exchange: loopback and NO_PROXY hosts connect directly" {
@@ -1476,7 +1633,7 @@ test "exchange: loopback and NO_PROXY hosts connect directly" {
         try std.testing.expectEqual(@as(u16, 200), (try proxiedExchange(&peer, peer.peer.url(), url, "")).answered.status);
     }
     const outcome = try proxiedExchange(null, "https://proxied.test/v1", url, "example.com, .test");
-    try std.testing.expectEqual(h2.Cause.resolve_failed, outcome.failed.cause);
+    try std.testing.expectEqual(http.Cause.resolve_failed, outcome.failed.cause);
     try std.testing.expectEqual(@as(?[]const u8, null), proxy.firstRequest());
 }
 
@@ -1484,14 +1641,14 @@ test "exchange: a proxy URL Rui cannot use fails Client init, and checkProxy agr
     var response: [64]u8 = undefined;
     var request = exchangeRequest("https://proxied.test/v1", &response);
     request.proxy = .{ .url = "https://proxy.example:443" };
-    try std.testing.expectError(error.HttpsProxySchemeUnsupported, h2.exchange(std.testing.io, request));
-    try std.testing.expectError(error.HttpsProxySchemeUnsupported, h2.checkProxy(std.testing.allocator, request.proxy.?));
+    try std.testing.expectError(error.HttpsProxySchemeUnsupported, http.exchange(std.testing.io, request));
+    try std.testing.expectError(error.HttpsProxySchemeUnsupported, http.checkProxy(std.testing.allocator, request.proxy.?));
     request.proxy = .{ .url = "socks5://127.0.0.1:1080" };
-    try std.testing.expectError(error.HttpsProxySchemeUnsupported, h2.checkProxy(std.testing.allocator, request.proxy.?));
+    try std.testing.expectError(error.HttpsProxySchemeUnsupported, http.checkProxy(std.testing.allocator, request.proxy.?));
     request.proxy = .{ .url = "http://proxy.example:0" };
-    try std.testing.expectError(error.HttpsProxyInvalid, h2.exchange(std.testing.io, request));
-    try std.testing.expectError(error.HttpsProxyInvalid, h2.checkProxy(std.testing.allocator, request.proxy.?));
-    try h2.checkProxy(std.testing.allocator, .{ .url = "http://user:p%40ss@proxy.example:3128/", .no_proxy = "localhost" });
+    try std.testing.expectError(error.HttpsProxyInvalid, http.exchange(std.testing.io, request));
+    try std.testing.expectError(error.HttpsProxyInvalid, http.checkProxy(std.testing.allocator, request.proxy.?));
+    try http.checkProxy(std.testing.allocator, .{ .url = "http://user:p%40ss@proxy.example:3128/", .no_proxy = "localhost" });
 }
 
 test "exchange: an answer longer than the buffer is refused, as sent" {
@@ -1504,9 +1661,9 @@ test "exchange: an answer longer than the buffer is refused, as sent" {
     try peer.start(.{ .on_request = Respond.handle });
     defer peer.stop();
     var response: [4]u8 = undefined;
-    const outcome = try h2.exchange(std.testing.io, exchangeRequest(peer.peer.url(), &response));
+    const outcome = try http.exchange(std.testing.io, exchangeRequest(peer.peer.url(), &response));
     try peer.join();
-    try std.testing.expectEqual(h2.End{ .cause = .sink_refused, .request_sent = true }, outcome.failed);
+    try std.testing.expectEqual(http.End{ .cause = .sink_refused, .request_sent = true }, outcome.failed);
 }
 
 test "exchange: the total deadline ends a request the peer never answers" {
@@ -1517,7 +1674,7 @@ test "exchange: the total deadline ends a request the peer never answers" {
     var request = exchangeRequest(peer.peer.url(), &response);
     request.total_timeout_ns = 300 * ns_per_ms;
     const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-    const outcome = try h2.exchange(std.testing.io, request);
+    const outcome = try http.exchange(std.testing.io, request);
     const elapsed = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started;
     try peer.join();
     try std.testing.expect(outcome.timed_out.request_sent);
@@ -1541,7 +1698,7 @@ test "exchange: cancellation stops a request in flight" {
     var response: [64]u8 = undefined;
     var request = exchangeRequest(peer.peer.url(), &response);
     request.cancelled = Cancel.cancelled;
-    try std.testing.expectError(error.Interrupted, h2.exchange(std.testing.io, request));
+    try std.testing.expectError(error.Interrupted, http.exchange(std.testing.io, request));
     try peer.join();
     try std.testing.expectEqual(@as(usize, 1), peer.streams().len);
 }
@@ -1552,20 +1709,20 @@ test "exchange: a refused connection is positive evidence nothing was sent" {
     const url = try std.fmt.bufPrint(&url_buffer, "{s}", .{peer.url()});
     peer.stop();
     var response: [64]u8 = undefined;
-    const outcome = try h2.exchange(std.testing.io, exchangeRequest(url, &response));
-    try std.testing.expectEqual(h2.End{ .cause = .connect_failed, .request_sent = false }, outcome.failed);
-    try std.testing.expectError(error.InvalidUrl, h2.exchange(std.testing.io, exchangeRequest("://", &response)));
+    const outcome = try http.exchange(std.testing.io, exchangeRequest(url, &response));
+    try std.testing.expectEqual(http.End{ .cause = .connect_failed, .request_sent = false }, outcome.failed);
+    try std.testing.expectError(error.InvalidUrl, http.exchange(std.testing.io, exchangeRequest("://", &response)));
 }
 
 test "a large table stays unwritten until connections need it" {
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(std.heap.page_allocator, std.testing.io, .{
         .stream_capacity = 10_000,
         .inactivity_ns = std.time.ns_per_s,
         .connect_timeout_ns = std.time.ns_per_s,
     });
     defer client.deinit();
-    const engine = h2.test_access.engineOf(&client);
+    const engine = http.test_access.engineOf(&client);
     const page = std.heap.pageSize();
     for ([_][]u8{ std.mem.sliceAsBytes(engine.connections), std.mem.sliceAsBytes(engine.views), std.mem.sliceAsBytes(engine.pollfds) }) |table| {
         const start = std.mem.alignForward(usize, @intFromPtr(table.ptr), page);
@@ -1583,7 +1740,7 @@ test "a large table stays unwritten until connections need it" {
 }
 
 test "drives walk only as far as the last connection not free" {
-    var client: h2.Client = undefined;
+    var client: http.Client = undefined;
     try client.init(std.testing.allocator, std.testing.io, .{
         .stream_capacity = 4,
         .inactivity_ns = std.time.ns_per_s,
@@ -1595,25 +1752,25 @@ test "drives walk only as far as the last connection not free" {
     const url = try std.fmt.bufPrint(&url_buffer, "{s}", .{peer.url()});
     peer.stop();
     const endpoint = try client.addEndpoint(url);
-    var stream: h2.Stream = .idle;
+    var stream: http.Stream = .idle;
     var sink: [8]u8 = undefined;
     try client.prepare(&stream, .{ .endpoint = endpoint, .fields = &.{}, .body = .{ .bytes = "x" }, .sink = .{ .buffer = &sink } });
     client.launch(&stream);
     const Ignore = struct {
-        pub fn observe(_: *@This(), _: *h2.Stream, _: h2.Event) h2.Verdict {
+        pub fn observe(_: *@This(), _: *http.Stream, _: http.Event) http.Verdict {
             return .accept;
         }
     };
     var receiver: Ignore = .{};
     try client.drive(&receiver);
-    try std.testing.expectEqual(@as(u32, 1), h2.test_access.engineOf(&client).connections_len);
+    try std.testing.expectEqual(@as(u32, 1), http.test_access.engineOf(&client).connections_len);
     var steps: u32 = 0;
     while (client.finishedCount() == 0) : (steps += 1) {
         if (steps > 2000) return error.Timeout;
         try client.drive(&receiver);
         try client.wait(1);
     }
-    try std.testing.expectEqual(@as(u32, 0), h2.test_access.engineOf(&client).connections_len);
+    try std.testing.expectEqual(@as(u32, 0), http.test_access.engineOf(&client).connections_len);
     _ = client.nextFinished();
     stream.deinit();
 }

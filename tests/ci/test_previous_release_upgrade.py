@@ -1,6 +1,8 @@
 from contextlib import ExitStack, redirect_stdout
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +15,125 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/integration"))
 with patch.object(sys, "argv", [__file__, "rui"]):
     import previous_release_upgrade as upgrade
+
+
+class UpgradeDiagnosticsTest(unittest.TestCase):
+    def test_seed_failure_reports_only_safe_evidence_and_keeps_the_primary_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout = root / "checkout"
+            schema = checkout / "src/store/schema.zig"
+            schema.parent.mkdir(parents=True)
+            schema.write_text("pub const schema_version: u32 = 56;\n"
+                              "pub const migration_baseline: u32 = 51;\n")
+            (checkout / "THIRD_PARTY_NOTICES.md").touch()
+            actor = root / "rui"
+            actor.write_text("#!/usr/bin/env python3\n" + """\
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+
+args = sys.argv[1:]
+if args[-1] == "--help":
+    help_text = {
+        ("request", "inspect"): "Inspect a request",
+        ("host", "serve"): "--set SETTING",
+        ("session", "send"): "Requires: --session ID",
+        ("session", "start"): "Start a session",
+        ("host", "pause"): "Pause a Host",
+        ("session", "configure"): "--connection NAME",
+    }
+    print(help_text[tuple(args[:-1])])
+    sys.exit(0)
+if args[0] == "--publish-install":
+    binary = Path(args[1]) / ".local/bin/rui"
+    binary.parent.mkdir(parents=True)
+    shutil.copy2(Path(args[2]) / "bin/rui", binary)
+    sys.exit(0)
+
+store = Path(args[args.index("--store") + 1])
+database = store / "rui.sqlite3"
+operation = Path.cwd().name
+if args[:2] == ["host", "serve"]:
+    store.mkdir()
+    database.write_bytes(b"before release")
+    with (store / "rui.sqlite3-wal").open("wb") as wal:
+        wal.truncate(32 * 1024 * 1024 + 1)
+    credentials = store / "credentials"
+    credentials.write_bytes(b"private credentials")
+    (store / "rui.sqlite3-shm").symlink_to(credentials)
+    if operation == "local retention":
+        os.mkfifo(store / "rui.backup")
+    if operation == "summary":
+        (store.parent / "upgrade-summary.json").mkdir()
+    if operation == "removal":
+        store.chmod(0o500)
+    signal.alarm(15)
+    print("seed readiness refused", flush=True)
+    signal.pause()
+if args[:2] == ["host", "status"]:
+    print(json.dumps({"status": "ready" if database.read_bytes() == b"before release" else "unavailable"}))
+    sys.exit(0)
+if args[:2] == ["host", "pause"]:
+    if operation == "release":
+        sys.exit("Host pause refused")
+    database.write_bytes(b"after release")
+    sys.exit(0)
+sys.exit(f"unexpected fixture command {args}")
+""")
+            actor.chmod(0o700)
+            for operation, retains_fixture, uploads_summary in (
+                ("none", False, True),
+                ("release", True, True),
+                ("summary", False, False),
+                ("collection", False, False),
+                ("removal", True, True),
+                ("local retention", True, True),
+            ):
+                with self.subTest(operation=operation):
+                    case = root / operation
+                    case.mkdir()
+                    destination = case / "artifacts"
+                    if operation == "collection":
+                        destination.touch()
+                    env = {"HOME": str(case), "TMPDIR": str(case), "RUI_FAILURE_ARTIFACTS": str(destination),
+                           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath}
+                    if operation == "local retention":
+                        env["RUI_UPGRADE_FAILURES"] = str(case)
+                    result = subprocess.run(
+                        [sys.executable, "-B", ROOT / "tests/integration/previous_release_upgrade.py",
+                         "--candidate-release", actor, checkout, checkout],
+                        cwd=case, env=env, capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("HostStartError: malformed Host readiness: b'seed readiness refused'", result.stderr)
+                    if operation in ("release", "removal"):
+                        self.assertIn("Fixture disposal", result.stderr)
+                    retained = list(case.glob("rui-upgrade-*"))
+                    self.assertEqual(len(retained), int(retains_fixture), result.stderr)
+                    if operation == "release":
+                        self.assertIn(f"retained previous release upgrade failure state: {retained[0]}", result.stderr)
+                        self.assertEqual((retained[0] / "store/rui.sqlite3").read_bytes(), b"before release")
+                    uploaded = sorted(path.relative_to(destination).as_posix()
+                                      for path in destination.rglob("*") if path.is_file())
+                    self.assertEqual(uploaded, ["root-00/upgrade-summary.json"] if uploads_summary else [], result.stderr)
+                    if not uploads_summary:
+                        continue
+                    files = dict.fromkeys(("rui.sqlite3", "rui.sqlite3-wal", "rui.sqlite3-shm", "rui.backup"))
+                    if operation != "release":
+                        files.update({
+                            "rui.sqlite3": {"present": True, "size": len(b"after release"),
+                                            "sha256": hashlib.sha256(b"after release").hexdigest()},
+                            "rui.sqlite3-wal": {"present": True, "size": 32 * 1024 * 1024 + 1},
+                            "rui.backup": None if operation == "local retention" else {"present": False},
+                        })
+                    self.assertEqual(json.loads((destination / uploaded[0]).read_text()), {
+                        "scenario": "current", "phase": "seed", "previous_format": 56, "candidate_format": 56,
+                        "preinstall_main_file_format": None, "release_confirmed": operation != "release", "files": files,
+                    })
 
 
 class DialectTest(unittest.TestCase):
@@ -119,7 +240,8 @@ class SupportedRangeTest(unittest.TestCase):
             self.assertEqual(calls[0][:4], ["zig", "build", "-Doptimize=ReleaseSafe", "--prefix"])
             self.assertEqual(calls[1], [Path("/current-native-rui"), "--publish-install", str(home),
                                        calls[0][4], "intentional-source"])
-            self.assertFalse(any("install.sh" in str(argument) for call in calls for argument in call))
+            # The stage is mkdtemp("install."), whose random suffix may itself begin "sh", so look for the script by name.
+            self.assertFalse(any(Path(str(argument)).name == "install.sh" for call in calls for argument in call))
 
 
 class RunningUpgradeTest(unittest.TestCase):

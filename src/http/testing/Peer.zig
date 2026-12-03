@@ -25,12 +25,13 @@ ca_path_len: usize,
 refuse_connections: bool = false,
 
 pub const Options = struct {
-    tls: enum { none, h2, no_alpn } = .none,
+    tls: enum { none, h2, http1, no_alpn } = .none,
     leaf_names: [:0]const u8 = "IP:127.0.0.1,DNS:localhost",
     untrusted_issuer: bool = false,
     url_host: []const u8 = "127.0.0.1",
     max_concurrent_streams: u32 = 100,
-    speak_http11: bool = false,
+    /// Raw response bytes written after each complete HTTP/1.1 request.
+    http1_reply: ?[]const u8 = null,
     ignore_ping: bool = false,
     data_chunk_bytes: usize = 0,
     interleave: bool = false,
@@ -41,6 +42,7 @@ pub const Options = struct {
 
 pub const Seen = struct {
     connections: u32 = 0,
+    requests: u32 = 0,
     rst_received: u32 = 0,
     pings_received: u32 = 0,
     ping_acks: u32 = 0,
@@ -55,6 +57,7 @@ pub const Connection = struct {
     closed: bool,
     received_any: bool,
     ssl: ?*openssl.SSL,
+    inbox: std.ArrayList(u8) = .empty,
 };
 
 pub const Stream = struct {
@@ -225,9 +228,9 @@ fn certificate(key: *openssl.EVP_PKEY, issuer: ?*openssl.X509, issuer_key: *open
 fn selectProtocol(_: ?*openssl.SSL, out: [*c][*c]const u8, out_len: [*c]u8, offered: [*c]const u8, offered_len: c_uint, argument: ?*anyopaque) callconv(.c) c_int {
     const self: *Peer = @ptrCast(@alignCast(argument.?));
     if (self.options.tls == .no_alpn) return openssl.SSL_TLSEXT_ERR_NOACK;
-    const ours = "\x02h2";
+    const ours: []const u8 = if (self.options.tls == .http1) "\x08http/1.1" else "\x02h2";
     var selected: [*c]u8 = null;
-    if (openssl.SSL_select_next_proto(&selected, out_len, ours, ours.len, offered, offered_len) != openssl.OPENSSL_NPN_NEGOTIATED)
+    if (openssl.SSL_select_next_proto(&selected, out_len, ours.ptr, @intCast(ours.len), offered, offered_len) != openssl.OPENSSL_NPN_NEGOTIATED)
         return openssl.SSL_TLSEXT_ERR_NOACK;
     out.* = selected;
     return openssl.SSL_TLSEXT_ERR_OK;
@@ -240,6 +243,7 @@ pub fn url(self: *const Peer) []const u8 {
 pub fn stop(self: *Peer) void {
     for (self.connections.items) |connection| {
         self.closeConnection(connection);
+        connection.inbox.deinit(self.allocator);
         self.allocator.destroy(connection);
     }
     self.connections.deinit(self.allocator);
@@ -283,7 +287,7 @@ pub fn pump(self: *Peer) !void {
         }
         try self.connections.append(self.allocator, connection);
         self.seen.connections += 1;
-        if (!self.options.speak_http11) {
+        if (!self.speaksHttp1()) {
             var session: ?*c.nghttp2_session = null;
             if (c.nghttp2_session_server_new3(&session, self.callbacks, connection, self.session_options, null) != 0) return error.OutOfMemory;
             connection.session = session;
@@ -307,10 +311,8 @@ pub fn pump(self: *Peer) !void {
                 },
             };
             if (connection.session == null) {
-                const answer = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
-                _ = std.c.send(connection.socket, answer, answer.len, 0);
-                self.closeConnection(connection);
-                break;
+                self.serveHttp1(connection, buffer[0..read]);
+                continue;
             }
             if (c.nghttp2_session_mem_recv2(connection.session, &buffer, read) < 0) {
                 self.closeConnection(connection);
@@ -319,6 +321,73 @@ pub fn pump(self: *Peer) !void {
         }
         if (!connection.closed and connection.session != null) self.flush(connection);
     }
+}
+
+fn speaksHttp1(self: *const Peer) bool {
+    return self.options.tls == .http1 or ((self.options.tls == .none or self.options.tls == .no_alpn) and self.options.http1_reply != null);
+}
+
+const h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Answers each complete request in the connection's inbox with `http1_reply`,
+/// and closes when the reply does. Without a reply, the request gets a 400.
+fn serveHttp1(self: *Peer, connection: *Connection, bytes: []const u8) void {
+    const reply = self.options.http1_reply orelse {
+        const answer = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+        _ = std.c.send(connection.socket, answer, answer.len, 0);
+        self.closeConnection(connection);
+        return;
+    };
+    connection.inbox.appendSlice(self.allocator, bytes) catch return self.closeConnection(connection);
+    while (true) {
+        const request_end = requestEnd(connection.inbox.items) orelse return;
+        const is_preface = std.mem.eql(u8, connection.inbox.items[0..request_end], h2_preface);
+        const rest = connection.inbox.items[request_end..];
+        std.mem.copyForwards(u8, connection.inbox.items[0..rest.len], rest);
+        connection.inbox.shrinkRetainingCapacity(rest.len);
+        if (!is_preface) self.seen.requests += 1;
+        if (!self.sendAll(connection, reply)) return;
+        if (replyCloses(reply)) return self.closeConnection(connection);
+    }
+}
+
+/// The end of the request at the start of `inbox`, or null while it is incomplete.
+/// The h2 client preface is one request, so a probe is answered once, like any request line.
+fn requestEnd(inbox: []const u8) ?usize {
+    if (inbox.len < h2_preface.len and std.mem.startsWith(u8, h2_preface, inbox)) return null;
+    if (std.mem.startsWith(u8, inbox, h2_preface)) return h2_preface.len;
+    const head_end = std.mem.indexOf(u8, inbox, "\r\n\r\n") orelse return null;
+    const end = head_end + 4 + bodyLength(inbox[0..head_end]);
+    return if (inbox.len < end) null else end;
+}
+
+/// The reply asks to close, or its body runs until the connection closes.
+fn replyCloses(reply: []const u8) bool {
+    const head = reply[0 .. std.mem.indexOf(u8, reply, "\r\n\r\n") orelse reply.len];
+    if (headerValue(head, "connection")) |value| {
+        if (std.ascii.findIgnoreCase(value, "close") != null) return true;
+    }
+    if (headerValue(head, "content-length") != null or headerValue(head, "transfer-encoding") != null) return false;
+    if (head.len < 12) return true;
+    const status = std.fmt.parseInt(u16, head[9..12], 10) catch return true;
+    return !(status < 200 or status == 204 or status == 304);
+}
+
+fn bodyLength(head: []const u8) usize {
+    const value = headerValue(head, "content-length") orelse return 0;
+    return std.fmt.parseInt(usize, value, 10) catch 0;
+}
+
+/// The value of header `name` in a head whose first line is the start line.
+fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), name)) continue;
+        return std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return null;
 }
 
 /// Waits until the client's socket holds every byte this peer has sent.
@@ -431,15 +500,38 @@ pub fn respond(self: *Peer, stream: *Stream, status: u16, body: []const u8) void
     self.respondWith(stream, status, body, false);
 }
 
+pub const Header = struct { name: []const u8, value: []const u8 };
+
 pub fn respondWith(self: *Peer, stream: *Stream, status: u16, body: []const u8, trailers: bool) void {
+    self.submitResponse(stream, status, body, trailers, &.{});
+}
+
+pub fn respondHeaders(self: *Peer, stream: *Stream, status: u16, body: []const u8, headers: []const Header) void {
+    self.submitResponse(stream, status, body, false, headers);
+}
+
+pub fn respondWithoutStatus(self: *Peer, stream: *Stream) void {
+    self.submitResponse(stream, null, "", false, &.{});
+}
+
+fn submitResponse(self: *Peer, stream: *Stream, status: ?u16, body: []const u8, trailers: bool, extra: []const Header) void {
     var status_text: [3]u8 = undefined;
-    _ = std.fmt.bufPrint(&status_text, "{d}", .{status}) catch unreachable;
-    var headers: [3]c.nghttp2_nv = undefined;
-    headers[0] = nv(":status", &status_text);
-    headers[1] = nv("content-type", "text/event-stream");
-    var count: usize = 2;
+    var headers: [8]c.nghttp2_nv = undefined;
+    var count: usize = 0;
+    if (status) |code| {
+        const text = std.fmt.bufPrint(&status_text, "{d}", .{code}) catch unreachable;
+        headers[count] = nv(":status", text);
+        count += 1;
+    }
+    headers[count] = nv("content-type", "text/event-stream");
+    count += 1;
     if (self.options.content_encoding) |coding| {
         headers[count] = nv("content-encoding", coding);
+        count += 1;
+    }
+    std.debug.assert(extra.len <= headers.len - count);
+    for (extra) |header| {
+        headers[count] = nv(header.name, header.value);
         count += 1;
     }
     stream.response = body;
@@ -496,6 +588,7 @@ fn onBeginHeaders(session: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame
     if (frame.*.hd.type != c.NGHTTP2_HEADERS or frame.*.headers.cat != c.NGHTTP2_HCAT_REQUEST) return 0;
     const connection = connectionOf(user_data);
     const peer = connection.peer;
+    peer.seen.requests += 1;
     const stream = peer.allocator.create(Stream) catch return c.NGHTTP2_ERR_CALLBACK_FAILURE;
     stream.* = .{
         .connection = connection,

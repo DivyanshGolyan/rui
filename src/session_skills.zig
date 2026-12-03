@@ -65,10 +65,14 @@ pub fn capture(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocato
             };
             return .{ .invocation = bytes };
         },
-        .reload => return .{ .reload = catalog.discoverWithScratch(allocator, scratch_allocator, io, state.workspace.slice(), home) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .failed = .{ .code = .skills_unavailable, .bytes = try std.fmt.allocPrint(allocator, "Rui could not reload skills: {s}. The previous catalog is unchanged.", .{@errorName(err)}) } },
-        } },
+        .reload => {
+            const found = catalog.discoverWithScratch(allocator, scratch_allocator, io, state.workspace.slice(), home) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .failed = .{ .code = .skills_unavailable, .bytes = try std.fmt.allocPrint(allocator, "Rui could not reload skills: {s}. The previous catalog is unchanged.", .{@errorName(err)}) } },
+            };
+            const agents_md = try agents_md_chain.changed(allocator, scratch_allocator, io, store, session) orelse return .{ .failed = .{ .code = .unknown_session, .bytes = "Rui could not use skills: unknown Session." } };
+            return .{ .reload = .{ .catalog = found, .agents_md = agents_md } };
+        },
     }
 }
 
@@ -242,7 +246,7 @@ fn eachReference(allocator: std.mem.Allocator, io: std.Io, text: Text, visitor: 
         },
         .stored => |stored| {
             var reader: storage.ContentReader = undefined;
-            reader.open(try stored.store.openContent(stored.reference));
+            reader.openStream(try stored.store.openContent(stored.reference));
             defer reader.close();
             const buffer = try allocator.alloc(u8, protocol.content_window_bytes);
             defer allocator.free(buffer);
@@ -562,7 +566,7 @@ test "inline skills initial render limits remain keyed refusals with ordinary co
     var database_buffer: [protocol.max_store_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/catalog-limit.sqlite", .{root});
     var store: storage.Store = undefined;
-    try store.open(std.testing.io, database, root);
+    try @import("store.zig").opening.open(&store, std.testing.io, database, root);
     defer store.close() catch unreachable;
     var configuration = try storage.testingCompleteConfiguration("unused", "", root, "");
     var command: wire_request.MessageCommand = .{ .configuration = configuration.configuration, .text = .{ .state = .value, .length = 0, .digest = protocol.contentDigest("") } };
