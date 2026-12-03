@@ -1381,8 +1381,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn askConnections(raw: *anyopaque) void {
             owner(raw).queueHost(null);
         }
+        fn checkConnection(raw: *anyopaque, name: @import("connection.zig").Name) void {
+            const overview = owner(raw);
+            view.checkConnection(&overview.state, name);
+            overview.dispatch(.all) catch {};
+        }
+        fn connectionCheck(raw: *anyopaque, name: @import("connection.zig").Name) Refresh.Check {
+            return view.connectionCheck(&owner(raw).state, name);
+        }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1679,6 +1687,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 const reply: ?view.ModelRefreshAnswer = if (outcome) |_| .{
                     .ticket = .{ .instance = answer.model_refresh.ticket.instance, .generation = answer.model_refresh.ticket.generation },
                     .status = answer.model_refresh.status,
+                    .cause = answer.model_refresh.cause,
                     .menu = answer.model_refresh.menu,
                 } else |_| null;
                 answer.* = .none;
@@ -5390,6 +5399,43 @@ test "model refresh worker installs a successful reply" {
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqualStrings("fresh", view.models(&overview.state).menu.?.entries[0].id);
+}
+
+test "Settings' check of a connection runs the model refresh and reads back why it failed, for that connection alone" {
+    const Stub = struct {
+        fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
+            if (job != .refresh) return error.TestUnexpectedResult;
+            const ticket: client.ModelRefreshTicket = .{ .instance = @splat(1), .generation = 2 };
+            if (job.refresh == .begin) return .{ .refresh = .{ .ticket = ticket, .status = .pending, .cause = .none, .menu = .{} } };
+            return .{ .refresh = .{ .ticket = ticket, .status = .failed, .cause = .unauthorized, .menu = .{} } };
+        }
+    };
+    var ops = fake_operations;
+    ops.models = Stub.models;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const checked = @import("connection.zig").Name.parse("work").?;
+    const other = @import("connection.zig").Name.parse("home").?;
+    const backend = overview.settingsBackend();
+    try std.testing.expectEqual(Refresh.Check.idle, backend.check_of.?(backend.context, checked));
+    backend.check_connection.?(backend.context, checked);
+    try std.testing.expectEqual(Refresh.Check.checking, backend.check_of.?(backend.context, checked));
+    try std.testing.expectEqual(Refresh.Check.idle, backend.check_of.?(backend.context, other));
+    try rig.answered();
+    _ = try overview.complete();
+    const Observation = struct {
+        fn started(current: *Self) !bool {
+            try current.dispatch(.all);
+            return current.worker.thread != null;
+        }
+    };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Observation.started);
+    try rig.answered();
+    _ = try overview.complete();
+    try std.testing.expectEqualDeep(Refresh.Check{ .done = .{ .failed = .unauthorized } }, backend.check_of.?(backend.context, checked));
+    try std.testing.expectEqual(Refresh.Check.idle, backend.check_of.?(backend.context, other));
 }
 
 test "upgrade quiescence cancels read jobs rather than granting them mutation custody" {

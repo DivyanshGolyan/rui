@@ -845,7 +845,7 @@ const Models = struct {
             },
             .refreshed => |result| {
                 var reply = result.reply;
-                const effect = self.refresh.complete(result.work, result.at_ns, result.host, if (reply) |value| .{ .received = .{ .ticket = value.ticket, .status = value.status } } else .failed);
+                const effect = self.refresh.complete(result.work, result.at_ns, result.host, if (reply) |value| .{ .received = .{ .ticket = value.ticket, .status = value.status, .cause = value.cause } } else .failed);
                 if (reply) |*value| {
                     if (effect == .install and !result.left) {
                         self.revision += 1;
@@ -1098,6 +1098,7 @@ const Walk = struct {
 pub const ModelRefreshAnswer = struct {
     ticket: Refresh.Ticket,
     status: @import("protocol.zig").ModelRefreshStatus,
+    cause: @import("protocol.zig").ModelRefreshCause,
     menu: model_picker.Menu,
 };
 
@@ -2602,6 +2603,16 @@ fn supersedeOlderConfigure(state: *State, reference: Reference, before: usize) v
 
 fn settleConfigureModels(state: *State, _: *Effects, destination: ?@import("connection.zig").Name) void {
     if (!state.left) if (destination) |name| state.models.refresh.move(name);
+}
+
+/// Settings' Check access asks the same refresh the model picker uses, so one admission serves both and the connection's
+/// answer is read back from it.
+pub fn checkConnection(state: *State, name: @import("connection.zig").Name) void {
+    if (!state.left) state.models.refresh.move(name);
+}
+
+pub fn connectionCheck(state: *const State, name: @import("connection.zig").Name) Refresh.Check {
+    return state.models.refresh.check(name);
 }
 
 pub fn admitsDefaultsEdit(state: *const State) bool {
@@ -12078,7 +12089,7 @@ test "refresh completion retains the last menu for stale host, move, and timeout
             _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "new edit" } } } });
             _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = connection.Name.parse("other").? } } } } });
         }
-        _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
+        _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
         try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
         if (scenario == .timeout) try std.testing.expect(state.modelRefreshOpportunity(21 * 1_000_000_000, false) == null);
     }

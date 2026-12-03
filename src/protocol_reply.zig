@@ -4986,7 +4986,7 @@ test "CM-68 every used percent a Host admits is shown in a form its own client r
 test "model refresh validates ticket status and model data as one reply" {
     const allocator = std.testing.allocator;
     const ticket: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
-    for ([_]protocol.ModelRefreshStatus{ .pending, .succeeded, .failed, .superseded, .unknown, .stale_instance }) |status| {
+    for ([_]protocol.ModelRefreshStatus{ .pending, .succeeded, .unlisted, .failed, .superseded, .unknown, .stale_instance }) |status| {
         const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "no_answer" else "none" });
         defer allocator.free(body);
         var reply = try modelRefresh(allocator, body, ticket);

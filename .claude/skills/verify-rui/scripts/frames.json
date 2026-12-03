@@ -4623,6 +4623,69 @@
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-connections-check",
+      "note": "Settings Connections reference after c checks the selected connection: the fixture's connection has no live model list, so its row reads no model list to check, and the bottom edge names the key",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "text": "c"
+        },
+        {
+          "wait": "no model list to check"
+        }
+      ],
+      "expect": [
+        "codex",
+        "no model list to check",
+        "c check access"
+      ],
+      "absent": [
+        "Browsing",
+        "earlier message",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
       "name": "settings-connections-signed-in",
       "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
       "open": "overview",

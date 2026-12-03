@@ -20,7 +20,7 @@ refreshes: connection_names.NameArray(Refresh) = .{},
 
 pub const Refresh = struct {
     generation: u64 = 0,
-    phase: enum { idle, queued, running, succeeded, failed } = .idle,
+    phase: enum { idle, queued, running, succeeded, unlisted, failed } = .idle,
     cause: protocol.ModelRefreshCause = .none,
 };
 
@@ -44,7 +44,7 @@ pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
             if (self.live.find(each) == null) continue;
             switch (refresh.phase) {
                 .queued, .running => {},
-                .idle, .succeeded, .failed => {
+                .idle, .succeeded, .unlisted, .failed => {
                     refresh.generation +%= 1;
                     if (refresh.generation == 0) refresh.generation = 1;
                     refresh.phase = .queued;
@@ -62,12 +62,12 @@ pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
     if (self.live.find(name) == null) {
         refresh.generation +%= 1;
         if (refresh.generation == 0) refresh.generation = 1;
-        refresh.phase = .succeeded;
+        refresh.phase = .unlisted;
         return refresh.generation;
     }
     switch (refresh.phase) {
         .queued, .running => {},
-        .idle, .succeeded, .failed => {
+        .idle, .succeeded, .unlisted, .failed => {
             refresh.generation +%= 1;
             if (refresh.generation == 0) refresh.generation = 1;
             refresh.phase = .queued;
@@ -144,7 +144,7 @@ fn matches(self: *Self, name: connection.Name, generation: ?u64) bool {
     return refresh.phase == .idle;
 }
 
-pub const Observation = union(enum) { pending, succeeded, failed: protocol.ModelRefreshCause, superseded, unknown };
+pub const Observation = union(enum) { pending, succeeded, unlisted, failed: protocol.ModelRefreshCause, superseded, unknown };
 
 /// The status and menu are rendered under one lock so the list belongs to the observed generation.
 pub const Selector = struct { name: connection.Name, generation: u64 };
@@ -161,9 +161,10 @@ pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_ca
         .idle => .unknown,
         .queued, .running => .pending,
         .succeeded => .succeeded,
+        .unlisted => .unlisted,
         .failed => .{ .failed = refresh.cause },
     };
-    if (result == .succeeded or result == .failed) try self.renderLocked(out, facts, refusals);
+    if (result != .pending and result != .superseded and result != .unknown) try self.renderLocked(out, facts, refusals);
     return result;
 }
 
@@ -265,7 +266,11 @@ test "refresh requests coalesce per connection without affecting another" {
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
     defer lists.deinit();
     try std.testing.expectEqual(@as(?u64, 1), lists.request(catalog_only));
-    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .succeeded), lists.refreshes.get(catalog_only).?.phase);
+    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .unlisted), lists.refreshes.get(catalog_only).?.phase);
+    var unlisted_bytes: [512]u8 = undefined;
+    var unlisted_out = std.Io.Writer.fixed(&unlisted_bytes);
+    try std.testing.expectEqual(Observation.unlisted, try lists.render(&unlisted_out, &.{}, model_list.unrefused, .{ .name = catalog_only, .generation = 1 }));
+    try std.testing.expect(std.mem.indexOf(u8, unlisted_out.buffered(), "\"catalog-only\"") != null);
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
