@@ -384,7 +384,7 @@ test "SH-74 nothing reaches a Host before publication, and nothing after it undo
                     try std.testing.expectEqual(kind == .hosts, trace.has(.restart_hosts));
                     const hosts = hostsOf(trace.facts);
                     try std.testing.expectEqual(activation.Counts{ .failed = 1 }, hosts.counts);
-                    try std.testing.expect(hosts.guidance);
+                    try std.testing.expectEqual(activation.GuidanceScope.local_or_unknown, hosts.guidance);
                     try std.testing.expectEqual(cause == .cancelled, activation.selectedClientSafe(hosts.own));
                     const receipt = trace.facts.published.?.ok.selected;
                     const ended = ending(trace.facts, false);
@@ -475,8 +475,20 @@ pub fn failedBeyondCancel(f: Facts) bool {
     return if (failureCause(f)) |cause| cause != .cancelled else false;
 }
 
-pub fn guidance(f: Facts, cleanup_retained: bool, path_selected: bool) bool {
-    return failedBeyondCancel(f) or cleanup_retained or hostsOf(f).guidance or !path_selected;
+pub fn windowGuidance(f: Facts, cleanup_retained: bool, path_selected: bool) bool {
+    if (failedBeyondCancel(f) or cleanup_retained or !path_selected) return true;
+    const hosts = hostsOf(f);
+    return switch (hosts.guidance) {
+        .none => false,
+        .local_or_unknown => true,
+        .other_stores => switch (hosts.own) {
+            .failed => true,
+            .outcome => |own| switch (own) {
+                .ready, .already_ready, .client_incompatible => false,
+                else => true,
+            },
+        },
+    };
 }
 
 pub fn run(f: Facts, stopping: bool, finished: bool, phase: Phase) status.Run {
@@ -504,12 +516,12 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         guidance: bool,
         exit_class: Exit,
     };
-    const empty = activation.Summary{ .counts = .{}, .guidance = false, .own = .{ .outcome = .not_needed } };
-    const restarted = activation.Summary{ .counts = .{ .restarted = 1 }, .guidance = false, .own = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1 } } } };
-    const current = activation.Summary{ .counts = .{ .current = 1 }, .guidance = false, .own = .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } } } };
-    const failed_other = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .not_needed } };
-    const unsafe_host = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .{ .unconfirmed = .verifying } } };
-    const cancelled = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .cancelled } };
+    const empty = activation.Summary{ .counts = .{}, .guidance = .none, .own = .{ .outcome = .not_needed } };
+    const restarted = activation.Summary{ .counts = .{ .restarted = 1 }, .guidance = .none, .own = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1 } } } };
+    const current = activation.Summary{ .counts = .{ .current = 1 }, .guidance = .none, .own = .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } } } };
+    const failed_other = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .other_stores, .own = .{ .outcome = .not_needed } };
+    const unsafe_host = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .local_or_unknown, .own = .{ .outcome = .{ .unconfirmed = .verifying } } };
+    const cancelled = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .local_or_unknown, .own = .{ .outcome = .cancelled } };
     const rows = [_]Row{
         .{ .changed = true, .hosts = empty, .ended = .{ .upgraded = .{ .version = receipt, .restarted = false } }, .result = .compatible, .relaunch = true, .guidance = false, .exit_class = .done },
         .{ .changed = false, .hosts = empty, .ended = .{ .superseded = receipt }, .result = .compatible, .relaunch = false, .guidance = false, .exit_class = .done },
@@ -536,10 +548,32 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expectEqualDeep(expected, ending(f, stopping));
         try std.testing.expectEqual(row.result, outcome(f));
         try std.testing.expectEqual(row.relaunch, installed(f));
-        try std.testing.expectEqual(row.guidance, guidance(f, false, true));
-        try std.testing.expect(guidance(f, true, true));
-        try std.testing.expect(guidance(f, false, false));
+        try std.testing.expectEqual(row.guidance, windowGuidance(f, false, true));
+        try std.testing.expect(windowGuidance(f, true, true));
+        try std.testing.expect(windowGuidance(f, false, false));
         try std.testing.expectEqual(if (selection == .released) row.exit_class else Exit.not_installable, exit(f));
+    };
+    const ready_outcomes = [_]activation.Outcome{
+        .{ .ready = .{ .instance = @splat(0), .pid = 1 } },
+        .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } },
+        .{ .client_incompatible = 1 },
+    };
+    const other_warnings = [_]struct { activation.Outcome, Exit }{
+        .{ .{ .unsupported = .application_owned }, .done },
+        .{ .{ .failed = .starting }, .restart_failed },
+    };
+    for (ready_outcomes) |ready| for (other_warnings) |warning| {
+        var tally: activation.Tally = .{};
+        tally.add(.{ .place = .own, .state = .{ .outcome = ready } });
+        tally.add(.{ .place = .other, .state = .{ .outcome = warning[0] } });
+        var f: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = receipt } }, .published = .{ .ok = .{ .changed = true, .selected = receipt } }, .hosts = .{ .ok = tally.finish(null) } };
+        try std.testing.expect(!windowGuidance(f, false, true));
+        try std.testing.expect(windowGuidance(f, true, true));
+        try std.testing.expect(windowGuidance(f, false, false));
+        try std.testing.expectEqual(warning[1], exit(f));
+        f.hosts = .{ .ok = tally.finish(.other) };
+        try std.testing.expect(windowGuidance(f, false, true));
+        try std.testing.expectEqual(Exit.restart_failed, exit(f));
     };
     const cases = [_]struct { Selection, status.Refusal }{
         .{ .absent, .first_install }, .{ .source, .source_build }, .{ .unknown_managed, .unknown_build }, .{ .ineligible, .package_managed },
@@ -563,14 +597,14 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
             try std.testing.expectEqualDeep(expected, ending(f, stopping));
             try std.testing.expectEqual(status.Outcome.unchanged, outcome(f));
             try std.testing.expect(!installed(f));
-            try std.testing.expectEqual(row.guidance, guidance(f, false, true));
+            try std.testing.expectEqual(row.guidance, windowGuidance(f, false, true));
             try std.testing.expectEqual(if (selection != .released) Exit.not_installable else if (row.exit_class == .restart_failed) Exit.restart_failed else Exit.done, exit(f));
         }
         f.published = .{ .failed = .download };
         try std.testing.expectEqualDeep(if (stopping) status.Ended.cancelled else status.Ended{ .failed = .download }, ending(f, stopping));
         try std.testing.expectEqual(status.Outcome.unchanged, outcome(f));
         try std.testing.expect(!installed(f));
-        try std.testing.expect(guidance(f, false, true));
+        try std.testing.expect(windowGuidance(f, false, true));
         try std.testing.expectEqual(if (selection == .released) Exit.install_failed else Exit.not_installable, exit(f));
     };
     const errors = [_]struct { Cause, status.Failure }{
@@ -581,7 +615,7 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expectEqualDeep(if (stopping) status.Ended.cancelled else status.Ended{ .failed = row[1] }, ending(f, stopping));
         try std.testing.expectEqual(status.Outcome.unchanged, outcome(f));
         try std.testing.expect(!installed(f));
-        try std.testing.expectEqual(row[0] != .cancelled, guidance(f, false, true));
+        try std.testing.expectEqual(row[0] != .cancelled, windowGuidance(f, false, true));
         try std.testing.expectEqual(Exit.install_failed, exit(f));
         f.selection = .{ .failed = row[0] };
         try std.testing.expectEqualDeep(if (stopping) status.Ended.cancelled else status.Ended{ .failed = row[1] }, ending(f, stopping));
@@ -599,5 +633,5 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
     }
     const cancelled_before_publication: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = receipt } }, .release = .{ .ok = receipt }, .census = .{ .ok = 0 }, .resumed = true, .published = .{ .failed = .cancelled } };
     try std.testing.expectEqual(status.Ended.cancelled, ending(cancelled_before_publication, true));
-    try std.testing.expect(!guidance(cancelled_before_publication, false, true));
+    try std.testing.expect(!windowGuidance(cancelled_before_publication, false, true));
 }

@@ -877,7 +877,7 @@ fn conversationSettled(self: *const Self) bool {
 fn keepUpgrade(self: *Self) !void {
     const job = &self.upgrade_job;
     if (!job.started) return;
-    self.upgrade_guidance = self.upgrade_guidance or job.hasGuidance();
+    self.upgrade_guidance = self.upgrade_guidance or job.hasWindowGuidance();
     if (self.relaunch_build) |build| self.init.gpa.free(build);
     self.relaunch_build = null;
     if (job.relaunchBuild()) |build| {
