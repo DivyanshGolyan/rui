@@ -1493,7 +1493,7 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
         break :fields &.{};
     };
     if (usageRead(run.settings.providers, kind)) |found| {
-        work.usage_epoch = run.turn_states.bind(found.name, found.served.credential.routingOwner(lease));
+        work.usage_epoch = reactor.bindOwner(found.name, found.served.credential.routingOwner(lease));
     }
     const usage_read = usageRead(run.settings.providers, kind) != null;
     const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usage_read) usage_fetch.max_response_bytes else model_list.max_response_bytes;
