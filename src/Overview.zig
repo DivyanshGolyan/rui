@@ -1610,7 +1610,7 @@ fn flushSaves(self: *Self) !void {
     const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin };
     var failure: ?anyerror = null;
     while (for (self.jobs[0..self.job_count], 0..) |job, index| {
-        if (job == .defaults) break index;
+        if (job == .defaults or job == .move) break index;
     } else null) |index| {
         self.job.deinit(self.init.gpa);
         self.job = self.take(index);
@@ -1723,6 +1723,12 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 .uncertain => .uncertain,
             } else |_| .failed;
             self.last_move = .{ .name = request.name, .what = what };
+            // Leaving ends the screen that shows the row, so the terminal says what the saved order came to.
+            if (self.state.left) {
+                if (outcome) |_| {
+                    if (what == .uncertain) return error.SavedOrderUnconfirmed;
+                } else |err| return err;
+            }
         },
         .defaults => {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
@@ -6666,6 +6672,55 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     backend.move_connection.?(backend.context, other, .up);
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, other));
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
+}
+
+test "A reorder asked before the terminal leaves is written and reported on departure, whatever it came to" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var private = try tmp.dir.createDirPathOpen(std.testing.io, "store", .{ .permissions = .fromMode(0o700) });
+    defer private.close(std.testing.io);
+    var store_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const store = store_path[0..try private.realPath(std.testing.io, &store_path)];
+    const name = @import("connection.zig").Name.parse("work").?;
+    const Moved = @import("connections_panel.zig").Moved;
+    // Written and settled: the store has no settings document, so the answer is "not in host.json" and nothing is reported.
+    {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const backend = overview.settingsBackend();
+        backend.move_connection.?(backend.context, name, .down);
+        _ = try overview.event(.leave);
+        try overview.flushSaves();
+        try std.testing.expectEqual(@as(?Moved, .absent), backend.moved_of.?(backend.context, name));
+    }
+    // Refused by the store: the departure carries the failure.
+    {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/nonexistent-store-for-reorder/a", .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const backend = overview.settingsBackend();
+        backend.move_connection.?(backend.context, name, .down);
+        _ = try overview.event(.leave);
+        try std.testing.expect(std.meta.isError(overview.flushSaves()));
+        try std.testing.expectEqual(@as(?Moved, .failed), backend.moved_of.?(backend.context, name));
+    }
+    // Published but unconfirmed: the departure says so, though no error came from the write itself.
+    {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = store, .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try overview.event(.leave);
+        overview.job = .{ .move = .{ .name = name, .direction = .down } };
+        overview.answer = .{ .moved = .{ .uncertain = error.DirectorySyncFailed } };
+        try std.testing.expectError(error.SavedOrderUnconfirmed, overview.deliver({}));
+        try std.testing.expectEqual(@as(?Moved, .uncertain), overview.settingsBackend().moved_of.?(overview.settingsBackend().context, name));
+    }
 }
 
 test "App settings typed queued saves settle on departure and retain failures" {
