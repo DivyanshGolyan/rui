@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, MIN_RAMP_RUNS, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO,
-                         Ramp, Readings, SCENARIOS, raise_descriptor_limit, ramp_runs, summary, verdict)
+                         Ramp, Readings, SCENARIOS, Work, raise_descriptor_limit, ramp_runs, summary, verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
 BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
@@ -182,6 +182,41 @@ class CleanRampTest(unittest.TestCase):
         for name, soft, hard, refuse, returned, calls in raise_cases:
             with self.subTest(case=name):
                 self.assertEqual(raise_once(soft, hard, refuse), (returned, calls))
+
+
+class WorkTest(unittest.TestCase):
+    def test_ci_94_worked_row_counts_only_bash_that_printed(self):
+        def request(last):
+            return {"input": [{"role": "developer", "content": [{"type": "input_text", "text": "system"}]}, last,
+                              {"role": "developer", "content": [{"type": "input_text", "text": "context"}]}]}
+
+        def output(text):
+            return request({"type": "function_call_output", "call_id": "c", "output": text})
+
+        def user(text):
+            return request({"role": "user", "content": [{"type": "input_text", "text": text}]})
+
+        cases = (
+            ("work message gets a Bash call", user("work0-1"), b"function_call", 0, 0, None),
+            ("wait message is held open", user("wait-1"), None, 0, 1, None),
+            ("successful Bash counts", output("Bash succeeded. Exit code: 0.\nstdout:\nworked"), b"done", 1, 0, None),
+            ("failed Bash fails the row", output("Bash failed. Exit code: 1.\nstderr:\nno"), b"done", 0, 0, "Bash failed"),
+            ("refused Bash fails the row", output("Bash was not run: refused"), b"done", 0, 0, "not run"),
+        )
+        for name, sent, payload, answered, held, failure in cases:
+            with self.subTest(case=name):
+                work = Work()
+                answer = work(sent, 1)
+                if payload is None:
+                    self.assertIsNone(answer)
+                else:
+                    self.assertIn(payload, answer)
+                self.assertEqual((work.answered, work.held), (answered, held))
+                if failure is None:
+                    self.assertTrue(work.reached(answered, "answered"))
+                else:
+                    with self.assertRaisesRegex(AssertionError, failure):
+                        work.reached(0, "answered")
 
 
 class MemoryTableTest(unittest.TestCase):

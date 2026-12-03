@@ -190,13 +190,22 @@ class Work:
         self.lock = threading.Lock()
         self.answered = 0
         self.held = 0
+        self.failed = None
+
+    def reached(self, count, field):
+        with self.lock:
+            assert self.failed is None, f"a Bash call did not print 'worked': {self.failed[:200]}"
+            return getattr(self, field) >= count
 
     def __call__(self, request, stream_id):
         import model_fixture
         last = next(item for item in reversed(request["input"]) if item.get("role") != "developer")
         if last.get("type") == "function_call_output":
             with self.lock:
-                self.answered += 1
+                if last["output"].startswith("Bash succeeded. Exit code: 0.\nstdout:\nworked"):
+                    self.answered += 1
+                else:
+                    self.failed = self.failed or last["output"]
             return model_fixture.sse_answer(f"answer-{stream_id}", f"reasoning-{stream_id}",
                                             f"message-{stream_id}", "done")[0]
         text = last["content"][0]["text"]
@@ -235,9 +244,9 @@ def worked(binary, root, store):
         for turn in range(WORK_TURNS):
             send_all(ready, store, sessions, f"work{turn}")
             done = (turn + 1) * PUBLISH_AGENTS
-            host_process.wait_for(lambda: work.answered >= done, f"turn {turn + 1} answered for every agent", timeout=120)
+            host_process.wait_for(lambda: work.reached(done, "answered"), f"turn {turn + 1} answered for every agent", timeout=120)
         send_all(ready, store, sessions, "wait")
-        host_process.wait_for(lambda: work.held >= PUBLISH_AGENTS, f"{PUBLISH_AGENTS} model requests held open", timeout=120)
+        host_process.wait_for(lambda: work.reached(PUBLISH_AGENTS, "held"), f"{PUBLISH_AGENTS} model requests held open", timeout=120)
         yield host.pid
 
 
