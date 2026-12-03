@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import contextlib
+import json
 import os
 from pathlib import Path
 import resource
@@ -25,6 +26,8 @@ SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 PER_AGENT_BUDGET = 4_096
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
+WORK_TURNS = 5
+WORKED_ROW = f"{PUBLISH_AGENTS:,} agents waiting after {WORK_TURNS} turns of Bash work"
 STEADY_READS = 3
 FIXTURE_DESCRIPTORS = RAMP_TO + 64
 COMPARABLE = ("Numbers are comparable only release to release on the same runner type; "
@@ -75,6 +78,7 @@ def verdict(ramps, budget=PER_AGENT_BUDGET):
 
 SCENARIOS = (
     Scenario("Empty Host", "Private_Dirty", lambda binary, root, store: empty(binary, root, store)),
+    Scenario(WORKED_ROW, "Private_Dirty", lambda binary, root, store: worked(binary, root, store)),
     Scenario("Model listing held at start", "Anonymous", lambda binary, root, store: model_listing(binary, root, store)),
     Scenario("MCP tool listing held at start", "Anonymous", lambda binary, root, store: mcp_listing(binary, root, store)),
 )
@@ -97,12 +101,16 @@ def steady(pid, metric):
     return host_process.wait_for(read, f"Host {metric} to stop changing", timeout=10, interval=0.1)
 
 
-def h2_endpoint(root, requests=0):
-    import h2_fixture
+def h2_tls(root):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "cert.pem", root / "key.pem")
     tls.set_alpn_protocols(["h2"])
-    endpoint = h2_fixture.Endpoint(tls, requests + 1, sse=True)
+    return tls
+
+
+def h2_endpoint(root, requests=0):
+    import h2_fixture
+    endpoint = h2_fixture.Endpoint(h2_tls(root), requests + 1, sse=True)
     if requests:
         endpoint.max_streams = requests + 1
     threading.Thread(target=endpoint.serve_forever, daemon=True).start()
@@ -173,6 +181,73 @@ def ramp(binary, root, store) -> Iterator[Ramp]:
         at_to = steady(host.pid, "Private_Dirty")
         held_exactly(endpoint, RAMP_TO)
         yield Ramp(at_from, at_to)
+
+
+class Work:
+    """Answers each agent's turn with one Bash call and then a final answer; holds the last message open."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.answered = 0
+        self.held = 0
+        self.failed = None
+
+    def reached(self, count, field):
+        with self.lock:
+            assert self.failed is None, f"a Bash call did not print 'worked': {self.failed[:200]}"
+            return getattr(self, field) >= count
+
+    def __call__(self, request, stream_id):
+        import model_fixture
+        last = next(item for item in reversed(request["input"]) if item.get("role") != "developer")
+        if last.get("type") == "function_call_output":
+            with self.lock:
+                if last["output"].startswith("Bash succeeded. Exit code: 0.\nstdout:\nworked"):
+                    self.answered += 1
+                else:
+                    self.failed = self.failed or last["output"]
+            return model_fixture.sse_answer(f"answer-{stream_id}", f"reasoning-{stream_id}",
+                                            f"message-{stream_id}", "done")[0]
+        text = last["content"][0]["text"]
+        if text.startswith("wait-"):
+            with self.lock:
+                self.held += 1
+            return None
+        arguments = json.dumps({"cmd": "printf worked", "timeout_ms": None, "description": "Do work"},
+                               separators=(",", ":"))
+        return model_fixture.sse_tool_calls(f"call-{stream_id}", [("bash", f"call-{stream_id}", arguments)])
+
+
+def send_all(ready, store, sessions, label):
+    import h2_fixture
+    for index, session in enumerate(sessions):
+        sent = h2_fixture.closed_host_request(ready["socket"], store, "message", key=f"{label}-{index}", session=session,
+                                              text={"state": "value", "value": f"{label}-{index}"})
+        assert sent["answer"]["status"] == "accepted", sent
+
+
+@contextlib.contextmanager
+def worked(binary, root, store):
+    import h2_fixture
+    work = Work()
+    endpoint = h2_fixture.Endpoint(h2_tls(root), PUBLISH_AGENTS, script=work)
+    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+    with served(endpoint, codex_args(binary, root, store, endpoint, PUBLISH_AGENTS),
+                required_fields={"execution": "enabled"}) as (host, ready):
+        configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
+        sessions = []
+        for index in range(PUBLISH_AGENTS):
+            configured = h2_fixture.closed_host_request(ready["socket"], store, "configure", key=f"c{index}",
+                                                        session="", configuration=configuration)
+            assert configured["answer"]["status"] == "accepted", configured
+            sessions.append(configured["answer"]["session"])
+        for turn in range(WORK_TURNS):
+            send_all(ready, store, sessions, f"work{turn}")
+            done = (turn + 1) * PUBLISH_AGENTS
+            host_process.wait_for(lambda: work.reached(done, "answered"), f"turn {turn + 1} answered for every agent", timeout=120)
+        send_all(ready, store, sessions, "wait")
+        host_process.wait_for(lambda: work.reached(PUBLISH_AGENTS, "held"), f"{PUBLISH_AGENTS} model requests held open", timeout=120)
+        yield host.pid
 
 
 @contextlib.contextmanager
