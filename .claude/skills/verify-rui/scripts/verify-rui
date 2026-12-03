@@ -427,6 +427,8 @@ def fixture_bash_stdout(result):
 
 
 def fixture_summary(text, n, tool_count, answers="echo"):
+    if text == "Run the tool demonstration with an empty answer.":
+        return ""
     if answers == "realistic" and re.search(r"relay to [0-9a-z]{6}", text):
         return "Peer message delivered."
     if answers == "realistic" and "long tool output" in text:

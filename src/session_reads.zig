@@ -1950,6 +1950,54 @@ test "SUI-50 queued reads preserve invisible replay identities in every work sta
     try std.testing.expect(seen.eql(.full));
 }
 
+test "Session Activity draws zero-byte assistant items without a row and still verifies their content" {
+    const Host = struct {
+        text: []const u8,
+
+        pub fn answer(self: *@This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            const request = try fake_host.readRequest(fd, &buffer) orelse return;
+            try std.testing.expect(request.is("/v1/activity-content"));
+            fake_host.respondContent(fd, self.text);
+        }
+    };
+    const Action = struct {
+        pub fn run(_: *@This(), host: *Host, _: std.Io.Dir, root: []const u8) !void {
+            const Sink = struct {
+                out: *std.Io.Writer,
+
+                pub fn feed(self: *@This(), bytes: []const u8) !void {
+                    try self.out.writeAll(bytes);
+                }
+
+                pub fn excluding(_: *@This(), _: u64) void {}
+            };
+            for ([_]bool{ false, true }) |final| for ([_]bool{ false, true }) |colour| {
+                var buffer: [256]u8 = undefined;
+                var writer = std.Io.Writer.fixed(&buffer);
+                var sink: Sink = .{ .out = &writer };
+                var item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{
+                    .assistant = .{ .content = .{ .length = host.text.len, .digest = protocol.contentDigest(host.text) }, .final = final },
+                } };
+                const requests: client.Requests = .{ .io = std.testing.io };
+                _ = try View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none);
+                if (host.text.len == 0) {
+                    try std.testing.expectEqualStrings("", writer.buffered());
+                } else {
+                    try std.testing.expect(std.mem.indexOf(u8, row_text.visible(writer.buffered()), host.text) != null);
+                }
+                item.value.assistant.content.digest = protocol.contentDigest("different");
+                try std.testing.expectError(error.ContentBindingMismatch, View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none));
+            };
+        }
+    };
+    for ([_][]const u8{ "", "Visible answer" }) |text| {
+        var host: Host = .{ .text = text };
+        var action: Action = .{};
+        try fake_host.withHost(&host, &action);
+    }
+}
+
 test "activity golden stop with interrupted ending draws one line across pages" {
     const Sink = struct {
         out: *std.Io.Writer,
