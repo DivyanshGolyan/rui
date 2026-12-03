@@ -566,7 +566,7 @@ test "inline skills initial render limits remain keyed refusals with ordinary co
     var database_buffer: [protocol.max_store_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/catalog-limit.sqlite", .{root});
     var store: storage.Store = undefined;
-    try store.open(std.testing.io, database, root);
+    try @import("store.zig").opening.open(&store, std.testing.io, database, root);
     defer store.close() catch unreachable;
     var configuration = try storage.testingCompleteConfiguration("unused", "", root, "");
     var command: wire_request.MessageCommand = .{ .configuration = configuration.configuration, .text = .{ .state = .value, .length = 0, .digest = protocol.contentDigest("") } };

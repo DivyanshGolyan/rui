@@ -27,13 +27,14 @@ CHOICE = "Allow once    Deny"
 ALLOW = b"\r"
 
 
-CHOICE_ROW = re.compile(r"^(?: [›>])? Allow", re.M)
+# The choice row: inside the composer's box (│  Allow once), or before the box (› Allow once) on earlier builds.
+CHOICE_ROW = re.compile(r"(?:^(?: [›>])?|[│|] ) Allow once", re.M)
 
 
 def highlighted(capture):
     rows = capture.completed.split("\n")
     for index, row in enumerate(rows):
-        if CHOICE_ROW.match(row):
+        if CHOICE_ROW.search(row):
             cells = capture.completed_cells[index]
             marked = [label for label in ("Allow once", "Deny")
                       if label in row and cells[row.index(label)].underline != 0]
@@ -160,14 +161,15 @@ def conversation_text(frame):
                      for _, divider, content in rows)
 
 
-DIALOG_EDGES = "\u2595\u258f\u2506|"
+DIALOG_EDGES = "\u2502\u2595\u258f\u2506|"
 
 
 def dialog_content(row):
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
     if len(edges) < 2:
         return pane_content(row)
-    # The card's side sits in its outer ring, one cell further from the content than the previous release's stitch.
+    # The box's side (│, or the previous release's ▕▏ edge) sits in its outer ring, three cells from the content; the
+    # release before that drew a ┆ stitch one cell nearer.
     inset = 2 if row[edges[0]] == "\u2506" else 3
     return row[edges[0] + inset:edges[-1]].rstrip()
 
@@ -204,13 +206,25 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     return found[0]
 
 
+SETTINGS_TOP = re.compile(r"[╭+][─-] Settings [─-]+[╮+]")
+SETTINGS_BOTTOM = re.compile(r"[╰+][─-]+ esc [─-][╯+]")
+
+
 def settings_dialog_open(frame):
-    return any(dialog_content(row).split() == ["Settings", "esc"] for row in frame.split("\n"))
+    # The Settings dialog's box carries its name on the top edge and esc on the bottom edge.
+    rows = [row.strip() for row in frame.split("\n")]
+    return any(SETTINGS_TOP.fullmatch(row) for row in rows) and any(SETTINGS_BOTTOM.fullmatch(row) for row in rows)
+
+
+def _list_edge(row):
+    """A list row without the list card's corners, sides and edge line, so the tabs and Settings read alike either way."""
+    return row.strip().strip("╭╮╰╯│|+").strip("─- ")
 
 
 def overview_title(frame):
-    return ("     Chats  Archived" in frame and "     Settings" in frame and "What shall we work on?" not in frame
-            and not settings_dialog_open(frame))
+    rows = [_list_edge(row) for row in frame.split("\n")]
+    return (any(row.startswith("Chats  Archived") for row in rows) and any(row.startswith("Settings") for row in rows)
+            and "What shall we work on?" not in frame and not settings_dialog_open(frame))
 
 
 def overview_frame(master, accept, keys=b"", timeout=15, *, ready=True):
@@ -300,8 +314,8 @@ def app_settings_open(master):
 
 def model_choice_details(screen):
     # The chat-info panel draws inside the composer box: read its rows from the box's edge, without the side. Settings
-    # draws as a dialog card instead, whose plain top and bottom rules (ASCII) are not a box to read from.
-    box = composer_box(screen)
+    # is a dialog in the same box, but its content sits at the dialog's inset, so read it as dialog content.
+    box = None if settings_dialog_open(screen) else composer_box(screen)
     box = box if box is not None and box.boxed else None
     rows = [dialog_content(row) if box is None or box.row(y) is None else box.row(y)
             for y, row in enumerate(screen.split("\n"))]

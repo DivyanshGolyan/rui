@@ -110,7 +110,7 @@ pub fn mergeQueue(root: Value, head: watch.Digest, base: Base) Invalid!watch.Que
     } } };
 }
 
-pub fn mergeQueueRateLimited(root: Value) bool {
+pub fn graphqlRateLimited(root: Value) bool {
     const errors = array(field(root, "errors") catch return false) catch return false;
     for (errors) |item| {
         const kind = string(field(item, "type") catch continue) catch continue;
@@ -146,10 +146,20 @@ fn pullMilestone(root: Value) Invalid!Milestone {
     return if (milestone == .null) .none else .{ .id = try number(try field(milestone, "id")) };
 }
 
+fn baseRepositoryId(base: Value) Invalid!u64 {
+    return number(try field(try field(base, "repo"), "id"));
+}
+
+pub fn pullRepositoryId(root: Value, expected_number: u64) ?u64 {
+    const actual_number = number(field(root, "number") catch return null) catch return null;
+    if (actual_number != expected_number) return null;
+    return baseRepositoryId(field(root, "base") catch return null) catch null;
+}
+
 fn pullBase(root: Value) Invalid!Base {
     const base = try field(root, "base");
     return .{
-        .repository_id = try number(try field(try field(base, "repo"), "id")),
+        .repository_id = try baseRepositoryId(base),
         .ref = identity("base-ref", try string(try field(base, "ref"))),
         .sha = try digest(try field(base, "sha")),
     };

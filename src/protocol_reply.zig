@@ -1077,6 +1077,8 @@ pub const Current = struct {
     action_total: u64,
     rejected_total: u64,
     actionable_count: u64,
+    /// The Session's running background Actions.
+    background_count: u64,
     first_action: ?u64,
     indeterminate_count: u64,
     first_indeterminate: ?u64,
@@ -1239,7 +1241,7 @@ pub const Current = struct {
         const actions = wire.actions.value orelse return error.InvalidObservation;
         const rejected = wire.rejected_calls.value orelse return error.InvalidObservation;
         const actionable = wire.actionable_permissions.value orelse return error.InvalidObservation;
-        if (wire.background_actions.value == null) return error.InvalidObservation;
+        const background = wire.background_actions.value orelse return error.InvalidObservation;
         if (rejected.count.value != rejected.items.count or actions.count.value < actions.unresolved.count + actions.resolved.count or actionable.count > actions.unresolved.count) return error.InvalidObservation;
         return .{ .current = .{
             .settings = settings,
@@ -1254,6 +1256,7 @@ pub const Current = struct {
             .action_total = actions.count.value,
             .rejected_total = rejected.count.value,
             .actionable_count = actionable.count,
+            .background_count = background.count,
             .first_action = actionable.first,
             .indeterminate_count = actions.resolved.indeterminate,
             .first_indeterminate = actions.resolved.first_indeterminate,

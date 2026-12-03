@@ -1676,7 +1676,7 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                 .finished => .finished,
                 .stopped => .stopped,
                 .stopped_then_admitted => .working,
-                .ended_with_approval => .working,
+                .ended_with_approval => .finished,
             };
         }
 

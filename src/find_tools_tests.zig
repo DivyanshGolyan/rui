@@ -186,7 +186,7 @@ test "find_tools lists a match's whole first line, however many windows it takes
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
             const host_tool_set: tools.HostToolSet = .{ .records = &records, .digests = &digests };
-            try storage.saveHostToolSet(&host_tool_set);
+            try store.opening.saveHostToolSet(&storage, &host_tool_set);
             const session = try configure(&storage, "find-long-line", &.{ "find_tools", "probe" }, &.{"find_tools"});
             try testing.submitTestMessage(&storage, &tmp, "find-long-line-input", "find-long-line-input", session.slice(), "find tools");
             const input = try call(&storage, &tmp, session.slice(), "{\"words\":\"probe\"}", "long-line-call", alloc);
@@ -230,7 +230,7 @@ test "find_tools caps eight sorted matches skips loaded and out of set and rolls
             const digests = try alloc.alloc([32]u8, records.len);
             for (records, digests) |*record, *digest| digest.* = tools.recordDigest(record);
             const host_tool_set: tools.HostToolSet = .{ .records = records, .digests = digests };
-            try storage.saveHostToolSet(&host_tool_set);
+            try store.opening.saveHostToolSet(&storage, &host_tool_set);
             const session = try configure(&storage, "find-cap", &names, &.{ "find_tools", "match_00" });
             try testing.submitTestMessage(&storage, &tmp, "find-cap-input", "find-cap-input", session.slice(), "find tools");
             const input = try call(&storage, &tmp, session.slice(), "{\"words\":\"match\"}", "find-cap-call", alloc);
@@ -307,7 +307,7 @@ test "find_tools searches saved descriptions across MySQL chunk boundaries with 
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
             const host_tool_set: tools.HostToolSet = .{ .records = &records, .digests = &digests };
-            try storage.saveHostToolSet(&host_tool_set);
+            try store.opening.saveHostToolSet(&storage, &host_tool_set);
             const cases = [_]struct { words: []const u8, match: bool }{
                 .{ .words = "boundary", .match = true },
                 .{ .words = &@as([64]u8, @splat('x')), .match = true },

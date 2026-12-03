@@ -1,4 +1,8 @@
+const discussion = @import("github_discussion.zig");
+const discussion_compare = @import("github_discussion_compare.zig");
 const std = @import("std");
+const workflow_attempt = @import("github_workflow_attempt.zig");
+const workflow_baseline = @import("github_workflow_attempt_baseline.zig");
 
 pub const PrKey = struct {
     owner: []const u8,
@@ -37,11 +41,11 @@ fn validRepo(s: []const u8) bool {
     return true;
 }
 
-pub const Digest = [20]u8;
+pub const Digest = workflow_attempt.Digest;
 pub const Identity = [32]u8;
 pub const Lifecycle = enum { open, draft, closed, merged };
 pub const Reviews = enum { none, pending, approved, changes_requested };
-pub const Coverage = enum { complete, partial };
+pub const Coverage = workflow_attempt.Coverage;
 pub const RunConclusion = enum { success, failure, neutral, skipped, timed_out, cancelled, action_required, startup_failure, stale };
 pub const RunState = union(enum) {
     queued,
@@ -129,6 +133,15 @@ pub const Base = struct {
     }
 };
 
+pub const AttemptSample = struct {
+    coverage: Coverage = .partial,
+    attribution_incomplete: bool = false,
+    current: []const workflow_attempt.Attempt = &.{},
+    exact: []const workflow_attempt.Attempt = &.{},
+};
+
+pub const AttemptTracker = workflow_baseline.Baseline(observation_page_size * observation_page_limit);
+
 pub const Observation = struct {
     observed_at: i64,
     head_before: Digest,
@@ -141,6 +154,8 @@ pub const Observation = struct {
     reviews_coverage: Coverage,
     review_requested: bool,
     metadata: Metadata = .{},
+    attempts: AttemptSample = .{},
+    discussion_samples: []const discussion_compare.Sample = &.{},
 };
 
 fn newer(time: i64, id: u64, other_time: i64, other_id: u64) bool {
@@ -200,6 +215,8 @@ pub const Change = struct {
     detail: union(enum) {
         head_changed: void,
         lifecycle_changed: Lifecycle,
+        workflow_coverage_changed: Coverage,
+        workflow_attempt_changed: workflow_attempt.Attempt,
         check_changed: struct { check: Check, previous: ?CheckState },
         reviews_changed: Reviews,
         title_edited: void,
@@ -215,6 +232,7 @@ pub const Change = struct {
         queue_entry_added: QueueEntry,
         queue_entry_state_changed: QueueEntry,
         queue_entry_removed: Identity,
+        discussion: *const discussion_compare.Event,
     },
 };
 
@@ -238,12 +256,17 @@ pub const Watch = struct {
     reviews: ?Reviews = null,
     metadata: Metadata = .{},
     metadata_sets: ?*MetadataSets = null,
+    attempt_tracker: ?*AttemptTracker = null,
+    workflow_coverage: ?Coverage = null,
     runs_seeded: bool = false,
     runs: std.StringHashMap(RunState),
     run_keys: std.heap.ArenaAllocator,
     statuses_seeded: bool = false,
     statuses: std.StringHashMap(Status),
     status_keys: std.heap.ArenaAllocator,
+    discussion_state: ?discussion_compare.State = null,
+    discussion_events: []discussion_compare.Event = &.{},
+    discussion_ids: discussion.IdBytes = .{ .buffer = null },
     staged: []Change = &.{},
     staged_len: usize = 0,
     next: usize = 0,
@@ -252,6 +275,12 @@ pub const Watch = struct {
     poll_hold_ms: u64 = 0,
 
     // At most one sample per minute in production, with bounded pages per sample.
+    const max_discussion_events = 512;
+    const max_discussion_pending_bytes = 96 * 1024;
+    const max_discussion_scopes = 192;
+    const max_discussion_records = 512;
+    const max_discussion_baseline_bytes = 192 * 1024;
+
     const max_source_history = 61 * observation_page_size * observation_page_limit;
 
     const Status = struct { id: u64, created_at: i64, state: CommitState };
@@ -288,12 +317,24 @@ pub const Watch = struct {
     }
 
     pub fn deinit(self: *Watch) void {
+        if (self.attempt_tracker) |tracker| self.allocator.destroy(tracker);
         self.allocator.free(self.staged);
+        self.allocator.free(self.discussion_events);
+        if (self.discussion_ids.buffer) |bytes| self.allocator.free(bytes);
+        if (self.discussion_state) |*state| state.deinit();
         if (self.metadata_sets) |sets| self.allocator.destroy(sets);
         self.runs.deinit();
         self.run_keys.deinit();
         self.statuses.deinit();
         self.status_keys.deinit();
+    }
+
+    pub fn hasDiscussionObservation(self: *const Watch) bool {
+        return self.discussion_state != null;
+    }
+
+    pub fn attemptBaseline(self: *const Watch) *const AttemptTracker {
+        return self.attempt_tracker orelse &AttemptTracker.empty;
     }
 
     pub fn step(self: *Watch, event: Event) Decision {
@@ -308,6 +349,7 @@ pub const Watch = struct {
                     .unavailable => return .{ .end = self.expire() },
                 }
                 self.next += 1;
+                if (self.next == self.staged_len) self.discussion_ids.used = 0;
                 return self.ready();
             },
             .observed => |observed| {
@@ -326,18 +368,21 @@ pub const Watch = struct {
                     .open, .draft => return self.ready(),
                 }
             },
-            .failed => |failed| switch (failed.fault) {
-                .revoked => return self.finish(.{ .outcome = .revoked }),
-                .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
-                .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
-                .rate_limited, .transient => {
-                    self.failures +|= 1;
-                    const limited = failed.fault == .rate_limited;
-                    const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
-                    if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.finish(.{ .outcome = .rate_limited, .retry_at = failed.retry_at });
-                    if (self.failures >= max_failures) return self.finish(.{ .outcome = if (limited) .rate_limited else .network_failure, .retry_at = failed.retry_at });
-                    return .{ .wait_ms = hold_ms };
-                },
+            .failed => |failed| {
+                if (self.discussion_state) |*state| state.omit(&.{});
+                switch (failed.fault) {
+                    .revoked => return self.finish(.{ .outcome = .revoked }),
+                    .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
+                    .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
+                    .rate_limited, .transient => {
+                        self.failures +|= 1;
+                        const limited = failed.fault == .rate_limited;
+                        const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
+                        if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.finish(.{ .outcome = .rate_limited, .retry_at = failed.retry_at });
+                        if (self.failures >= max_failures) return self.finish(.{ .outcome = if (limited) .rate_limited else .network_failure, .retry_at = failed.retry_at });
+                        return .{ .wait_ms = hold_ms };
+                    },
+                }
             },
         }
     }
@@ -352,10 +397,11 @@ pub const Watch = struct {
         if (self.metadata_sets == null and (observation.metadata.labels != null or observation.metadata.assignees != null)) {
             self.metadata_sets = try self.allocator.create(MetadataSets);
         }
-        const capacity = observation.checks.len + 3 + self.metadata.eventCapacity(&observation.metadata);
+        const capacity = observation.checks.len + 5 + self.metadata.eventCapacity(&observation.metadata);
         if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
+        const same_head = if (self.pull) |old| std.mem.eql(u8, &old.head, &change.head) else false;
         if (self.pull) |old| {
-            if (!std.mem.eql(u8, &old.head, &change.head)) {
+            if (!same_head) {
                 self.stage(change, .{ .head_changed = {} });
                 self.statuses.clearRetainingCapacity();
                 _ = self.status_keys.reset(.retain_capacity);
@@ -374,6 +420,82 @@ pub const Watch = struct {
             self.reviews = reviews;
         }
         self.observeMetadata(change, &observation.metadata);
+        self.observeDiscussion(change, observation.discussion_samples);
+        self.observeAttempts(change, observation.attempts, same_head, terminal);
+    }
+
+    fn observeAttempts(self: *Watch, change: Change, sample_: AttemptSample, same_head: bool, terminal: bool) void {
+        if (!same_head) if (self.attempt_tracker) |tracker| tracker.init();
+        const bound = sample_.current.len + sample_.exact.len;
+        var coverage: Coverage = .partial;
+        var changes: []const workflow_attempt.Attempt = &.{};
+        var buffer: []workflow_attempt.Attempt = &.{};
+        defer self.allocator.free(buffer);
+        if (sample_.coverage == .complete) accepted: {
+            // Unavailable optional storage must not discard staged REST or discussion events.
+            const needed = self.staged_len + bound + 1;
+            if (needed > self.staged.len) self.staged = self.allocator.realloc(self.staged, needed) catch break :accepted;
+            buffer = self.allocator.alloc(workflow_attempt.Attempt, bound) catch break :accepted;
+            const tracker = self.attempt_tracker orelse blk: {
+                const allocated = self.allocator.create(AttemptTracker) catch break :accepted;
+                allocated.init();
+                self.attempt_tracker = allocated;
+                break :blk allocated;
+            };
+            if (same_head and self.workflow_coverage == .partial and !tracker.hasHead(change.head)) tracker.seedHead(change.head);
+            // The tracker rejects contradictory or over-capacity observations atomically.
+            changes = tracker.observe(change.head, sample_.coverage, sample_.current, sample_.exact, buffer) catch break :accepted;
+            coverage = if (sample_.attribution_incomplete) .partial else .complete;
+        }
+        if (!terminal) {
+            if (same_head) if (self.workflow_coverage) |previous| {
+                if (previous != coverage) self.stage(change, .{ .workflow_coverage_changed = coverage });
+            };
+            self.workflow_coverage = coverage;
+        }
+        for (changes) |attempt| self.stage(change, .{ .workflow_attempt_changed = attempt });
+    }
+
+    fn observeDiscussion(self: *Watch, change: Change, samples: []const discussion_compare.Sample) void {
+        if (samples.len == 0) {
+            if (self.discussion_state) |*state| state.omit(samples);
+            return;
+        }
+        self.reserveDiscussion() catch {
+            // Keep staged REST events; missing discussion storage cannot establish coverage.
+            if (self.discussion_state) |*state| state.omit(&.{});
+            return;
+        };
+        const state = &self.discussion_state.?;
+        if (samples[0].scope == .decision) state.bind(samples[0].scope.decision) catch {
+            // Without an owned root identity, this poll cannot compare against the previous PR view.
+            state.omit(&.{});
+            return;
+        };
+        var used: usize = 0;
+        for (samples) |discussion_sample| {
+            const staged = state.observe(discussion_sample, self.discussion_events[used..], &self.discussion_ids) catch {
+                // The entire scope is degraded. Its previous baseline and pending events survive.
+                state.disarm(discussion_sample.scope);
+                continue;
+            };
+            for (staged) |*event| self.stage(change, .{ .discussion = event });
+            used += staged.len;
+        }
+        state.omit(samples);
+    }
+
+    fn reserveDiscussion(self: *Watch) !void {
+        const capacity = self.staged_len + max_discussion_events + 1;
+        if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
+        if (self.discussion_events.len == 0) self.discussion_events = try self.allocator.alloc(discussion_compare.Event, max_discussion_events);
+        if (self.discussion_ids.buffer == null) self.discussion_ids.buffer = try self.allocator.alloc(u8, max_discussion_pending_bytes);
+        if (self.discussion_state == null) self.discussion_state = try discussion_compare.State.init(
+            self.allocator,
+            max_discussion_scopes,
+            max_discussion_records,
+            max_discussion_baseline_bytes,
+        );
     }
 
     fn observeMetadata(self: *Watch, change: Change, seen: *const Metadata) void {
@@ -585,6 +707,7 @@ pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const
         }) catch return error.NoSpaceLeft;
         switch (value.detail) {
             .head_changed, .title_edited, .description_edited => {},
+            .discussion => |event| writeDiscussion(&out, event) catch return error.NoSpaceLeft,
             .base_retargeted => |base| out.print(",\"repository_id\":{d},\"ref_id\":\"{x}\"", .{ base.repository_id, &base.ref }) catch return error.NoSpaceLeft,
             .conflict_changed => |state| out.print(",\"conflict\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
             .merge_state_changed => |state| out.print(",\"merge_state\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
@@ -599,6 +722,11 @@ pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const
             .conversation_lock_changed => |locked| out.writeAll(if (locked) ",\"locked\":true" else ",\"locked\":false") catch return error.NoSpaceLeft,
             .lifecycle_changed => |lifecycle| out.print(",\"lifecycle\":\"{s}\"", .{@tagName(lifecycle)}) catch return error.NoSpaceLeft,
             .reviews_changed => |reviews| out.print(",\"reviews\":\"{s}\"", .{@tagName(reviews)}) catch return error.NoSpaceLeft,
+            .workflow_coverage_changed => |coverage| out.print(",\"coverage\":\"{s}\"", .{@tagName(coverage)}) catch return error.NoSpaceLeft,
+            .workflow_attempt_changed => |attempt| {
+                out.print(",\"run_id\":{d},\"attempt\":{d},\"status\":\"{s}\"", .{ @backingInt(attempt.key.run), @backingInt(attempt.key.number), @tagName(attempt.status) }) catch return error.NoSpaceLeft;
+                if (attempt.conclusion) |conclusion| out.print(",\"conclusion\":\"{s}\"", .{@tagName(conclusion)}) catch return error.NoSpaceLeft;
+            },
             .check_changed => |transition| {
                 out.print(",\"source\":\"{s}\",\"id\":{d}", .{ @tagName(transition.check.state), transition.check.id }) catch return error.NoSpaceLeft;
                 try writeCheckState(&out, "", transition.check.state);
@@ -613,6 +741,51 @@ pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const
     }
     out.writeByte('}') catch return error.NoSpaceLeft;
     return out.buffered();
+}
+
+// Explicit projections keep the internal row and private edit inputs off the wire.
+fn writeDiscussion(out: *std.Io.Writer, event: *const discussion_compare.Event) std.Io.Writer.Error!void {
+    try out.print(",\"change\":\"{s}\",\"subject\":\"{s}\",\"details\":", .{ @tagName(event.change), @tagName(event.subject) });
+    switch (event.subject) {
+        .review_request => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .reviewer = wireActor(row.reviewer) }),
+        .review => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .state = row.state }),
+        .thread => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .resolved = row.resolved, .outdated = row.outdated }),
+        .conversation => |id| try writeDiscussionFields(out, .{ .id = id.bytes() }),
+        .inline_comment => |row| try writeDiscussionFields(out, .{
+            .id = row.id.bytes(),
+            .thread_id = row.thread.bytes(),
+            .review_id = if (row.review) |id| id.bytes() else null,
+            .reply_to_id = if (row.reply_to) |id| id.bytes() else null,
+        }),
+        .reaction => |row| try writeDiscussionFields(out, .{
+            .id = row.id.bytes(),
+            .target_kind = std.meta.activeTag(row.target),
+            .target_id = switch (row.target) {
+                inline else => |id| id.bytes(),
+            },
+            .emoji = row.emoji,
+            .actor = wireActor(row.actor),
+        }),
+        .decision => |decision| try writeDiscussionFields(out, .{ .decision = decision }),
+    }
+}
+
+fn wireActor(actor: ?discussion.Actor) ?struct { kind: @FieldType(discussion.Actor, "kind"), id: []const u8 } {
+    const value = actor orelse return null;
+    return .{ .kind = value.kind, .id = value.id.bytes() };
+}
+
+fn writeDiscussionFields(out: *std.Io.Writer, fields: anytype) std.Io.Writer.Error!void {
+    try std.json.Stringify.value(fields, .{}, out);
+}
+
+comptime {
+    std.debug.assert(@sizeOf(Change) <= 1024);
+    std.debug.assert(@sizeOf(Watch) <= 1024);
+    std.debug.assert(@sizeOf(discussion_compare.Event) <= 1024);
+    std.debug.assert(@sizeOf(discussion_compare.Record) <= 1024);
+    // Inline deletion has the largest projection, with four printable IDs.
+    std.debug.assert(4 * 2 * discussion.max_node_id_bytes + 512 <= max_resolution_bytes);
 }
 
 fn writeCheckState(out: *std.Io.Writer, prefix: []const u8, state: CheckState) error{NoSpaceLeft}!void {
@@ -1094,4 +1267,139 @@ test "PRW-210 one bounded observation stages all metadata changes and a queue re
     while (decision == .report) : (count += 1) decision = watcher.step(.{ .reported = .delivered });
     try std.testing.expectEqual(@as(usize, 1 + 8 + 4 * observation_page_size + 2), count);
     try std.testing.expect(decision == .wait_ms);
+}
+
+test "PRW-3 inline deletion retains exact owned references until acknowledgement" {
+    const allocator = std.testing.allocator;
+    var state = Watch.init(allocator, .loopback, 0);
+    defer state.deinit();
+    const size = discussion.max_node_id_bytes;
+    const raw = try allocator.alloc(u8, 4 * size);
+    @memset(raw[0..size], 'i');
+    @memset(raw[size..][0..size], 't');
+    @memset(raw[2 * size ..][0..size], 'v');
+    @memset(raw[3 * size ..][0..size], 'p');
+    raw[0] = '"';
+    raw[size] = '\\';
+    const thread = try discussion.ThreadId.parse(raw[size..][0..size]);
+    const row: discussion_compare.Record = .{ .inline_comment = .{
+        .id = try discussion.InlineId.parse(raw[0..size]),
+        .thread = thread,
+        .review = try discussion.ReviewId.parse(raw[2 * size ..][0..size]),
+        .reply_to = try discussion.InlineId.parse(raw[3 * size ..][0..size]),
+        .author = null,
+        .edited_at = null,
+    } };
+    var observed = sample(@splat(5), .open, &.{}, .complete);
+    const pull = try discussion.PullId.parse("pull");
+    const parent: discussion_compare.Record = .{ .thread = .{ .id = thread, .pull = pull, .resolved = false, .outdated = false, .resolved_by = null } };
+    var readings = [_]discussion_compare.Sample{
+        .{ .scope = .{ .thread = pull }, .visibility = 1, .coverage = .complete, .records = &.{parent} },
+        .{ .scope = .{ .inline_comment = thread }, .visibility = 1, .coverage = .complete, .records = &.{row} },
+    };
+    observed.observed.observation.discussion_samples = &readings;
+    try std.testing.expect(state.step(observed) == .wait_ms);
+    readings[1].records = &.{};
+    const decision = state.step(observed);
+    // At this point both the old baseline and the observation bytes are retired.
+    @memset(raw, 'x');
+    allocator.free(raw);
+    const removed = try expectReport(decision);
+    const event = removed.detail.discussion;
+    try std.testing.expectEqual(.removed, event.change);
+    try std.testing.expectEqualStrings(&([_]u8{'"'} ++ @as([size - 1]u8, @splat('i'))), event.subject.inline_comment.id.bytes());
+    try std.testing.expectEqualStrings(&([_]u8{'\\'} ++ @as([size - 1]u8, @splat('t'))), event.subject.inline_comment.thread.bytes());
+    try std.testing.expectEqualStrings(&@as([size]u8, @splat('v')), event.subject.inline_comment.review.?.bytes());
+    try std.testing.expectEqualStrings(&@as([size]u8, @splat('p')), event.subject.inline_comment.reply_to.?.bytes());
+    const first_buffer = try allocator.alloc(u8, max_resolution_bytes);
+    defer allocator.free(first_buffer);
+    const retry_buffer = try allocator.alloc(u8, max_resolution_bytes);
+    defer allocator.free(retry_buffer);
+    const first = try encodeOutcome(first_buffer, .{ .outcome = .changed, .change = removed });
+    try std.testing.expect(state.step(.{ .reported = .deferred }) == .retry_ms);
+    const retried = try expectReport(state.step(.retry_report));
+    try std.testing.expectEqualStrings(first, try encodeOutcome(retry_buffer, .{ .outcome = .changed, .change = retried }));
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, first, .{});
+    defer parsed.deinit();
+    const details = parsed.value.object.get("event").?.object.get("details").?.object;
+    try std.testing.expectEqualStrings(event.subject.inline_comment.id.bytes(), details.get("id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.thread.bytes(), details.get("thread_id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.review.?.bytes(), details.get("review_id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.reply_to.?.bytes(), details.get("reply_to_id").?.string);
+    try std.testing.expect(state.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(state.step(.retry_report) == .wait_ms);
+}
+
+test "PRW-ACTIONS superseded attempt and rerun report before a same-poll merge" {
+    var watcher = Watch.init(std.testing.allocator, .loopback, 0);
+    defer watcher.deinit();
+    const head: Digest = @splat(0xab);
+    const first: workflow_attempt.Attempt = .{ .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(1) }, .status = .in_progress, .conclusion = null };
+    var initial = sample(head, .open, &.{}, .complete);
+    initial.observed.observation.attempts = .{ .coverage = .complete, .current = &.{first} };
+    try std.testing.expect(watcher.step(initial) == .wait_ms);
+    var failed = first;
+    failed.status = .completed;
+    failed.conclusion = .failure;
+    var passed = failed;
+    passed.key.number = @fromBackingInt(2);
+    passed.conclusion = .success;
+    var terminal = sample(head, .merged, &.{}, .complete);
+    terminal.observed.observation.attempts = .{ .coverage = .complete, .current = &.{passed}, .exact = &.{failed} };
+    const failure = try expectReport(watcher.step(terminal));
+    try std.testing.expectEqualDeep(failed, failure.detail.workflow_attempt_changed);
+    const success = try expectReport(watcher.step(.{ .reported = .held }));
+    try std.testing.expectEqualDeep(passed, success.detail.workflow_attempt_changed);
+    var buf: [max_resolution_bytes]u8 = undefined;
+    const text = try encodeOutcome(&buf, .{ .outcome = .changed, .change = success });
+    try std.testing.expect(std.mem.endsWith(u8, text, "\"run_id\":46859965472,\"attempt\":2,\"status\":\"completed\",\"conclusion\":\"success\"}}"));
+    const ending = watcher.step(.{ .reported = .held }).end;
+    try std.testing.expectEqual(Outcome.merged, ending.outcome);
+    try std.testing.expectEqual(null, ending.change);
+}
+
+test "PRW-ACTIONS coverage changes report once on the same head without changing lifecycle outcomes" {
+    var watcher = Watch.init(std.testing.allocator, .loopback, 0);
+    defer watcher.deinit();
+    const head: Digest = @splat(1);
+    var covered = sample(head, .open, &.{}, .complete);
+    covered.observed.observation.attempts.coverage = .complete;
+    const incomplete = sample(head, .open, &.{}, .complete);
+    try std.testing.expect(watcher.step(covered) == .wait_ms);
+    const lost = try expectReport(watcher.step(incomplete));
+    try std.testing.expectEqual(.partial, lost.detail.workflow_coverage_changed);
+    var buf: [max_resolution_bytes]u8 = undefined;
+    const text = try encodeOutcome(&buf, .{ .outcome = .changed, .change = lost });
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"workflow_coverage_changed\"") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "\"coverage\":\"partial\"}}"));
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watcher.step(incomplete) == .wait_ms);
+    const restored = try expectReport(watcher.step(covered));
+    try std.testing.expectEqual(.complete, restored.detail.workflow_coverage_changed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    const hidden_head: Digest = @splat(9);
+    var recovering = Watch.init(std.testing.allocator, .loopback, 0);
+    defer recovering.deinit();
+    try std.testing.expect(recovering.step(sample(hidden_head, .open, &.{}, .complete)) == .wait_ms);
+    const finished: workflow_attempt.Attempt = .{
+        .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(2) },
+        .status = .completed,
+        .conclusion = .success,
+    };
+    var proof_gap = sample(hidden_head, .open, &.{}, .complete);
+    proof_gap.observed.observation.attempts = .{ .coverage = .complete, .attribution_incomplete = true, .current = &.{finished} };
+    const visible = try expectReport(recovering.step(proof_gap));
+    try std.testing.expectEqualDeep(finished, visible.detail.workflow_attempt_changed);
+    try std.testing.expect(recovering.step(.{ .reported = .delivered }) == .wait_ms);
+    proof_gap.observed.observation.attempts.attribution_incomplete = false;
+    try std.testing.expectEqual(.complete, (try expectReport(recovering.step(proof_gap))).detail.workflow_coverage_changed);
+    try std.testing.expect(recovering.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(recovering.step(proof_gap) == .wait_ms);
+    const new_head: Digest = @splat(2);
+    const changed = try expectReport(watcher.step(sample(new_head, .open, &.{}, .complete)));
+    try std.testing.expect(changed.detail == .head_changed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    var terminal = sample(new_head, .merged, &.{}, .complete);
+    terminal.observed.observation.attempts.coverage = .complete;
+    try std.testing.expectEqual(Outcome.merged, watcher.step(terminal).end.outcome);
 }

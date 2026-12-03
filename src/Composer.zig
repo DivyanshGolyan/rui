@@ -25,6 +25,8 @@ caret: bool = true,
 title: []const u8 = "",
 legend: vaxis.Style = .{},
 panel: ?vxfw.Widget = null,
+/// A control centred on the top edge, such as the way back to the feed's end; it takes the centre from the hidden-lines label.
+marker: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
 
 /// What a frame presents: the caps derive the styles, and the rest are the frame's facts.
@@ -56,9 +58,11 @@ pub fn present(self: *Self, props: Props) void {
     self.ascii = !caps.unicode;
 }
 
-/// Lays the composer out in an input area `area_height` rows tall with `panel` above the text; the text takes at most a third (draft_layout.cap).
-pub fn frame(self: *Self, panel: ?vxfw.Widget, area_height: u16) vxfw.Widget {
+/// Lays the composer out in an input area `area_height` rows tall with `panel` above the text and `marker` on the top edge;
+/// the text takes at most a third (draft_layout.cap).
+pub fn frame(self: *Self, panel: ?vxfw.Widget, marker: ?vxfw.Widget, area_height: u16) vxfw.Widget {
     self.panel = panel;
+    self.marker = marker;
     self.max_rows = layout.cap(area_height);
     return self.widget();
 }
@@ -130,13 +134,24 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const label_storage = try ctx.arena.create([64]u8);
     const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = "-" } else .{ .up = "↑", .down = "↓", .dot = "·" });
     const label_cells = vaxis.gwidth.gwidth(label, self.method);
-    const label_column: ?usize = if (!boxed) null else if (layout.labelColumn(label_cells, inner)) |column| column + side else null;
+    // The marker takes the centre with a ground cell each side; the hidden-lines label then starts after the ╭─.
+    const marker_drawn = if (!boxed) null else if (self.marker) |marker| try marker.draw(ctx.withConstraints(.{}, .{ .width = inner -| 2, .height = 1 })) else null;
+    const marker_column: ?usize = if (marker_drawn) |drawn| if (drawn.size.width == 0) null else layout.labelColumn(drawn.size.width + 2, inner) else null;
+    var marker_end: usize = side;
+    if (marker_column) |column| {
+        _ = window.child(.{ .x_off = @intCast(column + side), .height = 1 }).printSegment(.{ .text = " ", .style = self.legend }, .{ .wrap = .none });
+        _ = window.child(.{ .x_off = @intCast(column + side + 1 + marker_drawn.?.size.width), .height = 1 }).printSegment(.{ .text = " ", .style = self.legend }, .{ .wrap = .none });
+        marker_end = column + side + marker_drawn.?.size.width + 2 + 1;
+    }
+    const label_column: ?usize = if (!boxed) null else if (marker_column) |column|
+        (if (label_cells != 0 and side + label_cells + 1 <= column + side) side else null)
+    else if (layout.labelColumn(label_cells, inner)) |column| column + side else null;
     if (label_column) |column| {
         _ = window.child(.{ .x_off = @intCast(column), .height = 1 }).printSegment(.{ .text = label, .style = self.legend }, .{ .wrap = .none });
     }
     if (boxed and self.title.len != 0) {
         // The name starts no further left than the ─ after the ╭.
-        const first_free: usize = if (label_column) |column| column + label_cells + 1 else side;
+        const first_free: usize = @max(marker_end, if (label_column) |column| column + label_cells + 1 else side);
         // The name ends before the ─ that meets the ╮, so its last cell is width - 3.
         const right_end: usize = width - 2;
         const room = right_end -| first_free;
@@ -149,7 +164,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = @import("part_text.zig").first_image, .style = self.quiet }, .{ .wrap = .none });
     if (!self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
     if (self.caret) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
-    if (panel) |drawn| surface.children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = rule, .col = side }, .surface = drawn }});
+    var children: [2]vxfw.SubSurface = undefined;
+    var count: usize = 0;
+    if (panel) |drawn| {
+        children[count] = .{ .origin = .{ .row = rule, .col = side }, .surface = drawn };
+        count += 1;
+    }
+    if (marker_column) |column| {
+        children[count] = .{ .origin = .{ .row = 0, .col = @intCast(column + side + 1) }, .surface = marker_drawn.?, .z_index = 1 };
+        count += 1;
+    }
+    if (count != 0) surface.children = try ctx.arena.dupe(vxfw.SubSurface, children[0..count]);
     return surface;
 }
 
@@ -348,7 +373,7 @@ fn composerTheme() !void {
                     composer.present(.{ .caps = caps, .editor = &editor, .placeholder = placeholder, .caret = caret });
                     const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
                     try std.testing.expectEqual(@as(u16, if (has_draft) 5 else 3), surface.size.height);
-                    // The closed line box sits on the page ground: no cell takes a raised fill.
+                    // The closed line box sits on the page ground: no cell takes a fill of its own.
                     for (0..width) |col| for (0..surface.size.height) |row| {
                         try std.testing.expectEqual(ground.bg, surface.readCell(col, row).style.bg);
                     };
@@ -429,8 +454,8 @@ test "Composer measures panels once between its rules without changing draft or 
         var panel: Panel = .{ .rows = rows };
         var composer: Self = .{ .editor = &editor };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
-        const before = try composer.frame(null, 6).draw(ctx);
-        const after = try composer.frame(panel.widget(), 6).draw(ctx);
+        const before = try composer.frame(null, null, 6).draw(ctx);
+        const after = try composer.frame(panel.widget(), null, 6).draw(ctx);
         const child = after.children[0];
         // A closed box needs three rows and five columns; the panel sits two columns in (side line plus ground) when it is drawn.
         const closed = height >= 3 and width >= 5;
@@ -466,8 +491,8 @@ test "Composer frame caps the text at a third of the input area" {
     var composer: Self = .{ .editor = &editor };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 20 }, .cell_size = .{} };
     // The text takes min(draft rows, draft_layout.cap(area)) rows between two rules: a 12-row area caps it at 4, a 30-row area at 10.
-    try std.testing.expectEqual(@as(u16, 4 + 2), (try composer.frame(null, 12).draw(ctx)).size.height);
-    try std.testing.expectEqual(@as(u16, 10 + 2), (try composer.frame(null, 30).draw(ctx)).size.height);
+    try std.testing.expectEqual(@as(u16, 4 + 2), (try composer.frame(null, null, 12).draw(ctx)).size.height);
+    try std.testing.expectEqual(@as(u16, 10 + 2), (try composer.frame(null, null, 30).draw(ctx)).size.height);
 }
 
 pub fn testMessageLayout() !void {
@@ -506,6 +531,43 @@ fn composerHiddenCounts() !void {
         try std.testing.expectEqual(case.cursor, editor.cursor());
         try std.testing.expectEqualStrings(draft, editor.text());
     }
+}
+
+test "SUI-249 the way back sits centred on the top edge, and the hidden-lines label moves to the start of the edge beside it" {
+    const draft = "one\ntwo\nthree\nfour\nfive\nsix";
+    var bytes: [draft.len]u8 = undefined;
+    var editor: Editor = .initText(&bytes, draft, draft.len);
+    const marker: vxfw.Text = .{ .text = "↓ 3 new" };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u16{ 12, 24, 46, 80, 140 }) |width| for ([_]bool{ false, true }) |hidden| {
+        editor.setCursor(if (hidden) draft.len else 0);
+        var composer: Self = .{ .editor = &editor, .title = "Retry deadline info" };
+        const height: u16 = if (hidden) 5 else 8;
+        const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
+        const surface = try composer.frame(null, marker.widget(), height).draw(ctx);
+        const inner = width - 2 * box_side;
+        // The marker and a ground cell each side are centred in the cells between the two side columns, so ─ meets them on both sides.
+        const column: ?usize = layout.labelColumn(7 + 2, inner);
+        const drawn: ?vxfw.SubSurface = for (surface.children) |child| {
+            if (child.surface.widget.eql(marker.widget())) break child;
+        } else null;
+        try std.testing.expectEqual(column != null, drawn != null);
+        var row_storage: [1024]u8 = undefined;
+        const top = rowCells(surface, 0, 0, width, &row_storage);
+        if (column) |at| {
+            try std.testing.expectEqual(@as(i17, @intCast(at + box_side + 1)), drawn.?.origin.col);
+            try std.testing.expectEqual(@as(i17, 0), drawn.?.origin.row);
+            try std.testing.expectEqualStrings(" ", surface.readCell(@intCast(at + box_side), 0).char.grapheme);
+            try std.testing.expectEqualStrings(" ", surface.readCell(@intCast(at + box_side + 1 + 7), 0).char.grapheme);
+            // A scrolled draft's label starts after "╭─" when it fits before the marker; it never takes the centre or overlaps the name.
+            const label_shown = std.mem.indexOf(u8, top, "↑ 3 more lines");
+            if (label_shown) |at_byte| try std.testing.expectEqual(@as(usize, "╭─".len), at_byte);
+            if (!hidden) try std.testing.expect(label_shown == null);
+            try std.testing.expect(std.mem.indexOf(u8, top, "Retry deadline") == null or std.mem.indexOf(u8, top, "Retry deadline").? > std.mem.indexOf(u8, top, "─ ").?);
+        }
+        try std.testing.expectEqualStrings(draft, editor.text());
+    };
 }
 
 fn rowCells(surface: vxfw.Surface, row: u16, from: u16, to: u16, out: []u8) []const u8 {

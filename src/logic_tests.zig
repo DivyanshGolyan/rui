@@ -76,10 +76,17 @@ const cores = .{
     .{ "feed_reads.zig", @import("feed_reads.zig") },
     .{ "find_tools_words.zig", @import("find_tools_words.zig") },
     .{ "first_line.zig", @import("first_line.zig") },
+    .{ "github_discussion.zig", @import("github_discussion.zig") },
+    .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
     .{ "github_pr_watch.zig", @import("github_pr_watch.zig") },
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
+    .{ "github_rest_link.zig", @import("github_rest_link.zig") },
     .{ "github_watch_origin.zig", @import("github_watch_origin.zig") },
+    .{ "github_workflow_attempt.zig", @import("github_workflow_attempt.zig") },
+    .{ "github_workflow_attempt_baseline.zig", @import("github_workflow_attempt_baseline.zig") },
+    .{ "github_workflow_poll.zig", @import("github_workflow_poll.zig") },
+    .{ "github_workflow_requests.zig", @import("github_workflow_requests.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
@@ -249,6 +256,8 @@ test {
     _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
+    _ = @import("github_discussion_compare_test.zig");
+    _ = @import("github_discussion_fetch.zig");
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
     _ = @import("history_memo.zig");

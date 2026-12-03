@@ -1254,7 +1254,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     self.drawn.hits = hits.items;
     if (!focused_visible) self.drawn.focused = null;
-    return Dialog.lay(ctx, self.widget(), look, child, size);
+    return Dialog.lay(ctx, self.widget(), look, child, size, .{});
 }
 
 fn palette(self: *const Self) Dialog.Look {
@@ -2920,7 +2920,7 @@ test "Sign-in lays every cell of its dialog on its own ground on every page, foc
     };
 }
 
-test "Sign-in draws its card in the app's current skin and depth, as the scrim beneath it does" {
+test "Sign-in draws its card and the cleared screen around it in the app's current skin and depth" {
     var caps: Caps = .{};
     var page: Self = .{ .caps = &caps };
     for ([_]?@import("overview_view.zig").Rgb{ null, .{ 0xf4, 0xef, 0xe2 } }) |background| for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
@@ -2929,12 +2929,11 @@ test "Sign-in draws its card in the app's current skin and depth, as the scrim b
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const drawn = try testingDraw(&page, arena.allocator(), 80, 24);
+        const ground = @import("widget_style.zig").of(caps, .{});
+        try std.testing.expect(drawn.readCell(0, 0).style.bg.eql(ground.bg));
         const laid = drawn.children[1].surface;
-        const raised = @import("widget_style.zig").of(caps, .{ .background = .raised });
-        const backdrop = @import("widget_style.zig").backdrop(caps);
-        try std.testing.expect(laid.readCell(1, 1).style.bg.eql(raised.bg));
-        try std.testing.expect(laid.readCell(0, 0).style.bg.eql(backdrop.bg));
-        try std.testing.expect(!raised.bg.eql(backdrop.bg));
+        try std.testing.expect(laid.readCell(1, 1).style.bg.eql(ground.bg));
+        try std.testing.expect(laid.readCell(0, 0).style.fg.eql(@import("widget_style.zig").frame(caps, .top_left, true).style.fg));
     };
 }
 

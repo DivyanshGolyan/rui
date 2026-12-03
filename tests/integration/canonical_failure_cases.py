@@ -353,6 +353,9 @@ def interactive_cases(state, binding=False, null_code=False):
                     assert len(proxy.exchanges) == 1 and proxy.mutations == [("/v1/message", accepted_request)]
                     proxy.rewrite = None
                     proxy.route = route
+                    # The chat reads only when its Session changes, so a Label change starts the fatal read.
+                    relabeled = invoke(home, "session", "configure", "--store", store, "--session", session, "--label", "fatal read")
+                    assert relabeled.returncode == 0, relabeled
                 if binding and line is not None:
                     marker = reason if route == "/v1/configure" else "Decision not confirmed" if route == "/v1/control/permission-decision" else "Not confirmed"
                     deadline = time.monotonic() + 15

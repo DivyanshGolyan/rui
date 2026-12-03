@@ -314,6 +314,11 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    // Every key reaches capture first, so a key hides every hover here, whichever widget then handles it.
+    if (routed == .key_press) {
+        @import("widgets/Hover.zig").keyPressed();
+        ctx.redraw = true;
+    }
     if (routed == .mouse) if (try self.captureSelection(ctx, routed.mouse)) return;
     if (routed == .mouse and (routed.mouse.type == .press or routed.mouse.type == .motion)) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
     var input: app_input.Input = switch (routed) {
@@ -542,10 +547,10 @@ test "SUI-4 split pane focus dims only the inactive chat or sidebar" {
 
     root.input.layer = .settings;
     frame = try drawAt(&root, arena.allocator(), 140, 26);
-    try std.testing.expectEqual(@as(usize, 2), frame.children.len);
-    const backdrop = @import("widget_style.zig").backdrop(root.appCaps());
-    for (frame.children[0].surface.buffer) |cell| try std.testing.expect(cell.style.eql(backdrop));
-    try std.testing.expect(containsWidget(frame.children[1].surface, root.settings_page.widget()));
+    try std.testing.expectEqual(@as(usize, 1), frame.children.len);
+    const ground = @import("widget_style.zig").of(root.appCaps(), .{});
+    for (frame.children[0].surface.buffer) |cell| try std.testing.expect(cell.style.eql(ground));
+    try std.testing.expect(containsWidget(frame.children[0].surface, root.settings_page.widget()));
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -558,7 +563,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     };
     const signing = self.input.layer.signInOpen();
     const covering = signing or self.input.layer.settingsOpen();
-    const children = try ctx.arena.alloc(vxfw.SubSurface, if (covering) 2 else 1);
+    const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     const wide = size.width >= split_at;
     const background_pane = app_input.backgroundPane(self.input, self.session != null, wide);
     const layout: Layout = if (covering) .{ .pane = background_pane, .split = wide and background_pane != .overview } else self.chooseLayout();
@@ -589,37 +594,18 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             break;
         };
     }
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (covering) try faded(ctx, child, @import("widget_style.zig").backdrop(self.appCaps()), self.backgroundWidget()) else child };
     self.projectFocus(child, layout);
-    if (covering) {
-        children[1] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
-    }
+    // A dialog clears the screen: the pane behind is still laid out for focus, but only the dialog is shown.
+    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
     self.frames += 1;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
-}
-
-fn faded(ctx: vxfw.DrawContext, screen: vxfw.Surface, backdrop: vaxis.Style, outside: vxfw.Widget) std.mem.Allocator.Error!vxfw.Surface {
-    const size = ctx.max.size();
-    var scratch = try vaxis.Screen.init(ctx.cell_arena, .{ .cols = size.width, .rows = size.height, .x_pixel = 0, .y_pixel = 0 });
-    const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.size.width, .height = screen.size.height, .screen = &scratch };
-    try screen.render(window, outside);
-    const flat = try vxfw.Surface.init(ctx.cell_arena, outside, size);
-    for (flat.buffer, scratch.buf) |*cell, drawn| cell.* = .{ .char = drawn.char, .style = backdrop };
-    return flat;
 }
 
 fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {
     const look: Dialog.Look = .of(self.appCaps());
     const fit = Dialog.bound(size);
-    const footer_height: u16 = @intFromBool(fit.height > 1);
-    const body = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height - footer_height }));
-    var content = try vxfw.Surface.init(ctx.cell_arena, self.backgroundWidget(), .{ .width = fit.width, .height = body.size.height + footer_height });
-    @memset(content.buffer, .{ .style = look.ground });
-    const parts = try ctx.arena.alloc(vxfw.SubSurface, @as(usize, 1) + footer_height);
-    parts[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = body };
-    if (footer_height == 1) parts[1] = .{ .origin = .{ .row = @intCast(body.size.height), .col = 0 }, .surface = try self.settings_page.footerWidget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = 1 })) };
-    content.children = parts;
-    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size);
+    const content = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height }));
+    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size, AppSettings.edges);
 }
 
 fn backgroundWidget(self: *Self) vxfw.Widget {
@@ -824,10 +810,9 @@ test "App root opens settings in both layouts and Escape closes the choice, then
         try std.testing.expect(ctx.cmds.items[0].request_focus.eql(root.settings_page.widget()));
         try std.testing.expectEqual(width >= split_at, root.listVisible());
         const opened = try root.widget().draw(draw_context);
-        try std.testing.expectEqual(@as(usize, 2), opened.children.len);
-        try std.testing.expectEqual(@as(usize, 0), opened.children[0].surface.children.len);
-        try std.testing.expect(inert(opened.children[1].surface.widget));
-        try std.testing.expect(containsWidget(opened.children[1].surface, root.settings_page.widget()));
+        try std.testing.expectEqual(@as(usize, 1), opened.children.len);
+        try std.testing.expect(inert(opened.children[0].surface.widget));
+        try std.testing.expect(containsWidget(opened.children[0].surface, root.settings_page.widget()));
 
         const escape: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.escape } };
         root.settings_page.select(.keys);
@@ -1208,7 +1193,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
     };
 }
 
-test "Settings opens as a dialog over the faded screen, and Sign-in from it takes its place" {
+test "Settings opens as a dialog on a cleared screen, and Sign-in from it takes its place" {
     const background: vxfw.Text = .{ .text = "Retained draft" };
     var page: @import("SignIn.zig") = .{};
     var root: Self = .{ .overview = background.widget(), .list = background.widget(), .sign_in = page.widget() };
@@ -1217,12 +1202,10 @@ test "Settings opens as a dialog over the faded screen, and Sign-in from it take
         defer arena.deinit();
         root.input.layer = if (signing) .{ .sign_in = .{ .over = .settings } } else .settings;
         const drawn = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} });
-        try std.testing.expectEqual(@as(usize, 2), drawn.children.len);
-        const screen = drawn.children[0].surface;
-        try std.testing.expectEqual(@as(usize, 0), screen.children.len);
-        for (screen.buffer) |cell| try std.testing.expect(cell.style.eql(@import("widget_style.zig").backdrop(.{})));
-        if (size.width >= 14) for ("Retained draft", 0..) |byte, col| try std.testing.expectEqual(byte, screen.buffer[col].char.grapheme[0]);
-        const layer = drawn.children[1].surface;
+        // Only the dialog is drawn: nothing of the covered screen, not even its text, shows behind it.
+        try std.testing.expectEqual(@as(usize, 1), drawn.children.len);
+        const layer = drawn.children[0].surface;
+        for (layer.buffer) |cell| try std.testing.expect(std.mem.eql(u8, cell.char.grapheme, " ") and cell.style.eql(@import("widget_style.zig").of(.{}, .{})));
         try std.testing.expectEqual(size, layer.size);
         try std.testing.expectEqual(!signing, containsWidget(layer, root.settings_page.widget()));
         try std.testing.expectEqual(signing, layer.widget.eql(page.widget()));
@@ -1232,16 +1215,36 @@ test "Settings opens as a dialog over the faded screen, and Sign-in from it take
         const content = layer.children[0];
         try std.testing.expect(content.surface.size.width <= Dialog.max_width);
         try std.testing.expectEqual(Dialog.origin(size, content.surface.size), content.origin);
-        const raised = Dialog.Look.of(.{}).ground;
-        for (content.surface.buffer) |cell| try std.testing.expect(cell.style.bg.eql(raised.bg));
+        const ground = Dialog.Look.of(.{}).ground;
+        for (content.surface.buffer) |cell| try std.testing.expect(cell.style.bg.eql(ground.bg));
     };
 }
 
-test "Sign-in is centered above the covered screen across every small bound" {
+test "App root hides every hover on a key press before any widget handles the key, as Settings and Chat info shortcuts do" {
+    const Hover = @import("widgets/Hover.zig");
+    const background: vxfw.Text = .{ .text = "Retained draft" };
+    var root: Self = .{ .overview = background.widget(), .list = background.widget(), .input = .{ .layer = .settings } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const rect: Hover.Rect = .{ .row = 2, .width = 4 };
+    const motion: vxfw.Event = .{ .mouse = .{ .col = 1, .row = 2, .button = .none, .mods = .{}, .type = .motion } };
+    for ([_]vaxis.Key{ .{ .codepoint = vaxis.Key.down }, .{ .codepoint = vaxis.Key.left }, .{ .codepoint = vaxis.Key.tab }, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .{ .codepoint = 'a', .text = "a" } }) |key| {
+        var hover: Hover = .{ .targets = &.{rect} };
+        try hover.handleEvent(&ctx, motion);
+        try std.testing.expect(hover.contains(rect));
+        ctx.redraw = false;
+        try root.widget().captureEvent(&ctx, .{ .key_press = key });
+        try std.testing.expect(!hover.contains(rect));
+        try std.testing.expect(ctx.redraw);
+        ctx.consume_event = false;
+    }
+}
+
+test "Sign-in is centred on the cleared screen across every small bound" {
     const background: vxfw.Text = .{ .text = "Retained draft" };
     var caps: @import("terminal.zig").Caps = .{};
     var page: @import("SignIn.zig") = .{ .caps = &caps };
-    const raised = @import("widget_style.zig").of(page.caps.*, .{ .background = .raised });
     var root: Self = .{ .overview = background.widget(), .list = background.widget(), .sign_in = page.widget(), .input = .{ .layer = .{ .sign_in = .{ .over = .main } } } };
     for ([_]bool{ false, true }) |unicode| {
         caps.unicode = unicode;
@@ -1249,18 +1252,13 @@ test "Sign-in is centered above the covered screen across every small bound" {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const surface = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
-            try std.testing.expectEqual(@as(usize, 2), surface.children.len);
-            try std.testing.expect(inert(surface.children[0].surface.widget));
-            const cover = surface.children[1].surface;
+            try std.testing.expectEqual(@as(usize, 1), surface.children.len);
+            const cover = surface.children[0].surface;
             if (width == 0 or height == 0) continue;
-            const screen = surface.children[0].surface;
-            try std.testing.expectEqual(@as(usize, screen.size.width) * screen.size.height, screen.buffer.len);
-            try std.testing.expectEqual(@as(usize, 0), screen.children.len);
-            for (screen.buffer) |cell| try std.testing.expect(cell.style.eql(@import("widget_style.zig").backdrop(.{})));
-            if (width >= 14) for ("Retained draft", 0..) |byte, col| try std.testing.expectEqual(byte, screen.buffer[col].char.grapheme[0]);
-            try std.testing.expectEqual(@as(usize, if (width >= 40 and height >= 10) 0 else width * height), cover.buffer.len);
+            const ground = @import("widget_style.zig").of(page.caps.*, .{});
+            try std.testing.expectEqual(width * height, cover.buffer.len);
             for (cover.buffer) |cell| {
-                try std.testing.expect(cell.style.eql(raised));
+                try std.testing.expect(cell.style.eql(ground));
                 try std.testing.expect(cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " "));
             }
             try std.testing.expectEqual(vxfw.Size{ .width = @intCast(width), .height = @intCast(height) }, cover.size);
@@ -1269,22 +1267,19 @@ test "Sign-in is centered above the covered screen across every small bound" {
             try std.testing.expectEqual(@as(usize, if (framed) 2 else 1), cover.children.len);
             if (framed) {
                 const edge = cover.children[1];
-                const top = if (unicode) "▁" else "-";
-                const bottom = if (unicode) "▔" else "-";
-                const left = if (unicode) "▕" else "|";
-                const right = if (unicode) "▏" else "|";
+                const line = @import("widget_style.zig").frame;
                 const w = edge.surface.size.width;
                 const h = edge.surface.size.height;
                 try std.testing.expect(edge.z_index < dialog.z_index);
                 try std.testing.expectEqual(dialog.origin.row - 2, edge.origin.row);
                 try std.testing.expectEqual(dialog.origin.col - 3, edge.origin.col);
                 try std.testing.expectEqual(vxfw.Size{ .width = dialog.surface.size.width + 6, .height = dialog.surface.size.height + 4 }, edge.surface.size);
-                for ([_]usize{ 0, w - 1 }) |col| try std.testing.expect(edge.surface.buffer[col].char.grapheme.len == 0 or std.mem.eql(u8, edge.surface.buffer[col].char.grapheme, " "));
-                try std.testing.expectEqualStrings(top, edge.surface.readCell(1, 0).char.grapheme);
-                try std.testing.expectEqualStrings(bottom, edge.surface.readCell(w - 2, h - 1).char.grapheme);
-                try std.testing.expectEqualStrings(left, edge.surface.readCell(0, 2).char.grapheme);
-                try std.testing.expectEqualStrings(right, edge.surface.readCell(w - 1, 2).char.grapheme);
-                try std.testing.expect(edge.surface.readCell(0, 0).char.grapheme.len == 0 or std.mem.eql(u8, edge.surface.readCell(0, 0).char.grapheme, " "));
+                // The composer's closed box, lit: the keyboard is in the dialog.
+                try std.testing.expectEqualStrings(line(page.caps.*, .top_left, true).char.grapheme, edge.surface.readCell(0, 0).char.grapheme);
+                try std.testing.expectEqualStrings(line(page.caps.*, .horizontal, true).char.grapheme, edge.surface.readCell(1, 0).char.grapheme);
+                try std.testing.expectEqualStrings(line(page.caps.*, .bottom_right, true).char.grapheme, edge.surface.readCell(w - 1, h - 1).char.grapheme);
+                try std.testing.expectEqualStrings(line(page.caps.*, .vertical, true).char.grapheme, edge.surface.readCell(0, 2).char.grapheme);
+                try std.testing.expect(edge.surface.readCell(1, 0).style.eql(line(page.caps.*, .horizontal, true).style));
                 try std.testing.expect(edge.origin.row >= 0 and edge.origin.col >= 0);
                 try std.testing.expect(edge.origin.row + edge.surface.size.height <= height and edge.origin.col + edge.surface.size.width <= width);
                 if (!unicode) for (edge.surface.buffer) |cell| for (cell.char.grapheme) |byte| try std.testing.expect(byte < 128);
@@ -1296,81 +1291,6 @@ test "Sign-in is centered above the covered screen across every small bound" {
             if (!unicode) for (dialog.surface.buffer) |cell| for (cell.char.grapheme) |byte| try std.testing.expect(byte < 128);
         };
     }
-}
-
-test "Sign-in fades the covered screen onto the scrim of the caps app settings draws with" {
-    const Backend = struct {
-        fn read(_: *anyopaque) !@import("preferences.zig").Values {
-            return .{};
-        }
-        fn save(_: *anyopaque, _: @import("preferences.zig").Edit) !void {}
-        fn saveState(_: *anyopaque) AppSettings.SaveState {
-            return .pending;
-        }
-        fn upgrade(_: *anyopaque) !void {}
-        fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
-            return null;
-        }
-        fn caps(_: *anyopaque) Caps {
-            return .{ .depth = .direct, .background = .{ 0xf4, 0xef, 0xe2 } };
-        }
-    };
-    var context: u8 = 0;
-    const background: vxfw.Text = .{ .text = "Covered" };
-    var page: @import("SignIn.zig") = .{};
-    var root: Self = .{
-        .overview = background.widget(),
-        .list = background.widget(),
-        .sign_in = page.widget(),
-        .settings_page = .{ .backend = .{ .context = &context, .read = Backend.read, .save = Backend.save, .save_state = Backend.saveState, .upgrade = Backend.upgrade, .run = Backend.run, .caps = Backend.caps } },
-        .input = .{ .layer = .{ .sign_in = .{ .over = .main } } },
-    };
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const surface = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
-    const day = @import("widget_style.zig").backdrop(Backend.caps(&context));
-    try std.testing.expect(!day.eql(@import("widget_style.zig").backdrop(.{})));
-    try std.testing.expectEqual(@import("widget_style.zig").line(Backend.caps(&context), .horizontal).style.fg, day.fg);
-    try std.testing.expect(surface.children[0].surface.buffer.len > 0);
-    for (surface.children[0].surface.buffer) |cell| try std.testing.expect(cell.style.eql(day));
-}
-
-test "A faded screen holds what rendering shows: children above their parents in z order, clipped to them" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 4, .height = 2 }, .cell_size = .{} };
-    const blank: vxfw.Text = .{ .text = "" };
-    const none = blank.widget();
-    const Fill = struct {
-        fn of(allocator: std.mem.Allocator, size: vxfw.Size, glyph: []const u8, style: vaxis.Style) !vxfw.Surface {
-            const text: vxfw.Text = .{ .text = "" };
-            const surface = try vxfw.Surface.init(allocator, text.widget(), size);
-            @memset(surface.buffer, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = style });
-            return surface;
-        }
-    };
-    const inner = try Fill.of(a, .{ .width = 3, .height = 3 }, "c", .{ .bold = true });
-    var parent = try Fill.of(a, .{ .width = 2, .height = 2 }, "b", .{ .reverse = true });
-    const low = try Fill.of(a, .{ .width = 1, .height = 1 }, "z", .{});
-    parent.children = try a.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 1, .col = 1 }, .surface = inner }});
-    const children = try a.dupe(vxfw.SubSurface, &.{
-        .{ .origin = .{ .row = 0, .col = 2 }, .surface = parent, .z_index = 1 },
-        .{ .origin = .{ .row = 0, .col = 2 }, .surface = low, .z_index = 0 },
-        .{ .origin = .{ .row = -1, .col = -1 }, .surface = try Fill.of(a, .{ .width = 2, .height = 2 }, "n", .{}) },
-    });
-    var screen = try Fill.of(a, .{ .width = 4, .height = 2 }, "a", .{ .fg = .{ .index = 3 } });
-    screen.widget = none;
-    screen.children = children;
-    const backdrop: vaxis.Style = .{ .fg = .{ .index = 8 } };
-    var root: Self = .{ .overview = none, .list = none };
-    const flat = try faded(ctx, screen, backdrop, root.widget());
-    var text: [8]u8 = undefined;
-    for (flat.buffer, 0..) |cell, i| {
-        text[i] = cell.char.grapheme[0];
-        try std.testing.expect(cell.style.eql(backdrop));
-    }
-    try std.testing.expectEqualStrings("nabb" ++ "aabc", &text);
 }
 
 test "SUI-142 Root routes captured selection through divider and footer with one active handler" {
@@ -1452,7 +1372,7 @@ test "Sign-in captures every mouse action above settings without background acti
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const surface = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 100, .height = 30 }, .cell_size = .{} });
-    const api = Find.label(surface.children[1].surface, "API key") orelse return error.TestUnexpectedResult;
+    const api = Find.label(surface.children[0].surface, "API key") orelse return error.TestUnexpectedResult;
     try std.testing.expect(api.row > 0 and api.col > 0);
     for (std.enums.values(vaxis.Mouse.Type)) |kind| for (std.enums.values(vaxis.Mouse.Button)) |button| {
         const before = std.meta.activeTag(page.state.page);

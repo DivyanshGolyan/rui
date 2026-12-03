@@ -1814,10 +1814,7 @@ def first_click_watch_cases(root, binary, releases):
                                 screen.contains("up to date")
                                 assert not archive.entered.is_set()
                             elif outcome == "error":
-                                if columns == 140:
-                                    screen.contains("couldn't reach GitHub")
-                                else:
-                                    screen.contains("Update failed")
+                                screen.contains("couldn't reach GitHub")
                                 assert not archive.entered.is_set()
                             else:
                                 screen.until(lookup.entered.is_set, "explicit check held at latest release")

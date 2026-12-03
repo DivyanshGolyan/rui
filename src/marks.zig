@@ -43,6 +43,8 @@ pub const Cause = struct {
     words: []const u8,
     place: ?[]const u8 = null,
     retry: bool = false,
+    /// The failure's own report says why, in Rui's or the provider's words, and is shown after the cause.
+    detail: bool = false,
 };
 
 pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
@@ -57,8 +59,8 @@ pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
         .sign_in => .{ .words = "Sign-in expired", .place = "Settings" },
         .api_key => .{ .words = "API key rejected", .place = "Settings" },
         .overflow => .{ .words = "Context full" },
-        .unreachable_provider => .{ .words = "Provider unreachable", .retry = true },
-        .retries_exhausted => .{ .words = "Retries ran out", .retry = true },
+        .unreachable_provider => .{ .words = "Provider unreachable", .retry = true, .detail = true },
+        .retries_exhausted => .{ .words = "Retries ran out", .retry = true, .detail = true },
         .interrupted => .{ .words = turn_ending.TurnEnding.stopped.words().? },
         .refused => .{ .words = "Provider refused the request", .retry = true },
         .other => .{ .words = "That didn't work", .retry = true },

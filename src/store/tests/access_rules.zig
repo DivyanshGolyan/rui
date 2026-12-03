@@ -30,6 +30,7 @@ test "Store entry points queue and fence only through canonical access" {
     const sources = .{
         @embedFile("../Store.zig"),
         @embedFile("../access.zig"),
+        @embedFile("../opening.zig"),
         @embedFile("../archive_tests.zig"),
         @embedFile("../pin_tests.zig"),
         @embedFile("../creator_tests.zig"),
@@ -118,6 +119,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../sqlite_tests/configuration.zig"),
         @embedFile("../sqlite_tests/constraints.zig"),
         @embedFile("../sqlite_tests/content.zig"),
+        @embedFile("../sqlite_tests/content_unavailable.zig"),
         @embedFile("../sqlite_tests/context_window.zig"),
         @embedFile("../sqlite_tests/context_window_migration.zig"),
         @embedFile("../sqlite_tests/controls.zig"),

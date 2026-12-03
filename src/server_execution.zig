@@ -2884,7 +2884,7 @@ fn completeTransfer(
                     .transfer = if (completion.outcome == .response_capture_failed) .capture_failed else .interrupted,
                 }, .{ .binding = owner.binding, .code = code, .request_id = active.transfer.requestId() });
                 const unanswered: store_module.ModelFailure = if (transport_policy.unansweredWords(completion.outcome)) |words|
-                    .{ .unanswered = .{ .code = code, .report = .ofMessage(words) } }
+                    .{ .unanswered = .{ .code = code, .report = unansweredReport(if (routed) |key| key.provider.slice() else null, words) } }
                 else
                     .{ .uncorrelated = code };
                 settleFailure(run, owner.token, owner.binding, unanswered, disposition);
@@ -2894,6 +2894,18 @@ fn completeTransfer(
     active.transfer.deinit();
     retireAnsweredResponse(&answered_response);
     finishCustodyNow(run, slot);
+}
+
+/// The turn's report names the connection that failed, so a later change of the chat's connection cannot rename it.
+fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_report.Report {
+    var line: [@import("connection.zig").max_name_bytes + 2 + 64]u8 = undefined;
+    const text = if (connection_name) |name| std.fmt.bufPrint(&line, "{s}: {s}", .{ name, words }) catch words else words;
+    return .ofMessage(text);
+}
+
+test "an unanswered failure's report names the connection that failed" {
+    try std.testing.expectEqualStrings("openai: connection refused", unansweredReport("openai", "connection refused").message.text.slice());
+    try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
 fn failureClass(
@@ -4061,7 +4073,7 @@ test "cleanup publication follows complete execution retirement" {
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try store_module.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
     const arguments = "{\"description\":\"Print test marker\",\"cmd\":\"printf x\",\"timeout_ms\":1000}";
     const content = try store_module.testingPublicProjection(&storage, &tmp, &.{.{
@@ -4522,7 +4534,7 @@ test "compound admission preflight releases transient custody and cancels its re
         var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite3", .{root});
         var storage: store_module.Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try store_module.opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         const session = try store_module.testing.configureTestSession(&storage, "preflight-config");
         try store_module.testing.answerTestTurn(&storage, &tmp, session.slice(), "preflight-prior", &.{.{ .encoded = "prior", .decoded = "prior" }});
@@ -4646,7 +4658,7 @@ test "no-work admission restores only its temporary custody reservation" {
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite3", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
 
     const Kind = enum { bash, retry, message, tool_continuation };
@@ -4723,7 +4735,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
             const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
             var storage: store_module.Store = undefined;
-            try storage.open(std.testing.io, database, root);
+            try store_module.opening.open(&storage, std.testing.io, database, root);
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
@@ -4950,7 +4962,7 @@ test "preparing slots belong to their live preparations" {
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try store_module.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
@@ -5362,7 +5374,7 @@ test "an encode failure settles unanswered and releases request scratch" {
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
         var storage: store_module.Store = undefined;
-        try storage.open(std.testing.io, database, root);
+        try store_module.opening.open(&storage, std.testing.io, database, root);
         defer storage.close() catch unreachable;
         var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
         var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
@@ -5682,7 +5694,7 @@ test "catalog answer slims saves and a 304 keeps its generation and facts" {
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/catalog.sqlite3", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     const fixture = "{\"openai\":{\"models\":{\"catalog-test\":{\"limit\":{\"context\":123}}}}}";
     var work: ListingWork = .{ .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };

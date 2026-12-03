@@ -1,4 +1,5 @@
 {
+  "active_capacity": 4,
   "sizes": [
     "140x40",
     "46x30"
@@ -807,7 +808,7 @@
       "steps": [{"wait": "Chats  Archived"}],
       "expect": ["Chats  Archived", "Settings"],
       "absent": ["What shall we work on?", "enter open", "+ New chat"],
-      "expect_regex": ["(?m)^ +Chats  Archived +\\+ *$"],
+      "expect_regex": ["(?m)^[╭+][─-]+ Chats  Archived [─-]+ \\+ [─-]+[╮+]$"],
       "comparison": {"before": {"absent": ["What shall we work on?", "enter open"], "expect_regex": []}},
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -2870,6 +2871,63 @@
       ]
     },
     {
+      "name": "settings-key-hides-hover",
+      "note": "Pointer resting on Version, then Down: only the keyboard row (Effort) is lit; the key hid the hover",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "mouse": {
+            "at": "Version",
+            "do": "move"
+          }
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "sleep": 1.0
+        }
+      ],
+      "expect": [
+        "Rui",
+        "Notifications",
+        "Sign-in",
+        "Version"
+      ],
+      "absent": [
+        "What shall we work on?"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "start",
       "note": "02-overview",
       "open": "overview",
@@ -4041,6 +4099,64 @@
       ]
     },
     {
+      "name": "background-count",
+      "note": "Two calls still running after the Host backgrounds them (30 s default): the composer's bottom edge counts them as & 2 in quiet ink while the chat is idle",
+      "open": "Watch the release PR",
+      "steps": [
+        {"send": {"to": "Watch the release PR", "text": "Start the background watchers for the release.", "wait": false}},
+        {"wait": "Tail the host log"},
+        {"wait": "& 2", "timeout": 75}
+      ],
+      "expect": ["& 2"],
+      "cast": [{"label": "Watch the release PR", "workspace": "code/rui", "mode": "bypass", "effort": "high", "messages": ["Ready."]}],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "tools-steps-running",
+      "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+      "open": "Run two rounds",
+      "steps": [
+        {
+          "send": {
+            "to": "Run two rounds",
+            "text": "Run two rounds of steps, the second one slow.",
+            "wait": false
+          }
+        },
+        {
+          "wait": "Run the slow tests"
+        },
+        {
+          "wait": "▪ stop"
+        }
+      ],
+      "expect": [
+        "✓ 2 steps",
+        "1 failed",
+        "◝ Run the slow tests",
+        "▪ stop"
+      ],
+      "absent": [
+        "List project files"
+      ],
+      "cast": [
+        {
+          "label": "Run two rounds",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Ready."
+          ]
+        }
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "stop",
       "note": "The first settled chat frame and its list row agree: Stopped, with no old answer preview",
       "open": "Stop the slow job",
@@ -4172,6 +4288,33 @@
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-unreachable",
+      "note": "A model call that never reaches its provider ends as 'Retries ran out' with the last cause and the connection after it",
+      "open": "Dropped connection witness",
+      "cast": [
+        {
+          "label": "Dropped connection witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "The upload test fails one run in ten. (provider drops)"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Retries ran out \u00b7 codex: connection"
+        }
+      ],
+      "absent": [
+        "asks before Bash/MCP"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -5496,10 +5639,9 @@
       ],
       "expect": [
         "Batch job",
-        "\u2193",
-        "more",
         "Settings"
       ],
+      "expect_regex": ["\u2193 [1-9][0-9]* (?:more|needs you)"],
       "absent": [
         "\u2191",
         "\u2193 0 more",

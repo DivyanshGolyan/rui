@@ -1,3 +1,4 @@
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
@@ -452,7 +453,7 @@ test "tool inspection distinguishes allowed loaded and frozen operation offers t
                 try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
                 defer storage.close() catch unreachable;
                 const session = try configureMembership(&storage, scenario.allowed, scenario.loaded);
-                if (scenario.withdraw_mcp) try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+                if (scenario.withdraw_mcp) try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
                 try submitTestMessage(&storage, &tmp, "inspection-message", "inspection-message", session.slice(), "Inspect tool intent");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try expectFrozenToolNames(&storage, binding, scenario.effective);
@@ -632,7 +633,7 @@ test "tool membership rejects MCP tool set shadows of every builtin name" {
                 var shadow_digests: [shadow_records.len][32]u8 = undefined;
                 for (&shadow_records, &shadow_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
                 const shadow: tool_defs.HostToolSet = .{ .records = &shadow_records, .digests = &shadow_digests };
-                try std.testing.expectError(error.InvalidHostToolSet, storage.saveHostToolSet(&shadow));
+                try std.testing.expectError(error.InvalidHostToolSet, opening.saveHostToolSet(&storage, &shadow));
                 try std.testing.expect(!storage.isFenced());
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE name=?1 AND owner='mcp'", .{builtin.name}));
             }
@@ -667,7 +668,7 @@ test "MCP missing tools refuse create update creating Message and start_agent wi
                 var host_tool_set = tool_defs.built_in_tool_set;
                 if (mode == 2 or mode == 3) host_tool_set = .{ .records = &records, .digests = &digests };
                 if (mode == 3) {
-                    try storage.saveHostToolSet(&host_tool_set);
+                    try opening.saveHostToolSet(&storage, &host_tool_set);
                     const saved = (try storage.readHostToolSet(memory.allocator())).?;
                     host_tool_set = saved.toolSet();
                 }
@@ -676,7 +677,7 @@ test "MCP missing tools refuse create update creating Message and start_agent wi
                     1 => &.{ "notes", "other" },
                     else => &.{},
                 };
-                try storage.saveHostToolSet(&host_tool_set);
+                try opening.saveHostToolSet(&storage, &host_tool_set);
                 const unavailable = mode < 2;
                 const detail = if (mode == 1)
                     "spec.tools: lookup is not a known tool; MCP servers notes, other are unavailable and may provide it"
@@ -784,11 +785,11 @@ test "a replaced Host tool set can be freed once the save returns" {
                 .digests = first_digests,
                 .configured_servers = try memory.allocator().dupe([]const u8, &.{"notes"}),
             };
-            try storage.saveHostToolSet(&first);
+            try opening.saveHostToolSet(&storage, &first);
 
             var second = tool_defs.built_in_tool_set;
             second.configured_servers = &.{"notes"};
-            try storage.saveHostToolSet(&second);
+            try opening.saveHostToolSet(&storage, &second);
             memory.deinit();
 
             var create = try completeConfiguration("replaced-set-create", "", workspace, "model-a");
@@ -843,7 +844,7 @@ test "a model admission freezes an offer the Host's tool set no longer holds, an
                 break :blk out;
             };
             const withdrawn: tool_defs.HostToolSet = .{ .records = &kept, .digests = &kept_digests };
-            try storage.saveHostToolSet(&withdrawn);
+            try opening.saveHostToolSet(&storage, &withdrawn);
             const sets = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{});
 
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1750,13 +1751,13 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             const clash = comptime testingHostToolRecords(&.{.{ .name = "ask", .owner = .mcp, .server = "notes", .description = "Saved tool", .input_schema = "{\"type\":\"object\"}" }});
             var clash_digests: [clash.len][32]u8 = undefined;
             for (&clash, &clash_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
-            try storage.saveHostToolSet(&.{ .records = &clash, .digests = &clash_digests });
+            try opening.saveHostToolSet(&storage, &.{ .records = &clash, .digests = &clash_digests });
             var refused_create = try store_testing.completeConfiguration("sh173-clash", "", workspace, "model-a");
             declareAppTools(&refused_create.configuration, ask_app_tool);
             const refused = try storage.configure(&refused_create, .{});
             try std.testing.expectEqual(protocol.ConfigurationRejection.app_tool_host_clash, refused.rejected.code);
 
-            try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+            try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
             var buffer: [128]u8 = undefined;
             const root = try createRoot(&storage, "sh173-root", two_app_tools, &buffer);
             const first = try admitMessage(&storage, &tmp, "sh173-first", root);
@@ -1780,7 +1781,7 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             const shadow = comptime testingHostToolRecords(&.{.{ .name = "other", .owner = .mcp, .server = "notes", .description = "Later tool", .input_schema = "{\"type\":\"object\"}" }});
             var shadow_digests: [shadow.len][32]u8 = undefined;
             for (&shadow, &shadow_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
-            try storage.saveHostToolSet(&.{ .records = &shadow, .digests = &shadow_digests });
+            try opening.saveHostToolSet(&storage, &.{ .records = &shadow, .digests = &shadow_digests });
             var takes_name: wire_request.ConfigureCommand = .{};
             try takes_name.key.set("sh173-takes-name");
             try takes_name.session.set(root);
@@ -1847,7 +1848,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            try storage.saveHostToolSet(&.{ .records = &records, .digests = &digests });
+            try opening.saveHostToolSet(&storage, &.{ .records = &records, .digests = &digests });
 
             var document: [app_tools.max_document_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&document);
@@ -1912,7 +1913,7 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+            try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var refs: [4][128]u8 = undefined;
@@ -1959,7 +1960,7 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             const shadow = comptime testingHostToolRecords(&.{.{ .name = "lookup", .owner = .mcp, .server = "notes", .description = "Lookup.", .input_schema = "{\"type\":\"object\"}" }});
             var shadow_digests: [shadow.len][32]u8 = undefined;
             for (&shadow, &shadow_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
-            try storage.saveHostToolSet(&.{ .records = &shadow, .digests = &shadow_digests });
+            try opening.saveHostToolSet(&storage, &.{ .records = &shadow, .digests = &shadow_digests });
             var clashing = try completeConfiguration("sh175-clash", "", workspace, "model-a");
             declareAppTools(&clashing.configuration, lookup_and_ask_declaration);
             clashing.configuration.tools = try .of(&.{"ask"});
@@ -2007,7 +2008,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
             var root_buffer: [128]u8 = undefined;
             for ([_]bool{ false, true }) |narrowed| {
                 const tag = if (narrowed) "narrow" else "wide";
-                try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+                try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
                 var create = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh176-root-{s}", .{tag}), "", workspace, "model-a");
                 declareAppTools(&create.configuration, two_app_tools);
                 if (narrowed) create.configuration.tools = try .of(&.{ "ask", "find_tools" });
@@ -2018,7 +2019,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
                 var admitted: Offered = undefined;
                 try offerOf(&storage, binding, &admitted);
                 try std.testing.expectEqual(tool_record.Owner.app, admitted.owner("ask").?);
-                try storage.saveHostToolSet(&.{ .records = &mcp_ask, .digests = &mcp_digests });
+                try opening.saveHostToolSet(&storage, &.{ .records = &mcp_ask, .digests = &mcp_digests });
                 try settleCallsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&key_buffer, "sh176-calls-{s}", .{tag}), &.{.{
                     .item_id = "item-1",
                     .name = "ask",

@@ -1,3 +1,4 @@
+const opening = @import("opening.zig");
 const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
@@ -1546,7 +1547,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     const missing = store_core.untouchedForTesting(&storage);
     try std.testing.expectEqual(true, missing != null);
     try std.testing.expectEqualStrings(session.slice(), &missing.?);
-    mt.clearTouchOracleForTesting(&storage);
+    storage.engine.mysql.clearTouchOracleForTesting();
     try std.testing.expect(storage.engine.inTransaction());
     try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
     try store_core.rollbackAfterError(&storage, .{});
@@ -1590,7 +1591,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     }
     try meter.stop(.readOpenAiModelIds);
     meter.start();
-    try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+    try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
     try meter.stop(.saveHostToolSet);
     meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;
@@ -2330,7 +2331,7 @@ fn sh2_store_mysql_live_a_connection_lost_around() !void {
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
         try std.testing.expect(state.connection_id != old_connection);
         var second: mt.Store = undefined;
-        try std.testing.expectError(error.StoreLocked, mt.open(&second, &tmp, std.testing.io, .{}));
+        try std.testing.expectError(error.StoreLocked, testing.openMysql(&second, &tmp, std.testing.io, .{}));
         if (drop == .after_commit) {
             try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
             try std.testing.expect(!storage.isFenced());
@@ -2561,7 +2562,7 @@ fn sh27_store_mysql_live_get_lock_excludes_a() !void {
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     var second: mt.Store = undefined;
-    try std.testing.expectError(error.StoreLocked, mt.open(&second, &tmp, std.testing.io, .{}));
+    try std.testing.expectError(error.StoreLocked, testing.openMysql(&second, &tmp, std.testing.io, .{}));
     try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
     try std.testing.expect(!storage.isFenced());
 }

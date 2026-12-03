@@ -511,7 +511,10 @@ def fixture_main(args):
                 self.wfile.write(refusal_body)
                 self.close_connection = True
                 return
-            if tool_results:
+            if tool_results and user_text and "two rounds" in user_text and len(tool_results) == 2:
+                kind = "second-round"
+                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "sleep 20; echo tested", "Run the slow tests")])
+            elif tool_results:
                 kind = "tool-summary"
                 summary = fixture_summary(user_text, n, len(tool_results), run.meta.get("answers", "echo"))
                 if user_text and ("show environment" in user_text or "start a child" in user_text):
@@ -532,6 +535,16 @@ def fixture_main(args):
                 kind = "long-tool-output"
                 command = "printf 'output line %02d\\n' " + " ".join(str(n) for n in range(1, 33))
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", command, "Print thirty-two lines")])
+            elif user_text and "background watchers" in user_text:
+                kind = "background-watchers"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    bash(f"c{n}a", "sleep 900; echo watched", "Watch PR #2761"),
+                    bash(f"c{n}b", "sleep 900; echo tailed", "Tail the host log")])
+            elif user_text and "two rounds" in user_text:
+                kind = "first-round"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    bash(f"c{n}a", "ls", "List project files"),
+                    bash(f"c{n}b", "exit 127", "Fail with exit 127")])
             elif user_text and "parallel bash" in user_text:
                 kind = "parallel-bash"
                 payload = fixture.sse_tool_calls(f"r{n}", [
@@ -556,6 +569,12 @@ def fixture_main(args):
             elif user_text and "long bash" in user_text:
                 kind = "long-bash"
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "sleep 8; echo slept", "Sleep eight seconds")])
+            elif user_text and "provider drops" in user_text:
+                # The socket closes before any response byte: the Host's cause is a dropped connection.
+                (bodies / f"request-{n:04d}.json").write_bytes(body)
+                append_jsonl(log, {"t_ns": received, "n": n, "path": self.path, "kind": "dropped", "user_text": user_text})
+                self.close_connection = True
+                return
             elif user_text and "invalid output" in user_text:
                 kind = "invalid-output"
                 payload = b"data: {not json\n\n"

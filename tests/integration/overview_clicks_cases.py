@@ -7,7 +7,7 @@ import threading
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from terminal_screen import chat_footer_shown, names_chat
+from terminal_screen import card_inside, chat_footer_shown, names_chat
 
 MODEL = "gpt-6-luna"
 WIDTH = 99
@@ -50,7 +50,8 @@ def finished(report):
 
 
 def row_of(frame, label):
-    found = [n + 1 for n, line in enumerate(frame.split("\n")) if re.match(rf"   . (?:  )*{re.escape(label)}( |$)", line)]
+    found = [n + 1 for n, line in enumerate(frame.split("\n"))
+             if re.match(rf"   . (?:  )*{re.escape(label)}( |$)", card_inside(line))]
     assert len(found) == 1, (label, found, frame)
     return found[0]
 
@@ -130,19 +131,21 @@ def opening_and_views():
             screen.keys(b"\x1b[B" * 6 + b"\r")
             panel = screen.wait(lambda frame: "earlier message" in frame and "tool output" in frame, "the keys panel")
             assert all(stale not in panel for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice")), panel
+            # The dialog clears the screen: the list is not shown, but clicking where its row was must still do nothing.
+            assert "alpha" not in panel and "bravo" not in panel, panel
             under = panel.split("\n")[alpha_row - 1]
-            edges = [col for col, char in enumerate(under) if char in "\u2595\u258f\u2506|"]
-            assert len(edges) == 2 and "alpha" in under[:edges[0]], (under, panel)
+            edges = [col for col, char in enumerate(under) if char in "\u2502|"]
+            assert len(edges) == 2, (under, panel)
             inside = under[edges[0] + 1:edges[1]]
             assert inside.strip(), (under, panel)
-            screen.click(under.index("alpha") + 1, alpha_row)
+            screen.click(listed.split("\n")[alpha_row - 1].index("alpha") + 1, alpha_row)
             screen.click(edges[0] + 1 + len(inside) - len(inside.lstrip()) + 1, alpha_row)
             screen.keys(b"\x1b")
             settings = screen.wait(lambda frame: "Notifications" in frame and "Version" in frame, "Esc closes only Keys after inert clicks")
             assert "earlier message" not in settings, settings
             screen.keys(b"\x1b")
             screen.wait(lambda frame: is_overview(frame) and "   alpha" in frame, "Esc returns from Settings to the overview")
-        print("overview clicks: neither the faded screen nor a line of the Settings dialog over a Session's row opens it", flush=True)
+        print("overview clicks: neither the cleared screen nor a line of the Settings dialog where a Session's row was opens it", flush=True)
 
 
 def flat_list():
@@ -160,14 +163,14 @@ def flat_list():
         with w.overview(columns=WIDTH, rows=30) as screen:
             listed = screen.wait(lambda frame: all(f"   {label}" in frame for label in peers_by_label),
                                  "every finished peer without folding")
-            lines = listed.split("\n")
+            lines = [card_inside(line) for line in listed.split("\n")]
             assert any(re.fullmatch(r"     (?:lead|peer-[0-6]) +(?:now|\d+[mhd])", line) for line in lines), listed
             assert not any(re.fullmatch(r"   \S.* · \d+", line) for line in lines), listed
             assert " more" not in listed, listed
             click_new_chat(screen, listed)
             screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), "New Session opens chat")
             listed = back_to_overview(screen, *peers_by_label)
-            lines = listed.split("\n")
+            lines = [card_inside(line) for line in listed.split("\n")]
             # Nesting is indent only: no guide glyph, and the mark moves in two cells with its name.
             assert all(re.match(r"     [^│╰] peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
             label = max(peers_by_label, key=lambda peer: row_of(listed, peer))

@@ -64,6 +64,11 @@ pub const Interest = struct {
     chats: Ids(max_chats) = .{},
     commands: Ids(max_commands) = .{},
 
+    /// Keeping an open chat current: re-read it whenever its Session changes.
+    pub fn addChat(self: *Interest, session: line_wire.Id) void {
+        self.chats.add(session);
+    }
+
     /// Following one command: re-read it whenever its Session changes.
     pub fn command(session: line_wire.Id) Interest {
         var interest: Interest = .{};

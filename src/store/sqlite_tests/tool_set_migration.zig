@@ -1,3 +1,4 @@
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const std = @import("std");
 const platform = @import("../../store_path.zig");
@@ -37,7 +38,7 @@ test "schema 65 migration freezes each Operation offer and conservatively adopts
     }
     for (0..2) |_| {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, path, root);
+        try opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(@as(u64, 4), try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=1", .{}));
         try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=99", .{}));
