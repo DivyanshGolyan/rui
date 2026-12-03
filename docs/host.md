@@ -63,7 +63,7 @@ The selected build must report a verified release version; an unversioned source
 The Upgrade restart may interrupt work in all Sessions across every affected Store, not only the client's selected Store.
 A running Host keeps its configured capacity through the restart.
 Installation and activation are reported separately.
-Unsupported or application-owned Hosts remain running with an explained successful skip. A failed or unconfirmed Host restart returns `host_restart_failed` (exit 6) after the installation receipt; the binary upgrade is not rolled back.
+Unsupported or application-owned Hosts remain running with an explained successful skip; when a check refused, the skip names that check and its cause. A failed or unconfirmed Host restart returns `host_restart_failed` (exit 6) after the installation receipt; the binary upgrade is not rolled back.
 Automatic activation supports released and source managed `host serve` launches whose public settings can be preserved and whose executable reports a verified numeric version.
 Unknown managed builds, foreign executables and hidden-option launches are not paused. For admission, capability and source replay before retirement, see the [detached launch contract](contracts/host.md#detached-launch-admission). Stdin documents/lifetime, relative paths and refused documents leave the Host running and count as failed (exit 6), rather than an unsupported successful skip.
 This does not make a selected source installation eligible for `rui upgrade`; Upgrade still requires a selected managed release.

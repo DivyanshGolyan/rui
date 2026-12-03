@@ -916,7 +916,15 @@ pub const HostControlObservation = struct {
 
     /// Same Host by process, instance and store; the wire and the directory route do not identify it.
     pub fn isSameHost(self: HostControlObservation, other: HostControlObservation) bool {
-        return self.pid == other.pid and std.mem.eql(u8, &self.facts.instance, &other.facts.instance) and std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice());
+        return self.difference(other) == null;
+    }
+
+    /// The first identity fact that differs, or null for the same Host.
+    pub fn difference(self: HostControlObservation, other: HostControlObservation) ?enum { pid_changed, instance_changed, store_changed } {
+        if (self.pid != other.pid) return .pid_changed;
+        if (!std.mem.eql(u8, &self.facts.instance, &other.facts.instance)) return .instance_changed;
+        if (!std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice())) return .store_changed;
+        return null;
     }
 };
 
@@ -1358,15 +1366,25 @@ test "upgrade lifecycle control equates a Host by process, instance and store, n
     var replacement = original;
     replacement.foreign = true;
     try std.testing.expect(original.isSameHost(replacement));
+    try std.testing.expectEqual(null, original.difference(replacement));
     replacement = original;
     replacement.facts.instance = @splat(2);
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.instance_changed, original.difference(replacement).?);
     replacement = original;
     replacement.pid += 1;
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.pid_changed, original.difference(replacement).?);
     replacement = original;
     try replacement.facts.store.set("/fixture/other");
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.store_changed, original.difference(replacement).?);
+    // The process is named first, then the instance, then the store.
+    replacement.pid += 1;
+    replacement.facts.instance = @splat(2);
+    try std.testing.expectEqual(.pid_changed, original.difference(replacement).?);
+    replacement.pid = original.pid;
+    try std.testing.expectEqual(.instance_changed, original.difference(replacement).?);
 }
 
 test "upgrade Host observation validates exact foreign rejection envelopes" {
