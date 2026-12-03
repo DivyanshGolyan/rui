@@ -1398,6 +1398,35 @@ test "exchange: https against a CA file" {
     try std.testing.expectEqualStrings("ok", outcome.answered.body);
 }
 
+test "an HTTP/2-only exchange keeps the POST unsent to a peer without HTTP/2" {
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    for ([_]Peer.Options{
+        .{ .tls = .h2 },
+        .{ .tls = .http1, .http1_reply = reply },
+        .{ .tls = .no_alpn, .http1_reply = reply },
+        .{ .http1_reply = reply },
+    }) |options| {
+        var peer: PeerThread = undefined;
+        try peer.start(options);
+        defer peer.stop();
+        var response: [64]u8 = undefined;
+        var request = exchangeRequest(peer.peer.url(), &response);
+        if (options.tls != .none) request.trust = .{ .ca_file = peer.peer.caPath() };
+        request.protocol_requirement = .h2_required;
+        const outcome = try http.exchange(std.testing.io, request);
+        try peer.join();
+        if (options.tls == .h2) {
+            try std.testing.expect(outcome == .answered);
+            try std.testing.expectEqual(@as(u16, 200), outcome.answered.status);
+            try std.testing.expectEqualStrings("grant_type=refresh_token", peer.streams()[0].body.items);
+        } else {
+            try std.testing.expect(outcome == .failed);
+            try std.testing.expectEqual(http.End{ .cause = .protocol_error, .request_sent = false }, outcome.failed);
+            try std.testing.expectEqual(@as(u32, 0), peer.peer.seen.requests);
+        }
+    }
+}
+
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 

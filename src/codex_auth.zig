@@ -196,6 +196,10 @@ pub const Response = struct {
 };
 
 pub fn post(io: std.Io, request: wire.Request, response: *Response, cancelled: ?*const fn () bool) !u16 {
+    return postWithProtocol(io, request, response, cancelled, .negotiated);
+}
+
+fn postWithProtocol(io: std.Io, request: wire.Request, response: *Response, cancelled: ?*const fn () bool, requirement: http.ProtocolRequirement) !u16 {
     response.* = .{};
     if (cancelled) |check| if (check()) return error.LoginInterrupted;
     const fields = [_]http.Field{.{ .name = "content-type", .value = request.content_type }};
@@ -209,6 +213,7 @@ pub fn post(io: std.Io, request: wire.Request, response: *Response, cancelled: ?
         .connect_timeout_ns = 15 * std.time.ns_per_s,
         .total_timeout_ns = 60 * std.time.ns_per_s,
         .cancelled = cancelled,
+        .protocol_requirement = requirement,
     }) catch |err| switch (err) {
         error.InvalidUrl, error.CleartextNotLoopback => return error.TransportFailed,
         error.HttpsProxyInvalid, error.HttpsProxySchemeUnsupported => |proxy| return proxy,
@@ -252,13 +257,13 @@ test "refresh transport requires positive evidence that no request was sent" {
     var answer: Response = .{};
     var request = json_request;
     request.url = "://";
-    try std.testing.expectError(error.TransportFailed, post(io, request, &answer, null));
+    try std.testing.expectError(error.TransportFailed, postWithProtocol(io, request, &answer, null, .h2_required));
     try std.testing.expect(answer.request_not_sent);
 
     var url: [64]u8 = undefined;
     request.url = try testUrl(&url, try @import("socket_fixture.zig").refusedPort());
     answer.request_not_sent = false;
-    try std.testing.expectError(error.TransportFailed, post(io, request, &answer, null));
+    try std.testing.expectError(error.TransportFailed, postWithProtocol(io, request, &answer, null, .h2_required));
     try std.testing.expect(answer.request_not_sent);
 }
 
@@ -297,7 +302,7 @@ const RawPeer = struct {
         var request = json_request;
         request.url = try testUrl(&url, listener.socket.address.getPort());
         var peer = try std.Io.concurrent(io, run, .{ &listener, greeting, until, reply });
-        const outcome = post(io, request, answer, null);
+        const outcome = postWithProtocol(io, request, answer, null, .h2_required);
         return .{ outcome, peer.cancel(io) };
     }
 };
@@ -397,7 +402,7 @@ fn refresh(io: std.Io, source: Source, current: *const credentials.Record, repla
         },
         .synthetic => unreachable,
     }
-    const status = post(io, request, answer, null) catch |err| {
+    const status = postWithProtocol(io, request, answer, null, .h2_required) catch |err| {
         if (answer.request_not_sent) return error.RefreshRequestNotSent;
         return err;
     };

@@ -115,6 +115,7 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: ht
         .scratch = self.scratch,
         .tls = &self.tls_context,
         .connect_timeout_ns = options.connect_timeout_ns,
+        .protocol_requirement = options.protocol_requirement,
         .stream_capacity = options.stream_capacity,
         .streams = .{
             .context = self,

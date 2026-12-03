@@ -56,6 +56,8 @@ pub const Liveness = liveness.Liveness;
 
 pub const Trust = tls_client.Trust;
 
+pub const ProtocolRequirement = enum { negotiated, h2_required };
+
 pub const Options = struct {
     stream_capacity: u32,
     inactivity_ns: u64,
@@ -63,6 +65,7 @@ pub const Options = struct {
     liveness: Liveness = .{},
     trust: Trust = .system,
     proxy: ?Proxy = null,
+    protocol_requirement: ProtocolRequirement = .negotiated,
 };
 
 pub const Proxy = struct {
@@ -310,6 +313,7 @@ pub const Exchange = struct {
     response: []u8,
     trust: Trust = .system,
     proxy: ?Proxy = null,
+    protocol_requirement: ProtocolRequirement = .negotiated,
     connect_timeout_ns: u64,
     total_timeout_ns: u64,
     cancelled: ?*const fn () bool = null,
@@ -333,6 +337,7 @@ pub fn exchange(io: std.Io, request: Exchange) ExchangeError!ExchangeOutcome {
         .connect_timeout_ns = request.connect_timeout_ns,
         .trust = request.trust,
         .proxy = request.proxy,
+        .protocol_requirement = request.protocol_requirement,
     });
     defer client.deinit();
     const endpoint = try client.addEndpoint(request.url);

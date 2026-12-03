@@ -152,6 +152,7 @@ def run():
     soon = int(time.time()) + 60
     first, second, third = access(soon, "Zmlyc3Q"), access(FAR, "c2Vjb25k"), access(FAR, "dGhpcmQ")
     credentials(credential_file, token=first, expires_at=soon)
+    original_credential = credential_facts(credential_file)
     endpoint = fixture.SuccessEndpoint([
         fixture.sse_answer("plan-1", "plan-r1", "plan-m1", "first plan answer")[0],
         fixture.sse_answer("plan-2", "plan-r2", "plan-m2", "second plan answer")[0],
@@ -164,6 +165,7 @@ def run():
     endpoint.model_gets = []
     endpoint.models = (200, PLAN_MODELS)
     endpoint.token_requests = []
+    endpoint.h2c = False
     endpoint.tokens = [
         {"access_token": second, "refresh_token": "plan-refresh-2", "token_type": "Bearer", "scope": PLAN_SCOPE},
         {"access_token": third, "refresh_token": "plan-refresh-3", "token_type": "Bearer", "scope": PLAN_SCOPE},
@@ -186,6 +188,20 @@ def run():
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["answer"]["session"]
 
+        fixture.message(state, store, "http1-refresh", session, "refresh against an HTTP/1-only peer")
+        failed = fixture.wait_for(lambda: fixture.observe(store, "http1-refresh").get("result"),
+                                  "credential refresh to settle against an HTTP/1-only peer")
+        fixture.stop_host(host)
+        host = None
+        with endpoint.lock:
+            assert not endpoint.token_requests, "the HTTP/1-only peer received a refresh POST"
+            assert not endpoint.observed, "the model received a request without a refreshed credential"
+        assert failed == {"status": "failed", "code": "provider_authentication_backend_failed"}, failed
+        facts = credential_facts(credential_file)
+        assert facts == original_credential, (facts["generation"], facts["state"])
+
+        endpoint.h2c = True
+        host = start(store, url)
         fixture.message(state, store, "first", session, "first plan message")
         fixture.wait_for(lambda: fixture.completed_observation(store, "first"), "first plan answer")
         assert fixture.read_result(store, "first") == b"first plan answer"
@@ -288,6 +304,7 @@ def run():
         for secret in (second.encode(), third.encode(), b"plan-refresh-3"):
             assert not bash.rows(store, "SELECT 1 FROM content WHERE instr(payload, ?) > 0", (secret,))
         print("chatgpt plan passed: bearer only, codec 3, refresh at expiry and on a 401 over the plan wire, "
+              "HTTP/1-only refresh stays unsent and leaves the credential ready at the same generation, "
               "a plan limit refused once, and model refresh retention and initial catalog fallback")
         complete = True
     finally:
