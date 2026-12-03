@@ -112,6 +112,7 @@ const cores = .{
     .{ "line.zig", @import("line.zig") },
     .{ "line_wire.zig", @import("line_wire.zig") },
     .{ "markdown_code.zig", @import("markdown_code.zig") },
+    .{ "MarkdownInline.zig", @import("MarkdownInline.zig") },
     .{ "marks.zig", @import("marks.zig") },
     .{ "mcp/arguments.zig", @import("mcp/arguments.zig") },
     .{ "mcp/EventStream.zig", @import("mcp/EventStream.zig") },
