@@ -87,6 +87,7 @@ pub fn childHome(base: ?Value, facts: HostFacts) ?[]const u8 {
     return null;
 }
 
+/// Project the saved Session environment into the executable Bash environment.
 pub fn childBlock(arena: std.mem.Allocator, base: ?Value, facts: HostFacts, identity: Identity) error{OutOfMemory}!Block {
     const inherited = if (base) |value| std.mem.count(u8, value, "\x00") else 0;
     const block = try arena.allocSentinel(?[*:0]const u8, inherited + 5 + @intFromBool(identity.runtime_dir != null), null);
@@ -100,7 +101,8 @@ pub fn childBlock(arena: std.mem.Allocator, base: ?Value, facts: HostFacts, iden
             std.debug.assert(!std.mem.startsWith(u8, entry, "RUI_"));
             if (std.mem.startsWith(u8, entry, "PATH=")) {
                 path = entry["PATH=".len..];
-            } else {
+            } else if (!std.mem.startsWith(u8, entry, "BASH_ENV=")) {
+                // Noninteractive Bash would source this file before the approved command.
                 block[length] = entry.ptr;
                 length += 1;
             }
@@ -155,7 +157,7 @@ test "childBlock and childHome over every base, directory, HOME and sender handl
     const system = "/usr/bin:/bin";
     const bases = [_]?Value{
         null,
-        "LANG=C\x00",
+        "BASH_ENV=/client/rc\x00LANG=C\x00BASH_ENV_EXTRA=kept\x00",
         "LANG=C\x00PATH=\x00",
         "LANG=C\x00PATH=/client/bin:/bin\x00HOME=/home/client\x00",
         "PATH=/opt/rui:/client/bin\x00LANG=C\x00",
@@ -172,7 +174,7 @@ test "childBlock and childHome over every base, directory, HOME and sender handl
     };
     const others = [bases.len][]const []const u8{
         &.{},
-        &.{"LANG=C"},
+        &.{ "LANG=C", "BASH_ENV_EXTRA=kept" },
         &.{"LANG=C"},
         &.{ "LANG=C", "HOME=/home/client" },
         &.{"LANG=C"},
