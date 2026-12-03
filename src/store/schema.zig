@@ -2680,8 +2680,19 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
     const directory = try std.Io.Dir.cwd().openDir(io, directory_path, .{ .iterate = true });
     defer directory.close(io);
     const store_name = std.fs.path.basename(path);
+    const directory_prefix = path[0 .. path.len - store_name.len];
     var backup_name_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
     const backup_name = try std.fmt.bufPrint(&backup_name_buffer, "{s}" ++ backup_extension, .{store_name[0 .. store_name.len - store_extension.len]});
+    var sidecar_buffer: [backup_name_buffer.len + "-journal".len]u8 = undefined;
+    for ([_][]const u8{ "-journal", "-wal", "-shm" }) |suffix| {
+        const sidecar = try std.fmt.bufPrint(&sidecar_buffer, "{s}{s}", .{ backup_name, suffix });
+        _ = directory.statFile(io, sidecar, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NameTooLong => continue,
+            else => return err,
+        };
+        std.log.warn("Store migration backup blocked by existing SQLite sidecar {s}{s}", .{ directory_prefix, sidecar });
+        return error.MigrationBackupFailed;
+    }
 
     const stage_file = "b";
     var stage_name: [6]u8 = ".00000".*;
@@ -2698,13 +2709,15 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
         };
         break;
     }
-    defer directory.deleteTree(io, &stage_name) catch {};
+    defer directory.deleteTree(io, &stage_name) catch |err| {
+        std.log.warn("Store migration backup could not remove staging directory {s}{s} ({s})", .{ directory_prefix, stage_name, @errorName(err) });
+    };
     const stage = try directory.openDir(io, &stage_name, .{});
     defer stage.close(io);
     const reserved = try stage.createFile(io, stage_file, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     reserved.close(io);
     var stage_buffer: [store_path.max_database_path_bytes + 1]u8 = undefined;
-    const stage_path = try std.fmt.bufPrintSentinel(&stage_buffer, "{s}{s}/" ++ stage_file, .{ path[0 .. path.len - store_name.len], &stage_name }, 0);
+    const stage_path = try std.fmt.bufPrintSentinel(&stage_buffer, "{s}{s}/" ++ stage_file, .{ directory_prefix, &stage_name }, 0);
     try copyMigrationBackup(database, stage_path);
     {
         const copy = try stage.openFile(io, stage_file, .{});

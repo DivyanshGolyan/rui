@@ -789,13 +789,13 @@ test "a migration requires a complete durable backup and can retry after backup 
     const baseline = store_schema.migration_baseline;
     const wal_row = "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND label='backup WAL row'";
     const Failure = struct {
-        const Phase = enum { partial_copy, busy_close, file_sync, rename, directory_sync };
+        const Phase = enum { partial_copy, busy_close, file_sync, cleanup, rename, directory_sync };
         threadlocal var phase: Phase = .file_sync;
         threadlocal var replaced: bool = false;
         threadlocal var injected: bool = false;
 
         fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
-            if (!replaced and phase == .file_sync) {
+            if (!replaced and (phase == .file_sync or phase == .cleanup)) {
                 injected = true;
                 return error.NoSpaceLeft;
             }
@@ -816,6 +816,11 @@ test "a migration requires a complete durable backup and can retry after backup 
             replaced = true;
         }
 
+        fn deleteFile(userdata: ?*anyopaque, dir: std.Io.Dir, name: []const u8) std.Io.Dir.DeleteFileError!void {
+            if (phase == .cleanup and std.mem.eql(u8, name, "b")) return error.AccessDenied;
+            return io.vtable.dirDeleteFile(userdata, dir, name);
+        }
+
         fn expectSnapshot(path: []const u8) !void {
             const raw = try openRaw(path);
             defer _ = c.sqlite3_close(raw);
@@ -829,6 +834,7 @@ test "a migration requires a complete durable backup and can retry after backup 
     var vtable = io.vtable.*;
     vtable.fileSync = Failure.sync;
     vtable.dirRename = Failure.rename;
+    vtable.dirDeleteFile = Failure.deleteFile;
     const failing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
     for (std.enums.values(Failure.Phase)) |phase| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -879,12 +885,98 @@ test "a migration requires a complete durable backup and can retry after backup 
             defer std.testing.allocator.free(actual);
             try std.testing.expectEqualSlices(u8, earlier, actual);
         }
+        var retained_stages: usize = 0;
         var entries = tmp.dir.iterate();
-        while (try entries.next(io)) |entry| try std.testing.expect(entry.kind != .directory);
+        while (try entries.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            retained_stages += 1;
+            var staged_buffer: [platform.max_database_path_bytes]u8 = undefined;
+            const staged = try std.fmt.bufPrint(&staged_buffer, "{s}/{s}/b", .{ fixture.root(), entry.name });
+            try Failure.expectSnapshot(staged);
+        }
+        try std.testing.expectEqual(@as(usize, if (phase == .cleanup) 1 else 0), retained_stages);
 
         try opening.open(&storage, io, fixture.path(), fixture.root());
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
         try Failure.expectSnapshot(backup);
+    }
+}
+
+test "a migration preserves a previous backup and sidecars that occupy the publication path" {
+    const io = std.testing.io;
+    const backup_name = "store.backup";
+    const baseline = store_schema.migration_baseline;
+    // Header from SQLite's interrupted legacy backup of a new file. Replay truncates the database to zero pages.
+    const hot_journal = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7\x00\x00\x00\x00\x13\x35\xc1\x8c" ++
+        "\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x10\x00" ++ @as([512 - 28]u8, @splat(0));
+    const cases = [_]struct { suffix: []const u8, contents: ?[]const u8, previous_backup: bool }{
+        .{ .suffix = "-journal", .contents = hot_journal, .previous_backup = true },
+        .{ .suffix = "-wal", .contents = "unrecognized WAL contents", .previous_backup = false },
+        .{ .suffix = "-shm", .contents = null, .previous_backup = true },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var fixture = try @import("../history.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
+        defer fixture.deinit();
+        fixture.deinit();
+
+        var backup_buffer: [platform.max_database_path_bytes]u8 = undefined;
+        const backup = try std.fmt.bufPrint(&backup_buffer, "{s}/" ++ backup_name, .{fixture.root()});
+        const previous = if (!case.previous_backup) null else previous: {
+            {
+                const raw = try openRaw(backup);
+                defer _ = c.sqlite3_close(raw);
+                try sqlite.exec(raw, "CREATE TABLE earlier(value INTEGER);INSERT INTO earlier VALUES(418)");
+            }
+            break :previous try tmp.dir.readFileAlloc(io, backup_name, std.testing.allocator, .limited(32 * 1024));
+        };
+        defer if (previous) |bytes| std.testing.allocator.free(bytes);
+        var sidecar_buffer: [backup_name.len + "-journal".len]u8 = undefined;
+        const sidecar = try std.fmt.bufPrint(&sidecar_buffer, backup_name ++ "{s}", .{case.suffix});
+        if (case.contents) |contents| {
+            try tmp.dir.writeFile(io, .{ .sub_path = sidecar, .data = contents });
+        } else {
+            try tmp.dir.symLink(io, "missing", sidecar, .{});
+        }
+
+        var storage: Store = undefined;
+        const result = opening.open(&storage, io, fixture.path(), fixture.root());
+        if (result) |_| try storage.close() else |_| {}
+        try std.testing.expectError(error.MigrationBackupFailed, result);
+        {
+            const raw = try openRaw(fixture.path());
+            defer _ = c.sqlite3_close(raw);
+            try std.testing.expectEqual(baseline, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
+        }
+        if (previous) |bytes| {
+            const actual = try tmp.dir.readFileAlloc(io, backup_name, std.testing.allocator, .limited(32 * 1024));
+            defer std.testing.allocator.free(actual);
+            try std.testing.expectEqualSlices(u8, bytes, actual);
+        } else {
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, backup_name, .{}));
+        }
+        if (case.contents) |contents| {
+            const actual = try tmp.dir.readFileAlloc(io, sidecar, std.testing.allocator, .limited(1024));
+            defer std.testing.allocator.free(actual);
+            try std.testing.expectEqualSlices(u8, contents, actual);
+        } else {
+            var target: [32]u8 = undefined;
+            try std.testing.expectEqualStrings("missing", target[0..try tmp.dir.readLink(io, sidecar, &target)]);
+        }
+
+        try tmp.dir.createDir(io, "preserved", .default_dir);
+        const preserved = try tmp.dir.openDir(io, "preserved", .{});
+        defer preserved.close(io);
+        if (previous != null) try tmp.dir.rename(backup_name, preserved, backup_name, io);
+        try tmp.dir.rename(sidecar, preserved, sidecar, io);
+        try opening.open(&storage, io, fixture.path(), fixture.root());
+        defer storage.close() catch unreachable;
+        try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
+        const raw = try openRaw(backup);
+        defer _ = c.sqlite3_close(raw);
+        try std.testing.expectEqual(baseline, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
+        try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'"));
     }
 }
