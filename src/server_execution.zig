@@ -1495,9 +1495,11 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     if (usageRead(run.settings.providers, kind)) |found| {
         work.usage_epoch = run.turn_states.bind(found.name, found.served.credential.routingOwner(lease));
     }
-    const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usageRead(run.settings.providers, kind) != null) usage_fetch.max_response_bytes else model_list.max_response_bytes;
-    work.response = try pages.mapZeroed(u8, response_limit);
-    try reactor.startListing(kind, &work.fetch, request_fields, work.response.?);
+    const usage_read = usageRead(run.settings.providers, kind) != null;
+    const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usage_read) usage_fetch.max_response_bytes else model_list.max_response_bytes;
+    // A usage read's mapping also holds its parse scratch, past the part the response may fill.
+    work.response = try pages.mapZeroed(u8, response_limit + @as(usize, if (usage_read) usage_fetch.parse_scratch_bytes else 0));
+    try reactor.startListing(kind, &work.fetch, request_fields, work.response.?[0..response_limit]);
 }
 
 fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, err: anyerror) void {
@@ -1514,13 +1516,13 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, error.ListingRefused);
     const body = work.response.?[0..@intCast(stream.responseLength())];
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
-    if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, body);
+    if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);
     saveCatalogAnswer(run.shared.store, work, stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
 }
 
 /// A usage read's windows are admitted exactly as a model call's usage headers are, under the epoch it was sent with.
-fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, body: []const u8) void {
-    const windows = usage_fetch.parse(body);
+fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
+    const windows = usage_fetch.parse(body, scratch);
     run.shared.usage.record(.{
         .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")),
         .provider = name,
