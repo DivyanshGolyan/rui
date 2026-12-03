@@ -1,14 +1,9 @@
 # Rui
 
-Rui runs hundreds of agents from your application in one small process.
+Run 1,000 agents from your app in 8 MB.
 Work picks up where it left off when Rui restarts after a crash.
 
-**100 agents.
-2.5 MB of private memory.**
-
-![Private memory at 0, 1, 10, and 100 agents for Rui, pi, fx, Codex app-server, and OpenCode, from the published Linux benchmark.](docs/assets/waiting-agent-memory.svg)
-
-From the [published benchmark](https://divyanshgolyan.com/posts/hundred-agents/); see the [data and method](docs/waiting-agent-memory.md).
+[What that number measures](docs/memory.md).
 
 ## Start an agent from TypeScript
 
@@ -46,7 +41,7 @@ The [TypeScript guide](docs/integrating-rui.md) covers tools, MCP servers and My
 ## How Rui differs
 
 pi, the Codex SDK and the Claude Agent SDK run each agent inside your application or start a process per agent.
-Rui runs every agent in one shared process and saves each step, so a hundred agents fit in a few megabytes and a crash loses no work.
+Rui runs every agent in one shared process and saves each step, so each waiting agent costs a few kilobytes and a crash loses no work.
 If Rui stops in the middle of a command, it reports that the command may have run and never runs it again by itself.
 
 ## Use it in your terminal
