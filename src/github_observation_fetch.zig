@@ -490,7 +490,8 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
         const has_next = if (response.link) |link| blk: {
             var buffer: transport.Endpoint.PathBuffer = undefined;
             const path = endpoint.path(&buffer) catch return false;
-            break :blk rest_link.validate(link, path, repository_id, .bounded_probe) catch return false;
+            const continuation: rest_link.Continuation = if (kind == .runs) .{ .sequential = page } else .bounded_probe;
+            break :blk rest_link.validate(link, path, repository_id, continuation) catch return false;
         } else false;
         var parsed = json(&wiping, &response) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -717,11 +718,14 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         complete: bool = false,
     }{
         .{ .variation = .exact, .complete = true },
+        .{ .variation = .exact, .link = link_prefix ++ "10>; rel=\"last\"", .complete = true },
         .{ .variation = .changed, .first_total = total + 1, .final_total = total + 1 },
         .{ .variation = .changed, .first_total = total - 1, .final_total = total - 1 },
         .{ .variation = .changed, .final_total = total + 1 },
         .{ .variation = .changed, .final_count = watch.observation_page_size - 1 },
         .{ .variation = .changed, .link = next_link },
+        .{ .variation = .changed, .link = link_prefix ++ "11>; rel=\"last\"" },
+        .{ .variation = .changed, .link = link_prefix ++ "9>; rel=\"last\"" },
         .{ .variation = .duplicate },
         .{ .variation = .wrong_head },
         .{ .variation = .changed, .link = "<https://invalid.example/?page=11>; rel=\"prev\"" },
