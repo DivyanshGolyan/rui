@@ -559,7 +559,7 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         .{ .client_incompatible = 1 },
     };
     const other_warnings = [_]struct { activation.Outcome, Exit }{
-        .{ .{ .unsupported = .application_owned }, .done },
+        .{ .{ .unsupported = .of(.application_owned) }, .done },
         .{ .{ .failed = .starting }, .restart_failed },
     };
     for (ready_outcomes) |ready| for (other_warnings) |warning| {

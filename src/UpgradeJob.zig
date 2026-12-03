@@ -445,7 +445,7 @@ test "the run's status: checking, the release found, each restart step, then how
     job.phase.store(.preparing, .release);
     const found: upgrade_status.Found = .{ .host = .none };
     try std.testing.expectEqualDeep(upgrade_status.Run{ .installing = .{ .found = found } }, job.status());
-    job.checked.?.hosts = .{ .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .{ .unsupported = .incompatible } } }}) };
+    job.checked.?.hosts = .{ .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .{ .unsupported = .of(.incompatible) } } }}) };
     try std.testing.expectEqual(upgrade_status.Host{ .running = 1 }, job.status().installing.found.host);
     job.checked.?.hosts = .{};
     for ([_]struct { upgrade.Phase, upgrade_status.Step }{
@@ -548,15 +548,15 @@ test "window guidance ignores only other Store warnings after selected Host read
         .{ .outcome = .{ .client_incompatible = 1 }, .ready = true },
         .{ .outcome = .not_needed },
         .{ .outcome = .superseded },
-        .{ .outcome = .{ .unsupported = .application_owned }, .guidance = true },
+        .{ .outcome = .{ .unsupported = .of(.application_owned) }, .guidance = true },
         .{ .outcome = .{ .failed = .starting }, .guidance = true },
     };
     const warnings = [_]struct { entry: ?host_report.Entry = null, failure: ?anyerror = null, scope: enum { none, other, local_or_unknown } }{
         .{ .scope = .none },
-        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .unsupported = .application_owned } } }, .scope = .other },
+        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } }, .scope = .other },
         .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .failed = .starting } } }, .scope = .other },
         .{ .entry = .{ .directory = "/other", .socket = "/other.sock", .pid = 2, .state = .{ .failed = .of(.discovery, error.ConnectionRefused) } }, .scope = .other },
-        .{ .entry = .{ .store = "/store", .state = .{ .outcome = .{ .unsupported = .application_owned } } }, .scope = .local_or_unknown },
+        .{ .entry = .{ .store = "/store", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } }, .scope = .local_or_unknown },
         .{ .entry = .{ .socket = "/unknown.sock", .state = .{ .failed = .of(.observation, error.AccessDenied) } }, .scope = .local_or_unknown },
         .{ .entry = .{ .directory = "store", .pid = 2, .state = .{ .failed = .of(.discovery, error.HostServeStoreRelative) } }, .scope = .local_or_unknown },
         .{ .entry = .{ .directory = "/unresolved", .pid = 2, .state = .{ .failed = .of(.discovery, error.AccessDenied) } }, .scope = .local_or_unknown },

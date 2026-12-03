@@ -916,7 +916,15 @@ pub const HostControlObservation = struct {
 
     /// Same Host by process, instance and store; the wire and the directory route do not identify it.
     pub fn isSameHost(self: HostControlObservation, other: HostControlObservation) bool {
-        return self.pid == other.pid and std.mem.eql(u8, &self.facts.instance, &other.facts.instance) and std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice());
+        return self.difference(other) == null;
+    }
+
+    /// The first identity fact that differs, or null for the same Host.
+    pub fn difference(self: HostControlObservation, other: HostControlObservation) ?enum { pid_changed, instance_changed, store_changed } {
+        if (self.pid != other.pid) return .pid_changed;
+        if (!std.mem.eql(u8, &self.facts.instance, &other.facts.instance)) return .instance_changed;
+        if (!std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice())) return .store_changed;
+        return null;
     }
 };
 
