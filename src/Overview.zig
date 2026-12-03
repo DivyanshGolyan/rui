@@ -5474,6 +5474,65 @@ fn newChatMark(shown: anytype, height: u16) !struct { row: u16, col: u16 } {
     return error.NewSessionNotDrawn;
 }
 
+test "SUI-104 overview End then Up shows the tail title before its age" {
+    const Listing = struct {
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            const failure = try fake_operations.list(self, requests, cursor, archive, page);
+            for (page.rows[0..page.count], 0..) |*row, at| {
+                row.state_change_at = test_now_s - 10 - at;
+                row.subtree_state_change_at = row.state_change_at;
+            }
+            const tail = &page.rows[page.count - 1];
+            const since = test_now_s - 999 * 86400;
+            tail.label = try protocol.Bounded(protocol.max_label_bytes).from("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+            tail.work.state = .{ .finished = .{ .since = since } };
+            tail.work = fixtureSessionWork(tail.work.core());
+            tail.state_change_at = since;
+            tail.subtree_state_change_at = since;
+            return failure;
+        }
+    };
+    var ops = fake_operations;
+    ops.list = Listing.list;
+    const cases = [_]struct { width: u16, prefix: []const u8, age: []const u8 = "" }{
+        .{ .width = 30, .prefix = "ABCDEFGHIJKLMNOPQRSTU" },
+        .{ .width = 36, .prefix = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0" },
+        .{ .width = 37, .prefix = "ABCDEFGHIJKLMNOPQRSTUVW", .age = " 999d" },
+    };
+    const widget_style = @import("widget_style.zig");
+    const height = 10;
+    for ([_]bool{ false, true }) |unicode| for (cases) |case| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        rig.overview.caps = .{ .unicode = unicode };
+        Seen.now.listed = listed_references.len;
+        _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
+        try std.testing.expect(try rig.settle() == null);
+        var initial = try rig.shown(case.width, height);
+        initial.deinit();
+        try std.testing.expect(try rig.press("\x1b[F") == null);
+        var end = try rig.shown(case.width, height);
+        defer end.deinit();
+        const settings = try end.line(height - 1);
+        const settings_at = std.mem.indexOf(u8, settings, "Settings") orelse return error.TestExpectedRow;
+        const settings_col: u16 = @intCast(try std.unicode.utf8CountCodepoints(settings[0..settings_at]));
+        const tint = widget_style.of(rig.overview.caps, .{ .background = .selection }).bg;
+        try std.testing.expectEqualDeep(tint, end.screen.readCell(settings_col, height - 1).?.style.bg);
+
+        try std.testing.expect(try rig.press("\x1b[A") == null);
+        var selected = try rig.shown(case.width, height);
+        defer selected.deinit();
+        const tail_row: u16 = for (1..height - 1) |y| {
+            if (std.mem.indexOf(u8, try selected.line(@intCast(y)), "ABCDEFGHIJ") != null) break @intCast(y);
+        } else return error.TestExpectedRow;
+        const border = if (unicode) "│" else "|";
+        const want = try std.fmt.allocPrint(selected.arena.allocator(), "{s}     {s}{s}{s}   {s}", .{ border, case.prefix, if (unicode) "…" else ".", case.age, border });
+        try std.testing.expectEqualStrings(want, try selected.line(tail_row));
+        try std.testing.expectEqualDeep(tint, selected.screen.readCell(6, tail_row).?.style.bg);
+    };
+}
+
 test "SUI-30 clicking a scrolled Session opens the drawn row" {
     for ([_]u16{ 46, 60, 140 }) |width| {
         const rig = try openListed();
