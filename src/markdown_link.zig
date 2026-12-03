@@ -1,11 +1,18 @@
 const std = @import("std");
 
 pub const Label = struct {
-    depth: u16 = 0,
+    const Nested = enum { none, link, image };
+
+    depth: u7 = 0,
+    image_levels: u64 = 0,
+    image_marker: bool = false,
+    nested_close: Nested = .none,
+    nested_open: Nested = .none,
+    nested_destination: Destination = .{},
+    nested_has_delimiter: bool = false,
     ticks: u16 = 0,
     opening_ticks: u16 = 0,
     escaped: bool = false,
-    nested_close: bool = false,
     literal_ticks: bool = false,
 
     const Result = enum { hold, complete, reject };
@@ -31,12 +38,30 @@ pub const Label = struct {
         return bytes.len;
     }
 
-    pub fn push(self: *Label, byte: u8, image: bool) Result {
+    pub fn push(self: *Label, offset: u16, byte: u8, image: bool) Result {
+        if (self.nested_open != .none) {
+            switch (self.nested_destination.push(offset, byte)) {
+                .hold => {
+                    self.nested_has_delimiter = self.nested_has_delimiter or std.mem.indexOfScalar(u8, "[]`", byte) != null;
+                    return .hold;
+                },
+                .complete => {
+                    const nested = self.nested_open;
+                    self.nested_open = .none;
+                    return if (nested == .link and !image) .reject else .hold;
+                },
+                .reject => {
+                    self.nested_open = .none;
+                    if (self.nested_has_delimiter) return .reject;
+                },
+            }
+        }
         if (self.literal_ticks and byte == '`') return .hold;
         self.literal_ticks = false;
         if (byte == '`' and !self.escaped) {
             self.ticks += 1;
-            self.nested_close = false;
+            self.nested_close = .none;
+            self.image_marker = false;
             return .hold;
         }
         if (self.ticks != 0) {
@@ -47,16 +72,28 @@ pub const Label = struct {
         const escaped = self.escaped and punctuation(byte);
         self.escaped = !escaped and byte == '\\';
         const nested_close = self.nested_close;
-        self.nested_close = false;
+        const image_marker = self.image_marker;
+        self.nested_close = .none;
+        self.image_marker = !escaped and byte == '!';
         if (escaped) return .hold;
         switch (byte) {
-            '[' => self.depth += 1,
+            '[' => {
+                if (self.depth == 64) return .reject;
+                const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
+                if (image_marker) self.image_levels |= bit else self.image_levels &= ~bit;
+                self.depth += 1;
+            },
             ']' => {
                 if (self.depth == 0) return .complete;
                 self.depth -= 1;
-                self.nested_close = true;
+                const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
+                self.nested_close = if (self.image_levels & bit == 0) .link else .image;
             },
-            '(' => if (nested_close and !image) return .reject,
+            '(' => if (nested_close != .none) {
+                self.nested_open = nested_close;
+                self.nested_destination = .{};
+                self.nested_has_delimiter = false;
+            },
             else => {},
         }
         return .hold;
@@ -144,6 +181,31 @@ pub const Destination = struct {
         return .{ .complete = .{ .start = self.start, .end = self.end } };
     }
 };
+
+const Image = struct { alt: []const u8, end: usize };
+
+pub fn imageAt(bytes: []const u8) ?Image {
+    if (!std.mem.startsWith(u8, bytes, "![")) return null;
+    var label: Label = .{};
+    for (bytes[2..], 2..) |byte, offset| {
+        if (byte == '`') label.useCodeLookahead(bytes[offset..]);
+        switch (label.push(@intCast(offset), byte, true)) {
+            .hold => {},
+            .reject => return null,
+            .complete => {
+                if (offset + 1 >= bytes.len or bytes[offset + 1] != '(') return null;
+                var destination: Destination = .{};
+                for (bytes[offset + 2 ..], offset + 2..) |part, index| switch (destination.push(@intCast(index), part)) {
+                    .hold => {},
+                    .reject => return null,
+                    .complete => return .{ .alt = bytes[2..offset], .end = index + 1 },
+                };
+                return null;
+            },
+        }
+    }
+    return null;
+}
 
 /// Decoding can only shrink the destination. A separate buffer preserves the spelling on rejection.
 pub fn decode(raw: []const u8, scratch: []u8) []const u8 {

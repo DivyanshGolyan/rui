@@ -173,10 +173,9 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
         try self.flushPrefix(.line_end);
     }
     if (byte == '\n') {
-        try self.endLink();
+        try self.finishProse();
         self.boundary = .prose;
         self.prose_previous = ' ';
-        try self.flushSpan();
         self.escape_next = false;
         self.literal_run = null;
         if (self.line_style) try self.transition(.{});
@@ -207,8 +206,7 @@ pub fn finish(self: *Renderer) !void {
             try self.renderFenceBody();
         } else try self.literalBlock(self.held[0..self.fence_len]);
     }
-    try self.endLink();
-    try self.flushSpan();
+    try self.finishProse();
     if (self.line_style) try self.transition(.{});
     try self.terminal_text.finish(self.out);
 }
@@ -518,8 +516,7 @@ fn tableCell(self: *Renderer, bytes: []const u8, forward: bool) !u16 {
     defer self.out = output;
     try self.transition(self.base());
     try self.proseSlice(bytes);
-    try self.endLink();
-    try self.flushSpan();
+    try self.finishProse();
     try self.transition(.{});
     try self.terminal_text.finish(self.out);
     self.escape_next = false;
@@ -807,7 +804,7 @@ fn linkByte(self: *Renderer, byte: u8) !void {
         .image_mark => if (byte == '[') {
             self.moveLink(.start_text);
         } else return self.dropLink(byte),
-        .text => switch (self.link_label.push(byte, self.held[0] == '!')) {
+        .text => switch (self.link_label.push(@intCast(self.link_len), byte, self.held[0] == '!')) {
             .hold => {},
             .reject => return self.dropLink(byte),
             .complete => {
@@ -1025,9 +1022,27 @@ fn showText(self: *Renderer, target: ?Target) !void {
     self.releaseHeld(.end);
     if (target) |link| try self.openTarget(link) else try self.setLabelStyle(.image);
     self.prose_previous = ' ';
-    for (self.held[text_start..text_end]) |byte| try self.prose(byte);
+    try self.showLabel(self.held[text_start..text_end]);
     try self.finishLabel();
     self.prose_previous = ')';
+}
+
+fn showLabel(self: *Renderer, bytes: []const u8) !void {
+    var index: usize = 0;
+    while (index < bytes.len) {
+        const byte = bytes[index];
+        if (byte == '!' and !self.escape_next and !self.code_open and
+            (self.inline_kind != .code or self.code_closer))
+        {
+            if (MarkdownLink.imageAt(bytes[index..])) |image| {
+                try self.showLabel(image.alt);
+                index += image.end;
+                continue;
+            }
+        }
+        try self.prose(byte);
+        index += 1;
+    }
 }
 
 const Target = union(enum) { local: LocalParts, address: []const u8 };
@@ -1181,6 +1196,24 @@ fn clearInlineRun(self: *Renderer) void {
     self.escape_next = false;
     @memset(&self.code_bytes, 0);
     @memset(&self.syntax_bytes, 0);
+}
+
+fn finishProse(self: *Renderer) !void {
+    try self.endLink();
+    while (self.isEmphasis() and self.inline_retention == .candidate and !self.closesEmphasis(' ')) {
+        const width = self.delimiterWidth();
+        if (self.span_len <= width or std.mem.indexOfAny(u8, self.span[width..self.span_len], "[<") == null) break;
+        var saved: [span_limit]u8 = undefined;
+        const bytes = saved[0..self.span_len];
+        @memcpy(bytes, self.span[0..self.span_len]);
+        self.clearInlineRun();
+        try self.safeSlice(bytes[0..width]);
+        self.boundary = boundaryAfter(bytes[width - 1]);
+        self.prose_previous = bytes[width - 1];
+        try self.proseSlice(bytes[width..]);
+        try self.endLink();
+    }
+    try self.flushSpan();
 }
 
 fn flushSpan(self: *Renderer) !void {
@@ -1829,6 +1862,10 @@ test "content_link_render SUI-26 link targets and labels" {
             try std.testing.expectEqualStrings(case[0], shown.written());
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, output.written(), TerminalText.link_open) != null);
         }
+        try expectRendered("See _private in [docs](/tmp/guide)", "See _private in " ++ comptime linked("file:///tmp/guide", "docs"));
+        try expectRendered("See _private in [docs](/tmp/guide)\nnext", "See _private in " ++ comptime linked("file:///tmp/guide", "docs") ++ "\nnext");
+        try expectRendered("[![badge](/img)](https://outer.dev)", comptime linked("https://outer.dev", "badge"));
+        try expectRendered("[outer [oops](bad title)](/valid)", comptime linked("file:///valid", "outer [oops](bad title)"));
         try expectRendered("[[a]](https://x)", comptime linked("https://x", "[a]"));
         try expectRendered("[a [b](/uri)](/other)", "[a " ++ comptime linked("file:///uri", "b") ++ "](" ++ linked("file:///other", "/other") ++ ")");
         try expectRendered("[not a `link](/foo`)", "[not a \x1b[94mlink](/foo\x1b[0m)");
