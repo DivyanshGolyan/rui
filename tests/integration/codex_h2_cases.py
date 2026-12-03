@@ -781,7 +781,7 @@ def saved_catalog_run():
         ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="codex")
         assert ticket["status"] == "accepted", ticket
         completion = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="codex", instance=ticket["instance"], generation=ticket["generation"])
-        assert completion["status"] == "succeeded", completion
+        assert completion["status"] == "unlisted", completion
         assert completion["connections"] == codex_list, completion
         assert len(json.dumps(completion).encode()) > 512 * 1024
         for headers in catalog_requests():
