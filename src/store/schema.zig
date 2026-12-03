@@ -2677,29 +2677,77 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
     const path = std.mem.span(c.sqlite3_db_filename(database, "main") orelse return error.MigrationBackupFailed);
     if (!std.mem.endsWith(u8, path, store_extension)) return error.MigrationBackupFailed;
     const directory_path = std.fs.path.dirname(path) orelse return error.MigrationBackupFailed;
-    var directory = try std.Io.Dir.cwd().openDir(io, directory_path, .{ .iterate = true });
+    const directory = try std.Io.Dir.cwd().openDir(io, directory_path, .{ .iterate = true });
     defer directory.close(io);
-    const backup_text = c.sqlite3_mprintf("%.*s" ++ backup_extension, @as(c_int, @intCast(path.len - store_extension.len)), path.ptr) orelse return error.MigrationBackupFailed;
-    defer c.sqlite3_free(backup_text);
-    const backup = std.mem.span(backup_text);
-    const backup_name = backup[directory_path.len + 1 ..];
-    directory.deleteFile(io, backup_name) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
-    {
-        var target: ?*c.sqlite3 = null;
-        defer _ = c.sqlite3_close(target);
-        if (c.sqlite3_open_v2(backup, &target, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_NOMUTEX, null) != c.SQLITE_OK)
-            return error.MigrationBackupFailed;
-        const copying = c.sqlite3_backup_init(target, "main", database, "main") orelse return error.MigrationBackupFailed;
-        const stepped = c.sqlite3_backup_step(copying, -1);
-        if (c.sqlite3_backup_finish(copying) != c.SQLITE_OK or stepped != c.SQLITE_DONE) return error.MigrationBackupFailed;
+    const store_name = std.fs.path.basename(path);
+    const directory_prefix = path[0 .. path.len - store_name.len];
+    var backup_name_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
+    const backup_name = try std.fmt.bufPrint(&backup_name_buffer, "{s}" ++ backup_extension, .{store_name[0 .. store_name.len - store_extension.len]});
+    var sidecar_buffer: [backup_name_buffer.len + "-journal".len]u8 = undefined;
+    for ([_][]const u8{ "-journal", "-wal", "-shm" }) |suffix| {
+        const sidecar = try std.fmt.bufPrint(&sidecar_buffer, "{s}{s}", .{ backup_name, suffix });
+        _ = directory.statFile(io, sidecar, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NameTooLong => continue,
+            else => return err,
+        };
+        std.log.warn("Store migration backup blocked by existing SQLite sidecar {s}{s}", .{ directory_prefix, sidecar });
+        return error.MigrationBackupFailed;
     }
-    var copy = try directory.openFile(io, backup_name, .{});
-    defer copy.close(io);
-    try copy.sync(io);
-    if (std.c.fsync(directory.handle) != 0) return error.MigrationBackupFailed;
+
+    const stage_file = "b";
+    var stage_name: [6]u8 = ".00000".*;
+    // SQLite must have room for its sidecars even at the maximum Store path.
+    comptime std.debug.assert(stage_name.len + 1 + stage_file.len <= store_extension.len);
+    const alphabet = std.base64.url_safe_no_pad.alphabet_chars;
+    while (true) {
+        var random: [stage_name.len - 1]u8 = undefined;
+        try std.Io.randomSecure(io, &random);
+        for (random, stage_name[1..]) |byte, *letter| letter.* = alphabet[byte & 63];
+        directory.createDir(io, &stage_name, .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        break;
+    }
+    defer directory.deleteTree(io, &stage_name) catch |err| {
+        std.log.warn("Store migration backup could not remove staging directory {s}{s} ({s})", .{ directory_prefix, stage_name, @errorName(err) });
+    };
+    const stage = try directory.openDir(io, &stage_name, .{});
+    defer stage.close(io);
+    const reserved = try stage.createFile(io, stage_file, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    reserved.close(io);
+    var stage_buffer: [store_path.max_database_path_bytes + 1]u8 = undefined;
+    const stage_path = try std.fmt.bufPrintSentinel(&stage_buffer, "{s}{s}/" ++ stage_file, .{ directory_prefix, &stage_name }, 0);
+    try copyMigrationBackup(database, stage_path);
+    {
+        const copy = try stage.openFile(io, stage_file, .{});
+        defer copy.close(io);
+        try copy.sync(io);
+    }
+    try stage.rename(stage_file, directory, backup_name, io);
+    // Only the directory sync can confirm durability after rename makes the copy visible.
+    const directory_file: std.Io.File = .{ .handle = directory.handle, .flags = .{ .nonblocking = false } };
+    try directory_file.sync(io);
+}
+
+pub threadlocal var testing_backup_fault: enum { none, partial_copy, busy_close } = .none;
+
+fn copyMigrationBackup(database: *c.sqlite3, stage_path: [:0]const u8) !void {
+    var target: ?*c.sqlite3 = null;
+    errdefer _ = c.sqlite3_close(target);
+    if (c.sqlite3_open_v2(stage_path, &target, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_NOMUTEX, null) != c.SQLITE_OK)
+        return error.MigrationBackupFailed;
+    const copying = c.sqlite3_backup_init(target, "main", database, "main") orelse return error.MigrationBackupFailed;
+    const pages: c_int = if (@import("builtin").is_test and testing_backup_fault == .partial_copy) 1 else -1;
+    const stepped = c.sqlite3_backup_step(copying, pages);
+    if (c.sqlite3_backup_finish(copying) != c.SQLITE_OK or stepped != c.SQLITE_DONE) return error.MigrationBackupFailed;
+    const journal = sqlite.diagnosticTextPragma(target.?, "PRAGMA journal_mode=DELETE") orelse return error.MigrationBackupFailed;
+    if (!journal.eql("delete")) return error.MigrationBackupFailed;
+    const pending = if (@import("builtin").is_test and testing_backup_fault == .busy_close) try sqlite.prepare(target.?, "SELECT 1") else null;
+    defer if (pending) |statement| {
+        _ = c.sqlite3_finalize(statement);
+    };
+    if (c.sqlite3_close(target) != c.SQLITE_OK) return error.MigrationBackupFailed;
 }
 
 fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !void {
