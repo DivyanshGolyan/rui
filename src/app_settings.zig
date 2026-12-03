@@ -42,7 +42,9 @@ pub const Backend = struct {
     check_connection: ?*const fn (*anyopaque, connection.Name) void = null,
     check_of: ?*const fn (*anyopaque, connection.Name) ConnectionCheck = null,
     /// Moves a saved connection one place in host.json; the running Host serves the old order until it restarts.
-    move_connection: ?*const fn (*anyopaque, connection.Name, connection_order.Direction) anyerror!connection_order.Outcome = null,
+    move_connection: ?*const fn (*anyopaque, connection.Name, connection_order.Direction) void = null,
+    /// What the saved document last answered for that connection's reorder, `.moving` while it is being written.
+    moved_of: ?*const fn (*anyopaque, connection.Name) ?connections_panel.Moved = null,
     seconds: ?*const fn (*anyopaque) u64 = null,
 };
 
@@ -63,8 +65,6 @@ connection_rows: connections_panel.Rows = .{},
 connection_facts: ?ConnectionsSnapshot = null,
 /// What the last draw showed beside each connection, so a tick redraws only when a check moves.
 shown_notes: [connection.max_served]Note = @splat(.{}),
-/// The last reorder the person asked, shown on that connection's block until the next one.
-last_move: ?struct { name: connection.Name, what: connections_panel.Moved } = null,
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 values: preferences.Values = .{},
@@ -369,7 +369,7 @@ fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[
         const name = connection.Name.parse(fact.name.slice());
         note.* = .{
             .check = if (name) |parsed| if (backend.check_of) |check_of| check_of(backend.context, parsed) else .idle else .idle,
-            .moved = if (name) |parsed| if (self.last_move) |moved| (if (moved.name.eql(parsed)) moved.what else null) else null else null,
+            .moved = if (name) |parsed| if (backend.moved_of) |moved_of| moved_of(backend.context, parsed) else null else null,
         };
     }
     return into[0..count];
@@ -386,7 +386,7 @@ fn askCheck(self: *Self) void {
     check(backend.context, name);
 }
 
-/// The selected block is the connection `u` and `d` move; the result shows on its block.
+/// The selected block is the connection `u` and `d` move; the backend writes it and the result shows on its block.
 fn askMove(self: *Self, direction: connection_order.Direction) void {
     const backend = self.backend orelse return;
     const move = backend.move_connection orelse return;
@@ -394,12 +394,7 @@ fn askMove(self: *Self, direction: connection_order.Direction) void {
     const facts = snapshot.facts.slice();
     if (self.reference_list.selected >= facts.len) return;
     const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
-    const what: connections_panel.Moved = if (move(backend.context, name, direction)) |outcome| switch (outcome) {
-        .moved => if (direction == .up) .up else .down,
-        .edge => if (direction == .up) .first else .last,
-        .absent => .absent,
-    } else |_| .failed;
-    self.last_move = .{ .name = name, .what = what };
+    move(backend.context, name, direction);
 }
 
 fn readConnections(self: *Self) void {
@@ -534,15 +529,16 @@ const Fixture = struct {
     checked_count: usize = 0,
     check_shown: ConnectionCheck = .idle,
     /// The connections `u` and `d` asked to move, in order, and what the saved file answers.
-    moved: [4]?struct { name: connection.Name, direction: connection_order.Direction } = @splat(null),
+    moved: [8]?struct { name: connection.Name, direction: connection_order.Direction } = @splat(null),
     moved_count: usize = 0,
-    move_answer: anyerror!connection_order.Outcome = .moved,
+    /// What the saved document last answered, per connection moved.
+    move_shown: ?connections_panel.Moved = null,
     clock: u64 = 0,
     last_edit: ?preferences.Edit = null,
     status: ?upgrade_status.Run = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 0 } }, .outcome = .unchanged } },
 
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .seconds = seconds };
+        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .moved_of = movedOf, .seconds = seconds };
     }
     fn connections(raw: *anyopaque) ?ConnectionsSnapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -558,11 +554,14 @@ const Fixture = struct {
         if (self.checked_count < self.checked.len) self.checked[self.checked_count] = name;
         self.checked_count += 1;
     }
-    fn moveConnection(raw: *anyopaque, name: connection.Name, direction: connection_order.Direction) anyerror!connection_order.Outcome {
+    fn moveConnection(raw: *anyopaque, name: connection.Name, direction: connection_order.Direction) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         if (self.moved_count < self.moved.len) self.moved[self.moved_count] = .{ .name = name, .direction = direction };
         self.moved_count += 1;
-        return self.move_answer;
+    }
+    fn movedOf(raw: *anyopaque, name: connection.Name) ?connections_panel.Moved {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        return if (self.moved_count > 0 and self.moved[self.moved_count - 1].?.name.eql(name)) self.move_shown else null;
     }
     fn checkOf(raw: *anyopaque, name: connection.Name) ConnectionCheck {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1436,31 +1435,30 @@ test "SUI-253 u and d move the selected connection of the open Connections refer
     try press(&page, &ctx, vaxis.Key.enter);
     _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
     try std.testing.expect(page.takesKey(.{ .codepoint = 'u' }) and page.takesKey(.{ .codepoint = 'd' }));
-    const Answer = struct { answer: anyerror!connection_order.Outcome, direction: u8, want: connections_panel.Moved };
-    const answers = [_]Answer{
-        .{ .answer = .moved, .direction = 'u', .want = .up },
-        .{ .answer = .moved, .direction = 'd', .want = .down },
-        .{ .answer = .edge, .direction = 'u', .want = .first },
-        .{ .answer = .edge, .direction = 'd', .want = .last },
-        .{ .answer = .absent, .direction = 'd', .want = .absent },
-        .{ .answer = error.AccessDenied, .direction = 'u', .want = .failed },
+    const Shown = struct { direction: u8, shown: connections_panel.Moved };
+    const cases = [_]Shown{
+        .{ .direction = 'u', .shown = .moving },
+        .{ .direction = 'd', .shown = .down },
+        .{ .direction = 'u', .shown = .first },
+        .{ .direction = 'd', .shown = .uncertain },
+        .{ .direction = 'd', .shown = .absent },
+        .{ .direction = 'u', .shown = .failed },
     };
-    for (answers) |case| {
-        fixture.move_answer = case.answer;
+    for (cases, 1..) |case, count| {
+        fixture.move_shown = case.shown;
         try press(&page, &ctx, case.direction);
-        try std.testing.expect(page.last_move.?.name.eql(connection.Name.parse("work").?));
-        try std.testing.expectEqual(case.want, page.last_move.?.what);
+        try std.testing.expectEqual(count, fixture.moved_count);
+        try std.testing.expect(fixture.moved[count - 1].?.name.eql(connection.Name.parse("work").?));
         var notes: [connection.max_served]Note = @splat(.{});
         const read = page.readNotes(snapshot.facts.slice(), &notes);
-        try std.testing.expectEqual(@as(?connections_panel.Moved, case.want), read[0].moved);
+        try std.testing.expectEqual(@as(?connections_panel.Moved, case.shown), read[0].moved);
         try std.testing.expectEqual(@as(?connections_panel.Moved, null), read[1].moved);
     }
-    try std.testing.expectEqual(answers.len, fixture.moved_count);
     try std.testing.expect(fixture.moved[0].?.direction == .up and fixture.moved[1].?.direction == .down);
     // The second connection is the one moved once it is selected.
     try press(&page, &ctx, vaxis.Key.down);
     try press(&page, &ctx, 'u');
-    try std.testing.expect(page.last_move.?.name.eql(connection.Name.parse("home").?));
+    try std.testing.expect(fixture.moved[cases.len].?.name.eql(connection.Name.parse("home").?));
 }
 
 test "SUI-183 App settings Connections opens a read-only reference of each served connection and its usage" {

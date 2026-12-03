@@ -152,8 +152,15 @@ pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, valu
     }
 }
 
+/// A move that failed after the document was published is not a move that changed nothing: a retry would move again.
+pub const MoveResult = union(enum) { done: connection_order.Outcome, uncertain: anyerror };
+
 /// Moves the saved connection `name` one place within the document's `connections` list, under the document's lock.
-pub fn moveSavedConnection(init: std.process.Init, dir: []const u8, name: []const u8, direction: connection_order.Direction, failure: *start_report.Failure) !connection_order.Outcome {
+pub fn moveSavedConnection(init: std.process.Init, dir: []const u8, name: []const u8, direction: connection_order.Direction, failure: *start_report.Failure) !MoveResult {
+    return moveSavedConnectionWithFault(init, dir, name, direction, failure, null);
+}
+
+fn moveSavedConnectionWithFault(init: std.process.Init, dir: []const u8, name: []const u8, direction: connection_order.Direction, failure: *start_report.Failure, fault: ?credentials.PrivateFault) !MoveResult {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
@@ -178,11 +185,10 @@ pub fn moveSavedConnection(init: std.process.Init, dir: []const u8, name: []cons
         }
     };
     var move: Move = .{ .init = init, .gpa = gpa, .name = name, .direction = direction, .failure = failure };
-    switch (try credentials.editPrivate(target, buffer, &move, Move.apply, null)) {
-        .committed => {},
-        .unconfirmed => |cause| return cause,
-    }
-    return move.outcome;
+    return switch (try credentials.editPrivate(target, buffer, &move, Move.apply, fault)) {
+        .committed => .{ .done = move.outcome },
+        .unconfirmed => |cause| .{ .uncertain = cause },
+    };
 }
 
 fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, value: ?[]const u8, failure: *start_report.Failure, current: ?[]const u8) !?[]const u8 {
@@ -1579,19 +1585,26 @@ test "moving a saved connection rewrites host.json in order, and says when it ca
     const dir = root[0..try private.realPath(init.io, &root)];
     var failure: start_report.Failure = undefined;
     // No document yet: nothing to move.
-    try std.testing.expectEqual(connection_order.Outcome.absent, try moveSavedConnection(init, dir, "alpha", .down, &failure));
+    try std.testing.expectEqual(MoveResult{ .done = .absent }, try moveSavedConnection(init, dir, "alpha", .down, &failure));
     const entry = "{{\"name\":\"{s}\",\"label\":\"L\",\"base_url\":\"https://{s}.example/v1\",\"credential\":{{\"kind\":\"key\",\"source\":{{\"kind\":\"env\",\"name\":\"RUI_TEST_KEY\"}},\"placement\":\"bearer\"}},\"headers\":[],\"refusals\":[],\"formats\":[{{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}}],\"assign\":[],\"models\":{{\"list\":\"openai\"}}}}";
     const list = try std.fmt.allocPrint(arena.allocator(), "[" ++ entry ++ "," ++ entry ++ "]", .{ "alpha", "alpha", "beta", "beta" });
     try savedEdit(init, dir, "connections", list, &failure);
-    try std.testing.expectEqual(connection_order.Outcome.moved, try moveSavedConnection(init, dir, "alpha", .down, &failure));
-    try std.testing.expectEqual(connection_order.Outcome.edge, try moveSavedConnection(init, dir, "alpha", .down, &failure));
-    try std.testing.expectEqual(connection_order.Outcome.absent, try moveSavedConnection(init, dir, "gamma", .up, &failure));
+    try std.testing.expectEqual(MoveResult{ .done = .moved }, try moveSavedConnection(init, dir, "alpha", .down, &failure));
+    try std.testing.expectEqual(MoveResult{ .done = .edge }, try moveSavedConnection(init, dir, "alpha", .down, &failure));
+    try std.testing.expectEqual(MoveResult{ .done = .absent }, try moveSavedConnection(init, dir, "gamma", .up, &failure));
     var buffer: [hs.max_document_bytes + 1]u8 = undefined;
     const target = try savedPath(init, arena.allocator(), dir);
     const bytes = try std.Io.Dir.cwd().readFile(init.io, target, &buffer);
     const beta = std.mem.indexOf(u8, bytes, "\"beta\"").?;
     const alpha = std.mem.indexOf(u8, bytes, "\"alpha\"").?;
     try std.testing.expect(beta < alpha);
+    // A failure before the document is published leaves it as it was; one after it says the move happened.
+    try std.testing.expectError(error.InjectedCredentialWriteFailure, moveSavedConnectionWithFault(init, dir, "beta", .down, &failure, .write));
+    try std.testing.expect(std.mem.indexOf(u8, try std.Io.Dir.cwd().readFile(init.io, target, &buffer), "\"beta\"").? < alpha);
+    const after_sync = try moveSavedConnectionWithFault(init, dir, "beta", .down, &failure, .directory_sync);
+    try std.testing.expect(after_sync == .uncertain);
+    const moved_bytes = try std.Io.Dir.cwd().readFile(init.io, target, &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, moved_bytes, "\"alpha\"").? < std.mem.indexOf(u8, moved_bytes, "\"beta\"").?);
 }
 
 test "Host start saved edits below providers materialize the automatic set and only providers replaces it" {

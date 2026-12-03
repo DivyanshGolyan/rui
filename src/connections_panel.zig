@@ -20,7 +20,7 @@ const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
 
 /// What a reorder just did to this connection's place in host.json; the running Host serves the old order until it restarts.
-pub const Moved = enum { up, down, first, last, absent, failed };
+pub const Moved = enum { moving, up, down, first, last, absent, failed, uncertain };
 
 /// What Settings knows about one connection beyond the Host's facts.
 pub const Note = struct { check: Check = .idle, moved: ?Moved = null };
@@ -136,12 +136,14 @@ fn checkText(check: Check, unicode: bool) ?[]const u8 {
 
 fn movedText(moved: Moved) []const u8 {
     return switch (moved) {
+        .moving => "saving the new order",
         .up => "moved up; restart to apply",
         .down => "moved down; restart to apply",
         .first => "already first",
         .last => "already last",
         .absent => "not in host.json; can't move",
         .failed => "could not save the new order",
+        .uncertain => "saved, unconfirmed; check first",
     };
 }
 
@@ -357,12 +359,14 @@ test "SUI-252 a reorder result sits under the connection it moved, says whether 
     };
     const Case = struct { moved: Moved, want: []const u8 };
     const cases = [_]Case{
+        .{ .moved = .moving, .want = "|  saving the new order" },
         .{ .moved = .up, .want = "|  moved up; restart to apply" },
         .{ .moved = .down, .want = "|  moved down; restart to apply" },
         .{ .moved = .first, .want = "|  already first" },
         .{ .moved = .last, .want = "|  already last" },
         .{ .moved = .absent, .want = "|  not in host.json; can't move" },
         .{ .moved = .failed, .want = "|  could not save the new order" },
+        .{ .moved = .uncertain, .want = "|  saved, unconfirmed; check first" },
     };
     var rows: Rows = .{};
     var buffer: [128]u8 = undefined;
