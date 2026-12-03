@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const content_type = "content-type";
 
-pub const request_fields = [_][]const u8{ content_type, "authorization", "chatgpt-account-id", "user-agent", "x-openai-fedramp", "x-codex-turn-state" };
+pub const request_fields = [_][]const u8{ content_type, "authorization", "chatgpt-account-id", "user-agent", "x-openai-fedramp", "x-codex-turn-state", "accept", "session-id", "originator", "anthropic-version" };
 
 pub const transport_fields = [_][]const u8{ "content-length", "accept-encoding", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "host" };
 
