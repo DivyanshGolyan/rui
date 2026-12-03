@@ -3893,6 +3893,33 @@
       ]
     },
     {
+      "name": "markdown-fence",
+      "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+      "open": "Fence specimen",
+      "cast": [
+        {
+          "label": "Fence specimen",
+          "workspace": "code/rui",
+          "messages": [
+            "Show the top-level fence specimen."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Fence complete."
+        }
+      ],
+      "expect": ["Run these lines:", "echo fence-body", "~~~", "Fence complete."],
+      "absent": ["~~~~"],
+      "comparison": {
+        "before": {
+          "expect": ["~~~~ sh example", "echo fence-body", "~~~~~", "Fence complete."],
+          "absent": []
+        }
+      }
+    },
+    {
       "name": "chat-working",
       "note": "13b-working: owns its slow Turn; leaves the retry transcript unchanged",
       "open": "Explain the retry change",

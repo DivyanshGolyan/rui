@@ -80,7 +80,7 @@ code_opener: usize = 0,
 star_run: u2 = 0,
 escape_next: bool = false,
 literal_run: ?u8 = null,
-fence_pending: bool = false,
+fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
 table_len: usize = 0,
@@ -96,9 +96,7 @@ boundary: Boundary = .prose,
 fence_len: usize = 0,
 fence_body_start: usize = 0,
 fence_line_start: usize = 0,
-fence_closer_possible: bool = true,
-fence_closer_indent: u2 = 0,
-fence_closer_ticks: u2 = 0,
+fence_closer: Fence.Closer = .{},
 line_style: bool = false,
 active_style: Style = .{},
 line_start: bool = true,
@@ -144,7 +142,7 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
                 continue;
             }
         }
-        if (self.line_start and self.prefix_len == 0 and !self.fence_pending and byte == '|') {
+        if (self.line_start and self.prefix_len == 0 and self.fence == null and byte == '|') {
             self.held[0] = byte;
             self.table_len = 1;
             continue;
@@ -154,7 +152,7 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
 }
 
 fn markdownByte(self: *Renderer, byte: u8) !void {
-    if (self.fence_pending and self.fence_body_start != 0) {
+    if (self.fence != null) {
         try self.fencedByte(byte);
         return;
     }
@@ -162,7 +160,7 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
         if (byte != '\n' and self.prefix_len < prefix_limit) {
             self.prefix[self.prefix_len] = byte;
             self.prefix_len += 1;
-            if (self.prefix_len < 10 or (self.prefix_len < prefix_limit and fenceCandidate(self.prefix[0..self.prefix_len]))) return;
+            if (self.prefix_len < 10 or (self.prefix_len < prefix_limit and Fence.candidate(self.prefix[0..self.prefix_len]))) return;
             try self.flushPrefix(.held);
             return;
         }
@@ -176,7 +174,7 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
         self.literal_run = null;
         if (self.line_style) try self.transition(.{});
         self.line_style = false;
-        if (self.fence_pending) {
+        if (self.fence != null) {
             self.held[self.fence_len] = byte;
             self.fence_len += 1;
             self.fence_body_start = self.fence_len;
@@ -197,9 +195,9 @@ pub fn finish(self: *Renderer) !void {
     if (self.line_start and self.prefix_len != 0) {
         try self.flushPrefix(.held);
     }
-    if (self.fence_pending and !self.fence_literal) {
-        if (closingFence(self.held[self.fence_line_start..self.fence_len])) {
-            try self.codeBlock(self.held[self.fence_body_start..self.fence_line_start]);
+    if (self.fence != null and !self.fence_literal) {
+        if (self.fence_closer.matches(self.fence.?)) {
+            try self.renderFenceBody();
         } else try self.literalBlock(self.held[0..self.fence_len]);
     }
     try self.endLink();
@@ -215,16 +213,14 @@ fn flushPrefix(self: *Renderer, cause: enum { held, line_end }) !void {
     self.line_start = false;
     const prefix = self.prefix[0..self.prefix_len];
     self.prefix_len = 0;
-    if (cause == .held and fenceCandidate(prefix)) self.literal_line = true;
-    var fence_indent: usize = 0;
-    while (fence_indent < prefix.len and fence_indent < 3 and prefix[fence_indent] == ' ') : (fence_indent += 1) {}
-    if (std.mem.startsWith(u8, prefix[fence_indent..], "```")) {
-        if (!self.literal_line and openingFence(prefix)) {
+    if (cause == .held and Fence.candidate(prefix)) self.literal_line = true;
+    if (Fence.candidate(prefix)) {
+        if (!self.literal_line) if (Fence.open(prefix)) |fence| {
             @memcpy(self.held[0..prefix.len], prefix);
             self.fence_len = prefix.len;
-            self.fence_pending = true;
+            self.fence = fence;
             return;
-        }
+        };
         self.literal_line = true;
     }
     if (self.literal_line) return self.safeSlice(prefix);
@@ -260,30 +256,67 @@ fn flushPrefix(self: *Renderer, cause: enum { held, line_end }) !void {
     try self.proseSlice(prefix);
 }
 
-fn fenceCandidate(prefix: []const u8) bool {
-    var indent: usize = 0;
-    while (indent < prefix.len and indent < 3 and prefix[indent] == ' ') : (indent += 1) {}
-    return std.mem.startsWith(u8, prefix[indent..], "```");
-}
+const Fence = struct {
+    marker: u8,
+    run: u8,
+    indent: u2,
 
-fn openingFence(line: []const u8) bool {
-    var indent: usize = 0;
-    while (indent < line.len and indent < 3 and line[indent] == ' ') : (indent += 1) {}
-    return std.mem.startsWith(u8, line[indent..], "```") and fenceInfo(line[indent + 3 ..]);
-}
-
-fn fenceInfo(info: []const u8) bool {
-    for (info) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-' and byte != '+') return false;
+    fn indentLength(line: []const u8) u2 {
+        var indent: u2 = 0;
+        while (indent < line.len and indent < 3 and line[indent] == ' ') : (indent += 1) {}
+        return indent;
     }
-    return true;
-}
 
-fn closingFence(line: []const u8) bool {
-    var indent: usize = 0;
-    while (indent < line.len and indent < 3 and line[indent] == ' ') : (indent += 1) {}
-    return std.mem.eql(u8, line[indent..], "```");
-}
+    fn candidate(line: []const u8) bool {
+        const content = line[indentLength(line)..];
+        return std.mem.startsWith(u8, content, "```") or std.mem.startsWith(u8, content, "~~~");
+    }
+
+    fn open(line: []const u8) ?Fence {
+        if (line.len >= prefix_limit or !candidate(line)) return null;
+        const indent = indentLength(line);
+        const content = line[indent..];
+        const marker = content[0];
+        var run: u8 = 3;
+        while (run < content.len and content[run] == marker) : (run += 1) {}
+        if (marker == '`' and std.mem.indexOfScalar(u8, content[run..], '`') != null) return null;
+        return .{ .marker = marker, .run = run, .indent = indent };
+    }
+
+    const Closer = struct {
+        phase: enum { indent, run, trailing, invalid } = .indent,
+        indent: u2 = 0,
+        run: u8 = 0,
+
+        fn push(self: *Closer, fence: Fence, byte: u8) void {
+            switch (self.phase) {
+                .indent => if (byte == ' ' and self.indent < 3) {
+                    self.indent += 1;
+                } else if (byte == fence.marker) {
+                    self.phase = .run;
+                    self.run = 1;
+                } else {
+                    self.phase = .invalid;
+                },
+                .run => if (byte == fence.marker) {
+                    self.run = @min(self.run + 1, fence.run);
+                } else if (self.matches(fence) and (byte == ' ' or byte == '\t')) {
+                    self.phase = .trailing;
+                } else {
+                    self.phase = .invalid;
+                },
+                .trailing => if (byte != ' ' and byte != '\t') {
+                    self.phase = .invalid;
+                },
+                .invalid => {},
+            }
+        }
+
+        fn matches(self: Closer, fence: Fence) bool {
+            return self.phase != .invalid and self.run == fence.run;
+        }
+    };
+};
 
 pub const LastCode = struct {
     pub const Range = struct { start: u64, length: u64 };
@@ -292,14 +325,16 @@ pub const LastCode = struct {
     line_len: usize = 0,
     offset: u64 = 0,
     line_start: u64 = 0,
-    body: ?u64 = null,
+    active: ?struct { body: u64, fence: Fence, closer: Fence.Closer = .{} } = null,
     last: ?Range = null,
 
     pub fn feed(self: *LastCode, bytes: []const u8) void {
         for (bytes) |byte| {
             self.offset += 1;
             if (byte != '\n') {
-                if (self.line_len < prefix_limit) {
+                if (self.active) |*active| {
+                    active.closer.push(active.fence, byte);
+                } else if (self.line_len < prefix_limit) {
                     self.line[self.line_len] = byte;
                     self.line_len += 1;
                 }
@@ -317,61 +352,47 @@ pub const LastCode = struct {
     }
 
     fn endLine(self: *LastCode, opens: bool) void {
-        if (self.line_len >= prefix_limit) return;
-        const line = self.line[0..self.line_len];
-        if (self.body) |start| {
-            if (!closingFence(line)) return;
-            self.last = .{ .start = start, .length = (self.line_start - start) -| 1 };
-            self.body = null;
-        } else if (opens and openingFence(line)) self.body = self.offset;
+        if (self.active) |*active| {
+            if (active.closer.matches(active.fence)) {
+                self.last = .{ .start = active.body, .length = (self.line_start - active.body) -| 1 };
+                self.active = null;
+            } else active.closer = .{};
+        } else if (opens) {
+            if (Fence.open(self.line[0..self.line_len])) |fence| self.active = .{ .fence = fence, .body = self.offset };
+        }
     }
 };
 
 fn fencedByte(self: *Renderer, byte: u8) !void {
+    const fence = self.fence.?;
     if (!self.fence_literal and self.fence_len == fence_limit) {
         if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
         try self.literalBlock(self.held[0..self.fence_len]);
         self.fence_literal = true;
-        self.fence_closer_possible = true;
-        self.fence_closer_indent = 0;
-        self.fence_closer_ticks = 0;
-        for (self.held[self.fence_line_start..self.fence_len]) |line_byte| self.fenceCloserByte(line_byte);
-        self.fence_len = 0;
     }
     if (self.fence_literal) {
         try self.literalBlock(&.{byte});
-        if (byte == '\n') {
-            if (self.fence_closer_possible and self.fence_closer_ticks == 3) {
-                if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
-                self.fence_pending = false;
-                self.fence_literal = false;
-                self.fence_body_start = 0;
-            }
-            self.fence_closer_possible = true;
-            self.fence_closer_indent = 0;
-            self.fence_closer_ticks = 0;
-        } else self.fenceCloserByte(byte);
+    } else {
+        self.held[self.fence_len] = byte;
+        self.fence_len += 1;
+    }
+    if (byte != '\n') {
+        self.fence_closer.push(fence, byte);
         return;
     }
-    self.held[self.fence_len] = byte;
-    self.fence_len += 1;
-    if (byte == '\n') {
-        if (closingFence(self.held[self.fence_line_start .. self.fence_len - 1])) {
-            try self.codeBlock(self.held[self.fence_body_start..self.fence_line_start]);
-            self.fence_pending = false;
-            self.fence_len = 0;
-            self.fence_body_start = 0;
-        } else self.fence_line_start = self.fence_len;
+    if (self.fence_closer.matches(fence)) {
+        if (self.fence_literal) {
+            if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+        } else try self.renderFenceBody();
+        self.fence = null;
+        self.fence_literal = false;
     }
+    self.fence_closer = .{};
+    self.fence_line_start = self.fence_len;
 }
 
-fn fenceCloserByte(self: *Renderer, byte: u8) void {
-    if (!self.fence_closer_possible) return;
-    if (self.fence_closer_ticks == 0 and self.fence_closer_indent < 3 and byte == ' ') {
-        self.fence_closer_indent += 1;
-    } else if (byte == '`' and self.fence_closer_ticks < 3) {
-        self.fence_closer_ticks += 1;
-    } else self.fence_closer_possible = false;
+fn renderFenceBody(self: *Renderer) !void {
+    try self.codeBlock(self.held[self.fence_body_start..self.fence_line_start], self.fence.?.indent);
 }
 
 fn flushTable(self: *Renderer) !void {
@@ -557,14 +578,15 @@ const CellWidth = struct {
     }
 };
 
-fn codeBlock(self: *Renderer, bytes: []const u8) !void {
+fn codeBlock(self: *Renderer, bytes: []const u8, indent: u2) !void {
     const band = self.destination == .viewport and self.colour;
     if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
     var start: usize = 0;
     while (start < bytes.len) {
         const end = if (std.mem.indexOfScalarPos(u8, bytes, start, '\n')) |at| at + 1 else bytes.len;
         if (band) try self.out.writeAll("\x1b[40m") else try self.safeSlice("  ");
-        try self.literalBlock(bytes[start..end]);
+        const line = bytes[start..end];
+        try self.literalBlock(line[@min(indent, Fence.indentLength(line))..]);
         try self.terminal_text.finish(self.out);
         if (band) try self.out.writeAll("\x1b[0m");
         start = end;
@@ -1428,31 +1450,21 @@ test "overflow recovery requires adjacent unescaped strong closer" {
     }
 }
 
-test "indented fences render code without marker lines or reverse video" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .destination = .{ .viewport = .wcwidth }, .out = &output.writer };
-    for ("   ```sh\n  echo `hello`\n   ```\n`inline`\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings(TerminalText.full_width_on ++ "\x1b[40m  echo `hello`\n\x1b[0m" ++ TerminalText.full_width_off ++ "\x1b[94minline\x1b[0m\n", output.written());
-}
-
-test "closing fence at end of answer needs no final newline" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .destination = .{ .viewport = .wcwidth }, .out = &output.writer };
-    for ("   ```sh\n  echo hi\n   ```") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings(TerminalText.full_width_on ++ "\x1b[40m  echo hi\n\x1b[0m" ++ TerminalText.full_width_off, output.written());
-}
-
-test "rendered content and unsupported fence syntax stay visible without a gutter" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .destination = .{ .viewport = .wcwidth }, .out = &output.writer };
-    for ("# Title\n```zig\n  call\n```\n```bad info\ntrailing `open\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1mTitle\x1b[0m\n" ++ TerminalText.full_width_on ++ "\x1b[40m  call\n\x1b[0m" ++ TerminalText.full_width_off ++ "```bad info\ntrailing `open\n", output.written());
+test "bounded complete top-level fences render literal deindented rows at every feed split" {
+    const code_on = TerminalText.full_width_on ++ "\x1b[40m";
+    const code_off = "\x1b[0m" ++ TerminalText.full_width_off;
+    const row_break = "\x1b[0m\x1b[40m";
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "   ```sh extra-info\n    echo `hello`\n   ```  \t\n`inline`\n", code_on ++ " echo `hello`\n" ++ code_off ++ "\x1b[94minline\x1b[0m\n" },
+        .{ "   ```sh\n  echo hi\n   ```", code_on ++ "echo hi\n" ++ code_off },
+        .{ "~~~~ example `quoted`\n~~~\n````\n    ~~~~\n~~~~ trailing\n ~~~~~ \t", code_on ++ "~~~\n" ++ row_break ++ "````\n" ++ row_break ++ "    ~~~~\n" ++ row_break ++ "~~~~ trailing\n" ++ code_off },
+        .{ "````\nx\n```\n`````\n", code_on ++ "x\n" ++ row_break ++ "```\n" ++ code_off },
+        .{ "```bad `info`\n# Next\n", "```bad `info`\n\x1b[1mNext\x1b[0m\n" },
+        .{ "    ~~~bad indent\n# Next\n", "    ~~~bad indent\n\x1b[1mNext\x1b[0m\n" },
+        .{ "~~~ pending\n# Literal\n", "~~~ pending\n# Literal\n" },
+        .{ "~~~", "~~~" },
+    };
+    for (cases) |case| try expectRendered(case[0], case[1]);
 }
 
 test "oversized fence candidate is literal and does not enter code state" {
@@ -1497,11 +1509,11 @@ test "fence overflow mid-line cannot reinterpret a suffix as the closing line" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("```sh\n");
-    for (0..fence_limit - "```sh\n".len) |_| try renderer.feed("x");
-    try renderer.feed("```\n# still code\n```\n# next\n");
+    try renderer.feed("~~~~sh\n");
+    for (0..fence_limit - "~~~~sh\n".len) |_| try renderer.feed("x");
+    try renderer.feed("~~~~\n~~~\n```\n# still code\n~~~~~ \t\n# next\n");
     try renderer.finish();
-    const expected = "```sh\n" ++ @as([fence_limit - "```sh\n".len]u8, @splat('x')) ++ "```\n# still code\n```\n\x1b[1mnext\x1b[0m\n";
+    const expected = "~~~~sh\n" ++ @as([fence_limit - "~~~~sh\n".len]u8, @splat('x')) ++ "~~~~\n~~~\n```\n# still code\n~~~~~ \t\n\x1b[1mnext\x1b[0m\n";
     try std.testing.expectEqualStrings(expected, output.written());
 }
 
@@ -1562,9 +1574,13 @@ test "the last code block is the last complete fenced block" {
         .{ "  ```zig\n  code\n   ```\n", "  code" },
         .{ "```\n```\n", "" },
         .{ "```", null },
-        .{ "````\nx\n````\n", null },
-        .{ "```a b\nx\n```\n", null },
-        .{ "```\nx\n```  \ny\n```\n", "x\n```  \ny" },
+        .{ "````\nx\n```\n`````\n", "x\n```" },
+        .{ "```a b\nx\n```\n", "x" },
+        .{ "```a `b`\nx\n", null },
+        .{ "    ~~~\nx\n", null },
+        .{ " ~~~~ info `word`\n   raw\n~~~\n````\n~~~~ info\n ~~~~~ \t", "   raw\n~~~\n````\n~~~~ info" },
+        .{ "~~~\nx\n" ++ @as([300]u8, @splat('~')) ++ " \t", "x" },
+        .{ "```\nx\n```  \ny\n```\n", "x" },
         .{ long_opener ++ "\nx\n```\n", null },
         .{ long_opener[0 .. prefix_limit - 1] ++ "\nx\n```\n", "x" },
     };
@@ -1576,6 +1592,7 @@ test "the last code block is the last complete fenced block" {
             } else code.feed(case[0]);
             const found = code.finish();
             if (case[1]) |expected| {
+                try std.testing.expect(found != null);
                 const range = found.?;
                 try std.testing.expectEqualStrings(expected, case[0][@intCast(range.start)..][0..@intCast(range.length)]);
             } else try std.testing.expect(found == null);

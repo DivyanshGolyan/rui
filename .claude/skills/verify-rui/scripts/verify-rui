@@ -358,6 +358,16 @@ def fixture_answer(text, n, answers="echo"):
 - Backoff stays within time left.
 - The retry draft is ready.
 """
+    if "top-level fence specimen" in text:
+        return """Run these lines:
+
+  ~~~~ sh example
+  echo fence-body
+  ~~~
+  ~~~~~
+
+Fence complete.
+"""
     if "compact rich answer" in text:
         return """## What I changed
 
