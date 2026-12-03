@@ -1430,7 +1430,6 @@ pub const Connections = struct {
             for (entry.value.headers) |header| {
                 if (header.from == .claim) return .{ .name = name, .field = "headers", .why = "this Rui version serves only literal extra headers" };
             }
-            if (entry.value.refusals.len != 0) return .{ .name = name, .field = "refusals", .why = "this Rui version serves no refusal rules; use []" };
             switch (entry.value.credential) {
                 .key => |key| {
                     if (key.placement != .bearer) return .{ .name = name, .field = "credential", .why = "this Rui version sends a key only as a bearer token" };
