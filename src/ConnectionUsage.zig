@@ -22,7 +22,7 @@ refusals: model_refusals = .{},
 const Kept = struct { reading: ?Reading = null, seen: i64 = 0, epoch: u64, account: provider.AccountEmail = .{} };
 
 /// A connection's reading and the account it was read for, taken together so neither is shown beside the other's peer.
-pub const Fact = struct { reading: ?Reading = null, account: provider.AccountEmail = .{} };
+pub const Fact = protocol.UsageFact;
 
 pub fn init(io: std.Io) Self {
     return .{ .io = io };
@@ -75,7 +75,7 @@ pub fn fact(self: *Self, name: connection.Name) Fact {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const kept = self.latest.get(name) orelse return .{};
-    return .{ .reading = kept.reading, .account = kept.account };
+    return .{ .reading = kept.reading, .account = kept.account.email };
 }
 
 pub fn get(self: *Self, name: connection.Name) ?Reading {
@@ -174,13 +174,13 @@ test "ACC-1 a connection's account and reading are one fact of its owner epoch: 
     var usage: Self = .init(std.testing.io);
     const week: provider.AllowanceWindow = .{ .used = .{ .value = 40 }, .minutes = .{ .value = 10080 } };
     const work = connection.Name.parse("work").?;
-    try std.testing.expectEqual(@as(?[]const u8, null), usage.fact(work).account.slice());
+    try std.testing.expectEqualStrings("", usage.fact(work).account.slice());
     var ada = observed("work", 10, 10, week, .{});
     ada.epoch = 1;
     ada.account = .of("ada@example.com");
     usage.begin(work, 1);
     usage.record(ada);
-    try std.testing.expectEqualStrings("ada@example.com", usage.fact(work).account.slice().?);
+    try std.testing.expectEqualStrings("ada@example.com", usage.fact(work).account.slice());
     try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     // An observation without windows still names the account; one without either changes nothing.
     var named_only = observed("work", 12, 12, .{}, .{});
@@ -198,7 +198,7 @@ test "ACC-1 a connection's account and reading are one fact of its owner epoch: 
     bob.account = .of("bob@example.com");
     usage.record(bob);
     const fact_b = usage.fact(work);
-    try std.testing.expectEqualStrings("bob@example.com", fact_b.account.slice().?);
+    try std.testing.expectEqualStrings("bob@example.com", fact_b.account.slice());
     try std.testing.expectEqual(@as(?Reading, null), fact_b.reading);
     // An email the wire cannot carry plainly is never kept.
     var quoted = bob;

@@ -79,6 +79,12 @@ pub fn plainAccount(text: []const u8) bool {
     return true;
 }
 
+/// A connection's usage reading and the account it was read for, as one snapshot; an empty account names none.
+pub const UsageFact = struct {
+    reading: ?UsageReading = null,
+    account: AccountEmail = .{},
+};
+
 /// An account email on the wire, written unescaped because `plainAccount` admits nothing JSON escapes.
 pub const AccountEmailJson = struct {
     value: []const u8,

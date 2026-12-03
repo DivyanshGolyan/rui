@@ -82,12 +82,8 @@ pub const Facts = struct {
 };
 
 /// Each connection's reading and account from one snapshot, so a reading is never shown under another account.
-fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: *[connection.max_served]ConnectionUsage.Fact, readings: *[connection.max_served]?protocol.UsageReading, accounts: *[connection.max_served]?[]const u8) void {
-    for (entries, 0..) |entry, index| {
-        out[index] = usage.fact(entry.name);
-        readings[index] = out[index].reading;
-        accounts[index] = out[index].account.slice();
-    }
+fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: []protocol.UsageFact) void {
+    for (entries, out) |entry, *fact| fact.* = usage.fact(entry.name);
 }
 
 pub const Replies = struct {
@@ -337,10 +333,11 @@ pub const Replies = struct {
         const entries = self.served.items();
         // Reading the Host's usage asks for fresher readings; the execution thread reads each stale device-code connection.
         if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
-        var facts: [connection.max_served]ConnectionUsage.Fact = undefined;
-        var readings: [connection.max_served]?protocol.UsageReading = undefined;
-        var accounts: [connection.max_served]?[]const u8 = undefined;
-        factsOf(self.usage, entries, &facts, &readings, &accounts);
+        // Off the worker's stack: sixteen facts with their emails are over a Host frame's 8 KiB.
+        const allocator = server_reply.allocatorOf(fd);
+        const facts = try allocator.alloc(protocol.UsageFact, entries.len);
+        defer allocator.free(facts);
+        factsOf(self.usage, entries, facts);
         try replyJson(fd, 200, protocol.max_host_info_response_bytes, host_reply.renderHostInfo, .{host_reply.HostInfo{
             .store = self.lease.paths.store_identity.slice(),
             .instance = self.instance,
@@ -351,8 +348,7 @@ pub const Replies = struct {
             .custody_occupied = self.execution.facts().custody_occupied,
             .paused = self.lifecycle.turnsHeld(),
             .connections = entries,
-            .usage = readings[0..entries.len],
-            .accounts = accounts[0..entries.len],
+            .facts = facts,
             .doublewrite = self.store.admissionDiagnostic().doublewrite,
             .settings_digest = self.settings_digest,
         }});
@@ -741,14 +737,11 @@ test "CM-67 host info reads each served connection's usage and account by its na
     var served: provider_route.Served = .{};
     try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true });
     try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true });
-    var facts: [connection.max_served]ConnectionUsage.Fact = undefined;
-    var readings: [connection.max_served]?protocol.UsageReading = undefined;
-    var accounts: [connection.max_served]?[]const u8 = undefined;
-    factsOf(&usage, served.items(), &facts, &readings, &accounts);
-    try std.testing.expectEqual(@as(?protocol.UsageReading, null), readings[0]);
-    try std.testing.expectEqual(@as(?[]const u8, null), accounts[0]);
-    try std.testing.expectEqual(@as(u64, 9), readings[1].?.observed_at);
-    try std.testing.expectEqualStrings("ada@example.com", accounts[1].?);
+    var facts: [2]protocol.UsageFact = undefined;
+    factsOf(&usage, served.items(), &facts);
+    try std.testing.expectEqualDeep(protocol.UsageFact{}, facts[0]);
+    try std.testing.expectEqual(@as(u64, 9), facts[1].reading.?.observed_at);
+    try std.testing.expectEqualStrings("ada@example.com", facts[1].account.slice());
 }
 
 test "MRF-10 the model-list reply marks a model under the connection that refused it, a success clears the mark, and a newer epoch ends it" {

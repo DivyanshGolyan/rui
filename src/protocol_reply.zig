@@ -4875,8 +4875,8 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
     entries[1] = .{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
     const week: protocol.UsageWindow = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 };
-    const readings = [_]?protocol.UsageReading{ .{ .observed_at = 1795745356, .primary = week, .secondary = .{ .used_percent = 100, .minutes = 300, .reset_at = null } }, null };
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .usage = &readings, .doublewrite = null, .settings_digest = null };
+    const readings = [_]protocol.UsageFact{ .{ .reading = .{ .observed_at = 1795745356, .primary = week, .secondary = .{ .used_percent = 100, .minutes = 300, .reset_at = null } } }, .{} };
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const facts = (try parseHostInfo(response.slice(), "/sqlite")).ready;
@@ -4889,7 +4889,7 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     try std.testing.expectEqual(@as(u64, 300), reported[0].usage.?.secondary.?.minutes);
     try std.testing.expectEqual(@as(?protocol.UsageReading, null), reported[1].usage);
     var none = info;
-    none.usage = &.{};
+    none.facts = &.{};
     response.len = 0;
     try response.render(host_reply.renderHostInfo, .{none});
     for ((try parseHostInfo(response.slice(), "/sqlite")).ready.capabilities.connections.slice()) |fact| try std.testing.expectEqual(@as(?protocol.UsageReading, null), fact.usage);
@@ -4901,8 +4901,9 @@ test "ACC-2 host info carries each connection's account email to the client's fa
     entries[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
     entries[1] = .{ .name = connection.Name.parse("home").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
     const longest = &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*);
-    const accounts = [_]?[]const u8{ longest, null };
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .accounts = &accounts, .doublewrite = null, .settings_digest = null };
+    var accounts = [_]protocol.UsageFact{ .{}, .{} };
+    try accounts[0].account.set(longest);
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &accounts, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const good = response.slice();
@@ -4924,8 +4925,8 @@ test "CM-68 a host info reply whose usage numbers are not in the Host's own form
     const codex = connection.Name.parse("codex").?;
     var entries: [1]provider_route.Entry = undefined;
     entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
-    const readings = [_]?protocol.UsageReading{.{ .observed_at = 1795745356, .primary = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 }, .secondary = null }};
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .usage = &readings, .doublewrite = null, .settings_digest = null };
+    const readings = [_]protocol.UsageFact{.{ .reading = .{ .observed_at = 1795745356, .primary = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 }, .secondary = null } }};
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const good = response.slice();
@@ -4970,8 +4971,8 @@ test "CM-68 every used percent a Host admits is shown in a form its own client r
         .{ .used = std.math.floatMax(f64), .shown = protocol.max_usage_percent },
     };
     for (cases) |case| {
-        const readings = [_]?protocol.UsageReading{.{ .observed_at = 1, .primary = .{ .used_percent = case.used, .minutes = 60, .reset_at = null }, .secondary = null }};
-        const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .usage = &readings, .doublewrite = null, .settings_digest = null };
+        const readings = [_]protocol.UsageFact{.{ .reading = .{ .observed_at = 1, .primary = .{ .used_percent = case.used, .minutes = 60, .reset_at = null }, .secondary = null } }};
+        const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
         var response: protocol.ResponseBuffer = .{};
         try response.render(host_reply.renderHostInfo, .{info});
         const facts = (try parseHostInfo(response.slice(), "/sqlite")).ready;
