@@ -1384,11 +1384,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn checkConnection(raw: *anyopaque, name: @import("connection.zig").Name) void {
             view.checkConnection(&owner(raw).state, name);
         }
+        fn moveConnection(raw: *anyopaque, name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction) !@import("connection_order.zig").Outcome {
+            const overview = owner(raw);
+            var failure: @import("start_report.zig").Failure = undefined;
+            return @import("host_start.zig").moveSavedConnection(overview.init, overview.options.store, name.slice(), direction, &failure);
+        }
         fn connectionCheck(raw: *anyopaque, name: @import("connection.zig").Name) Refresh.Check {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {

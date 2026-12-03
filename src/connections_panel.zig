@@ -11,13 +11,19 @@ const Panel = @import("widgets/Panel.zig");
 const Check = @import("model_refresh_state.zig").Check;
 
 const max_line = 96;
-const lines_per_connection = 9;
+const lines_per_connection = 10;
 /// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
 const max_account_cells = 37;
 const max_lines = connection.max_served * lines_per_connection;
 const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
+
+/// What a reorder just did to this connection's place in host.json; the running Host serves the old order until it restarts.
+pub const Moved = enum { up, down, first, last, absent, failed };
+
+/// What Settings knows about one connection beyond the Host's facts.
+pub const Note = struct { check: Check = .idle, moved: ?Moved = null };
 
 pub const Rows = struct {
     fields: [max_lines]Panel.Field = undefined,
@@ -35,14 +41,14 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    /// `checks` pairs with `facts` by position; a connection past its end has not been checked.
-    pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, checks: []const Check, now: u64, unicode: bool) []const Panel.Field {
+    /// `notes` pair with `facts` by position; a connection past its end has none.
+    pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
         rows.len = 0;
         rows.span_count = @min(facts.len, connection.max_served);
         for (facts[0..rows.span_count], 0..) |fact, index| {
             if (index > 0) rows.add("", "", .{});
             const first = rows.len;
-            rows.addConnection(index, fact, if (index < checks.len) checks[index] else .idle, now, unicode);
+            rows.addConnection(index, fact, if (index < notes.len) notes[index] else .{}, now, unicode);
             rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
@@ -52,7 +58,7 @@ pub const Rows = struct {
         return rows.spans[0..rows.span_count];
     }
 
-    fn addConnection(rows: *Rows, index: usize, fact: protocol.ConnectionFact, check: Check, now: u64, unicode: bool) void {
+    fn addConnection(rows: *Rows, index: usize, fact: protocol.ConnectionFact, note: Note, now: u64, unicode: bool) void {
         // Copied, because the fields outlive this call's fact.
         const name = fact.name.slice();
         @memcpy(rows.names[index][0..name.len], name);
@@ -71,7 +77,8 @@ pub const Rows = struct {
                 rows.add("", "  {s}{s}", .{ email[0..kept], mark });
             }
         }
-        if (checkText(check, unicode)) |said| rows.add("", "  {s}", .{said});
+        if (checkText(note.check, unicode)) |said| rows.add("", "  {s}", .{said});
+        if (note.moved) |moved| rows.add("", "  {s}", .{movedText(moved)});
         const reading = fact.usage orelse {
             // Only a device-code sign-in reports usage windows; a browser sign-in sends no usage headers, and an API
             // key or a plain endpoint bills per use with no window to show.
@@ -124,6 +131,17 @@ fn checkText(check: Check, unicode: bool) ?[]const u8 {
                 .unreadable => "answered, but no model list",
             },
         },
+    };
+}
+
+fn movedText(moved: Moved) []const u8 {
+    return switch (moved) {
+        .up => "moved up; restart to apply",
+        .down => "moved down; restart to apply",
+        .first => "already first",
+        .last => "already last",
+        .absent => "not in host.json; can't move",
+        .failed => "could not save the new order",
     };
 }
 
@@ -315,20 +333,49 @@ test "SUI-250 a check row sits under the connection it asked about, says what to
     var rows: Rows = .{};
     var buffer: [128]u8 = undefined;
     for (cases) |case| {
-        const shown = rows.build(&facts, &.{ case.check, .idle }, now, true);
+        const shown = rows.build(&facts, &.{ .{ .check = case.check }, .{} }, now, true);
         // Name, check, usage line; a blank row; then the unchecked connection's two rows.
         try std.testing.expectEqual(@as(usize, 6), shown.len);
         try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
         try std.testing.expectEqualSlices(Panel.Block, &.{ .{ .first = 0, .end = 3 }, .{ .first = 4, .end = 6 } }, rows.blocks());
         for ([_]bool{ true, false }) |unicode| {
-            for (rows.build(&facts, &.{ .idle, case.check }, now, unicode)) |field| {
+            for (rows.build(&facts, &.{ .{}, .{ .check = case.check } }, now, unicode)) |field| {
                 if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
                 try std.testing.expect(rowCells(field) <= 40);
             }
         }
     }
     try std.testing.expectEqual(@as(usize, 5), rows.build(&facts, &.{}, now, true).len);
-    try std.testing.expectEqual(@as(usize, 5), rows.build(&facts, &.{ .idle, .idle }, now, true).len);
+    try std.testing.expectEqual(@as(usize, 5), rows.build(&facts, &.{ .{}, .{} }, now, true).len);
+}
+
+test "SUI-252 a reorder result sits under the connection it moved, says whether a restart applies it, and fits the narrowest dialog" {
+    const now: u64 = 1_800_000_000;
+    const facts = [_]protocol.ConnectionFact{
+        served("work", "API key", .key_file, null),
+        served("home", "ChatGPT", .chatgpt_plan, null),
+    };
+    const Case = struct { moved: Moved, want: []const u8 };
+    const cases = [_]Case{
+        .{ .moved = .up, .want = "|  moved up; restart to apply" },
+        .{ .moved = .down, .want = "|  moved down; restart to apply" },
+        .{ .moved = .first, .want = "|  already first" },
+        .{ .moved = .last, .want = "|  already last" },
+        .{ .moved = .absent, .want = "|  not in host.json; can't move" },
+        .{ .moved = .failed, .want = "|  could not save the new order" },
+    };
+    var rows: Rows = .{};
+    var buffer: [128]u8 = undefined;
+    for (cases) |case| {
+        const shown = rows.build(&facts, &.{ .{ .moved = case.moved }, .{} }, now, true);
+        try std.testing.expectEqual(@as(usize, 6), shown.len);
+        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
+        // With a check too, the check reads first and the move second.
+        const both = rows.build(&facts, &.{ .{ .check = .{ .done = .reachable }, .moved = case.moved }, .{} }, now, true);
+        try std.testing.expectEqualStrings("|  access ok", text(both[1], &buffer));
+        try std.testing.expectEqualStrings(case.want, text(both[2], &buffer));
+        for (both) |field| try std.testing.expect(rowCells(field) <= 40);
+    }
 }
 
 test "SUI-183 an account row shows the whole email when it fits the narrowest dialog and cuts it with a mark when not" {

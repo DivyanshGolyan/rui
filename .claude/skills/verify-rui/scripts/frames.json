@@ -4718,6 +4718,69 @@
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-connections-move",
+      "note": "Settings Connections reference after d asks to move the selected connection: the fixture's settings document lists no connections, so its row reads not in host.json; can't move, and the bottom edge names the keys",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "text": "d"
+        },
+        {
+          "wait": "not in host.json; can't move"
+        }
+      ],
+      "expect": [
+        "codex",
+        "not in host.json; can't move",
+        "c check · u/d move"
+      ],
+      "absent": [
+        "Browsing",
+        "earlier message",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
       "name": "settings-connections-signed-in",
       "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
       "open": "overview",

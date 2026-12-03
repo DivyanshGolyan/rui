@@ -11,6 +11,7 @@ const protocol = @import("protocol.zig");
 const api_key = @import("api_key.zig");
 const provider_login = @import("provider_login.zig");
 const credentials = @import("codex_credentials.zig");
+const connection_order = @import("connection_order.zig");
 const platform = @import("platform.zig");
 const stderr = @import("stderr.zig");
 
@@ -149,6 +150,39 @@ pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, valu
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
+}
+
+/// Moves the saved connection `name` one place within the document's `connections` list, under the document's lock.
+pub fn moveSavedConnection(init: std.process.Init, dir: []const u8, name: []const u8, direction: connection_order.Direction, failure: *start_report.Failure) !connection_order.Outcome {
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const gpa = memory.allocator();
+    const target = try savedPath(init, gpa, dir);
+    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    const Move = struct {
+        init: std.process.Init,
+        gpa: std.mem.Allocator,
+        name: []const u8,
+        direction: connection_order.Direction,
+        failure: *start_report.Failure,
+        outcome: connection_order.Outcome = .absent,
+        fn apply(ctx: *@This(), current: ?[]const u8) !?[]const u8 {
+            const bytes = current orelse return null;
+            var document = try parse(ctx.gpa, bytes, ctx.failure);
+            const list = if (document == .object) document.object.getPtr("connections") else null;
+            if (list == null or list.?.* != .array) return null;
+            ctx.outcome = connection_order.move(&list.?.array, ctx.name, ctx.direction);
+            if (ctx.outcome != .moved) return null;
+            return editSaved(ctx.init, ctx.gpa, "connections", try encoded(ctx.gpa, list.?.*), ctx.failure, bytes);
+        }
+    };
+    var move: Move = .{ .init = init, .gpa = gpa, .name = name, .direction = direction, .failure = failure };
+    switch (try credentials.editPrivate(target, buffer, &move, Move.apply, null)) {
+        .committed => {},
+        .unconfirmed => |cause| return cause,
+    }
+    return move.outcome;
 }
 
 fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, value: ?[]const u8, failure: *start_report.Failure, current: ?[]const u8) !?[]const u8 {
@@ -1527,6 +1561,37 @@ test "Host start explicit providers replace automatic defaults and MySQL keeps i
     try std.testing.expectEqualStrings(try platform.interfaceFor(dir, &runtime), settings.interface.dir.slice());
     try selectStore(init, settings, dir, false, &failure);
     try std.testing.expectEqual(start_report.Store.mysql, storeKind(settings));
+}
+
+test "moving a saved connection rewrites host.json in order, and says when it cannot" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    try environment.put("HOME", "/nonexistent-host-start-test-home");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(init.io, "host", .{ .permissions = .fromMode(0o700) });
+    defer private.close(init.io);
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = root[0..try private.realPath(init.io, &root)];
+    var failure: start_report.Failure = undefined;
+    // No document yet: nothing to move.
+    try std.testing.expectEqual(connection_order.Outcome.absent, try moveSavedConnection(init, dir, "alpha", .down, &failure));
+    const entry = "{{\"name\":\"{s}\",\"label\":\"L\",\"base_url\":\"https://{s}.example/v1\",\"credential\":{{\"kind\":\"key\",\"source\":{{\"kind\":\"env\",\"name\":\"RUI_TEST_KEY\"}},\"placement\":\"bearer\"}},\"headers\":[],\"refusals\":[],\"formats\":[{{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}}],\"assign\":[],\"models\":{{\"list\":\"openai\"}}}}";
+    const list = try std.fmt.allocPrint(arena.allocator(), "[" ++ entry ++ "," ++ entry ++ "]", .{ "alpha", "alpha", "beta", "beta" });
+    try savedEdit(init, dir, "connections", list, &failure);
+    try std.testing.expectEqual(connection_order.Outcome.moved, try moveSavedConnection(init, dir, "alpha", .down, &failure));
+    try std.testing.expectEqual(connection_order.Outcome.edge, try moveSavedConnection(init, dir, "alpha", .down, &failure));
+    try std.testing.expectEqual(connection_order.Outcome.absent, try moveSavedConnection(init, dir, "gamma", .up, &failure));
+    var buffer: [hs.max_document_bytes + 1]u8 = undefined;
+    const target = try savedPath(init, arena.allocator(), dir);
+    const bytes = try std.Io.Dir.cwd().readFile(init.io, target, &buffer);
+    const beta = std.mem.indexOf(u8, bytes, "\"beta\"").?;
+    const alpha = std.mem.indexOf(u8, bytes, "\"alpha\"").?;
+    try std.testing.expect(beta < alpha);
 }
 
 test "Host start saved edits below providers materialize the automatic set and only providers replaces it" {
