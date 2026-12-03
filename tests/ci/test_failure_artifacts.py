@@ -15,8 +15,8 @@ import host_process
 
 class FailureArtifactsTest(unittest.TestCase):
     def retain(self, state, destination):
-        with patch.dict(os.environ, RUI_FAILURE_ARTIFACTS=str(destination)) if destination else \
-                contextlib.nullcontext(), contextlib.redirect_stderr(io.StringIO()) as output:
+        with patch.dict(os.environ, RUI_FAILURE_ARTIFACTS=str(destination) if destination else ""), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
             host_process.retain_failure_state("canonical failure state", state)
         return output.getvalue()
 
