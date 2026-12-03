@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import site
 from pathlib import Path
 import subprocess
 import sys
@@ -100,7 +101,8 @@ sys.exit(f"unexpected fixture command {args}")
                     if operation == "collection":
                         destination.touch()
                     env = {"HOME": str(case), "TMPDIR": str(case), "RUI_FAILURE_ARTIFACTS": str(destination),
-                           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath}
+                           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath,
+                           "PYTHONUSERBASE": site.getuserbase()}
                     if operation == "local retention":
                         env["RUI_UPGRADE_FAILURES"] = str(case)
                     result = subprocess.run(
