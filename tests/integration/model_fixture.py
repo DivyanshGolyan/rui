@@ -744,7 +744,7 @@ def observe(store, key, *, deadline=None):
             work = result["work"]
             assert isinstance(work, dict) and {"state", "first_action", "actions"} <= work.keys(), result
             actions = work["actions"]
-            assert isinstance(actions, dict) and {"stop", "interrupt", "decide"} <= actions.keys(), result
+            assert isinstance(actions, dict) and {"stop", "interrupt", "decide", "retry_offer"} <= actions.keys(), result
     assert deadline is None or time.monotonic() < deadline, "result observation exceeded original deadline"
     return result
 

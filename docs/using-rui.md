@@ -61,7 +61,7 @@ When a command or skill row is highlighted above a nonempty draft, Tab accepts t
 A complete command can run immediately; a command that needs an argument fills its name and a space.
 Otherwise Tab moves focus through the footer.
 For input longer than 64 KiB, redirect a file into `rui session send --session ID < FILE`.
-If a submission is uncertain, Ctrl-R retries that same request instead of creating a new one.
+When a failed reply offers retry, press Ctrl-R or click the hint. Rui tries the saved conversation again with the current Session settings and keeps your draft. If a submission is uncertain, Ctrl-R first recovers that submission with its original key.
 
 ## Screen and scrolling
 

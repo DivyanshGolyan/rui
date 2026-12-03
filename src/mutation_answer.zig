@@ -16,6 +16,8 @@ pub const SkillsReloadStatus = enum { reloaded, unchanged };
 pub const SessionStopCompletion = enum { pending, completed };
 pub const SessionPinObservation = struct { pinned: bool };
 pub const SessionPinRejection = enum { invalid_session_reference, unknown_session, session_archiving, session_archived };
+pub const SessionRetryObservation = struct { retry_offer: u64 };
+pub const SessionRetryRejection = enum { invalid_session_reference, unknown_session, retry_unavailable };
 pub const SessionArchiveObservation = struct { archived: bool, completion: SessionStopCompletion };
 
 pub const SessionStopRejection = enum { invalid_session_reference, unknown_session };
@@ -130,6 +132,7 @@ pub const Target = union(CommandKind) {
     session_pin: struct { pinned: bool },
     action_background: u64,
     action_stop: u64,
+    session_retry: SessionRetryObservation,
 };
 
 pub const Answer = struct {
@@ -142,6 +145,7 @@ pub const Answer = struct {
             session_stop: struct { turn: ?u64, admission_cutoff: u64, completion: SessionStopCompletion },
             session_archive: SessionArchiveObservation,
             session_pin: SessionPinObservation,
+            session_retry: SessionRetryObservation,
             model_interruption,
             permission_decision,
             action_background: @import("action_control.zig").Selection,
@@ -395,6 +399,12 @@ fn decide(comptime protocol: type, comptime kind: CommandKind, comptime accepted
             try require(partial, ".answer.pinned");
             if (answer.pinned != target.session_pin.pinned) return error.RequestBindingMismatch;
             break :blk .{ .session_pin = .{ .pinned = answer.pinned } };
+        },
+        .session_retry => blk: {
+            try require(partial, ".answer.retry_offer");
+            const offer = try decimalId(answer.retry_offer, false);
+            if (offer != target.session_retry.retry_offer) return error.RequestBindingMismatch;
+            break :blk .{ .session_retry = .{ .retry_offer = offer } };
         },
         .model_interruption => .model_interruption,
         .permission_decision => .permission_decision,
@@ -801,6 +811,7 @@ test "ADM-19 a reply confirms only the captured command" {
         .{ .target = .{ .permission_decision = .{ .action = 9, .decision = .deny } }, .kind = "permission_decision_reply", .fields = "\"session\":\"k7m2qx\",\"action\":\"9\",\"decision\":\"deny\"", .tail = "" },
         .{ .target = .{ .permission_decision = .{ .action = 9, .decision = .allow_once } }, .kind = "permission_decision_reply", .fields = "\"session\":\"k7m2qx\",\"action\":\"9\",\"decision\":\"allow_once\"", .tail = "" },
         .{ .target = .{ .session_pin = .{ .pinned = false } }, .kind = "session_pin_reply", .fields = "\"session\":\"k7m2qx\",\"pinned\":false", .tail = "" },
+        .{ .target = .{ .session_retry = .{ .retry_offer = 1 } }, .kind = "session_retry_reply", .fields = "\"session\":\"k7m2qx\",\"retry_offer\":\"1\"", .tail = "" },
         .{ .target = .{ .action_background = 42 }, .kind = "action_background_reply", .fields = "\"session\":\"k7m2qx\",\"action\":\"42\",\"action_selection\":{\"kind\":\"background\",\"position\":\"1\"}", .tail = "" },
         .{ .target = .{ .action_stop = 42 }, .kind = "action_stop_reply", .fields = "\"session\":\"k7m2qx\",\"action\":\"42\",\"resolution_position\":null", .tail = "" },
     };
@@ -821,6 +832,7 @@ test "ADM-19 a reply confirms only the captured command" {
             .message => .{ .message = .{ .bytes = 1, .digest = @splat(0) } },
             .session_archive => .{ .session_archive = .{ .archived = false } },
             .session_pin => .{ .session_pin = .{ .pinned = true } },
+            .session_retry => .{ .session_retry = .{ .retry_offer = 2 } },
             .model_interruption => .{ .model_interruption = .{ .turn = 3, .operation = 5 } },
             .permission_decision => .{ .permission_decision = .{ .action = 10, .decision = case.target.permission_decision.decision } },
             .action_background => .{ .action_background = 43 },

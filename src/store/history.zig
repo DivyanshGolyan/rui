@@ -266,6 +266,37 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
     return copy;
 }
 
+test "format 106 preserves bound and queued Messages and replays the queued receipt" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            @setEvalBranchQuota(10_000);
+            const start: Start = .{ .format = 105, .sql = FormatSql.neutral(
+                "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,accepted,code,revision,created,command_seq) " ++
+                    "VALUES('pending-105',2,'d8mv7p',X'd695926b9d2e8e006f67264ef1e4911c8078fa662bbfed9e66d662055fcf4143',2,1,'',0,0,10);" ++
+                    "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
+                    "VALUES(3,'d8mv7p','pending-105',2,6,1793781800,1);UPDATE session SET next_position=7 WHERE session_ref='d8mv7p'",
+            ) };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_core.Store = undefined;
+            try openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_admission a JOIN turn t ON t.turn_id=a.turn_id AND t.first_admission_id=a.admission_id WHERE a.retry_turn_id IS NULL AND t.session_ref=a.session_ref", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT a.admission_id FROM session_admission a JOIN message_admission m ON m.admission_id=a.admission_id WHERE a.turn_id IS NULL AND a.retry_turn_id IS NULL AND a.admitted_at=1793781800 AND m.admission_position=6", .{}));
+            var message: @import("../wire_request.zig").MessageCommand = .{};
+            try message.key.set("pending-105");
+            try message.session.set("d8mv7p");
+            message.text = try @import("tests.zig").testingBytesContent(&tmp, "replayed", "input");
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            const reply = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+            try std.testing.expectEqual(@as(u64, 3), reply.accepted.admission_id);
+            try std.testing.expectEqualStrings("d8mv7p", reply.accepted.session.slice());
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_admission", .{}));
+        }
+    }.run);
+}
+
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
     const io = std.testing.io;
     {

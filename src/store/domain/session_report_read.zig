@@ -105,17 +105,20 @@ fn readHeadWithPressure(a: *ReadAccess, session_ref: []const u8, profile: cli_va
 }
 
 const selected_active = rsql.Read(.{
-    .sql = "SELECT m.command_key FROM turn t @index(turn_one_active_per_session) JOIN message_admission m ON m.admission_id=t.first_admission_id " ++
+    .sql = "SELECT CASE WHEN first.retry_turn_id IS NULL THEN first.command_key ELSE " ++
+        "(SELECT m.command_key FROM session_admission m @index(session_admission_session_order) " ++
+        "WHERE m.session_ref=t.session_ref AND m.turn_id=t.turn_id AND m.retry_turn_id IS NULL ORDER BY m.admission_id LIMIT 1) END AS command_key " ++
+        "FROM turn t @index(turn_one_active_per_session) JOIN session_admission first ON first.admission_id=t.first_admission_id " ++
         "WHERE t.session_ref=?1 AND t.outcome_code IS NULL",
     .Args = struct { session: []const u8 },
     .Row = SelectedRow,
     .cardinality = .each,
 });
 
-const SelectedRow = struct { command_key: Bounded(idempotency_key.max_bytes) };
+const SelectedRow = struct { command_key: ?Bounded(idempotency_key.max_bytes) };
 
 const selected_queued = rsql.Read(.{
-    .sql = "SELECT command_key FROM message_admission @index(message_admission_session_pending) " ++
+    .sql = "SELECT CASE WHEN retry_turn_id IS NULL THEN command_key END AS command_key FROM session_admission @index(session_admission_session_pending) " ++
         "WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>?2 ORDER BY admission_id LIMIT 1",
     .Args = struct { session: []const u8, cutoff: u64 },
     .Row = SelectedRow,
@@ -124,8 +127,8 @@ const selected_queued = rsql.Read(.{
 
 const recent_messages = rsql.Read(.{
     .sql = "SELECT t.turn_id,m.command_key,t.outcome_code FROM turn t @index(turn_session_latest) " ++
-        "CROSS JOIN message_admission m @index(message_admission_session_order) " ++
-        "WHERE t.session_ref=?1 AND t.outcome_code IS NOT NULL AND m.session_ref=t.session_ref AND m.turn_id=t.turn_id " ++
+        "CROSS JOIN session_admission m @index(session_admission_session_order) " ++
+        "WHERE t.session_ref=?1 AND t.outcome_code IS NOT NULL AND m.session_ref=t.session_ref AND m.turn_id=t.turn_id AND m.retry_turn_id IS NULL " ++
         "ORDER BY t.turn_id DESC,m.admission_id DESC LIMIT 10",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, command_key: Bounded(idempotency_key.max_bytes), outcome_code: Code },
@@ -422,7 +425,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange;
     const work = try facts.work.work(current.created_at, now_ms);
     const first_message = if (facts.first_row) |*found| try report_domain.firstMessage(found, admission) else null;
-    const selected = if (facts.active.row) |*row| row else if (facts.queued.row) |*row| row else null;
+    const selected = if (facts.active.row) |row| row.command_key else if (facts.queued.row) |row| row.command_key else null;
     const values: session_report.Current = .{
         .reference = session_ref,
         .parent = if (current.parent_ref) |*parent| parent.slice() else null,
@@ -454,7 +457,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         } else null,
         .peers = .{ .from_person_at = if (facts.person) |found| found.admitted_at.get() else null },
         .first_message = first_message,
-        .selected_message = if (selected) |row| row.command_key.slice() else null,
+        .selected_message = if (selected) |*key| key.slice() else null,
         .actions = counted.actions,
         .rejected_calls = counted.rejected,
     };

@@ -103,7 +103,7 @@ def main():
             assert row["first_message"] is None and row["peers"] == {"from_person_at": None}, row
             assert row["work"] == {"state": {"kind": "idle", "since": row["created_at"]}, "turn": None, "operation": None,
                 "first_action": None,
-                "actions": {"stop": False, "interrupt": None, "decide": None}}, row
+                "actions": {"stop": False, "interrupt": None, "decide": None, "retry_offer": None}}, row
             assert [item["reference"] for item in listing(str(other))[1]["sessions"]] == [names[3]]
             assert listing(str(root) + "-alias")[1]["sessions"] == []
             assert [item["reference"] for item in listing()[1]["sessions"]] == names[:8]

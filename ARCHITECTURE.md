@@ -71,7 +71,7 @@ Credentials and diagnostics cannot determine semantic recovery.
 | Caller / User / Agent | A Caller invokes APIs; User is the message role, whether person or agent; Agent is the model-driven decision-maker. These roles confer no additional authority. |
 | Session / Session reference | One reusable linear conversation, Workspace and access scope. Its Store-allocated six-character ID addresses it within that Store. Sessions have no terminal outcome or persisted lifecycle phase. |
 | Workspace | Working-directory context for relative tool paths, not a sandbox or allowed-path boundary. |
-| Turn | Work from taking one or more queued User Messages for processing through a Final Answer or typed terminal outcome. At most one Turn is nonterminal per Session; callers need no Turn key. |
+| Turn | Work from taking queued Messages or a Session retry through a Final Answer or typed terminal outcome. At most one Turn is nonterminal per Session; callers need no Turn key. |
 | Operation | One logical model request or Action. It owns its frozen inputs and execution/retry state; once resolved, it owns one immutable Resolution. |
 | Attempt | One physical try of an Operation. An Attempt can become uncertain after custody loss; it is not another Operation. |
 | Resolution | An Operation’s optional immutable final result. Semantic completion is independent of physical cleanup. |

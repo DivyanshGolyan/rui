@@ -99,6 +99,7 @@ pub fn MutationResult(comptime kind: command_spec.CommandKind) type {
         .session_stop => command_reply.SessionStopReply,
         .session_archive => command_reply.SessionArchiveReply,
         .session_pin => command_reply.SessionPinReply,
+        .session_retry => command_reply.SessionRetryReply,
         .model_interruption => command_reply.ModelInterruptionReply,
         .permission_decision => command_reply.PermissionDecisionReply,
         .action_background => @import("action_control.zig").Reply,
@@ -124,7 +125,7 @@ fn ControlRenderer(comptime kind: command_spec.CommandKind) type {
         fn render(response: protocol.JsonOut, subject: MutationSubject(kind), result: MutationResult(kind)) !void {
             const shapes = facts.Reply(protocol);
             const target = switch (kind) {
-                .session_stop, .session_archive, .session_pin => .{subject},
+                .session_stop, .session_archive, .session_pin, .session_retry => .{subject},
                 .model_interruption => .{ subject.session.slice(), subject.turn_id, subject.operation_id },
                 .permission_decision => .{ subject.session.slice(), subject.action_id, subject.decision },
                 .action_background, .action_stop => .{ subject.session.slice(), subject.action_id },
@@ -135,6 +136,7 @@ fn ControlRenderer(comptime kind: command_spec.CommandKind) type {
                     .session_stop => .{ value.selection.selected_turn_id, value.selection.admission_cutoff, value.completion },
                     .session_archive => .{ value.archived, value.completion },
                     .session_pin => .{value.pinned},
+                    .session_retry => .{value.retry_offer},
                     .model_interruption, .permission_decision => .{},
                     .action_background => .{ value.selection.kind, value.selection.position },
                     .action_stop => .{value.resolution},
@@ -230,6 +232,7 @@ pub fn renderFullCommandObservation(
         },
         .session_stop => |maybe_stop| if (maybe_stop) |stop| try response.appendShape(shapes.session_stop, .{ stop.selection.selected_turn_id, stop.selection.admission_cutoff, stop.completion }),
         .session_pin => |pin| if (pin) |value| try response.appendShape(shapes.session_pin, .{value.pinned}),
+        .session_retry => |retry| if (retry) |value| try response.appendShape(shapes.session_retry, .{value.retry_offer}),
         .session_archive => |archive| if (archive) |value| try response.appendShape(shapes.session_archive, .{ value.archived, value.completion }),
         .model_interruption => |target| try response.appendShape(shapes.model_interruption, .{ target.session.slice(), target.turn_id, target.operation_id }),
         .permission_decision => |permission| try response.appendShape(shapes.permission_decision, .{ permission.action_id, permission.decision }),
@@ -636,7 +639,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     facts.work = .{
         .creator = .{ .bytes = @splat(1), .len = protocol.session_id_bytes },
         .read_version = .{ .instance = @splat(255), .generation = std.math.maxInt(u64) },
-        .work = .{ .state = longest_state, .turn = max, .operation = max, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max } },
+        .work = .{ .state = longest_state, .turn = max, .operation = max, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
         .revision = max,
     };
     @memset(facts.work.workspace.bytes[0..protocol.max_workspace_bytes], 0x01);

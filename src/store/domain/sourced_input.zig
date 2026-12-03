@@ -53,6 +53,12 @@ test "sourced input rules render the text the source statements were built from"
     try std.testing.expectEqualStrings("c.kind=2 AND c.accepted=1 AND c.target=m.session_ref AND c.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "c")));
 }
 
+pub const admit_session = rsql.Write(.{
+    .sql = "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) VALUES(?1,@session(?2),?3,@now,?4)",
+    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, retry_turn_id: ?u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
 const admit_message = rsql.Write(.{
     .sql = "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) VALUES(?1,@session(?2),?3,?4,?5,@now,?6)",
     .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, source_kind: u8 },
@@ -90,6 +96,11 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
     const admission_id = try a.identity(.admission_id);
     const position = try (try a.positions(target.*)).take(1);
     const source_kind = @backingInt(source.kind());
+    const admission_key = switch (source) {
+        .person => |person_key| person_key,
+        inline else => |origin| origin.key,
+    };
+    a.write(admit_session, .{ .admission_id = admission_id, .session = target.*, .key = admission_key, .retry_turn_id = null });
     switch (source) {
         .action_final => |final| a.write(admit_action_final, .{
             .admission_id = admission_id,

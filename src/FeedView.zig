@@ -24,8 +24,7 @@ pub const Props = struct {
     welcome: bool = false,
     message_note: ?resident.MessageNote = null,
     tail: ?vxfw.Widget = null,
-    latest_ending: ?resident.LatestEnding = null,
-    retry_actionable: bool = false,
+    retry: ?resident.RetryOffer = null,
 };
 
 const Look = struct {
@@ -57,7 +56,7 @@ colour: bool = true,
 size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
-retry_press: ?struct { cell: Cell, ending: resident.Key } = null,
+retry_press: ?struct { cell: Cell, offer: u64 } = null,
 reveal: Reveal.State = .hidden,
 /// When the tick FeedView last asked for fires; `onTick` and `schedule` alone change it.
 wake: ?u64 = null,
@@ -71,7 +70,7 @@ pub const Handler = struct {
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
     on_click: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
     on_fold: ?*const fn (*anyopaque, *vxfw.EventContext, resident.FoldHit) anyerror!void = null,
-    on_retry: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
+    on_retry: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
     quote: ?struct {
         begin: *const fn (*anyopaque) ?SessionInput.Insertion,
         insert: *const fn (*anyopaque, *vxfw.EventContext, SessionInput.Insertion, []const u8) anyerror!void,
@@ -133,7 +132,7 @@ pub fn present(self: *Self, props: Props) void {
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
+    return .{ .retry = self.props.retry, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
 }
 
 fn layout(self: *const Self) viewport.Layout {
@@ -413,12 +412,18 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
     self.drawn.links = links.items;
 }
 
+pub fn drawnRetryOffer(self: *const Self) ?u64 {
+    const retry = self.drawn.quote.presentation.retry orelse return null;
+    return retry.offer;
+}
+
 fn retryAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?resident.RetryHit {
-    if (!self.props.retry_actionable or at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
-    const position = self.rowPosition(@intCast(at.row)) orelse return null;
+    if (self.drawn.quote.presentation.retry == null or self.drawn.quote.revision != self.window.revision or at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
+    const frame = self.drawn.quote;
+    const position = self.window.positionAtWith(self.drawn.visible, @intCast(at.row), .{ .width = self.drawn.width, .method = frame.method }, frame.presentation) orelse return null;
     const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
     defer gpa.free(cells);
-    return self.window.retryAt(position, cells, @intCast(at.col), self.presentation());
+    return self.window.retryAt(position, cells, @intCast(at.col), self.drawn.quote.presentation);
 }
 
 fn heldKind(purpose: Purpose) interruption.Held {
@@ -470,8 +475,8 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             ctx.consumeEvent();
             if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return;
             const hit = try self.retryAt(ctx.alloc, at) orelse return;
-            if (hit != .link or hit.link.order(pressed.ending) != .eq) return;
-            if (handler.on_retry) |retry| try retry(handler.userdata, ctx);
+            if (hit != .link or hit.link != pressed.offer) return;
+            if (handler.on_retry) |retry| try retry(handler.userdata, ctx, hit.link);
             return;
         },
         .press => self.retry_press = null,
@@ -497,7 +502,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 purpose = .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
             }
             if (purpose == .copy and handler.on_retry != null) if (try self.retryAt(ctx.alloc, at)) |hit| {
-                if (hit == .link) self.retry_press = .{ .cell = at, .ending = hit.link };
+                if (hit == .link) self.retry_press = .{ .cell = at, .offer = hit.link };
                 ctx.consumeEvent();
                 return;
             };
@@ -968,13 +973,13 @@ test "FeedView multiple collapsed targets and lowest visible peer use keyed byte
     try std.testing.expectEqualStrings("k7m2qx", &(try view.openable(arena.allocator())).?.session);
 }
 
-test "FeedView retry tail is frame-local, latest-key-only and gated by cause and actionability at every width" {
+test "a drawn retry offer appears only on its Turn ending at every width" {
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
     const words = "× Provider unreachable\n";
     try window.append(&.{
-        .{ .key = .{ .position = 10 }, .text = .{ .bytes = words } },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = words } },
+        .{ .key = .{ .position = 10 }, .ended_turn = 7, .text = .{ .bytes = words } },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = words } },
         .{ .key = .{ .position = 20, .ordinal = 1 }, .text = .{ .bytes = words } },
     });
     var anchor: Feed = .{};
@@ -983,20 +988,12 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
     defer arena.deinit();
     const original = try std.testing.allocator.dupe(u8, window.document.text());
     defer std.testing.allocator.free(original);
-    const marks = @import("marks.zig");
-    for ([_]?resident.LatestEnding{
-        null,
-        .{ .key = .{ .position = 10 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 20 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 20, .ordinal = 1 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 30 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 20 }, .cause = marks.cause("provider_quota", null) },
-    }) |latest| for ([_]bool{ false, true }) |actionable| {
-        view.present(.{ .caps = .{ .width = .unicode }, .latest_ending = latest, .retry_actionable = actionable });
+    for ([_]?u64{ null, 7, 8, 9 }) |turn| {
+        view.present(.{ .caps = .{ .width = .unicode }, .retry = if (turn) |id| .{ .turn = id, .offer = 91 } else null });
         for (1..141) |width| {
             const surface = try testFrame(&view, arena.allocator(), @intCast(width), 180);
             for (window.entries[0..window.count], 0..) |entry, index| {
-                const expected_hint = actionable and latest != null and latest.?.cause.retry and std.meta.eql(entry.key, latest.?.key);
+                const expected_hint = turn != null and entry.ended_turn == turn;
                 var expected: viewport.Sized(128, true) = .{ .quotes = true };
                 try expected.append(if (expected_hint) "× Provider unreachable · ctrl+r retries\n" else words);
                 try expected.prepare();
@@ -1017,12 +1014,13 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
             try std.testing.expectEqualStrings(original, window.document.text());
             _ = arena.reset(.retain_capacity);
         }
-    };
+    }
 }
 
 const RetryClicks = struct {
     count: usize = 0,
-    fn retry(raw: *anyopaque, _: *vxfw.EventContext) !void {
+    fn retry(raw: *anyopaque, _: *vxfw.EventContext, offer: u64) !void {
+        try std.testing.expectEqual(@as(u64, 91), offer);
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.count += 1;
     }
@@ -1047,12 +1045,12 @@ test "FeedView retry click hits only painted suffix cells including wrapped tail
     const older = "ctrl+r retries elsewhere\n";
     try window.append(&.{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = older }, .tight = true },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = words }, .tight = true },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = words }, .tight = true },
     });
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
-    view.present(.{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } });
+    view.present(.{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
@@ -1096,10 +1094,10 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
     const gpa = std.testing.allocator;
     const window = try testWindow();
     defer gpa.destroy(window);
-    try window.append(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
-    const latest: resident.LatestEnding = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) };
+    const latest: resident.RetryOffer = .{ .turn = 8, .offer = 91 };
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1108,10 +1106,10 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
     const at: Cell = .{ .row = 3, .col = 42 };
     const Cases = enum { drag_same, drag_away_back, release_elsewhere, leave, held, unkeyed, other_ending, hidden_press, disabled, no_press };
     for (std.enums.values(Cases)) |case| {
-        var props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry_actionable = case != .disabled, .latest_ending = latest };
+        var props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry = if (case != .disabled) latest else null };
         try presentFrame(&view, arena.allocator(), props);
         if (case == .hidden_press) {
-            props.retry_actionable = false;
+            props.retry = null;
             try presentFrame(&view, arena.allocator(), props);
         }
         if (case != .no_press) try retryMouse(&view, &ctx, at, .press);
@@ -1123,21 +1121,21 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
             },
             .leave => try view.widget().handleEvent(&ctx, .mouse_leave),
             .held => {
-                props.retry_actionable = false;
+                props.retry = null;
                 try presentFrame(&view, arena.allocator(), props);
             },
             .unkeyed => {
-                props.latest_ending.?.cause = @import("marks.zig").cause("provider_quota", null);
+                props.retry.?.offer += 1;
                 try presentFrame(&view, arena.allocator(), props);
             },
             .other_ending => {
-                props.latest_ending.?.key.ordinal += 1;
+                props.retry.?.turn += 1;
                 try presentFrame(&view, arena.allocator(), props);
             },
             .release_elsewhere, .hidden_press, .disabled, .no_press => {},
         }
         if (case == .hidden_press) {
-            props.retry_actionable = true;
+            props.retry = latest;
             try presentFrame(&view, arena.allocator(), props);
         }
         try retryMouse(&view, &ctx, if (case == .release_elsewhere) .{ .row = 3, .col = 0 } else at, .release);
@@ -1150,7 +1148,7 @@ test "FeedView retry click accepts left and legacy no-button release only" {
     const gpa = std.testing.allocator;
     const window = try testWindow();
     defer gpa.destroy(window);
-    try window.append(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
@@ -1158,7 +1156,7 @@ test "FeedView retry click accepts left and legacy no-button release only" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
     defer ctx.cmds.deinit(gpa);
-    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } });
+    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
     for (std.enums.values(vaxis.Mouse.Button)) |button| {
         clicks.count = 0;
         try retryMouse(&view, &ctx, .{ .row = 3, .col = 42 }, .press);
@@ -1202,7 +1200,8 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.tools += 1;
         }
-        fn retry(raw: *anyopaque, _: *vxfw.EventContext) !void {
+        fn retry(raw: *anyopaque, _: *vxfw.EventContext, offer: u64) !void {
+            try std.testing.expectEqual(@as(u64, 91), offer);
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.retries += 1;
         }
@@ -1214,7 +1213,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
     try heading.prepare();
     try window.append(&.{
         .{ .key = .{ .position = 10 }, .text = resident.Text.fromDocument(&heading), .tight = true },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = "× The model's reply didn't come through\n" }, .tight = true },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" }, .tight = true },
     });
     var anchor: Feed = .{};
     var actions: Actions = .{};
@@ -1224,7 +1223,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         .handler = .{ .userdata = &actions, .on_click = Actions.tool, .on_retry = Actions.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     // Night, direct caps: the hover background is the midpoint of the night selvedge and selection.
-    const props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } };
+    const props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } };
     view.present(props);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1262,7 +1261,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         try retryMouse(&view, &ctx, .{ .row = retry.row, .col = retry.col }, .release);
         try std.testing.expectEqual(before_retries + 1, actions.retries);
         var hidden = props;
-        hidden.retry_actionable = false;
+        hidden.retry = null;
         view.present(hidden);
         _ = try testFrame(&view, arena.allocator(), width, 8);
         for (view.hover.targets) |target| try std.testing.expectEqual(@as(u16, 0), @as(u16, @intCast(target.col)));

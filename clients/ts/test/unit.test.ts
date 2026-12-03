@@ -653,7 +653,7 @@ test("session summaries preserve independent creator and parent references and n
 			})),
 		};
 		assert.deepEqual(await new Sessions(link).list(), [
-			{ id: "k7m2qx", label: "child", state: "pending", canStop: true, decide: null, interruptTarget: null, archiveState: "archiving", parent, creator, stateChangeAt: "9007199254740993", subtreeStateChangeAt: "9007199254740994", descendantCount: "9007199254740995", descendantNeedsYouCount: "9007199254740994" },
+			{ id: "k7m2qx", label: "child", state: "pending", canStop: true, decide: null, interruptTarget: null, retryOffer: null, archiveState: "archiving", parent, creator, stateChangeAt: "9007199254740993", subtreeStateChangeAt: "9007199254740994", descendantCount: "9007199254740995", descendantNeedsYouCount: "9007199254740994" },
 		]);
 	}
 });

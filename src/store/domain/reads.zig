@@ -461,7 +461,7 @@ pub fn publicEntryRead(comptime columns: []const u8, comptime also: []const u8, 
 
 pub fn publicEntryColumns(comptime also: []const u8) []const u8 {
     return "CASE WHEN " ++ also ++ "(c.content_id IS NOT NULL AND c.private=0 AND t.session_ref=e.session_ref AND " ++
-        "((e.entry_kind=1 AND m.session_ref=e.session_ref AND m.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
+        "((e.entry_kind=1 AND m.session_ref=e.session_ref AND admitted.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
         "(e.entry_kind=3 AND o.purpose=0 AND o.session_ref=e.session_ref AND o.turn_id=e.turn_id " ++
         "AND item.item_kind=2 AND item.message_content_id=e.content_id AND item.session_ref=e.session_ref " ++
         "AND item.session_position=e.session_position AND item.attempt_ordinal=o.attempt_ordinal " ++
@@ -469,7 +469,7 @@ pub fn publicEntryColumns(comptime also: []const u8) []const u8 {
 }
 
 pub const public_entry_joins = "LEFT JOIN turn t ON t.turn_id=e.turn_id " ++
-    "LEFT JOIN message_admission m ON m.admission_id=e.source_admission_id " ++
+    "LEFT JOIN message_admission m ON m.admission_id=e.source_admission_id LEFT JOIN session_admission admitted ON admitted.admission_id=m.admission_id " ++
     "LEFT JOIN model_operation o ON o.operation_id=e.source_operation_id " ++
     "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
     "LEFT JOIN content c ON c.content_id=e.content_id";
@@ -478,12 +478,12 @@ const instruction_entry_consistent = "(e.entry_kind=2 AND c.content_id IS NOT NU
     "EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=e.session_ref AND r.revision=e.source_revision AND r.instructions_content_id=e.content_id)) OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR ";
 
 pub const skill_entry_consistent = "(e.entry_kind=4 AND c.content_id IS NOT NULL AND c.private=0 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM message_skill skill " ++
-    "JOIN message_admission owner ON owner.admission_id=skill.admission_id WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position " ++
+    "JOIN session_admission owner ON owner.admission_id=skill.admission_id WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position " ++
     "AND skill.content_id=e.content_id AND owner.session_ref=e.session_ref AND owner.turn_id=e.turn_id)) OR ";
 
 fn entryRead(comptime hide_values: bool) type {
     return rsql.Read(.{
-        .sql = publicEntryRead("e.content_id,e.turn_id,e.source_revision,CASE WHEN e.entry_kind=1 THEN m.admitted_at END AS admitted_at," ++
+        .sql = publicEntryRead("e.content_id,e.turn_id,e.source_revision,CASE WHEN e.entry_kind=1 THEN admitted.admitted_at END AS admitted_at," ++
             "CASE WHEN e.entry_kind=1 THEN m.sender_session_ref END AS sender," ++
             "CASE WHEN e.entry_kind=1 THEN " ++ rules.render(sourced_input.actionId("m")) ++ " END AS source_action," ++
             "CASE WHEN e.entry_kind=1 THEN e.source_admission_id END AS admission,e.source_skill_admission_id AS skill_admission,e.source_skill_position AS skill_position," ++
@@ -1248,14 +1248,14 @@ const peer_label = rsql.Read(.{
 });
 
 const activity_message = rsql.Read(.{
-    .sql = "SELECT m.command_key,m.turn_id,m.content_id," ++
+    .sql = "SELECT admitted.command_key,admitted.turn_id,m.content_id," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=m.session_ref AND e.source_admission_id=m.admission_id AND e.session_position<=?2) AS applied," ++
         "EXISTS(SELECT 1 FROM session_stop s WHERE s.session_ref=m.session_ref AND s.admission_cutoff>=m.admission_id AND s.position<=?2) AS excluded," ++
         rules.render(sourced_input.consistent("m", "c")) ++ " " ++
-        "AND (m.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
-        "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=m.turn_id AND e.content_id=m.content_id))) AS consistent," ++
-        "m.admitted_at,m.source_kind,m.sender_session_ref," ++ rules.render(sourced_input.actionId("m")) ++ " AS source_action_id FROM message_admission m " ++
-        "LEFT JOIN core_command c ON c.command_key=m.command_key LEFT JOIN turn t ON t.turn_id=m.turn_id " ++
+        "AND (admitted.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
+        "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=admitted.turn_id AND e.content_id=m.content_id))) AS consistent," ++
+        "admitted.admitted_at,m.source_kind,m.sender_session_ref," ++ rules.render(sourced_input.actionId("m")) ++ " AS source_action_id FROM message_admission m " ++
+        "JOIN session_admission admitted ON admitted.admission_id=m.admission_id LEFT JOIN core_command c ON c.command_key=admitted.command_key LEFT JOIN turn t ON t.turn_id=admitted.turn_id " ++
         "WHERE m.session_ref=?1 AND m.admission_id=?3",
     .Args = struct { session: []const u8, end: u64, admission: u64 },
     .Row = struct {

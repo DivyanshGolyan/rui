@@ -79,12 +79,18 @@ Incomplete initialization and messages to unknown Sessions reject without partia
 Message admission validates the command and immutable content without provider I/O; acceptance guarantees valid canonical Conversation input if later selected.
 No separate creation, reservation, attachment or must-be-new operation is selected.
 
+#### Retrying a failed Session
+
+When a Session can try its saved Conversation again, its work read carries a retry offer alongside the failed Turn. A caller submits the Session reference, that offer and a fresh idempotency key. The Host first resolves replay of the key. In the same transaction that admits fresh work, it checks that the offered failure is still eligible. Only one admission can consume the offer, including across Host restart.
+
+A Stop, Archive, newer Turn or already queued input can invalidate the offer. A configuration edit alone can leave it usable. A refusal is a saved command answer. The caller reads fresh work to find the current offer.
+
 #### Recovering a submission after a lost reply
 
 A **core idempotency key** binds one state-changing caller command to its complete canonical inputs and original committed admission answer (acceptance or definite rejection).
 Message acceptance identifies one immutable queue admission, not necessarily a Turn; the [processing boundary](conversation.md#conversation-entries-and-pending-messages) binds its result once, and messages processed in one Turn share it.
 
-Every state-changing command requires a key: configuration, message submission, Session stop, Session archive, Permission Decision and exact Model Interruption.
+Every state-changing command requires a key: configuration, Message submission, Session retry, Session stop, Session archive, Permission Decision and exact Model Interruption.
 Once committed, inputs, admission-time selection and original answer never change; a retry recovers that decision rather than selecting new work, across intervening work and crashes.
 Reads and waits keep no command identity.
 This does not authorize replaying uncertain effects, which keep their Operation/Attempt authority.

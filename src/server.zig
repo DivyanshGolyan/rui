@@ -1579,6 +1579,7 @@ const Route = enum {
     session_stop,
     session_archive,
     session_pin,
+    session_retry,
     model_interruption,
     permission_decision,
     action_background,
@@ -1641,6 +1642,7 @@ test "command route projection preserves control classification" {
             .session_stop => .session_stop,
             .session_archive => .session_archive,
             .session_pin => .session_pin,
+            .session_retry => .session_retry,
             .model_interruption => .model_interruption,
             .permission_decision => .permission_decision,
             .action_background => .action_background,
@@ -1649,7 +1651,7 @@ test "command route projection preserves control classification" {
         };
         try std.testing.expectEqual(expected, comptime route.commandKind());
         const expected_control = switch (route) {
-            .host_stop, .host_pause, .tools_reload, .unsupported_control, .session_stop, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop => true,
+            .host_stop, .host_pause, .tools_reload, .unsupported_control, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => true,
             else => false,
         };
         try std.testing.expectEqual(expected_control, route.isControl());
@@ -2493,7 +2495,7 @@ test "Message observation work and recovery fit their exchange-owned response bo
         } },
         .queue = .{ .admission_id = max, .state = .{ .processing = .{ .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
         .admitted_at = max,
-        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max } },
+        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
     } } };
     try observation.target.set(&escaped_session);
     observation.kind.message.?.recovery.count = protocol.message_recovery_limit;
@@ -2729,6 +2731,7 @@ test "retired reserved exchanges cannot block their successors while workers are
                 .session_stop => "control/session-stop",
                 .session_archive => "control/session-archive",
                 .session_pin => "control/session-pin",
+                .session_retry => "control/session-retry",
                 .model_interruption => "control/model-interruption",
                 .permission_decision => "control/permission-decision",
                 .action_background => "control/action-background",
@@ -4611,7 +4614,7 @@ test "mutation decoder preserves base bytes and the entire command domain" {
     try std.testing.expectEqualSlices(u8, &frozen_probe.finalResult(), &version_probe.finalResult());
     var covered: u16 = 0;
     inline for (comptime std.meta.tags(command_spec.CommandKind)) |kind| {
-        if (comptime kind == .action_stop) continue;
+        if (comptime kind == .action_stop or kind == .session_retry) continue;
         covered |= @as(u16, 1) << @backingInt(kind);
         const render = host_reply.renderMutationReply(kind);
         const Result = @typeInfo(@TypeOf(render)).@"fn".param_types[2].?;
@@ -4706,7 +4709,7 @@ test "mutation decoder preserves base bytes and the entire command domain" {
             try MutationWitness.observe(&hash, response.slice(), 200, "", binding);
         }
         const expected = switch (kind) {
-            .action_stop => continue,
+            .action_stop, .session_retry => continue,
             .configure => "8da0e11a8f7ba497ce790c1d875353fa426913b507bdfaf3168f1b928519b3fb",
             .message => "28e8bdbb373d38e429aac2b7d3b92ff519585f7f3fcb0ed0df1706197fa38c2b",
             .session_stop => "a98107ee7efe29d5c2480097568daa514649c76e9c7c1cc740ed5fbc697cbc90",
@@ -4941,7 +4944,7 @@ const ReplyDomainWitness = struct {
         @setEvalBranchQuota(20_000);
         var lines = std.mem.splitScalar(u8, fixture, '\n');
         inline for (comptime std.meta.tags(command_spec.CommandKind)) |kind| {
-            if (comptime kind == .action_stop) continue;
+            if (comptime kind == .action_stop or kind == .session_retry) continue;
             const render = host_reply.renderMutationReply(kind);
             const Result = @typeInfo(@TypeOf(render)).@"fn".param_types[2].?;
             const rejected: Result = if (kind == .message)
@@ -4985,7 +4988,7 @@ const ReplyDomainWitness = struct {
                     .model_interruption => ",\"interruption_target\":{\"session\":\"k7m2qx\",\"turn\":\"3\",\"operation\":\"7\"}",
                     .permission_decision => ",\"permission_target\":{\"action\":\"29\",\"decision\":\"allow_once\"}",
                     .action_background => ",\"action_target\":{\"action\":\"29\"},\"action_selection\":{\"kind\":\"background\",\"position\":\"31\"}",
-                    .action_stop => ",\"action_target\":{\"action\":\"29\"},\"resolution_position\":\"31\"",
+                    .action_stop, .session_retry => unreachable,
                 } else switch (kind) {
                     .message => ",\"state\":\"rejected\"",
                     .model_interruption => ",\"interruption_target\":{\"session\":\"k7m2qx\",\"turn\":\"0\",\"operation\":\"0\"}",
@@ -5032,6 +5035,32 @@ test "reply decoder requires the served work fields and closed enums" {
         const changed = try std.mem.replaceOwned(u8, std.testing.allocator, body, edit.before, edit.after);
         defer std.testing.allocator.free(changed);
         try std.testing.expect(ReplyDomainWitness.observation(changed) != 'a');
+    }
+}
+
+test "Session retry receipt confirms the offered failure and distinguishes replay" {
+    const reply = @import("protocol_reply.zig");
+    const offer: u64 = 9007199254740993;
+    const target: reply.MutationTarget = .{ .session_retry = .{ .retry_offer = offer } };
+    const session = MutationWitness.session;
+    for ([_]bool{ false, true }) |replayed| {
+        const results = [_]host_reply.MutationResult(.session_retry){
+            .{ .accepted = .{ .replayed = replayed, .retry_offer = offer } },
+            .{ .rejected = .{ .replayed = replayed, .code = .retry_unavailable } },
+        };
+        for (results) |result| {
+            var bytes: protocol.ResponseBuffer = .{};
+            try bytes.render(host_reply.renderMutationReply(.session_retry), .{ @as([]const u8, session), result });
+            const wire: reply.CommandReply = .{ .status = 200, .body = bytes.slice() };
+            const answer = try reply.decodeMutationReply(wire, session, target).answer;
+            try std.testing.expectEqual(replayed, answer.replayed);
+            if (result == .accepted) {
+                try std.testing.expectEqual(offer, answer.result.accepted.session_retry.retry_offer);
+                const other: reply.MutationTarget = .{ .session_retry = .{ .retry_offer = offer + 1 } };
+                try std.testing.expectError(error.RequestBindingMismatch, reply.decodeMutationReply(wire, session, other).answer);
+            } else try std.testing.expectEqualStrings("retry_unavailable", answer.result.rejected.slice());
+            try std.testing.expectError(error.RequestBindingMismatch, reply.decodeMutationReply(wire, "p9q8rs", target).answer);
+        }
     }
 }
 

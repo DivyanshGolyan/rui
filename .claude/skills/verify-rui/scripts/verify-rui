@@ -456,6 +456,7 @@ def fixture_main(args):
     counter = {"n": 0}
     limited = set()
     unserved = set()
+    refused = set()
 
     def bash(call, cmd, description):
         return ("bash", call, json.dumps({"cmd": cmd, "description": description, "timeout_ms": None}))
@@ -493,6 +494,9 @@ def fixture_main(args):
                     if "rate limit" in user_text and user_text not in limited:
                         limited.add(user_text)
                         refusal = ("rate-limited", 429, b'{"error":{"message":"rate limited"}}')
+                    elif "retry after refusal" in user_text and user_text not in refused:
+                        refused.add(user_text)
+                        refusal = ("refused-once", 422, b'{"error":{"message":"fixture rejection"}}')
                     elif "model gone" in user_text and user_text not in unserved:
                         unserved.add(user_text)
                         refusal = ("model-not-found", 404, json.dumps({"error": {

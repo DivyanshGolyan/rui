@@ -9,7 +9,7 @@ const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 105;
+pub const schema_version: u32 = 106;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -77,6 +77,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 103, .digest = 0xc4f776e770b8e96e },
     .{ .schema_version = 104, .digest = 0x232cede0e4d3ed62 },
     .{ .schema_version = 105, .digest = 0x6bece6b59c54fab7 },
+    .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1574,6 +1575,25 @@ pub const migrations = [_]Migration{
         },
         .mysql = &.{
             "CREATE TABLE session_compaction_choice(\n session_ref VARCHAR(6) NOT NULL,\n default_derived TINYINT NOT NULL,\n PRIMARY KEY(session_ref)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
+    .{
+        .from = 105,
+        .sqlite = &.{
+            "CREATE TABLE session_admission(\n admission_id INTEGER PRIMARY KEY NOT NULL,\n session_ref TEXT NOT NULL,\n command_key TEXT NOT NULL UNIQUE,\n turn_id INTEGER,\n admitted_at INTEGER NOT NULL,\n retry_turn_id INTEGER UNIQUE,\n UNIQUE(session_ref,admission_id)\n) STRICT",
+            "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) SELECT admission_id,session_ref,command_key,turn_id,admitted_at FROM message_admission",
+            "CREATE INDEX message_admission_session_id ON message_admission(session_ref,admission_id)",
+            "CREATE INDEX session_admission_session_order ON session_admission(session_ref,turn_id,admission_id)",
+            "CREATE INDEX session_admission_pending ON session_admission(admission_id,session_ref) WHERE turn_id IS NULL",
+            "CREATE INDEX session_admission_session_pending ON session_admission(session_ref,admission_id) WHERE turn_id IS NULL",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_admission(\n admission_id BIGINT NOT NULL,\n session_ref VARCHAR(6) NOT NULL,\n command_key VARCHAR(128) NOT NULL,\n turn_id BIGINT,\n admitted_at BIGINT NOT NULL,\n retry_turn_id BIGINT,\n session_admission_pending_lead BIGINT GENERATED ALWAYS AS (CASE WHEN turn_id IS NULL THEN admission_id END) STORED,\n session_admission_session_pending_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN turn_id IS NULL THEN session_ref END) STORED,\n PRIMARY KEY(admission_id),\n UNIQUE(command_key),\n UNIQUE(retry_turn_id),\n UNIQUE(session_ref,admission_id),\n KEY(turn_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) SELECT admission_id,session_ref,command_key,turn_id,admitted_at FROM message_admission",
+            "CREATE INDEX message_admission_session_id ON message_admission(session_ref,admission_id)",
+            "CREATE INDEX session_admission_session_order ON session_admission(session_ref,turn_id,admission_id)",
+            "CREATE INDEX session_admission_pending ON session_admission(session_admission_pending_lead,session_ref)",
+            "CREATE INDEX session_admission_session_pending ON session_admission(session_admission_session_pending_lead,admission_id)",
         },
     },
 };
@@ -3761,6 +3781,7 @@ test "schema 82 backfills input sources and preserves admissions" {
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE message_admission SET source_kind=1 WHERE admission_id=1"));
     for (comptime objects(.sqlite)) |object| {
+        if (std.mem.eql(u8, object.name, "message_admission_session_id")) continue;
         if (std.mem.eql(u8, object.name, "message_admission") or std.mem.eql(u8, object.name, "message_admission_activity")) continue;
         if (!std.mem.startsWith(u8, object.name, "message_admission_")) continue;
         var found = false;
@@ -3788,12 +3809,10 @@ test "open admits a Store of either form and refuses a Store with another object
     }
 }
 
-test "schema 97 and 103 migrations rebuild canonical input tables" {
-    // message_admission last took its canonical form at 97 (the step from 96), when it dropped sender_position, and that
-    // step wrote the strict form. conversation_entry took its form at 103 (the step from 102), which writes the plain form
-    // SQLite has used since 100, when it gained source_capture_sequence.
+test "schema migrations rebuild canonical admission and conversation tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32, form: Form }{
-        .{ .name = "message_admission", .step = 96, .form = .strict },
+        .{ .name = "message_admission", .step = 99, .form = .plain },
+        .{ .name = "session_admission", .step = 105, .form = .plain },
         .{ .name = "conversation_entry", .step = 102, .form = .plain },
     };
     inline for (rebuilt) |table| {

@@ -1174,7 +1174,7 @@ test "Archived window equals the Archived membership over the archive's edge cas
             for (after_restore.rowsSlice()) |row| try std.testing.expect(!std.mem.eql(u8, &row.reference, &anchor.reference));
             const private = try testing.configureTestSession(&storage, "edge-private-session");
             try testing.submitTestMessage(&storage, &tmp, "edge-private-file", "edge-private-message", private.slice(), "private first line");
-            try testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m WHERE m.session_ref=?1 AND m.turn_id IS NULL)", .{private.slice()});
+            try testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m WHERE m.session_ref=?1 AND EXISTS(SELECT 1 FROM session_admission a WHERE a.admission_id=m.admission_id AND a.turn_id IS NULL))", .{private.slice()});
             var private_archive = try archiveCommand("edge-private-archive", private.slice(), true);
             try std.testing.expectEqual(protocol.SessionStopCompletion.completed, storage.archiveSession(&private_archive, .{}).accepted.completion);
             var private_page: WindowVisitor = .{};
@@ -1317,7 +1317,7 @@ test "MySQL plans a page's settings rows through the Session key, with no base-t
             errdefer std.debug.print("MySQL plan for the page's settings rows:\n{s}", .{plan});
             try expectNoScan(plan, &.{});
             try expectKeyedOn(plan, "session", "session_ref");
-            try std.testing.expect(std.mem.indexOf(u8, plan, "turn_session_latest") != null);
+            try std.testing.expect(std.mem.indexOf(u8, plan, "message_admission_session_id") != null);
         }
     }.run);
 }
@@ -1341,7 +1341,7 @@ test "MySQL plans a page's work rows through the Session key and keyed probes" {
             try expectNoScan(plan, &.{});
             try expectKeyedOn(plan, "work_session", "session_ref");
             try std.testing.expect(std.mem.indexOf(u8, plan, "turn_session_latest") != null);
-            try expectKeyedOn(plan, "message_admission", "session_ref=");
+            try expectKeyedOn(plan, "session_admission", "session_ref=");
             try std.testing.expect(std.mem.indexOf(u8, plan, "session_stop_exclusion") != null);
         }
     }.run);
@@ -1368,7 +1368,7 @@ test "MySQL plans the creator subtree's work through keyed probes" {
             try expectNoScan(plan, &.{ "member", "parent", "descendants" });
             for ([_][]const u8{ "session_creator", "turn_session_latest" }) |index|
                 try std.testing.expect(std.mem.indexOf(u8, plan, index) != null);
-            try expectKeyedOn(plan, "message_admission", "session_ref=");
+            try expectKeyedOn(plan, "session_admission", "session_ref=");
         }
     }.run);
 }

@@ -31,7 +31,6 @@ const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
 const Key = feed_window.Key;
 const FeedPolicy = feed_reads.Policy(Key);
-pub const LatestEnding = feed_reads.Ending(Key);
 
 pub const RenderedRow = struct {
     key: Key,
@@ -41,6 +40,7 @@ pub const RenderedRow = struct {
     provisional: bool,
     collapsed_targets: [16]View.Collapsed = undefined,
     collapsed_count: usize = 0,
+    ended_turn: ?u64 = null,
     message_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
     queue_terminal: bool = false,
@@ -246,8 +246,6 @@ pub const Job = struct {
     target: ?Target = null,
     opened: feed_window.Opened = .{},
     recall: ?Input.Step = null,
-    latest_ending: ?LatestEnding = null,
-    retry: ?Key = null,
     queued_line: u64 = 0,
     local_message_key: ?[36]u8 = null,
     accepted: ?Submission.Probe = null,
@@ -283,7 +281,6 @@ pub const Job = struct {
         queued_line: ?queued_line.Shown = null,
         accepted: ?Submission.Verdict = null,
         live: View.Live = .{},
-        latest_ending: ?LatestEnding = null,
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
         command_stderr_restored: bool = false,
@@ -296,7 +293,6 @@ pub const Job = struct {
         requests: SavedRequests = .{},
         recalled: ?Input.Found = null,
         recall_passed: bool = false,
-        retry: ?Retry = null,
     } = .{},
 
     fn sessionProvider(self: *const Job) ?@import("connection.zig").Name {
@@ -305,82 +301,6 @@ pub const Job = struct {
 
     pub fn setInfoEdit(self: *Job, edit: ChatInfo.Edit) !void {
         self.info_edit = try edit.copiedInto(&self.command_text);
-    }
-
-    pub fn retryCompletion(self: *const Job, latest: ?LatestEnding) RetryCompletion {
-        const key = self.retry.?;
-        if (latest == null or !latest.?.matches(key)) return .stale;
-        return switch (self.result.retry.?) {
-            .stale => .stale,
-            .message => |message| .{ .message = message },
-            .failure => |failure| .{ .failure = failure },
-        };
-    }
-};
-
-pub const RetryFailure = enum { no_message, too_large, has_images };
-pub const RetryMessage = struct { ending: Key, position: u64, length: usize };
-const Retry = union(enum) { stale, message: RetryMessage, failure: RetryFailure };
-pub const RetryCompletion = union(enum) { stale, message: RetryMessage, failure: RetryFailure };
-
-pub fn retry(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
-    const key = job.retry.?;
-    const requests = task.requests();
-    try job.files.scratch.setLength(task.io, 0);
-    const newest = switch (try requests.activityPage(job.store, job.session, .{
-        .direction = .backward,
-        .kinds = .full,
-        .limit = 1,
-    })) {
-        .page => |page| page,
-        .failure => |failure| return requests.failRead(failure),
-    };
-    job.result.retry = .stale;
-    if (newest.facts.count == 0) return;
-    const head = newest.facts.items[0];
-    if (head.position != key.position or head.ordinal != key.ordinal) return;
-    const page = switch (try requests.activityPage(job.store, job.session, .{
-        .end = newest.facts.end,
-        .position = key.position,
-        .ordinal = key.ordinal,
-        .direction = .backward,
-        .kinds = .initOne(.admission),
-        .limit = 1,
-    })) {
-        .page => |page| page,
-        .failure => |failure| return requests.failRead(failure),
-    };
-    job.result.retry = .{ .failure = .no_message };
-    if (page.facts.count == 0) return;
-    const item = page.facts.items[0];
-    const content = switch (item.value.admission.content) {
-        .text => |reference| reference,
-        .parts => {
-            job.result.retry = .{ .failure = .has_images };
-            return;
-        },
-    };
-    if (content.length > Input.capacity) {
-        job.result.retry = .{ .failure = .too_large };
-        return;
-    }
-    var staging: RetryStaging = .{ .io = task.io, .file = job.files.scratch, .length = content.length };
-    const reference: protocol_reply.CommandObservation.ContentReference = .{ .bytes = content.length, .digest = content.digest };
-    if (try requests.readActivityContent(job.store, job.session, item.position, item.ordinal, reference, &staging)) |failure| return requests.failRead(failure);
-    job.result.retry = .{ .message = .{ .ending = key, .position = item.position, .length = @intCast(staging.offset) } };
-}
-
-const RetryStaging = struct {
-    io: std.Io,
-    file: std.Io.File,
-    length: u64,
-    offset: u64 = 0,
-
-    pub fn feed(self: *@This(), bytes: []const u8) !void {
-        if (bytes.len > self.length - self.offset) return error.ContentLengthMismatch;
-        try self.file.writePositionalAll(self.io, bytes, self.offset);
-        self.offset += bytes.len;
     }
 };
 
@@ -588,11 +508,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
                 }
             }
         }
-        job.result.latest_ending = if (job.opening) null else job.latest_ending;
-        for (page.facts.items[0..page.facts.count]) |item| observeEnding(&job.result.latest_ending, item, job.session, job.sessionProvider());
-        if (job.opening and job.result.latest_ending == null and page.facts.more) {
-            try latestEnding(reads, job, page.facts.end);
-        }
         if (job.result.line) |*line| if (job.hint_wanted and line.label == null) if (line.first) |first| {
             job.result.hint = try readHint(reads, job, first);
         };
@@ -628,6 +543,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             .provisional = pending,
             .at = item.at,
             .step = stepOutcome(item.value),
+            .ended_turn = switch (item.value) {
+                .turn_ended => |ended| if (std.mem.eql(u8, ended.session.slice(), job.session)) ended.turn else null,
+                else => null,
+            },
             .queue_terminal = switch (item.value) {
                 .user => |message| message.origin == .person and message.state == .applied,
                 .stop => true,
@@ -664,31 +583,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     if (job.result.at_end) job.result.high = if (page.facts.end == 0) null else .{ .position = page.facts.end, .ordinal = std.math.maxInt(u64) };
     if (plan.kinds == .all) {
         job.result.cursor = if (plan.direction == .backward) .{ .position = page.facts.end } else page.continuation() orelse .{ .position = page.facts.end };
-    }
-}
-
-fn observeEnding(latest: *?LatestEnding, item: protocol.ActivityItem, session: []const u8, provider: ?@import("connection.zig").Name) void {
-    const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    if (latest.*) |old| if (key.order(old.key) != .gt) return;
-    const marks = @import("marks.zig");
-    const cause: marks.Cause = switch (item.value) {
-        .turn_ended => |ended| if (!std.mem.eql(u8, ended.session.slice(), session)) return else if (ended.ending.words()) |words| .{ .words = words } else marks.cause(ended.code.slice(), provider),
-        .stop => |stop| if (stop.turn == null) .{ .words = protocol.TurnEnding.stopped.words().? } else return,
-        else => return,
-    };
-    latest.* = .{ .key = key, .cause = cause };
-}
-
-fn latestEnding(reads: client.SessionReads, job: *Job, end: u64) !void {
-    var cursor: protocol_reply.ActivityCursor = .{ .end = end, .direction = .backward, .kinds = .initMany(&.{ .turn_ended, .stop }) };
-    while (true) {
-        const page = switch (try reads.activityPage(cursor)) {
-            .page => |page| page,
-            .failure => |failure| return reads.failRead(failure),
-        };
-        for (page.facts.items[0..page.facts.count]) |item| observeEnding(&job.result.latest_ending, item, job.session, job.sessionProvider());
-        if (job.result.latest_ending != null) return;
-        cursor = page.continuation() orelse return;
     }
 }
 
@@ -2478,175 +2372,6 @@ test "session_reads stopped collapsed Messages retain their exact ordered identi
             try std.testing.expectEqual(@as(u64, position), target.position);
             try std.testing.expectEqual(View.Collapsed{ .position = position, .ordinal = 0, .row = false, .content = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } }, target);
         }
-    }
-}
-
-fn testEnding(code: []const u8, kind: protocol.TurnEnding, session: []const u8) protocol.ActivityItem.Value {
-    var ended: protocol.ActivityItem.TurnEnded = .{ .session = .{}, .turn = 1, .operation = 1, .ending = kind, .code = .{}, .content = if (kind == .done) FakeHost.content() else null };
-    ended.session.set(session) catch unreachable;
-    ended.code.set(code) catch unreachable;
-    return .{ .turn_ended = ended };
-}
-
-test "session_reads latest ending follows scan cursor, survives empty scans, ignores child endings and fills" {
-    const tail = [_]FakeHost.Tail{
-        .{ .value = testEnding("provider_http_500", .failed, "k7m2qx") },
-        .{ .value = testEnding("provider_http_500", .failed, "9f8e7d") },
-        .{ .value = testEnding("provider_quota", .failed, "k7m2qx") },
-        .{ .value = testEnding("completed", .done, "k7m2qx") },
-        .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 0, .completion = .completed } } },
-    };
-    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1 };
-    var job: Job = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } };
-    try host.read(&job);
-    try std.testing.expectEqual(@as(u64, 1), job.result.latest_ending.?.key.position);
-    try std.testing.expect(job.result.latest_ending.?.cause.retry);
-    for ([_]u64{ 1, 2, 3, 4, 5 }) |end| {
-        job.latest_ending = job.result.latest_ending;
-        job.cursor = job.result.cursor;
-        job.opening = false;
-        job.result = .{};
-        host.end = end;
-        job.line_read = .{ .revision = 1, .end = end };
-        try host.read(&job);
-        try std.testing.expectEqual(if (end <= 2) @as(u64, 1) else end, job.result.latest_ending.?.key.position);
-        try std.testing.expectEqual(end <= 2, job.result.latest_ending.?.cause.retry);
-        try std.testing.expect(std.mem.indexOf(u8, host.shown, "ctrl+r") == null);
-    }
-    job.latest_ending = job.result.latest_ending;
-    job.feed_page = .{ .direction = .backward, .kinds = .visible, .from = null, .started_from = null };
-    job.result = .{};
-    try host.read(&job);
-    try std.testing.expect(job.result.latest_ending == null);
-}
-
-test "session_reads opening finds own newest ending outside resident rows and across child ending pages" {
-    var tail: [40]FakeHost.Tail = undefined;
-    tail[0] = .{ .value = testEnding("provider_http_500", .failed, "k7m2qx") };
-    for (tail[1..]) |*item| item.* = .{ .value = testEnding("completed", .done, "9f8e7d") };
-    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
-    var job: Job = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } };
-    try host.read(&job);
-    try std.testing.expectEqual(@as(u64, 1), job.result.latest_ending.?.key.position);
-    try std.testing.expect(job.result.latest_ending.?.cause.retry);
-    try std.testing.expectEqual(@as(usize, 4), host.pages);
-    try std.testing.expectEqual(@as(usize, 0), host.contents);
-    try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
-}
-
-test "session_reads retry stages exact multi-window bytes before its ending and rejects stale completion" {
-    const text = try std.testing.allocator.alloc(u8, 3 * protocol.content_window_bytes + 7);
-    defer std.testing.allocator.free(text);
-    @memset(text, 'a');
-    @memcpy(text[protocol.content_window_bytes - 1 ..][0.."💚é\n\t /".len], "💚é\n\t /");
-    text[0] = '/';
-    var message = FakeHost.message(1).admission;
-    message.content = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } };
-    const tail = [_]FakeHost.Tail{
-        .{ .value = FakeHost.message(1) },
-        .{ .value = .{ .admission = message } },
-        .{ .value = testEnding("provider_http_500", .failed, "k7m2qx") },
-    };
-    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ FakeHost.text, text, "" } };
-    var job: Job = .{ .retry = .{ .position = 3 } };
-    const Read = struct {
-        job: *Job,
-        expected: []const u8,
-        pub fn run(action: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
-            const io = std.testing.io;
-            const file = try dir.createFile(io, "retry", .{ .read = true });
-            defer file.close(io);
-            action.job.store = root;
-            action.job.session = "k7m2qx";
-            action.job.files = .{ .scratch = file, .inspection = file, .action = file, .details = file, .actions = .{ file, file }, .parts = file };
-            var task: Task = .{};
-            try task.start(io, action.job, retry);
-            try task.join();
-            const latest: LatestEnding = .{ .key = .{ .position = 3 }, .cause = @import("marks.zig").cause("provider_http_500", null) };
-            const completion = action.job.retryCompletion(latest);
-            try std.testing.expectEqual(@as(u64, 2), completion.message.position);
-            try std.testing.expectEqualDeep(latest.key, completion.message.ending);
-            try std.testing.expectEqual(action.expected.len, completion.message.length);
-            const bytes = try std.testing.allocator.alloc(u8, action.expected.len);
-            defer std.testing.allocator.free(bytes);
-            try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, bytes, 0));
-            try std.testing.expectEqualStrings(action.expected, bytes);
-            for ([_]?LatestEnding{ null, .{ .key = .{ .position = 4 }, .cause = latest.cause }, .{ .key = .{ .position = 3, .ordinal = 1 }, .cause = latest.cause } }) |changed|
-                try std.testing.expect(action.job.retryCompletion(changed) == .stale);
-        }
-    };
-    var read: Read = .{ .job = &job, .expected = text };
-    try host.withHost(&read);
-    try std.testing.expectEqual(@as(usize, 2), host.pages);
-    try std.testing.expectEqual(@as(usize, 1), host.contents);
-}
-
-test "SUI-16 session_reads retry reports only Message state without falling back" {
-    for ([_]enum { absent, too_large, parts }{ .absent, .too_large, .parts }) |case| {
-        var message = FakeHost.message(2).admission;
-        switch (case) {
-            .too_large => message.content.text.length = Input.capacity + 1,
-            .parts => {
-                const identity = message.content.text;
-                message.content = .{ .parts = .{ .identity = identity, .owner = .{ .message = message.admission } } };
-            },
-            else => {},
-        }
-        const tail = [_]FakeHost.Tail{
-            .{ .value = if (case == .absent) testEnding("provider_http_500", .failed, "k7m2qx") else FakeHost.message(1) },
-            .{ .value = .{ .admission = message } },
-            .{ .value = testEnding("provider_http_500", .failed, "k7m2qx") },
-        };
-        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = if (case == .absent) 1 else tail.len };
-        var job: Job = .{ .retry = .{ .position = if (case == .absent) 1 else 3 } };
-        try host.readWith(&job, retry);
-        const latest: LatestEnding = .{ .key = job.retry.?, .cause = @import("marks.zig").cause("provider_http_500", null) };
-        const expected: RetryFailure = switch (case) {
-            .absent => .no_message,
-            .too_large => .too_large,
-            .parts => .has_images,
-        };
-        try std.testing.expectEqual(expected, job.retryCompletion(latest).failure);
-        try std.testing.expectEqual(@as(usize, 2), host.pages);
-        try std.testing.expectEqual(@as(usize, 0), host.contents);
-    }
-}
-
-test "session_reads retry rejects newer Host activity before reading any Message" {
-    var applied = FakeHost.message(4).admission;
-    applied.state = .applied;
-    applied.turn = 2;
-    const newer = [_]FakeHost.Tail{
-        .{ .value = FakeHost.message(4) },
-        .{ .value = FakeHost.message(4), .excluded_at = 4 },
-        .{ .value = .{ .user = applied } },
-        .{ .value = .{ .assistant = .{ .content = FakeHost.content(), .final = true } } },
-        .{ .value = testEnding("provider_http_500", .failed, "k7m2qx") },
-        .{ .value = .{ .session_changed = .{ .revision = 2, .field = .label } } },
-    };
-    for (newer) |row| {
-        const tail = [_]FakeHost.Tail{
-            .{ .value = FakeHost.message(1) },
-            .{ .value = FakeHost.message(2) },
-            .{ .value = testEnding("provider_http_500", .failed, "k7m2qx") },
-            row,
-        };
-        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
-        var job: Job = .{ .retry = .{ .position = 3 } };
-        try host.readWith(&job, retry);
-        const latest: LatestEnding = .{ .key = job.retry.?, .cause = @import("marks.zig").cause("provider_http_500", null) };
-        try std.testing.expect(job.retryCompletion(latest) == .stale);
-        try std.testing.expectEqual(@as(usize, 1), host.pages);
-        try std.testing.expectEqual(@as(usize, 0), host.contents);
-    }
-    for ([_]u64{ 0, 1 }) |end| {
-        const tail = [_]FakeHost.Tail{.{ .value = testEnding("provider_http_500", .failed, "k7m2qx") }};
-        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = end };
-        var job: Job = .{ .retry = .{ .position = 1, .ordinal = 1 } };
-        try host.readWith(&job, retry);
-        const latest: LatestEnding = .{ .key = job.retry.?, .cause = @import("marks.zig").cause("provider_http_500", null) };
-        try std.testing.expect(job.retryCompletion(latest) == .stale);
-        try std.testing.expectEqual(@as(usize, 0), host.contents);
     }
 }
 

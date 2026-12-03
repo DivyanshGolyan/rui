@@ -64,7 +64,7 @@ pub fn newestStopCutoff(comptime session: rules.Expr) rules.Expr {
 const newest_stop_cutoff_rendered = rules.render(newestStopCutoff(rules.of("?1", .{})));
 pub const session_stop_cutoff_sql = newest_stop_cutoff_rendered[1 .. newest_stop_cutoff_rendered.len - 1];
 pub const pending_message_count_sql =
-    "SELECT count(*) AS pending FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>?2";
+    "SELECT count(*) AS pending FROM session_admission WHERE retry_turn_id IS NULL AND session_ref=?1 AND turn_id IS NULL AND admission_id>?2";
 
 pub const AcceptedMessage = command_reply.AcceptedMessage;
 
@@ -114,8 +114,8 @@ const MessageProjection = struct {
 };
 
 const message_replay = rsql.Read(.{
-    .sql = "SELECT m.admission_id,m.session_ref,m.content_id,content.byte_length,content.digest,content.private,content.form FROM message_admission m " ++
-        "JOIN content ON content.content_id=m.content_id WHERE m.command_key=?1",
+    .sql = "SELECT m.admission_id,m.session_ref,m.content_id,content.byte_length,content.digest,content.private,content.form FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id " ++
+        "JOIN content ON content.content_id=m.content_id WHERE demand.command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct {
         admission_id: rsql.Positive,
@@ -1436,7 +1436,7 @@ pub const ResolveCoreCall = struct {
 };
 
 const stop_target = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,(SELECT coalesce(max(admission_id),0) FROM message_admission WHERE session_ref=?1) AS admission_cutoff," ++
+    .sql = "SELECT session_ref,workspace_key,next_position,(SELECT coalesce(max(admission_id),0) FROM session_admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=1) AS in_flight," ++
@@ -1922,75 +1922,156 @@ const pin_request = rsql.Read(.{
     .cardinality = .one,
 });
 
-pub const PinSession = struct {
-    pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = .saved;
-    pub const Input = struct { command: *const command_input.SessionPinCommand };
-    pub const Result = SessionPinReply;
-    pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{};
-    pub const Declined = error{};
+/// A retry offer names the latest settled model failure until another admission or control supersedes it.
+pub fn retryOfferSql(comptime session: []const u8) []const u8 {
+    return "(SELECT failed.turn_id FROM session retry_session JOIN turn failed ON failed.turn_id=" ++
+        "(SELECT latest.turn_id FROM turn latest @index(turn_session_latest) WHERE latest.session_ref=retry_session.session_ref ORDER BY latest.turn_id DESC LIMIT 1) " ++
+        "JOIN model_operation failed_op ON failed_op.operation_id=failed.operation_id " ++
+        "WHERE retry_session.session_ref=" ++ session ++ " AND @served(retry_session.provider) AND retry_session.archive_seq IS NULL AND retry_session.obligation_since IS NULL " ++
+        "AND failed.outcome_code NOT IN ('completed','cancelled') AND (failed_op.resolution_code=failed.outcome_code OR " ++
+        "(failed_op.resolution_code='context_overflow' AND failed.outcome_code='ResourceExceeded')) " ++
+        "AND EXISTS(SELECT 1 FROM conversation_entry entry WHERE entry.session_ref=failed.session_ref AND entry.entry_kind=1) " ++
+        "AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("failed.session_ref", .{}), rules.of("source_stop.admission_cutoff>=failed.first_admission_id", .{}))) ++
+        " AND NOT " ++ @import("session_obligation.zig").backgroundSql("failed.session_ref") ++
+        " AND NOT EXISTS(SELECT 1 FROM session_admission retried WHERE retried.retry_turn_id=failed.turn_id))";
+}
 
-    input: Input,
-    digest: [32]u8 = undefined,
-    saved: saved_command.Result = undefined,
-    target: target_session.Result = null,
-    current: pin_record.Result = null,
-    answer: StoredAnswer = undefined,
-    rejection: ?mutation_answer.SessionPinRejection = null,
+const retry_target = rsql.Read(.{
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position," ++ retryOfferSql("s.session_ref") ++ " AS retry_offer FROM session s WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
+    .cardinality = .optional,
+});
 
-    pub fn step(t: *PinSession, r: *transition.Round(PinSession), ran: ?rounds.At) !transition.Next(PinSession) {
-        const command = t.input.command;
-        const key = command.key.slice();
-        const session = command.session.slice();
-        if (ran == null) {
-            t.digest = command.semanticDigest();
-            lookupCommand(r, key, &t.saved);
-            return .{ .round = .saved };
+const retry_receipt = rsql.Read(.{
+    .sql = "SELECT retry_turn_id FROM session_admission WHERE command_key=?1",
+    .Args = struct { key: []const u8 },
+    .Row = struct { retry_turn_id: rsql.Positive },
+    .cardinality = .one,
+});
+
+fn readRetryReceipt(a: anytype, key: []const u8) !mutation_answer.SessionRetryObservation {
+    var row: retry_receipt.Row = undefined;
+    a.read(retry_receipt, .{ .key = key }, &row);
+    try a.run();
+    return .{ .retry_offer = row.retry_turn_id.get() };
+}
+
+/// Both controls save an immutable intent, then publish its Session change in the same transaction.
+pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
+    const spec = switch (kind) {
+        .session_pin => .{ .Request = command_input.SessionPinCommand, .Reply = SessionPinReply, .Rejection = mutation_answer.SessionPinRejection, .Target = target_session },
+        .session_retry => .{ .Request = command_input.SessionRetryCommand, .Reply = command_reply.SessionRetryReply, .Rejection = mutation_answer.SessionRetryRejection, .Target = retry_target },
+        else => @compileError("expected a pin or retry command"),
+    };
+    const Request = spec.Request;
+    const Rejection = spec.Rejection;
+    const Target = spec.Target;
+    const Change = if (kind == .session_pin) session_pin.Change else void;
+    const Decision = union(enum) { accept: Change, reject: Rejection };
+    return struct {
+        const Self = @This();
+        pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
+        pub const round_budget = 2;
+        pub const commit: transition.Commit = .transaction;
+        pub const begin: ?rounds.At = .saved;
+        pub const Input = struct { command: *const Request };
+        pub const Result = spec.Reply;
+        pub const Ordinary = store_core.Ordinary.none;
+        pub const Guards = error{};
+        pub const Declined = error{};
+
+        input: Input,
+        saved: saved_command.Result = null,
+        target: Target.Result = null,
+        pin: if (kind == .session_pin) pin_record.Result else void = if (kind == .session_pin) null else {},
+        digest: [32]u8 = undefined,
+        answer: StoredAnswer = undefined,
+        reply: Result = undefined,
+
+        fn accepted(request: *const Request, replayed: bool) Result {
+            return .{ .accepted = if (kind == .session_pin) .{ .replayed = replayed, .pinned = request.pinned } else .{ .replayed = replayed, .retry_offer = request.retry_offer } };
         }
-        if (ran.? == .saved) {
-            switch (try classify(mutation_answer.SessionPinRejection, &t.saved, .session_pin, session, &t.digest)) {
-                .fresh => {},
-                .conflict => return .{ .done = .conflict },
-                .accepted => return .{ .done = .{ .accepted = .{ .replayed = true, .pinned = command.pinned } } },
-                .rejected => |code| return .{ .done = .{ .rejected = .{ .replayed = true, .code = code } } },
+
+        fn decide(t: *const Self, request: *const Request) Decision {
+            if (!session_id.valid(request.session.slice())) return .{ .reject = .invalid_session_reference };
+            const target = t.target orelse return .{ .reject = .unknown_session };
+            switch (kind) {
+                .session_pin => {
+                    const rank = if (t.pin) |row| row.command_seq else null;
+                    const change = session_pin.decide(target.archive_state, if (rank) |p| p.get() else null, request.pinned) catch |err| return .{ .reject = switch (err) {
+                        error.SessionArchiving => .session_archiving,
+                        error.SessionArchived => .session_archived,
+                    } };
+                    return .{ .accept = change };
+                },
+                .session_retry => {
+                    if (target.retry_offer) |offer| if (offer.get() == request.retry_offer) return .{ .accept = {} };
+                    return .{ .reject = .retry_unavailable };
+                },
+                else => unreachable,
             }
-            readTarget(r, session, &t.target);
-            if (session_id.valid(session)) r.read(pin_record, .{ .session = session }, &t.current);
-            return .{ .round = .facts };
         }
-        t.rejection = if (!session_id.valid(session)) .invalid_session_reference else if (t.target == null) .unknown_session else null;
-        var change: session_pin.Change = .keep;
-        if (t.rejection == null) {
-            change = session_pin.decide(t.target.?.archive_state, if (t.current) |row| (if (row.command_seq) |rank| rank.get() else null) else null, command.pinned) catch |err| failed: {
-                t.rejection = switch (err) {
-                    error.SessionArchiving => .session_archiving,
-                    error.SessionArchived => .session_archived,
-                };
-                break :failed .keep;
+
+        fn applyChange(t: *const Self, r: *transition.Round(Self), request: *const Request, change: Change) !void {
+            const key = request.key.slice();
+            const session = t.target.?.session;
+            switch (kind) {
+                .session_pin => {
+                    r.write(insert_pin_command, .{ .key = key, .pinned = request.pinned });
+                    switch (change) {
+                        .keep => {},
+                        .pin => if (t.pin != null) r.write(update_pin, .{ .session = session, .key = key }) else r.write(insert_pin, .{ .session = session, .key = key }),
+                        .unpin => r.write(clear_pin, .{ .session = session }),
+                    }
+                },
+                .session_retry => r.write(sourced_input.admit_session, .{ .admission_id = try r.identity(.admission_id), .session = session, .key = key, .retry_turn_id = request.retry_offer }),
+                else => unreachable,
+            }
+        }
+
+        pub fn step(t: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
+            const request = t.input.command;
+            const key = request.key.slice();
+            const session = request.session.slice();
+            const at = ran orelse {
+                t.digest = request.semanticDigest();
+                lookupCommand(r, key, &t.saved);
+                return .{ .round = .saved };
             };
-        }
-        t.answer = .{ .accepted = t.rejection == null };
-        if (t.rejection) |code| try t.answer.code.set(@tagName(code));
-        try queueCommand(r, key, .session_pin, session, &t.digest, null, null, &t.answer);
-        if (t.rejection == null) {
-            r.write(insert_pin_command, .{ .key = key, .pinned = command.pinned });
-            switch (change) {
-                .keep => {},
-                .pin => if (t.current != null) r.write(update_pin, .{ .session = t.target.?.session, .key = key }) else r.write(insert_pin, .{ .session = t.target.?.session, .key = key }),
-                .unpin => r.write(clear_pin, .{ .session = t.target.?.session }),
+            if (at == .saved) {
+                switch (try classify(Rejection, &t.saved, kind, session, &t.digest)) {
+                    .fresh => {},
+                    .conflict => return .{ .done = .conflict },
+                    .accepted => return .{ .done = accepted(request, true) },
+                    .rejected => |code| return .{ .done = .{ .rejected = .{ .replayed = true, .code = code } } },
+                }
+                if (session_id.valid(session)) {
+                    r.read(Target, .{ .session = session }, &t.target);
+                    if (kind == .session_pin) r.read(pin_record, .{ .session = session }, &t.pin);
+                }
+                return .{ .round = .facts };
             }
+            const decision = t.decide(request);
+            t.answer = .{ .accepted = decision == .accept };
+            if (decision == .reject) try t.answer.code.set(@tagName(decision.reject));
+            try queueCommand(r, key, kind, session, &t.digest, null, null, &t.answer);
+            t.reply = switch (decision) {
+                .accept => |change| reply: {
+                    try t.applyChange(r, request, change);
+                    break :reply accepted(request, false);
+                },
+                .reject => |code| .{ .rejected = .{ .replayed = false, .code = code } },
+            };
+            if (r.faults().before_commit) return error.InjectedCommitFailure;
+            return .commit;
         }
-        if (r.faults().before_commit) return error.InjectedCommitFailure;
-        return .commit;
-    }
 
-    pub fn committed(t: *const PinSession) Result {
-        return if (t.rejection) |code| .{ .rejected = .{ .replayed = false, .code = code } } else .{ .accepted = .{ .replayed = false, .pinned = t.input.command.pinned } };
-    }
-};
+        pub fn committed(t: *const Self) Result {
+            return t.reply;
+        }
+    };
+}
 
 const selected_model = rsql.Read(.{
     .sql = "SELECT provider,model FROM session WHERE session_ref=?1",
@@ -2031,20 +2112,20 @@ const interruption_operation = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Whether a Session holds a Message admitted after its newest stop that no Turn has taken yet.
-pub fn pendingMessageAfterStop(comptime session: rules.Expr) rules.Expr {
-    return rules.of("EXISTS(SELECT 1 FROM message_admission WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0))", .{ .session = session, .cutoff = newestStopCutoff(session) });
+/// Whether a Session holds an admission after its newest stop that no Turn has taken yet.
+pub fn pendingAdmissionAfterStop(comptime session: rules.Expr) rules.Expr {
+    return rules.of("EXISTS(SELECT 1 FROM session_admission WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0))", .{ .session = session, .cutoff = newestStopCutoff(session) });
 }
 
 test "stop cutoff and pending-after-stop rules render the text the stop statements were built from" {
     try std.testing.expectEqualStrings("SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
     try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM session_stop WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingMessageAfterStop(rules.of("?1", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM message_admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingMessageAfterStop(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
 }
 
 const applicable_pending = rsql.Read(.{
-    .sql = "SELECT " ++ rules.render(pendingMessageAfterStop(rules.of("?1", .{}))) ++ " AS pending",
+    .sql = "SELECT " ++ rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))) ++ " AS pending",
     .Args = struct { session: []const u8 },
     .Row = struct { pending: bool },
     .cardinality = .one,
@@ -2488,21 +2569,21 @@ const recovery_range_sql =
     "a.session_ref=m.session_ref AND a.resolution_code='indeterminate' " ++
     "AND a.parent_operation_id BETWEEN (SELECT first_operation.operation_id " ++
     "FROM model_operation first_operation @index(model_operation_turn_history) " ++
-    "WHERE first_operation.turn_id=m.turn_id ORDER BY first_operation.operation_id LIMIT 1) AND t.operation_id";
+    "WHERE first_operation.turn_id=demand.turn_id ORDER BY first_operation.operation_id LIMIT 1) AND t.operation_id";
 
 const message_observation = rsql.Read(.{
-    .sql = "SELECT m.session_ref,m.content_id,m.admission_id,m.command_key,m.turn_id,t.operation_id,o.attempt_ordinal," ++
-        "t.outcome_code,t.outcome_content_id,CASE WHEN m.turn_id IS NULL THEN (" ++
+    .sql = "SELECT m.session_ref,m.content_id,m.admission_id,demand.command_key,demand.turn_id,t.operation_id,o.attempt_ordinal," ++
+        "t.outcome_code,t.outcome_content_id,CASE WHEN demand.turn_id IS NULL THEN (" ++
         "SELECT stopped.command_key FROM session_stop stopped JOIN core_command stop_command " ++
         "ON stop_command.command_key=stopped.command_key WHERE stopped.session_ref=m.session_ref " ++
         "AND m.admission_id<=stopped.admission_cutoff ORDER BY stop_command.command_seq LIMIT 1) END AS excluding_stop," ++
         "input.byte_length AS input_length,input.digest AS input_digest,input.private AS input_private,input.form AS input_form,answer.byte_length AS answer_length,answer.digest AS answer_digest," ++
-        "s.created_at,m.admitted_at,EXISTS(SELECT 1 FROM action_operation a @index(action_operation_indeterminate) WHERE " ++ recovery_range_sql ++ ") AS has_recovery " ++
-        "FROM message_admission m JOIN content input ON input.content_id=m.content_id JOIN session s ON s.session_ref=m.session_ref " ++
-        "LEFT JOIN turn t ON t.turn_id=m.turn_id " ++
+        "s.created_at,demand.admitted_at,EXISTS(SELECT 1 FROM action_operation a @index(action_operation_indeterminate) WHERE " ++ recovery_range_sql ++ ") AS has_recovery " ++
+        "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id JOIN content input ON input.content_id=m.content_id JOIN session s ON s.session_ref=m.session_ref " ++
+        "LEFT JOIN turn t ON t.turn_id=demand.turn_id " ++
         "LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
         "LEFT JOIN content answer ON answer.content_id=t.outcome_content_id " ++
-        "WHERE m.command_key=?1",
+        "WHERE demand.command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct {
         session_ref: Bounded(session_id.max_reference_bytes),
@@ -2596,6 +2677,9 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
             }
             observation.kind.session_archive = .{ .archived = request.archived, .completion = completion };
         },
+        .session_retry => {
+            observation.kind = .{ .session_retry = if (command.accepted) try readRetryReceipt(a, key) else null };
+        },
         .session_pin => {
             observation.kind = .{ .session_pin = null };
             if (!command.accepted) return;
@@ -2666,10 +2750,10 @@ fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, 
 
 const recovery_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolved_at," ++ reads_domain.call_line_columns("c", "call_name", "call_subject", "call_") ++ " " ++
-        "FROM message_admission m JOIN turn t ON t.turn_id=m.turn_id " ++
+        "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id JOIN turn t ON t.turn_id=demand.turn_id " ++
         "JOIN action_operation a @index(action_operation_indeterminate) ON a.session_ref=m.session_ref " ++
         "JOIN model_tool_call c ON c.operation_id=a.parent_operation_id AND c.call_ordinal=a.call_ordinal " ++ reads_domain.call_line_joins("JOIN", "c", "call_name", "call_subject") ++ " " ++
-        "WHERE m.command_key=?1 AND " ++ recovery_range_sql ++ " " ++
+        "WHERE demand.command_key=?1 AND " ++ recovery_range_sql ++ " " ++
         "ORDER BY a.parent_operation_id DESC,a.call_ordinal DESC LIMIT 5",
     .Args = struct { key: []const u8 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
@@ -2699,8 +2783,8 @@ const message_result = rsql.Read(.{
     .sql = "SELECT t.outcome_code,t.outcome_content_id,EXISTS(" ++
         "SELECT 1 FROM session_stop stopped WHERE stopped.session_ref=m.session_ref " ++
         "AND m.admission_id<=stopped.admission_cutoff) AS stopped,answer.byte_length AS answer_length,answer.digest AS answer_digest,answer.private AS outcome_private,0 AS direct " ++
-        "FROM core_command command JOIN message_admission m ON m.command_key=command.command_key " ++
-        "LEFT JOIN turn t ON t.turn_id=m.turn_id LEFT JOIN content answer ON answer.content_id=t.outcome_content_id " ++
+        "FROM core_command command JOIN session_admission demand ON demand.command_key=command.command_key JOIN message_admission m ON m.admission_id=demand.admission_id " ++
+        "LEFT JOIN turn t ON t.turn_id=demand.turn_id LEFT JOIN content answer ON answer.content_id=t.outcome_content_id " ++
         "WHERE command.command_key=?1 AND command.kind=2 AND command.accepted=1 UNION ALL " ++
         "SELECT NULL,CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END,0,outcome.byte_length,outcome.digest,outcome.private,1 " ++
         "FROM core_command command LEFT JOIN content outcome ON outcome.content_id=CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END " ++

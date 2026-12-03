@@ -38,6 +38,7 @@ pub const Entry = struct {
     tight: bool = false,
     provisional: bool = false,
     messages: []const MessageTarget = &.{},
+    ended_turn: ?u64 = null,
     message_key: ?[36]u8 = null,
     at: u64 = 0,
     step: ?tool_fold.Outcome = null,
@@ -49,8 +50,8 @@ pub const byte_capacity = 65 * 1024;
 /// Open tool rows (one owner of the open-set type: tool_fold.Folds).
 pub const Opened = tool_fold.Folds(Key);
 
-pub const LatestEnding = @import("feed_reads.zig").Ending(Key);
-pub const RetryHit = union(enum) { link: Key, padding };
+pub const RetryOffer = struct { turn: u64, offer: u64 };
+pub const RetryHit = union(enum) { link: u64, padding };
 /// A click on a fold: a group's header toggles the group, a step row toggles that step's detail.
 pub const FoldHit = union(enum) { group: Key, step: Key };
 /// A message the feed can reveal, as the window holds it.
@@ -67,8 +68,7 @@ pub const Said = struct {
 pub const message_note_capacity = 64 + 4 * @import("outcome_code.zig").max_bytes;
 pub const MessageNote = struct { key: [36]u8, say: Say };
 pub const Presentation = struct {
-    latest_ending: ?LatestEnding = null,
-    retry_actionable: bool = false,
+    retry: ?RetryOffer = null,
     message_note: ?MessageNote = null,
     /// Whether the terminal draws the Unicode fold glyphs (ASCII stand-ins otherwise).
     unicode: bool = true,
@@ -97,10 +97,8 @@ const EndingLine = struct {
     document: viewport.Sized(512, true) = .{ .quotes = true },
 
     fn init(self: *EndingLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
-        if (!presentation.retry_actionable) return false;
-        const latest = presentation.latest_ending orelse return false;
-        if (!latest.matches(entry.key)) return false;
-        if (!latest.cause.retry) return false;
+        const retry = presentation.retry orelse return false;
+        if (entry.ended_turn != retry.turn) return false;
         const key = keymap.retry_hint;
         const end = window.document.lineEnd(offset);
         if (end + 1 != entry.offset + entry.length) return false;
@@ -175,6 +173,7 @@ pub const Window = struct {
         length: usize,
         tight: bool,
         provisional: bool,
+        ended_turn: ?u64 = null,
         message_key: ?[36]u8 = null,
         at: u64 = 0,
         step: ?tool_fold.Outcome = null,
@@ -234,7 +233,7 @@ pub const Window = struct {
     pub fn replace(self: *Window, key: Key, new_text: Text) Error!void {
         const index = self.indexOf(key) orelse unreachable;
         const old = self.entries[index];
-        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .message_key = old.message_key, .at = old.at, .step = old.step }});
+        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .step = old.step }});
     }
 
     pub fn replaceFrom(self: *Window, first: Key, entries: []const Entry) Error!void {
@@ -502,7 +501,7 @@ pub const Window = struct {
         const entry = self.entries[self.indexOf(point.key) orelse return null];
         var ending: EndingLine = .{};
         if (!ending.init(self, entry, position.offset, presentation)) return null;
-        if (ending.hit(position.row, cells, col)) return .{ .link = entry.key };
+        if (ending.hit(position.row, cells, col)) return .{ .link = presentation.retry.?.offer };
         const layout: viewport.Layout = .{ .width = @intCast(cells.len), .method = self.document.width_method };
         return if (position.row >= self.document.lineRows(layout, position.offset)) .padding else null;
     }
@@ -982,7 +981,7 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = entryPlan(entry);
-            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .message_key = entry.message_key, .at = entry.at, .step = entry.step };
+            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .step = entry.step };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -1600,9 +1599,9 @@ test "feed_window rows answer positionAtWith for every screen row from every fir
         .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&tool), .tight = true },
         tight,
         empty,
-        testEntry(40, "× Provider unreachable\n"),
+        .{ .key = .{ .position = 40 }, .ended_turn = 8, .text = .{ .bytes = "× Provider unreachable\n" } },
     });
-    const presentation: Presentation = .{ .latest_ending = .{ .key = .{ .position = 40 }, .cause = @import("marks.zig").cause("provider_http_500", null) }, .retry_actionable = true };
+    const presentation: Presentation = .{ .retry = .{ .turn = 8, .offer = 17 } };
     for ([_]u16{ 1, 3, 7, 16, 80 }) |width| {
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         const entries = window.heightsWith(layout, presentation);

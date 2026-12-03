@@ -645,8 +645,8 @@ const success_facts = rsql.Read(.{
 });
 
 const pending_messages = rsql.Read(.{
-    .sql = "SELECT count(*) AS pending FROM model_operation o JOIN message_admission m ON m.session_ref=o.session_ref " ++
-        "WHERE o.operation_id=?1 AND m.turn_id IS NULL AND m.admission_id>coalesce((" ++
+    .sql = "SELECT count(*) AS pending FROM model_operation o JOIN session_admission m ON m.session_ref=o.session_ref " ++
+        "WHERE o.operation_id=?1 AND m.retry_turn_id IS NULL AND m.turn_id IS NULL AND m.admission_id>coalesce((" ++
         "SELECT stop.admission_cutoff FROM session_stop stop WHERE stop.session_ref=o.session_ref ORDER BY stop.admission_cutoff DESC LIMIT 1),0)",
     .Args = struct { operation_id: u64 },
     .Row = struct { pending: u64 },

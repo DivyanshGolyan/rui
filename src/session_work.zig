@@ -101,6 +101,7 @@ pub const Inputs = struct {
     latest: ?Turn = null,
     first_action: ?u64 = null,
     oldest_pending: ?Pending = null,
+    retry_offer: ?u64 = null,
     excluded: ?Excluded = null,
 
     owed_since: ?u64 = null,
@@ -108,7 +109,7 @@ pub const Inputs = struct {
     /// make a settled Session read as working, but a stop would still end them.
     background: bool = false,
 
-    pub const Pending = struct { at: u64, position: u64 };
+    pub const Pending = struct { at: u64, position: ?u64 };
     pub const Excluded = struct { admission: u64, stop_position: u64, stop_at: u64 };
 
     pub const Turn = struct {
@@ -164,6 +165,7 @@ pub const Actions = struct {
     stop: bool = false,
     interrupt: ?struct { turn: u64, operation: u64 } = null,
     decide: ?u64 = null,
+    retry_offer: ?u64 = null,
 };
 
 pub const Attention = struct {
@@ -219,6 +221,7 @@ pub fn derive(inputs: Inputs) error{CorruptStore}!Work {
         if (current and turn.interruptible and turn.op == .in_flight) work.actions.interrupt = .{ .turn = turn.turn_id, .operation = turn.operation_id };
     }
     work.actions.decide = inputs.first_action;
+    work.actions.retry_offer = inputs.retry_offer;
     return work;
 }
 
@@ -283,8 +286,10 @@ fn baseState(inputs: Inputs) error{CorruptStore}!WorkState {
 
 fn settled(inputs: Inputs, terminal: ?Inputs.Terminal) ?WorkState {
     if (inputs.oldest_pending) |pending| {
-        const behind = if (terminal) |t| pending.position < t.position else false;
-        return .{ .pending = .{ .since = if (behind) terminal.?.at else pending.at } };
+        if (terminal) |t| {
+            if (pending.position) |pos| if (pos < t.position) return .{ .pending = .{ .since = t.at } };
+        }
+        return .{ .pending = .{ .since = pending.at } };
     }
     const excluded = inputs.excluded orelse return null;
     if (inputs.latest) |latest| {
@@ -451,6 +456,19 @@ test "the newer fact dates work, even when the clock stepped back" {
     try expectState(.{ .pending = .{ .since = 330 } }, .{ .now_ms = 0, .created_at = 1, .latest = activeTurn(proposals(340), allowed) });
     try expectState(.{ .pending = .{ .since = 500 } }, .{ .now_ms = 0, .created_at = 1, .latest = endedTurn(.completed, "completed"), .oldest_pending = .{ .at = 600, .position = 39 } });
     try expectState(.{ .pending = .{ .since = 450 } }, .{ .now_ms = 0, .created_at = 1, .latest = endedTurn(.completed, "completed"), .oldest_pending = .{ .at = 450, .position = 41 } });
+}
+
+test "a settled Session retry has its own pending time without a Message position" {
+    var inputs: Inputs = .{ .created_at = 1, .now_ms = 0, .latest = endedTurn(.failed, "authentication_error"), .retry_offer = 7 };
+    const offered = try derive(inputs);
+    try std.testing.expect(offered.state == .failed);
+    try std.testing.expectEqual(@as(?u64, 7), offered.actions.retry_offer);
+    inputs.retry_offer = null;
+    inputs.oldest_pending = .{ .at = 450, .position = null };
+    const pending = try derive(inputs);
+    try std.testing.expectEqual(@as(u64, 450), pending.state.pending.since);
+    try std.testing.expect(pending.actions.stop);
+    try std.testing.expectEqual(null, pending.actions.retry_offer);
 }
 
 test "a stop that selected the active Turn outranks its Operation" {

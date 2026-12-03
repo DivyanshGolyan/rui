@@ -7407,6 +7407,28 @@
       "absent": [
         "drop here"
       ]
+    },
+    {
+      "name": "chat-retried",
+      "note": "Ctrl-R retries the failed chat and leaves its draft in the composer after the answer arrives",
+      "open": "Retry the upload test",
+      "cast": [
+        {
+          "label": "Retry the upload test",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["chat info specimen: retry after refusal"]
+        }
+      ],
+      "steps": [
+        {"wait": "ctrl+r retries"},
+        {"text": "keep this draft"},
+        {"wait": "keep this draft"},
+        {"keys": ["C-r"]},
+        {"wait": "The retry draft is ready."}
+      ],
+      "expect": ["The retry draft is ready.", "keep this draft"],
+      "absent": ["ctrl+r retries"]
     }
   ]
 }
