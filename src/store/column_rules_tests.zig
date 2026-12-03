@@ -351,8 +351,14 @@ test "SH-179 a statement binding a value to a column the column refuses fails be
     command.key = &key_long;
     try std.testing.expectError(error.ColumnRuleRefused, admit(W, &command));
     command.key = "k";
-    command.kind = 10;
-    try std.testing.expectError(error.ColumnRuleRefused, admit(W, &command));
+    for (0..256) |code| {
+        command.kind = code;
+        if (@import("command_replay.zig").kindOf(@intCast(code)) != null) {
+            try admit(W, &command);
+        } else {
+            try std.testing.expectError(error.ColumnRuleRefused, admit(W, &command));
+        }
+    }
     const UpdateArgs = struct { label: ?[]const u8, session: rsql.SessionHead };
     const Update = rsql.Write(.{
         .sql = "UPDATE session SET label=?1 WHERE session_ref=@session(?2)",
