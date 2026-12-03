@@ -31,6 +31,10 @@ For a live recipe, open a terminal on `demo` with `doctor` PASS. Send `--keys M-
 
 Check tool results after their stored output has loaded. The tool frames show two open results, a long result's **… 14 more lines**, and the same output without color. Compare headings, wrapped code, tables and links in **markdown** and **markdown-wrapped**. **chat-new-below** checks the scrolled position while an answer arrives.
 
+Frame states: `markdown-fence`
+
+Run `$V frames FULLSHA --only markdown-fence --sizes 140x40,46x30`. Check that the code band contains `echo fence-body` and the three-tilde line. The four-tilde opener and five-tilde closer disappear.
+
 The action frames check horizontal Archive selection, **Copied**, and **Archive: couldn't archive** after the fixture Host is paused. At narrow width the longer labels stack; Down must follow their drawn order. A failed save stays on its field so you can correct it and press Enter again. Refreshing facts while info is open must keep an open choice; a late refresh must not reopen a closed panel.
 
 For synthetic wheel checks, `--keys SGRWheelUp` and `--keys SGRWheelDown` send mouse reports at cell 10,10. Check the widget under that cell. Save `screen` snapshots and `wait --after GEN` generations for each step.
