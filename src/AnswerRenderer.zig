@@ -69,6 +69,8 @@ fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
 block: Block = .{},
 table_len: usize = 0,
+table_offset: u16 = 0,
+table_probe: union(enum) { header, separator: u16, resolved } = .header,
 table_literal: bool = false,
 table_header: bool = false,
 link: Link = .none,
@@ -104,18 +106,9 @@ const Drawn = struct {
 fn drawBytes(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| {
         if (self.table_len != 0) {
-            if (self.held[self.table_len - 1] == '\n' and byte != '|') {
+            if (self.held[self.table_offset + self.table_len - 1] == '\n' and byte != '|') {
                 try self.flushTable();
-            } else if (self.table_len < self.held.len) {
-                self.held[self.table_len] = byte;
-                self.table_len += 1;
-                continue;
-            } else {
-                if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
-                try self.literalBlock(self.held[0..self.table_len]);
-                self.table_len = 0;
-                self.table_literal = true;
-            }
+            } else if (try self.collectTableByte(byte)) continue;
         }
         if (self.table_literal) {
             if (self.line_start and byte != '|') {
@@ -127,9 +120,8 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
             }
         }
         if (self.line_start and self.prefix_len == 0 and self.fence == null and byte == '|') {
-            try self.applyBlock(self.block.step(.table_start), "");
-            self.held[0] = byte;
-            self.table_len = 1;
+            const collecting = try self.collectTableByte(byte);
+            std.debug.assert(collecting);
             continue;
         }
         try self.markdownByte(byte);
@@ -330,16 +322,64 @@ fn renderFenceBody(self: *Renderer) !void {
     try self.codeBlock(self.held[self.fence_body_start..self.fence_line_start], self.fence.?.indent);
 }
 
+fn collectTableByte(self: *Renderer, byte: u8) !bool {
+    if (self.table_len == 0) {
+        self.table_offset = self.block.tableOffset();
+        self.table_probe = .header;
+    }
+    if (self.table_offset != 0 and self.table_len == self.held.len - self.table_offset) {
+        try self.releaseTablePrefix(self.block.step(.table_needs_space));
+    }
+    if (self.table_len == self.held.len) {
+        try self.applyBlock(self.block.step(.table_boundary), "");
+        if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
+        try self.literalBlock(&self.held);
+        self.table_len = 0;
+        self.table_literal = true;
+        return false;
+    }
+    self.held[self.table_offset + self.table_len] = byte;
+    self.table_len += 1;
+    if (self.table_offset != 0 and byte == '\n') switch (self.table_probe) {
+        .header => self.table_probe = .{ .separator = @intCast(self.table_len) },
+        .separator => |separator_start| {
+            self.table_probe = .resolved;
+            const bytes = self.held[self.table_offset..][0 .. self.table_len - 1];
+            if (tableSeparator(bytes[0 .. separator_start - 1], bytes[separator_start..])) {
+                try self.releaseTablePrefix(self.block.step(.table_boundary));
+            }
+        },
+        .resolved => {},
+    };
+    return true;
+}
+
+fn releaseTablePrefix(self: *Renderer, effect: Block.Effect) !void {
+    std.debug.assert(effect.action == .none and effect.commit_len == self.table_offset);
+    // Inline links can use held to render the paragraph. Keep the table candidate
+    // in the same snapshot until the paragraph is out of the way.
+    var storage: [fence_limit]u8 = undefined;
+    const end = self.table_offset + self.table_len;
+    @memcpy(storage[0..end], self.held[0..end]);
+    try self.paragraphText(storage[0..effect.commit_len], false);
+    @memcpy(self.held[0..self.table_len], storage[self.table_offset..end]);
+    self.table_offset = 0;
+}
+
 fn flushTable(self: *Renderer) !void {
     var storage: [fence_limit]u8 = undefined;
     const length = self.table_len;
-    @memcpy(storage[0..length], self.held[0..length]);
+    @memcpy(storage[0..length], self.held[self.table_offset..][0..length]);
     self.table_len = 0;
+    self.table_offset = 0;
     const bytes = storage[0..length];
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     const header = lines.next().?;
-    const separator = lines.next() orelse return self.replayProse(bytes);
-    if (!tableSeparator(header, separator)) return self.replayProse(bytes);
+    if (!tableSeparator(header, lines.next() orelse "")) {
+        try self.applyBlock(self.block.step(.table_rejected), "");
+        return self.replayProse(bytes);
+    }
+    try self.applyBlock(self.block.step(.table_boundary), "");
 
     var widths: [fence_limit]u16 = @splat(0);
     lines.reset();
@@ -2235,4 +2275,65 @@ test "Setext stays literal after long indented list continuations at every split
     try expectSplitRendering("- item\n          continuation\nTitle\n===", "\x1b[1m-\x1b[0m item\n          continuation\nTitle\n===");
     try expectSplitRendering("- item\n\n          continuation\nTitle\n===", "\x1b[1m-\x1b[0m item\n\n          continuation\nTitle\n===");
     try expectSplitRendering("- item\n          \nTitle\n===", "\x1b[1m-\x1b[0m item\n          \n\x1b[1mTitle\x1b[0m");
+}
+
+test "rejected pipe lines continue a retained paragraph at every split" {
+    try expectSplitRendering("before\n|ordinary prose\n===", "\x1b[1mbefore\x1b[0m\n\x1b[1m|ordinary prose\x1b[0m");
+    try expectSplitRendering("before\n| first |\n| another |\n---", "\x1b[1mbefore\x1b[0m\n\x1b[1m| first |\x1b[0m\n\x1b[1m| another |\x1b[0m");
+    try expectSplitRendering("before\n|ordinary prose\n\nTitle\n===", "before\n|ordinary prose\n\n\x1b[1mTitle\x1b[0m");
+}
+
+test "rejected pipe lookahead uses the same paragraph bound as ordinary prose" {
+    const body: [fence_limit]u8 = @splat('x');
+    const candidate = "|ordinary prose\n";
+    for (fence_limit - 1..fence_limit + 2) |size| {
+        const first = body[0 .. size - 1 - candidate.len];
+        const fits = size <= fence_limit;
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer };
+        try renderer.feed(first);
+        try renderer.feed("\n");
+        try renderer.feed(candidate);
+        try std.testing.expectEqual(if (fits) 0 else first.len + 1, output.written().len);
+        try renderer.feed("===");
+        try renderer.finish();
+        const expected = try std.mem.concat(std.testing.allocator, u8, if (fits)
+            &.{ "\x1b[1m", first, "\x1b[0m\n\x1b[1m", candidate[0 .. candidate.len - 1], "\x1b[0m" }
+        else
+            &.{ first, "\n", candidate, "===" });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, output.written());
+    }
+}
+
+test "a confirmed table keeps its full bound following a retained paragraph" {
+    const formatted_head = "\x1b[90m  \x1b[0m\x1b[90mh\x1b[0m\n";
+    try expectSplitRendering("before\n| h |\n| --- |", "before\n" ++ formatted_head);
+    try expectSplitRendering("before\n| h |\n| --- |\n| cell |\nTitle\n===", "before\n" ++ formatted_head ++ "  cell\n\x1b[1mTitle\x1b[0m");
+
+    const head = "| h |\n| --- |\n| ";
+    const tail = " |\n";
+    const fill: [fence_limit]u8 = @splat('x');
+    for ([_][]const u8{ "before", fill[0 .. fill.len - 3], &fill }) |paragraph| {
+        for (fence_limit - 1..fence_limit + 2) |size| {
+            const row = fill[0 .. size - head.len - tail.len];
+            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer output.deinit();
+            var renderer: Renderer = .{ .out = &output.writer };
+            try renderer.feed(paragraph);
+            try renderer.feed("\n");
+            try renderer.feed(head);
+            try std.testing.expectEqual(paragraph.len + 1, output.written().len);
+            try renderer.feed(row);
+            try renderer.feed(tail);
+            try renderer.finish();
+            const expected = try std.mem.concat(std.testing.allocator, u8, if (size <= fence_limit)
+                &.{ paragraph, "\n", formatted_head, "  ", row, "\n" }
+            else
+                &.{ paragraph, "\n", head, row, tail });
+            defer std.testing.allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, output.written());
+        }
+    }
 }

@@ -11,6 +11,7 @@ const Paragraph = union(enum) {
 
     const Event = union(enum) {
         append: usize,
+        overflow: Effect.Action,
         settle: Effect.Action,
     };
 
@@ -23,8 +24,11 @@ const Paragraph = union(enum) {
                     self.* = .{ .retained = length + @as(u16, @intCast(added)) };
                     return .{ .action = .{ .retain = length } };
                 }
+                return self.step(.{ .overflow = .stream_paragraph });
+            },
+            .overflow => |action| {
                 self.* = .overflow;
-                return .{ .commit_len = length, .action = .stream_paragraph };
+                return .{ .commit_len = length, .action = action };
             },
             .settle => |action| {
                 self.* = .empty;
@@ -47,7 +51,9 @@ pub const PrefixEnd = enum { held, line_end, eof };
 pub const Input = union(enum) {
     prefix: struct { bytes: []const u8, end: PrefixEnd },
     body: u8,
-    table_start,
+    table_boundary,
+    table_rejected,
+    table_needs_space,
     eof,
 };
 
@@ -80,6 +86,10 @@ pub fn holdPrefix(bytes: []const u8) bool {
     return bytes.len < 10 or (bytes.len < prefix_limit and (Fence.candidate(bytes) or Marker.parse(bytes) != null));
 }
 
+pub fn tableOffset(self: *const Block) u16 {
+    return if (self.paragraph == .retained) self.paragraph.retained else 0;
+}
+
 pub fn step(self: *Block, input: Input) Effect {
     switch (input) {
         .prefix => |prefix| {
@@ -107,10 +117,11 @@ pub fn step(self: *Block, input: Input) Effect {
             }
             return .{ .action = .prose };
         },
-        .table_start => {
+        .table_boundary, .table_rejected => {
             self.container = null;
-            return self.paragraph.step(.{ .settle = .none });
+            return if (input == .table_boundary) self.paragraph.step(.{ .settle = .none }) else .{ .action = .none };
         },
+        .table_needs_space => return self.paragraph.step(.{ .overflow = .none }),
         .eof => return self.paragraph.step(.{ .settle = .none }),
     }
 }
@@ -305,7 +316,7 @@ test "paragraph capacity counts each newline and releases the shared payload at 
             Effect{ .action = .{ .retain = @intCast(body_len) } }
         else
             Effect{ .commit_len = payload_limit, .action = .stream_paragraph }, block.step(.{ .body = '\n' }));
-        for ([_]Input{ .table_start, .eof }) |handoff| {
+        for ([_]Input{ .table_boundary, .eof }) |handoff| {
             var copy = block;
             try std.testing.expectEqualDeep(Effect{ .commit_len = if (fits) payload_limit else 0, .action = .none }, copy.step(handoff));
             try std.testing.expectEqualDeep(Effect{ .action = .{ .retain = 0 } }, testPrefix(&copy, "next", .eof));
@@ -340,5 +351,24 @@ test "a container survives indented continuations and releases only after a real
                     Effect{ .commit_len = 5, .action = .setext }, testPrefix(&block, if (continues) "  ===" else "===", .eof));
             }
         }
+    }
+}
+
+test "table handoffs commit a paragraph only for a confirmed table or exhausted space" {
+    for ([_]Input{ .table_rejected, .table_boundary, .table_needs_space }) |handoff| {
+        var block: Block = .{};
+        _ = testPrefix(&block, "Title", .line_end);
+        _ = block.step(.{ .body = '\n' });
+        try std.testing.expectEqual(@as(u16, 6), block.tableOffset());
+        try std.testing.expectEqualDeep(Effect{ .commit_len = if (handoff == .table_rejected) 0 else 6, .action = .none }, block.step(handoff));
+        if (handoff == .table_needs_space) _ = block.step(.table_rejected);
+        const expected: Effect = switch (handoff) {
+            .table_rejected => .{ .commit_len = 5, .action = .setext },
+            .table_boundary => .{ .action = .thematic_break },
+            .table_needs_space => .{ .action = .{ .literal = .slice } },
+            else => unreachable,
+        };
+        try std.testing.expectEqualDeep(expected, testPrefix(&block, "---", .eof));
+        try std.testing.expectEqual(@as(u16, 0), block.tableOffset());
     }
 }
