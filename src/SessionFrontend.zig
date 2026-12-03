@@ -12956,7 +12956,7 @@ test "every listed chat command dispatches to its existing owner" {
 
 test "conversation slash pin and unpin share organization admission without model or command dispatch" {
     for ([_]bool{ false, true }) |pinned| for ([_]bool{ false, true }) |completion| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
