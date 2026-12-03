@@ -6464,7 +6464,7 @@ const UnusedArchiveCommand = struct {
 
 test "conversation slash archive archives a busy Session at once and consumes only its submitted command" {
     for ([_]bool{ false, true }) |completion| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -6714,7 +6714,7 @@ test "upgrade holds refuse archive shortcuts and slash commands without consumin
 
 test "upgrade reobservation retains a refused archive command from the completion list" {
     for ([_][]const u8{ "/arch", "/unar" }) |line| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
