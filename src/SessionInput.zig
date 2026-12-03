@@ -49,6 +49,14 @@ pub const Recall = struct {
     shown: ?Recalled = null,
     pending: i32 = 0,
     reader: enum { idle, current, stale } = .idle,
+
+    fn moveReader(self: *Recall, cause: enum { invalidate, start, finish }) void {
+        self.reader = switch (cause) {
+            .invalidate => if (self.reader == .current) .stale else self.reader,
+            .start => .current,
+            .finish => .idle,
+        };
+    }
 };
 pub const Step = struct { from: ?Recalled, older: bool, revision: u64 };
 pub const Found = struct { at: Recalled, length: usize, slash: bool };
@@ -292,7 +300,7 @@ fn changed(self: *Self) void {
 
 fn invalidateRecall(self: *Self) void {
     self.recall.pending = 0;
-    if (self.recall.reader == .current) self.recall.reader = .stale;
+    self.recall.moveReader(.invalidate);
 }
 
 pub fn press(self: *Self, older: bool) enum { queued, typed } {
@@ -309,18 +317,18 @@ pub fn nextStep(self: *Self) ?Step {
         return null;
     }
     self.recall.pending += if (older) 1 else -1;
-    self.recall.reader = .current;
+    self.recall.moveReader(.start);
     return .{ .from = self.recall.shown, .older = older, .revision = self.revision };
 }
 
 pub fn abandonStep(self: *Self) void {
-    self.recall.reader = .idle;
+    self.recall.moveReader(.finish);
     self.recall.pending = 0;
 }
 
 pub fn land(self: *Self, step: Step, found: ?Found) Landing {
     const current = self.recall.reader == .current;
-    self.recall.reader = .idle;
+    self.recall.moveReader(.finish);
     if (!current or step.revision != self.revision) return .stale;
     if (found) |sent| return .{ .show = sent };
     if (!step.older) {
