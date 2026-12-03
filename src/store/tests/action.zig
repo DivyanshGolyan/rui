@@ -1379,8 +1379,8 @@ test "background final input joins the next Turn boundary without changing an in
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 if (timing == .running) {
                     try std.testing.expectEqual(current.turn_id, next.turn_id);
-                    try std.testing.expectEqual(current.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM message_admission WHERE source_action_id=?1", .{action}));
                 } else try std.testing.expect(current.turn_id != next.turn_id);
+                try std.testing.expectEqual(next.turn_id, try store_testing.queryU64(&storage, "SELECT a.turn_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.source_action_id=?1", .{action}));
                 var page: store_testing.TestingPage = undefined;
                 page.open(&storage, next);
                 defer page.close();
