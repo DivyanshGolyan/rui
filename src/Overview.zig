@@ -167,9 +167,7 @@ pub const Operations = struct {
 pub const Restarted = host_restart_all.StoreRestart;
 
 fn unavailableRestart(_: *Self, _: client.Requests) anyerror!Restarted {
-    var out: Restarted = .{};
-    out.words.set("no Host to restart here") catch unreachable;
-    return out;
+    return Restarted.unavailable("no Host to restart here");
 }
 
 pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };

@@ -150,6 +150,13 @@ pub const StoreRestart = struct {
     category: activation.Category = .failed,
     /// Set when the restart left the Host's state unconfirmed or failed, so a caller that has left can say so.
     failure: ?anyerror = null,
+
+    /// A restart that did not happen, with the reason in words.
+    pub fn unavailable(reason: []const u8) StoreRestart {
+        var out: StoreRestart = .{};
+        out.words.set(reason) catch unreachable;
+        return out;
+    }
 };
 
 /// Restarts this Store's Host so it reads its saved settings. A Host already serving them reads as "no saved change to apply".
