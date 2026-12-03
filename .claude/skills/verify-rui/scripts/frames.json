@@ -17,6 +17,7 @@
           "messages": ["Run the tool demonstration with an empty answer."]
         }
       ],
+      "steps": [],
       "expect": ["✓ 3 steps", "2 failed"],
       "expect_next": {"✓ 3 steps": "╭"}
     },
