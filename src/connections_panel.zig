@@ -70,14 +70,19 @@ pub const Rows = struct {
             }
         }
         const reading = fact.usage orelse {
-            // A browser sign-in sends no usage headers; any other connection simply has not reported yet.
-            rows.add("", "  {s}", .{if (fact.route == .chatgpt_plan) "no usage for browser sign-ins" else "no usage seen yet"});
+            // Only a device-code sign-in reports usage windows; a browser sign-in sends no usage headers, and an API
+            // key or a plain endpoint bills per use with no window to show.
+            rows.add("", "  {s}", .{switch (fact.route) {
+                .chatgpt_device => "no usage seen yet",
+                .chatgpt_plan => "no usage for browser sign-ins",
+                .key_file, .endpoint, .unserved => "no usage limits to show",
+            }});
             return;
         };
         var age_bytes: [32]u8 = undefined;
         var age: std.Io.Writer = .fixed(&age_bytes);
         writeAge(&age, now -| reading.observed_at) catch {};
-        rows.add("", "  {s}", .{age.buffered()});
+        rows.add("", "  updated {s}", .{age.buffered()});
         var widest: usize = 0;
         inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
             widest = @max(widest, nameWidth(window.minutes));
@@ -111,11 +116,9 @@ fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize
     const used = std.math.clamp(window.used_percent, 0, 100);
     const filled: usize = @intFromFloat(@round(used / 100.0 * bar_cells));
     for (0..bar_cells) |cell| try out.writeAll(if (cell < filled) (if (unicode) "█" else "#") else (if (unicode) "░" else "-"));
-    if (window.used_percent >= 100) {
-        try out.writeAll("  full");
-    } else {
-        try out.print("  {d:.0}%", .{window.used_percent});
-    }
+    // Always the part used, named as used, so it never reads as the part left; only a window at its limit says 100.
+    const shown_percent: u8 = if (window.used_percent >= 100) 100 else @intFromFloat(@min(@round(used), 99));
+    try out.print("  {d}% used", .{shown_percent});
 }
 
 fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
@@ -188,14 +191,15 @@ test "SUI-183 the Connections reference draws each connection as a block with it
         served("home", "ChatGPT", .chatgpt_plan, null),
         served("lab", "ChatGPT (device code)", .chatgpt_device, null),
         served("odd", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 5, .primary = odd, .secondary = null }),
+        served("team", "API key", .key_file, null),
     };
     const expected = [_][]const u8{
         "work||ChatGPT (device code)",
         "|  ada@example.com",
-        "|  12 m ago",
-        "|  weekly  █████░░░░░  47%",
+        "|  updated 12 m ago",
+        "|  weekly  █████░░░░░  47% used",
         "|          resets in 3 d 4 h",
-        "|  5-hour  ██████████  full",
+        "|  5-hour  ██████████  100% used",
         "|          resets in 7 m",
         "|",
         "home||ChatGPT",
@@ -205,8 +209,11 @@ test "SUI-183 the Connections reference draws each connection as a block with it
         "|  no usage seen yet",
         "|",
         "odd||ChatGPT (device code)",
-        "|  just now",
-        "|  90-minute  ░░░░░░░░░░  3%",
+        "|  updated just now",
+        "|  90-minute  ░░░░░░░░░░  3% used",
+        "|",
+        "team||API key",
+        "|  no usage limits to show",
     };
     var rows: Rows = .{};
     const shown = rows.build(&facts, now, true);
@@ -214,7 +221,7 @@ test "SUI-183 the Connections reference draws each connection as a block with it
     var buffer: [128]u8 = undefined;
     for (expected, shown) |want, got| try std.testing.expectEqualStrings(want, text(got, &buffer));
     var ascii: Rows = .{};
-    try std.testing.expectEqualStrings("|  weekly  #####-----  47%", text(ascii.build(&facts, now, false)[3], &buffer));
+    try std.testing.expectEqualStrings("|  weekly  #####-----  47% used", text(ascii.build(&facts, now, false)[3], &buffer));
 }
 
 test "SUI-183 the Connections blocks cover each connection's rows in served order for zero, one, many and sixteen connections" {
@@ -332,4 +339,26 @@ test "SUI-183 a reset row fits the narrowest dialog for every window name agains
         const facts = [_]protocol.ConnectionFact{served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = window })};
         for (rows.build(&facts, now, unicode)) |field| try std.testing.expect(rowCells(field) <= 40);
     };
+}
+
+test "SUI-183 a bar names the part used, and only a window at its limit reads 100% used" {
+    const now: u64 = 1_800_000_000;
+    const cases = [_]struct { f64, []const u8 }{
+        .{ 0, "|  5-hour  ░░░░░░░░░░  0% used" },
+        .{ 0.4, "|  5-hour  ░░░░░░░░░░  0% used" },
+        .{ 22, "|  5-hour  ██░░░░░░░░  22% used" },
+        .{ 99.4, "|  5-hour  ██████████  99% used" },
+        .{ 99.6, "|  5-hour  ██████████  99% used" },
+        .{ 100, "|  5-hour  ██████████  100% used" },
+        .{ 250, "|  5-hour  ██████████  100% used" },
+    };
+    for (cases) |case| {
+        const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = null };
+        const facts = [_]protocol.ConnectionFact{served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = null })};
+        var rows: Rows = .{};
+        const shown = rows.build(&facts, now, true);
+        var buffer: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("|  updated just now", text(shown[1], &buffer));
+        try std.testing.expectEqualStrings(case[1], text(shown[2], &buffer));
+    }
 }
