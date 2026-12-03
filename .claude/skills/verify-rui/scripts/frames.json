@@ -4656,7 +4656,7 @@
     },
     {
       "name": "settings-connections-check",
-      "note": "Settings Connections reference after c checks the selected connection: the fixture's connection has no live model list, so its row reads no model list to check, and the bottom edge names the key",
+      "note": "Settings Connections reference after c checks the selected connection: the fixture's connection has no live model list, so its row reads no model list to check, and the bottom edge names the keys",
       "open": "overview",
       "steps": [
         {
@@ -4708,7 +4708,7 @@
       "expect": [
         "codex",
         "no model list to check",
-        "c check access"
+        "c check · u/d move"
       ],
       "absent": [
         "Browsing",
