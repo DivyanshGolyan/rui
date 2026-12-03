@@ -87,12 +87,6 @@ pub fn fact(self: *Self, name: connection.Name) Fact {
     return .{ .reading = kept.reading, .account = kept.account.email };
 }
 
-pub fn get(self: *Self, name: connection.Name) ?Reading {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    return (self.latest.get(name) orelse return null).reading;
-}
-
 // Keyed on the epoch the failed attempt was routed under. Only a refusal from the connection's current epoch is admitted,
 // so a late reply from an older owner cannot overwrite a current refusal or inherit into a newer owner.
 pub fn refuseModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
@@ -129,26 +123,26 @@ test "CM-67 a connection's reading keeps the last readable windows and ignores a
     const week: provider.AllowanceWindow = .{ .used = .{ .value = 25.5 }, .minutes = .{ .value = 10080 }, .reset_at = .{ .value = 1700000000 } };
     const bare: provider.AllowanceWindow = .{ .used = .{ .value = 3 }, .minutes = .invalid };
     const work = connection.Name.parse("work").?;
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     usage.record(observed("work", 10, 10, bare, .{}));
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     usage.record(observed("work", 20, 20, week, bare));
-    const first = usage.get(work).?;
+    const first = usage.fact(work).reading.?;
     try std.testing.expectEqual(@as(u64, 20), first.observed_at);
     try std.testing.expectEqual(@as(?Window, .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1700000000 }), first.primary);
     try std.testing.expectEqual(@as(?Window, null), first.secondary);
     usage.record(observed("work", 30, 30, .{}, .{}));
-    try std.testing.expectEqual(@as(u64, 20), usage.get(work).?.observed_at);
+    try std.testing.expectEqual(@as(u64, 20), usage.fact(work).reading.?.observed_at);
     usage.record(observed("work", 40, 40, .{}, .{ .used = .{ .value = 100 }, .minutes = .{ .value = 300 } }));
-    const later = usage.get(work).?;
+    const later = usage.fact(work).reading.?;
     try std.testing.expectEqual(@as(u64, 40), later.observed_at);
     try std.testing.expectEqual(@as(?Window, null), later.primary);
     try std.testing.expectEqual(@as(?Window, .{ .used_percent = 100, .minutes = 300, .reset_at = null }), later.secondary);
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(connection.Name.parse("codex").?));
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(connection.Name.parse("codex").?).reading);
     usage.record(observed("work", 20, 20, week, .{}));
-    try std.testing.expectEqual(@as(u64, 40), usage.get(work).?.observed_at);
+    try std.testing.expectEqual(@as(u64, 40), usage.fact(work).reading.?.observed_at);
     usage.record(observed("work", 40, 40, week, .{}));
-    try std.testing.expectEqual(@as(?Window, null), usage.get(work).?.secondary);
+    try std.testing.expectEqual(@as(?Window, null), usage.fact(work).reading.?.secondary);
 }
 
 test "CM-71 a connection's reading belongs to its owner epoch: a new epoch drops it and an older epoch's late reply cannot restore it, even when the old owner returns" {
@@ -159,24 +153,24 @@ test "CM-71 a connection's reading belongs to its owner epoch: a new epoch drops
     first.epoch = 1;
     usage.begin(work, 1);
     usage.record(first);
-    try std.testing.expectEqual(@as(u64, 10), usage.get(work).?.observed_at);
+    try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     usage.begin(work, 1);
-    try std.testing.expectEqual(@as(u64, 10), usage.get(work).?.observed_at);
+    try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     usage.begin(work, 2);
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     first.observed_at = 20;
     first.seen = 20;
     usage.record(first);
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     var second = observed("work", 15, 5, week, .{});
     second.epoch = 2;
     usage.record(second);
-    try std.testing.expectEqual(@as(u64, 15), usage.get(work).?.observed_at);
+    try std.testing.expectEqual(@as(u64, 15), usage.fact(work).reading.?.observed_at);
     usage.begin(work, 3);
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     usage.record(first);
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
-    try std.testing.expectEqual(@as(?Reading, null), usage.get(connection.Name.parse("home").?));
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
+    try std.testing.expectEqual(@as(?Reading, null), usage.fact(connection.Name.parse("home").?).reading);
 }
 
 test "ACC-1 a connection's account and reading are one fact of its owner epoch: a new owner shows neither until its own observation, and a late observation from the old owner adds nothing" {

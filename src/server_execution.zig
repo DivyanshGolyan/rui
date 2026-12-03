@@ -1464,7 +1464,7 @@ noinline fn startUsageReads(run: *Run, reactor: ?*provider.Reactor, works: *list
         const found = usageRead(run.settings.providers, kind) orelse continue;
         const work = works.getPtr(kind);
         if (active.listings.get(kind) != null or work.auth != .none) continue;
-        if (active.listing_endpoints.get(kind) == null or !usage_fetch.stale(run.shared.usage.get(found.name), now)) continue;
+        if (active.listing_endpoints.get(kind) == null or !usage_fetch.stale(run.shared.usage.fact(found.name).reading, now)) continue;
         if (found.served.credential.leased()) {
             work.auth = .waiting;
             continue;
