@@ -38,12 +38,16 @@ pub const Backend = struct {
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
     ask_connections: ?*const fn (*anyopaque) void = null,
+    /// Asks the Host to read one connection's model list, so the reference can say whether it works.
+    check_connection: ?*const fn (*anyopaque, connection.Name) void = null,
+    check_of: ?*const fn (*anyopaque, connection.Name) ConnectionCheck = null,
     seconds: ?*const fn (*anyopaque) u64 = null,
 };
 
 pub const ConnectionsSnapshot = struct { facts: protocol.Connections, now: u64 };
 
 const Reference = enum { keys, connections };
+const ConnectionCheck = @import("model_refresh_state.zig").Check;
 
 pub const Row = enum { model, effort, permissions, notifications, sign_in, version, memory, keys, connections };
 const row_count = std.enums.values(Row).len;
@@ -53,6 +57,8 @@ reference_open: bool = false,
 reference: Reference = .keys,
 connection_rows: connections_panel.Rows = .{},
 connection_facts: ?ConnectionsSnapshot = null,
+/// What the last draw showed beside each connection, so a tick redraws only when a check moves.
+shown_checks: [connection.max_served]ConnectionCheck = @splat(.idle),
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 values: preferences.Values = .{},
@@ -75,6 +81,11 @@ pub fn widget(self: *Self) vxfw.Widget {
 /// and Connections open inside Settings and keep them, since esc steps back toward it.
 pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = "esc" };
 
+/// The Connections reference adds its one key to the Settings box's bottom edge.
+pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
+    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check access · esc" } else edges;
+}
+
 pub fn hasChoice(self: *const Self) bool {
     return self.panel.choice != null or self.model_choice.active;
 }
@@ -93,7 +104,12 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
         if (self.reference_open and (name == .page_up or name == .page_down)) return true;
         if (@import("app_input.zig").keys.get(name) != null) return true;
     }
-    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key);
+    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.isCheckKey(key);
+}
+
+/// `c` asks a check only while the Connections reference is open; the router must hand it to the page.
+fn isCheckKey(self: *const Self, key: vaxis.Key) bool {
+    return self.reference_open and self.reference == .connections and key.matches('c', .{});
 }
 
 pub fn takesPaste(self: *const Self) bool {
@@ -333,6 +349,28 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: Row, edit: preferences.Edit) 
     ctx.redraw = true;
 }
 
+/// What each listed connection shows, by position in the Host's list.
+fn readChecks(self: *const Self, facts: []const protocol.ConnectionFact, into: *[connection.max_served]ConnectionCheck) []const ConnectionCheck {
+    const backend = self.backend orelse return &.{};
+    const check_of = backend.check_of orelse return &.{};
+    const count = @min(facts.len, connection.max_served);
+    for (facts[0..count], into[0..count]) |fact, *check| {
+        check.* = if (connection.Name.parse(fact.name.slice())) |name| check_of(backend.context, name) else .idle;
+    }
+    return into[0..count];
+}
+
+/// The selected block is the connection `c` checks; nothing happens when the Host has not listed one.
+fn askCheck(self: *Self) void {
+    const backend = self.backend orelse return;
+    const check = backend.check_connection orelse return;
+    const snapshot = self.connection_facts orelse return;
+    const facts = snapshot.facts.slice();
+    if (self.reference_list.selected >= facts.len) return;
+    const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
+    check(backend.context, name);
+}
+
 fn readConnections(self: *Self) void {
     const backend = self.backend orelse return;
     const read = backend.connections orelse return;
@@ -380,10 +418,23 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             const drawn = if (self.connection_facts) |facts| facts.now else null;
             self.readConnections();
             if (connections_refresh.redraw(drawn, if (self.connection_facts) |facts| facts.now else null)) ctx.redraw = true;
+            if (self.connection_facts) |snapshot| {
+                var now_checks: [connection.max_served]ConnectionCheck = @splat(.idle);
+                const read = self.readChecks(snapshot.facts.slice(), &now_checks);
+                for (read, self.shown_checks[0..read.len]) |had, shown| {
+                    if (!std.meta.eql(had, shown)) ctx.redraw = true;
+                }
+            }
         }
         return;
     }
-    if (self.reference_open) return self.reference_list.widget().handleEvent(ctx, input);
+    if (self.reference_open) {
+        if (input == .key_press and self.isCheckKey(input.key_press)) {
+            self.askCheck();
+            return ctx.consumeAndRedraw();
+        }
+        return self.reference_list.widget().handleEvent(ctx, input);
+    }
     self.bind();
     if (!self.model_choice.active and input == .key_press) {
         if (@import("keypress.zig").named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
@@ -399,7 +450,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
         const keys = keys_panel.panel(caps);
         const next: Panel.KeyList = if (self.reference != .connections) keys else if (self.connection_facts) |snapshot| .{
-            .fields = self.connection_rows.build(snapshot.facts.slice(), snapshot.now, caps.unicode),
+            .fields = self.connection_rows.build(snapshot.facts.slice(), self.readChecks(snapshot.facts.slice(), &self.shown_checks), snapshot.now, caps.unicode),
             .blocks = self.connection_rows.blocks(),
             .single_column = true,
             .style = keys.style,
@@ -443,12 +494,16 @@ const Fixture = struct {
     snapshot: ?ConnectionsSnapshot = null,
     connection_reads: usize = 0,
     connection_asks: usize = 0,
+    /// The connections `c` asked the Host to check, in order, and what each now shows.
+    checked: [4]?connection.Name = @splat(null),
+    checked_count: usize = 0,
+    check_shown: ConnectionCheck = .idle,
     clock: u64 = 0,
     last_edit: ?preferences.Edit = null,
     status: ?upgrade_status.Run = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 0 } }, .outcome = .unchanged } },
 
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .seconds = seconds };
+        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .seconds = seconds };
     }
     fn connections(raw: *anyopaque) ?ConnectionsSnapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -458,6 +513,15 @@ const Fixture = struct {
     fn askConnections(raw: *anyopaque) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.connection_asks += 1;
+    }
+    fn checkConnection(raw: *anyopaque, name: connection.Name) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        if (self.checked_count < self.checked.len) self.checked[self.checked_count] = name;
+        self.checked_count += 1;
+    }
+    fn checkOf(raw: *anyopaque, name: connection.Name) ConnectionCheck {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        return if (self.checked_count > 0 and self.checked[self.checked_count - 1].?.eql(name)) self.check_shown else .idle;
     }
     fn seconds(raw: *anyopaque) u64 {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1250,6 +1314,60 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     fixture.snapshot = null;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.connection_facts == null);
+}
+
+test "SUI-251 c checks the selected connection of the open Connections reference, shows what it found under that connection alone, and acts nowhere else" {
+    const now: u64 = 1_800_000_000;
+    var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = now };
+    snapshot.facts.items[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("API key").?, .route = .key_file };
+    snapshot.facts.items[1] = .{ .name = connection.Name.parse("home").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan };
+    snapshot.facts.len = 2;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = .{ .snapshot = snapshot };
+    var page: Self = .{ .backend = fixture.backend() };
+    try page.refresh();
+    page.bind();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    // On the Settings page itself, c is not a Connections key.
+    try std.testing.expect(!page.takesKey(.{ .codepoint = 'c' }));
+    try press(&page, &ctx, 'c');
+    try std.testing.expectEqual(@as(usize, 0), fixture.checked_count);
+    page.select(.connections);
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(page.reference_open);
+    try std.testing.expectEqualStrings("c check access · esc", page.edgeLabels().leave);
+    // A draw places the blocks the selection moves over.
+    _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
+    // The router asks takesKey first; without it the key never reaches the page.
+    try std.testing.expect(page.takesKey(.{ .codepoint = 'c' }));
+    try press(&page, &ctx, 'c');
+    try std.testing.expectEqual(@as(usize, 1), fixture.checked_count);
+    try std.testing.expect(fixture.checked[0].?.eql(connection.Name.parse("work").?));
+    try press(&page, &ctx, vaxis.Key.down);
+    try press(&page, &ctx, 'c');
+    try std.testing.expect(fixture.checked[1].?.eql(connection.Name.parse("home").?));
+    fixture.check_shown = .{ .done = .{ .failed = .unauthorized } };
+    const drawn = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
+    var text: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..drawn.size.height) |row| {
+        for (0..drawn.size.width) |col| try text.writer.writeAll(drawn.readCell(@intCast(col), @intCast(row)).char.grapheme);
+        try text.writer.writeByte('\n');
+    }
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "key or sign-in rejected") != null);
+    // A tick redraws when a check moves, and not when nothing did.
+    ctx.redraw = false;
+    try page.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(!ctx.redraw);
+    fixture.check_shown = .checking;
+    try page.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(ctx.redraw);
+    // Without a listed connection there is nothing to check; the key is still its own.
+    fixture.snapshot = null;
+    try page.widget().handleEvent(&ctx, .tick);
+    try press(&page, &ctx, 'c');
+    try std.testing.expectEqual(@as(usize, 2), fixture.checked_count);
+    try std.testing.expectEqualStrings("esc", edges.leave);
 }
 
 test "SUI-183 App settings Connections opens a read-only reference of each served connection and its usage" {

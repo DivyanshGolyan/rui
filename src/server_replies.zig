@@ -909,7 +909,7 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *Connect
             const result = lists.render(writer, facts, usage, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
             status = @tagName(result);
             if (result == .failed) cause = result.failed;
-            if (result != .succeeded and result != .failed) writer.writeAll("[]") catch return error.BufferTooLarge;
+            if (result == .pending or result == .superseded or result == .unknown) writer.writeAll("[]") catch return error.BufferTooLarge;
         }
     } else writer.writeAll("[]") catch return error.BufferTooLarge;
     const instance = std.fmt.bytesToHex(instance_id, .lower);

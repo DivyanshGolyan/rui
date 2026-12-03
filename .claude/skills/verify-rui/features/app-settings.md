@@ -15,9 +15,9 @@ On Overview press End then Enter, or click **Settings** in the list beside a wid
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only settings,settings-field-hover,mouse-settings,settings-key-hides-hover,keys,settings-connections,settings-connections-signed-in`.
+Run `$V frames FULLSHA --only settings,settings-field-hover,mouse-settings,settings-key-hides-hover,keys,settings-connections,settings-connections-signed-in,settings-connections-check`.
 
-Frame states: `settings`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-connections`, `settings-connections-signed-in`, `panels-settings`
+Frame states: `settings`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-connections`, `settings-connections-signed-in`, `settings-connections-check`, `panels-settings`
 
 Check both sizes. Hovering Notifications must leave the selection unchanged. Compare keyboard and mouse entry into Settings. Keys must show aligned pairs at 140 columns and one column at 46, without a title, footer or command list. Model captures belong to [Model choice](./model-choice.md).
 

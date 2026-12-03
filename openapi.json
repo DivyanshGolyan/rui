@@ -8021,6 +8021,7 @@
                   "accepted",
                   "pending",
                   "succeeded",
+                  "unlisted",
                   "failed",
                   "superseded",
                   "unknown",

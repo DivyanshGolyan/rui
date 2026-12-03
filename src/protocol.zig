@@ -2866,7 +2866,8 @@ pub const model_list_reply = struct {
         return head.len + model_list.providersBytes(facts) + tail.len;
     }
 };
-pub const ModelRefreshStatus = enum { accepted, pending, succeeded, failed, superseded, unknown, stale_instance };
+/// `unlisted`: the connection has no live model list to read, so there was nothing to check.
+pub const ModelRefreshStatus = enum { accepted, pending, succeeded, unlisted, failed, superseded, unknown, stale_instance };
 /// Why a connection's model list could not be read; `none` unless the status is `failed`.
 pub const ModelRefreshCause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
 pub const model_refresh_reply = struct {
