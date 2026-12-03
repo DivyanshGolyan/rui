@@ -46,13 +46,21 @@ fn field(writer: *std.Io.Writer, value: []const u8) !void {
     try text.finish(writer);
 }
 
+pub const Dialect = enum { bourne, fish };
+const fish_advice = "  fish_add_path --path --move \"$HOME/.local/bin\"\n";
+
 pub fn write(writer: *std.Io.Writer, observation: *const Observation, home: []const u8) !void {
+    return writeForShell(writer, observation, home, .bourne);
+}
+
+pub fn writeForShell(writer: *std.Io.Writer, observation: *const Observation, home: []const u8, dialect: Dialect) !void {
     switch (observation.state) {
         .selected => {},
         .unavailable => try writer.writeAll("Could not establish PATH selection. Use the installation destination explicitly; bundled/custom application binaries are not changed.\n"),
         .shadowed => {
             try writer.writeAll("Your PATH finds another rui first, at ");
             try field(writer, observation.other.?);
+            if (dialect == .fish) return writer.writeAll(". Put the installation directory first:\n" ++ fish_advice);
             try writer.writeAll(". Put ");
             try field(writer, home);
             try writer.writeAll("/.local/bin before it in your PATH, then run hash -r (Bash) or rehash (Zsh).\n");
@@ -64,7 +72,9 @@ pub fn write(writer: *std.Io.Writer, observation: *const Observation, home: []co
                 try writer.writeAll(", which finds another rui at ");
                 try field(writer, other);
             }
-            try writer.writeAll(". Add the installation directory to your shell profile, then open a new terminal:\n  export PATH=");
+            try writer.writeAll(". Add the installation directory to your shell profile, then open a new terminal:\n");
+            if (dialect == .fish) return writer.writeAll(fish_advice);
+            try writer.writeAll("  export PATH=");
             var scratch: [std.fs.max_path_bytes]u8 = undefined;
             const bin = try std.fmt.bufPrint(&scratch, "{s}/.local/bin", .{home});
             try TerminalText.writeShellWord(writer, bin);

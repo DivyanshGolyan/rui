@@ -32,6 +32,7 @@ HOST = "Rui's background Host (the process that runs your Sessions)"
 NEXT = "Next: run rui in your project directory. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation)."
 ADDED = "Added ~/.local/bin to your PATH in ~/.zshrc. Open a new terminal to use it."
 PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
+FISH_PATH_LINE = 'fish_add_path --path --move "$HOME/.local/bin"'
 
 
 UNKNOWN_COMPATIBILITY = ("Could not establish compatibility for the defaults-selected Store. Host startup performs the authoritative check; "
@@ -234,7 +235,8 @@ shutil.copyfile(source, args[args.index("-o") + 1])
         darwin = os_semantics.terminal_bash_reads_login_files()
         cases = {
             "opted out": ({"RUI_NO_MODIFY_PATH": "1"}, {}, advice, {}),
-            "fish keeps the advice": ({"SHELL": "/usr/bin/fish"}, {}, advice, {}),
+            "fish": ({"SHELL": "/usr/bin/fish", "XDG_CONFIG_HOME": ""}, {}, into(".config/fish/config.fish"),
+                     {".config/fish/config.fish": "# Added by the Rui installer\n" + FISH_PATH_LINE + "\n"}),
             "zsh": ({}, {}, into(".zshrc"), {".zshrc": added}),
             "line already present": ({}, {".zshrc": f"alias ll=ls\n{PATH_LINE}\n"}, into(".zshrc"),
                                      {".zshrc": f"alias ll=ls\n{PATH_LINE}\n"}),
@@ -388,6 +390,43 @@ shutil.copyfile(source, args[args.index("-o") + 1])
                 result = self.install("0.40.0", TEST_FACTS=facts)
                 self.assertIn(UNKNOWN_COMPATIBILITY, self.report(result))
                 self.assertEqual(result.stderr, "")
+
+    def test_fish_profile_is_idempotent_and_native_advice_matches_it(self):
+        search = f"{self.tools}:/usr/bin:/bin"
+        config = self.home / "config path"
+        environment = {"SHELL": "/usr/bin/fish", "XDG_CONFIG_HOME": str(config), "PATH": search,
+                       "RUI_NO_MODIFY_PATH": ""}
+        profile = config / "fish/config.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("set -g example keep")
+        for version in ("0.40.0", "0.40.1"):
+            result = self.install(version, **environment)
+            self.assertIn("Added ~/.local/bin to your PATH", self.report(result)[-1])
+            self.assertEqual(result.stderr, "")
+        self.assertEqual(profile.read_text(), "set -g example keep\n\n# Added by the Rui installer\n" + FISH_PATH_LINE + "\n")
+        fish = shutil.which("fish")
+        if fish:
+            selected = subprocess.check_output([fish, "-c", "command -v rui"],
+                                               env={**self.environment, **environment}, text=True, timeout=10)
+            self.assertEqual(selected.strip(), str(self.bin / "rui"))
+        profile.unlink()
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                if blocked:
+                    profile.mkdir()
+                result = self.install("0.40.2", **{**environment, "RUI_NO_MODIFY_PATH": "" if blocked else "1"})
+                self.assertIn("  " + FISH_PATH_LINE, self.report(result))
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(profile.is_dir(), blocked)
+                if blocked:
+                    self.assertEqual(list(profile.iterdir()), [])
+                else:
+                    self.assertFalse(profile.exists())
+        self.other_rui(self.tools)
+        result = self.install("0.40.3", **{**environment, "PATH": f"{self.tools}:{self.bin}:/usr/bin:/bin"})
+        self.assertIn("Your PATH finds another rui first", result.stdout)
+        self.assertIn(FISH_PATH_LINE, result.stdout)
+        self.assertNotIn("hash -r", result.stdout)
 
     def test_older_installer_does_not_replace_or_report_losing_candidate(self):
         self.report(self.install("0.40.10"))

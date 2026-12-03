@@ -146,7 +146,9 @@ fn run(init: std.process.Init) !void {
                 defer observed.deinit(allocator);
                 var output: std.Io.Writer.Allocating = .init(allocator);
                 defer output.deinit();
-                try advice.write(&output.writer, &observed, home);
+                const shell = std.fs.path.basename(init.environ_map.get("SHELL") orelse "");
+                const dialect: advice.Dialect = if (std.mem.eql(u8, shell, "fish")) .fish else .bourne;
+                try advice.writeForShell(&output.writer, &observed, home, dialect);
                 return std.Io.File.stdout().writeStreamingAll(init.io, output.written());
             },
             .state => {
