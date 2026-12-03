@@ -126,7 +126,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const shown = switch (frame) {
         .ranked => |shown| shown,
         .waiting => {
-            _ = body.child(.{ .x_off = @intCast(bounds.start), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = "Loading skills…", .style = self.quiet }, .{ .wrap = .none });
+            const text = if (self.caps.unicode) "Loading skills…" else "Loading skills...";
+            _ = body.child(.{ .x_off = @intCast(bounds.start), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
             return surface;
         },
     };

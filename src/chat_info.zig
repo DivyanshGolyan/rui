@@ -667,11 +667,14 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const caps = self.backend.caps(self.backend.context);
     const name = try safe(ctx.arena, self.title());
+    const refresh_label = if (caps.unicode) " Couldn't refresh · esc " else " Couldn't refresh . esc ";
+    const show_refresh = self.ready and (self.capture_failed or self.read_failed) and
+        ctx.max.size().width >= ctx.stringWidth(refresh_label) + 2;
     // Only the labels: on the composer box's bottom edge the chat chrome turns the ground around them into the box's line,
     // leaving one ground cell either side of each, so the name starts two cells in and esc ends one cell early.
     const footer: Footer = .{
         .left = try Panel.displayText(ctx.arena, name, caps.unicode),
-        .right = if (self.ready and (self.capture_failed or self.read_failed)) "Couldn't refresh · esc " else "esc ",
+        .right = if (show_refresh) refresh_label else "esc ",
         .left_inset = 2,
         .style = widget_style.of(caps, .{ .colour = .quiet }),
     };

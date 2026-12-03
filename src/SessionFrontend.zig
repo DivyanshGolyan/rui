@@ -2256,10 +2256,11 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         .{ .name = "arc-first", .description = "First capture" },
         .{ .name = "arc-new", .description = "New capture" },
     };
-    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| {
+    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| for ([_]bool{ false, true }) |unicode| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = size;
+        held.caps.unicode = unicode;
         const self = &held.self;
         var stage: []const u8 = "first reply";
         errdefer std.debug.print("slash preview width={d} stage={s}\n", .{ size.width.?, stage });
@@ -2282,7 +2283,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         const text = try held.rendered(waiting);
         errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
         try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "Loading skills") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode) "Loading skills…" else "Loading skills...") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
         try std.testing.expect(self.menu.drawnPick() == null);
         stage = "settled reply";
@@ -2295,7 +2296,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(std.mem.indexOf(u8, settled, "Loading skills") == null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
-    }
+    };
 }
 
 test "Enter, Esc and Ctrl-G read every draft as the grammar does, with and without a drawn list" {
@@ -5742,6 +5743,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
     const Open = struct {
         size: vxfw.MaxSize,
         measured: bool,
+        unicode: bool,
         fn fail(_: *anyopaque, _: *Task) !void {
             return error.ConnectionResetByPeer;
         }
@@ -5751,6 +5753,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
                 defer cold.destroy();
                 const held = cold.held;
                 held.size = case.size;
+                held.caps.unicode = case.unicode;
                 held.self.reading.opening = true;
                 try held.self.launch(held.self.freeze(.activity), fail);
                 try held.keys("\x1bi");
@@ -5767,6 +5770,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             defer fixture.destroy();
             const held = fixture.held;
             held.size = case.size;
+            held.caps.unicode = case.unicode;
             const self = &held.self;
             self.store = store;
             self.reading.opening = true;
@@ -5784,17 +5788,18 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             try self.launch(self.freeze(.activity), fail);
             try std.testing.expectError(error.ConnectionResetByPeer, self.settleReader());
             const stale = try held.shown();
-            try std.testing.expect(std.mem.indexOf(u8, stale, "Couldn't refresh") != null);
+            const refresh = if (case.unicode) " Couldn't refresh · esc" else " Couldn't refresh . esc";
+            try std.testing.expect(std.mem.indexOf(u8, stale, refresh) != null);
             try std.testing.expect(std.mem.indexOf(u8, stale, "ask first") != null);
             try held.keys("\x1b");
             try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         }
     };
-    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| for ([_]bool{ false, true }) |measured| {
+    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| for ([_]bool{ false, true }) |measured| for ([_]bool{ false, true }) |unicode| {
         const measured_report = try std.mem.replaceOwned(u8, std.testing.allocator, idleCurrentForTest, "\"compaction_trigger\":null,\"context_estimate\":null", "\"compaction_trigger\":\"64\",\"context_estimate\":\"0\"");
         defer std.testing.allocator.free(measured_report);
         var host: Host = .{ .report = if (measured) measured_report else idleCurrentForTest };
-        var open: Open = .{ .size = size, .measured = measured };
+        var open: Open = .{ .size = size, .measured = measured, .unicode = unicode };
         try wire.withHost(&host, &open);
     };
 }
