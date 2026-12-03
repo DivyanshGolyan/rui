@@ -1,5 +1,6 @@
 const std = @import("std");
 const TerminalText = @import("TerminalText.zig");
+const MarkdownLink = @import("markdown_link.zig");
 const citation_marker = @import("citation_marker.zig");
 const session_id = @import("session_id.zig");
 const gwidth = @import("terminal_width");
@@ -30,21 +31,25 @@ const InlineInput = union(enum) {
 /// `render` is performed by the handler before the state is applied; the others are performed by `applyInline`.
 const InlineEffect = enum { open, promote, append, literal, overflow, unsupported_run, render, reset };
 const InlineOutcome = struct { state: InlineState, effect: InlineEffect };
-const LinkEvent = enum { start_text, start_local, start_bare, close_text, open_target, local_literal, end };
+const LinkEvent = enum { start_image, start_text, start_local, start_bare, start_autolink, close_text, open_target, local_literal, end };
 const Link = enum {
     none,
+    image_mark,
     text,
     text_closed,
     target,
+    autolink,
     bare,
     local,
     local_literal,
 
     fn next(link: Link, event: LinkEvent) ?Link {
         return switch (event) {
-            .start_text => if (link == .none) .text else null,
+            .start_image => if (link == .none) .image_mark else null,
+            .start_text => if (link == .none or link == .image_mark) .text else null,
             .start_local => if (link == .none) .local else null,
             .start_bare => if (link == .none) .bare else null,
+            .start_autolink => if (link == .none) .autolink else null,
             .close_text => if (link == .text) .text_closed else null,
             .open_target => if (link == .text_closed) .target else null,
             .local_literal => if (link == .local) .local_literal else null,
@@ -53,6 +58,7 @@ const Link = enum {
     }
 };
 const Boundary = enum { word, prose, other };
+const LinkMode = enum { normal, replay, bare_web };
 
 pub const Destination = display_text.Target;
 
@@ -84,10 +90,10 @@ table_literal: bool = false,
 table_header: bool = false,
 link: Link = .none,
 link_len: usize = 0,
-link_depth: u16 = 0,
+link_destination: MarkdownLink.Destination = .{},
+link_label: MarkdownLink.Label = .{},
 link_text_end: usize = 0,
-link_escape: bool = false,
-in_link: bool = false,
+label_style: enum { none, link, image } = .none,
 boundary: Boundary = .prose,
 fence_len: usize = 0,
 fence_body_start: usize = 0,
@@ -580,10 +586,10 @@ fn proseSlice(self: *Renderer, bytes: []const u8) !void {
 }
 
 fn prose(self: *Renderer, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
-    return self.proseWithLocal(byte, true);
+    return self.proseWithLinks(byte, .normal);
 }
 
-fn proseWithLocal(self: *Renderer, byte: u8, local: bool) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+fn proseWithLinks(self: *Renderer, byte: u8, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
     if (self.literal_line) return self.safe(byte);
     if (self.link != .none) return self.linkByte(byte);
     const before = self.boundary;
@@ -600,14 +606,19 @@ fn proseWithLocal(self: *Renderer, byte: u8, local: bool) (std.Io.Writer.Error |
         if (self.escapedBy(byte, true) or byte == '\\') return self.safe(byte);
         if (byte == '*' or byte == '`') {
             try self.applyInline(inlineNext(self.inlineState(), .{ .opener = byte }), byte);
-        } else if (!self.in_link and (byte == '[' or (before != .word and (byte == 'h' or byte == 'H')) or
-            (local and before == .prose and (byte == '/' or byte == '~'))))
+        } else if (self.label_style == .none and ((mode != .bare_web and (byte == '[' or byte == '!')) or byte == '<' or (before != .word and (byte == 'h' or byte == 'H')) or
+            (mode == .normal and before == .prose and (byte == '/' or byte == '~'))))
         {
-            self.moveLink(if (byte == '[') .start_text else if (byte == '/' or byte == '~') .start_local else .start_bare);
+            self.moveLink(switch (byte) {
+                '[' => .start_text,
+                '!' => .start_image,
+                '<' => .start_autolink,
+                '/', '~' => .start_local,
+                else => .start_bare,
+            });
             self.held[0] = byte;
             self.link_len = 1;
-            self.link_depth = 0;
-            self.link_escape = false;
+            self.link_label = .{};
         } else try self.safe(byte);
         return;
     }
@@ -704,12 +715,23 @@ fn renderSpan(self: *Renderer) !void {
 }
 
 fn base(self: *const Renderer) Style {
-    return .{ .bold = self.line_style, .underline = self.in_link, .quiet = self.table_header };
+    return .{ .bold = self.line_style, .underline = self.label_style == .link, .quiet = self.table_header };
 }
 
 fn linkByte(self: *Renderer, byte: u8) !void {
     switch (self.link) {
         .none => unreachable,
+        .autolink => {
+            if (byte == '>') {
+                const target = self.held[1..self.link_len];
+                if (!TerminalText.linkTarget(target)) return self.dropLink(byte);
+                self.releaseHeld(.end);
+                try self.openTarget(.{ .address = target });
+                try self.safeSlice(target);
+                return self.finishLabel();
+            }
+            if (addressEnds(byte) or self.link_len > TerminalText.max_link_bytes) return self.dropLink(byte);
+        },
         .bare => {
             const scheme: []const u8 = if (self.link_len > 4 and self.held[4] == ':') "http://" else "https://";
             if (self.link_len == 4) {
@@ -731,7 +753,7 @@ fn linkByte(self: *Renderer, byte: u8) !void {
             if ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
                 (self.held[0] == '/' and byte == '/'))) or self.link_len == TerminalText.max_link_bytes)
             {
-                try self.literalLocal(.local_literal);
+                try self.literalLink(.local_literal);
                 return self.safe(byte);
             }
         },
@@ -743,35 +765,44 @@ fn linkByte(self: *Renderer, byte: u8) !void {
             }
             return self.safe(byte);
         },
-        .text => if (self.link_escape) {
-            self.link_escape = false;
-        } else switch (byte) {
-            '\\' => self.link_escape = true,
-            '[' => return self.dropLink(byte),
-            ']' => {
+        .image_mark => if (byte == '[') {
+            self.moveLink(.start_text);
+        } else return self.dropLink(byte),
+        .text => switch (self.link_label.push(byte, self.held[0] == '!')) {
+            .hold => {},
+            .reject => return self.dropLink(byte),
+            .complete => {
                 if (self.link_len == 1) return self.dropLink(byte);
                 self.moveLink(.close_text);
                 self.link_text_end = self.link_len;
             },
-            else => {},
         },
         .text_closed => if (byte == '(') {
             self.moveLink(.open_target);
+            self.link_destination = .{};
         } else return self.dropLink(byte),
-        .target => switch (byte) {
-            '(' => self.link_depth += 1,
-            ')' => if (self.link_depth == 0) {
-                const target = self.held[self.link_text_end + 2 .. self.link_len];
-                if (!TerminalText.linkTarget(target) and self.markdownLocalParts(target) == null and
-                    !(self.destination == .viewport and session_id.fromLink(target) != null)) return self.dropLink(byte);
-                return self.showText();
-            } else {
-                self.link_depth -= 1;
+        .target => switch (self.link_destination.push(@intCast(self.link_len), byte)) {
+            .hold => {},
+            .reject => return self.dropLink(byte),
+            .complete => |range| {
+                if (self.held[0] == '!') return self.showText(null);
+                var scratch: [fence_limit]u8 = undefined;
+                const raw = self.held[range.start..range.end];
+                const target = MarkdownLink.decode(raw, &scratch);
+                if (self.markdownLocalParts(target)) |parts| return self.showText(Target{ .local = parts });
+                if (TerminalText.linkTarget(target) or
+                    (self.destination == .viewport and session_id.fromLink(target) != null)) return self.showText(Target{ .address = target });
+                return self.dropLink(byte);
             },
-            else => if (byte <= ' ' or byte == 0x7f or byte == '[') return self.dropLink(byte),
         },
     }
-    if (self.link_len == self.held.len) return self.dropLink(byte);
+    if (self.link_len == self.held.len) {
+        if (self.link == .text) {
+            try self.literalLink(.end);
+            return self.prose(byte);
+        }
+        return self.dropLink(byte);
+    }
     self.held[self.link_len] = byte;
     self.link_len += 1;
 }
@@ -782,8 +813,23 @@ fn endLink(self: *Renderer) !void {
             .bare => try self.showBare(),
             .local => try self.showLocal(),
             .local_literal => self.moveLink(.end),
-            else => try self.dropHeld(),
+            .text => if (self.link_label.hasOpenCode() and std.mem.indexOf(u8, self.held[0..self.link_len], "](") != null)
+                try self.recoverLabel()
+            else
+                try self.dropHeld(.bare_web),
+            else => try self.dropHeld(.replay),
         }
+    }
+}
+
+fn recoverLabel(self: *Renderer) !void {
+    var storage: [fence_limit]u8 = undefined;
+    const bytes = storage[0..self.link_len];
+    @memcpy(bytes, self.held[0..self.link_len]);
+    self.releaseHeld(.end);
+    for (bytes, 0..) |byte, index| {
+        if (self.link == .text and byte == '`') self.link_label.useCodeLookahead(bytes[index..]);
+        try self.proseWithLinks(byte, .replay);
     }
 }
 
@@ -797,30 +843,30 @@ fn releaseHeld(self: *Renderer, event: LinkEvent) void {
 }
 
 fn dropLink(self: *Renderer, byte: u8) !void {
-    try self.dropHeld();
+    try self.dropHeld(.replay);
     try self.prose(byte);
 }
 
-fn dropHeld(self: *Renderer) !void {
+fn dropHeld(self: *Renderer, mode: LinkMode) !void {
     const length = self.link_len;
     self.releaseHeld(.end);
     try self.safe(self.held[0]);
     self.boundary = boundaryAfter(self.held[0]);
     for (1..length) |index| {
         const byte = self.held[index];
-        try self.proseWithLocal(byte, false);
+        try self.proseWithLinks(byte, mode);
     }
 }
 
 fn showBare(self: *Renderer) !void {
     const end = trimmedEnd(self.held[0..self.link_len], "http://".len, ".,:;!?'\"*_~]");
     const address = self.held[0..end];
-    if (!TerminalText.linkTarget(address)) return self.dropHeld();
+    if (!TerminalText.linkTarget(address)) return self.dropHeld(.replay);
     const length = self.link_len;
     self.releaseHeld(.end);
     try self.openTarget(.{ .address = address });
     try self.safeSlice(address);
-    try self.closeLink();
+    try self.finishLabel();
     for (self.held[end..length]) |byte| try self.prose(byte);
 }
 
@@ -838,7 +884,7 @@ fn trimmedEnd(bytes: []const u8, minimum: usize, punctuation: []const u8) usize 
     return end;
 }
 
-fn literalLocal(self: *Renderer, event: LinkEvent) !void {
+fn literalLink(self: *Renderer, event: LinkEvent) !void {
     const length = self.link_len;
     self.releaseHeld(event);
     try self.safeSlice(self.held[0..length]);
@@ -849,11 +895,11 @@ fn showLocal(self: *Renderer) !void {
     const length = self.link_len;
     const end = trimmedEnd(self.held[0..length], 1, ".,:;!?'\"]");
     const path = self.held[0..end];
-    const parts = self.localParts(path) orelse return self.literalLocal(.end);
+    const parts = self.localParts(path) orelse return self.literalLink(.end);
     self.releaseHeld(.end);
     try self.openTarget(.{ .local = parts });
     try self.safeSlice(path);
-    try self.closeLink();
+    try self.finishLabel();
     for (self.held[end..length]) |byte| try self.prose(byte);
 }
 
@@ -930,16 +976,13 @@ fn localEnds(byte: u8) bool {
     return byte == ' ' or byte == '\t' or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
 }
 
-fn showText(self: *Renderer) !void {
+fn showText(self: *Renderer, target: ?Target) !void {
+    const text_start: usize = if (target == null) 2 else 1;
     const text_end = self.link_text_end;
-    const length = self.link_len;
     self.releaseHeld(.end);
-    const target = self.held[text_end + 2 .. length];
-    if (self.markdownLocalParts(target)) |parts| {
-        try self.openTarget(.{ .local = parts });
-    } else try self.openTarget(.{ .address = target });
-    for (self.held[1..text_end]) |byte| try self.prose(byte);
-    try self.closeLink();
+    if (target) |link| try self.openTarget(link) else self.label_style = .image;
+    for (self.held[text_start..text_end]) |byte| try self.prose(byte);
+    try self.finishLabel();
 }
 
 const Target = union(enum) { local: LocalParts, address: []const u8 };
@@ -958,18 +1001,19 @@ fn openTarget(self: *Renderer, target: Target) !void {
         },
     }
     try self.out.writeAll(TerminalText.link_end);
-    self.in_link = true;
+    self.label_style = .link;
     try self.transition(self.base());
 }
 
-fn closeLink(self: *Renderer) !void {
+fn finishLabel(self: *Renderer) !void {
     try self.flushSpan();
     self.escape_next = false;
     self.literal_run = null;
-    self.in_link = false;
+    const linked_label = self.label_style == .link;
+    self.label_style = .none;
     try self.transition(self.base());
     try self.terminal_text.finish(self.out);
-    try self.out.writeAll(TerminalText.link_close);
+    if (linked_label) try self.out.writeAll(TerminalText.link_close);
     self.boundary = .word;
 }
 
@@ -1689,11 +1733,10 @@ test "content_link_render SUI-26 link targets and labels" {
     }
     {
         inline for (.{
-            .{ "[a](src/a.zig)", false },        .{ "[a](ftp://x)", false },           .{ "[a](javascript:alert(1))", false },
-            .{ "xhttps://y.dev", false },        .{ "http:/x https:// httpx", false }, .{ "[a] (https://x)", true },
-            .{ "[](https://x)", true },          .{ "[a](https://x y)", true },        .{ "[a](https://x\nnext", true },
-            .{ "[a\n](https://x)", true },       .{ "[[a]](https://x)", true },        .{ "\\[a](https://x)", true },
-            .{ "https:/// https://. x", false },
+            .{ "[a](src/a.zig)", false },  .{ "[a](ftp://x)", false },           .{ "[a](javascript:alert(1))", false },
+            .{ "xhttps://y.dev", false },  .{ "http:/x https:// httpx", false }, .{ "[a] (https://x)", true },
+            .{ "[](https://x)", true },    .{ "[a](https://x y)", true },        .{ "[a](https://x\nnext", true },
+            .{ "[a\n](https://x)", true }, .{ "\\[a](https://x)", true },        .{ "https:/// https://. x", false },
         }) |case| {
             var output = std.Io.Writer.Allocating.init(std.testing.allocator);
             defer output.deinit();
@@ -1707,6 +1750,14 @@ test "content_link_render SUI-26 link targets and labels" {
             try std.testing.expectEqualStrings(case[0], shown.written());
             try std.testing.expectEqual(case[1], std.mem.indexOf(u8, output.written(), TerminalText.link_open) != null);
         }
+        try expectRendered("[[a]](https://x)", comptime linked("https://x", "[a]"));
+        try expectRendered("[a [b](/uri)](/other)", "[a " ++ comptime linked("file:///uri", "b") ++ "](" ++ linked("file:///other", "/other") ++ ")");
+        try expectRendered("[not a `link](/foo`)", "[not a \x1b[94mlink](/foo\x1b[0m)");
+        try expectRendered("[label ` unmatched](/uri)", comptime linked("file:///uri", "label ` unmatched"));
+        try expectRendered("[label `` mismatch `](/uri)", comptime linked("file:///uri", "label `` mismatch `"));
+        try expectRendered("[review](rui-session&#58;k7m2qx)", comptime linked("rui-session:k7m2qx", "review"));
+        try expectRendered("![alt](/tmp/a.png) ![alt](image.png)", "alt alt");
+        try expectRendered("<https://example.org/a?b=x&c=y>", comptime linked("https://example.org/a?b=x&c=y", "https://example.org/a?b=x&c=y"));
         try expectRendered("[a](./b) [c](https://d.dev)", "[a](./b) " ++ comptime linked("https://d.dev", "c"));
         try expectRendered("[a](https://x\x1b)", "[a](" ++ comptime linked("https://x", "https://x") ++ "\\x1b)");
         try expectRendered("`https://x.dev` ok", "\x1b[94mhttps://x.dev\x1b[0m ok");
@@ -1794,6 +1845,15 @@ test "content_link_render SUI-26 link targets and labels" {
         const cases = [_]struct { input: []const u8, home: []const u8, output: []const u8 }{
             .{ .input = "[here](~/é(a):2), [web](https://x) /tmp/z;", .home = "/home/test", .output = comptime linked("file:///home/test/%C3%A9%28a%29", "here") ++ ", " ++ linked("https://x", "web") ++ " " ++ linked("file:///tmp/z", "/tmp/z") ++ ";" },
             .{ .input = "[x](/tmp/a:12:3) [y](/tmp/a:abc)", .home = "", .output = comptime linked("file:///tmp/a", "x") ++ " " ++ linked("file:///tmp/a%3Aabc", "y") },
+            .{ .input = "[design sketch](</tmp/Session retry.md>)", .home = "", .output = comptime linked("file:///tmp/Session%20retry.md", "design sketch") },
+            .{ .input = "[x](</tmp/a)b> \"title\")", .home = "", .output = comptime linked("file:///tmp/a%29b", "x") },
+            .{ .input = "[x](  /tmp/a\\(b  )", .home = "", .output = comptime linked("file:///tmp/a%28b", "x") },
+            .{ .input = "[x](/tmp/a&amp;b&#x20;c)", .home = "", .output = comptime linked("file:///tmp/a%26b%20c", "x") },
+            .{ .input = "[x](https://example.org/?a=1&amp;b=2)", .home = "", .output = comptime linked("https://example.org/?a=1&b=2", "x") },
+            .{ .input = "[x](/tmp/&NotEqualTilde;)", .home = "", .output = comptime linked("file:///tmp/%E2%89%82%CC%B8", "x") },
+            .{ .input = "[x](/tmp/&unknown;)", .home = "", .output = comptime linked("file:///tmp/%26unknown%3B", "x") },
+            .{ .input = "[x](/tmp/&#x1b;)", .home = "", .output = "[x](/tmp/&#x1b;)" },
+            .{ .input = "[x](</tmp/a<b>)", .home = "", .output = "[x](</tmp/a<b>)" },
             .{ .input = "[x](~/a)", .home = "", .output = "[x](~/a)" },
             .{ .input = "[x](//host/a) [x](./a)", .home = "/home/test", .output = "[x](//host/a) [x](./a)" },
             .{ .input = "[Tool loading docs](/Users/divyanshgolyan/code/personal/rui/docs/using-rui.md:316)", .home = "", .output = comptime linked("file:///Users/divyanshgolyan/code/personal/rui/docs/using-rui.md", "Tool loading docs") },

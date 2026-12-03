@@ -2,6 +2,12 @@
 
 This file lists build-time and runtime-linked dependencies and measurement-only components distributed or used with Rui. Versions and source hashes are pinned in `build.zig.zon`; measurement-only Go modules are pinned in `tests/qualification/go.mod`.
 
+## HTML named character references
+
+`src/markdown_entities.tsv` records the semicolon-terminated name-to-character
+mappings from WHATWG HTML's `https://html.spec.whatwg.org/entities.json` in
+ASCII name order. Rui stores `NewLine` and `Tab` in the decoder itself.
+
 ## libvaxis 0.6.0 (commit 3fb9abb34571ccbc68555cf2d6d1afa7c3ea10de)
 
 The alternate-screen conversation frontend uses libvaxis for cell drawing and
