@@ -344,7 +344,7 @@ def run():
         status = subprocess.run([str(fixture.RUI), "auth", "status"], capture_output=True, text=True, timeout=15)
         lines = status.stdout.splitlines()
         assert status.returncode == 0 and lines[0].startswith("ChatGPT: signed in as " + EMAIL), status
-        assert lines[1] == "ChatGPT (device code): signed in (remote acceptance not checked).", status
+        assert lines[1].startswith("ChatGPT (device code): signed in; access token expires ") and lines[1].endswith(" (remote acceptance not checked)."), status
         assert "Codex" not in status.stdout, status
         fixture.message(state, store, "third", session, "after signing in again")
         fixture.wait_for(lambda: fixture.completed_observation(store, "third"), "answer after signing in again")
