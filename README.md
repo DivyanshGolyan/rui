@@ -66,5 +66,5 @@ Bash runs with your full privileges and, by default, without asking; see [approv
 Rui is in development.
 Report bugs and ask questions in [Issues](https://github.com/DivyanshGolyan/rui/issues).
 
-- <a id="run-your-first-swarm"></a>[Terminal guide](docs/using-rui.md), [scripting guide](docs/scripting.md) and [Host guide](docs/host.md).
+- [Terminal guide](docs/using-rui.md), [scripting guide](docs/scripting.md) and [Host guide](docs/host.md).
 - [Architecture](ARCHITECTURE.md), [development](docs/development.md) and [contributing rules](AGENTS.md).
