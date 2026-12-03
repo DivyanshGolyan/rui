@@ -40,15 +40,17 @@ pub const ContentLocation = struct {
 pub const DigestCheck = struct {
     hash: @TypeOf(content_string.hasher()) = content_string.hasher(),
     position: u64 = 0,
-    verified: bool = false,
+    verdict: enum { pending, verified, corrupt } = .pending,
 
     pub fn absorb(check: *DigestCheck, reference: ContentReference, start: u64, bytes: []const u8) bool {
-        if (check.verified or start > check.position or start + bytes.len < check.position) return true;
+        if (check.verdict != .pending) return check.verdict == .verified;
+        if (start > check.position or start + bytes.len < check.position) return true;
         check.hash.update(bytes[@intCast(check.position - start)..]);
         check.position = start + bytes.len;
         if (check.position != reference.length) return true;
-        check.verified = true;
-        return std.mem.eql(u8, &check.hash.finalResult(), &reference.digest);
+        const valid = std.mem.eql(u8, &check.hash.finalResult(), &reference.digest);
+        check.verdict = if (valid) .verified else .corrupt;
+        return valid;
     }
 };
 
@@ -84,6 +86,8 @@ pub const Windows = struct {
     }
 };
 
+pub const ReadIntent = union(enum) { range, stream: ?u64 };
+
 pub const ContentWindow = struct {
     content_id: i64,
     reference: ContentReference,
@@ -93,16 +97,20 @@ pub const ContentWindow = struct {
     prefetch_start: u64 = 0,
     prefetch_length: usize = 0,
     check: DigestCheck = .{},
-    first: u64 = 0,
+    may_prefetch: bool,
     inline_bytes: ?[]const u8 = null,
 
-    pub fn of(content_id: i64, reference: ContentReference) ContentWindow {
-        return .{ .content_id = content_id, .reference = reference };
+    pub fn of(content_id: i64, reference: ContentReference, intent: ReadIntent) ContentWindow {
+        const may_prefetch = switch (intent) {
+            .range => false,
+            .stream => |encoded| @max(reference.length, encoded orelse 0) > 1024 * 1024,
+        };
+        return .{ .content_id = content_id, .reference = reference, .may_prefetch = may_prefetch };
     }
 
-    fn prepareRead(self: *ContentWindow, start: u64, wanted: usize) void {
+    pub fn prepareRead(self: *ContentWindow, start: u64, wanted: usize) void {
         const left = self.reference.length - start;
-        if (self.prefetch == null and left > wanted) {
+        if (self.may_prefetch and self.inline_bytes == null and self.prefetch == null and wanted != 0 and left > wanted) {
             const size: usize = @intCast(@min(content_prefetch_bytes, left));
             // Raw: a read fills the window before any byte of it is used;
             // alloc would first write 0xAA over all of it in ReleaseSafe.
@@ -123,8 +131,9 @@ pub const ContentWindow = struct {
         return true;
     }
 
-    pub fn absorb(self: *ContentWindow, start: u64, bytes: []const u8) bool {
-        return self.check.absorb(self.reference, start, bytes);
+    pub fn readHeld(self: *ContentWindow, a: anytype, start: u64, destination: []u8) !void {
+        if (!self.copyInline(start, destination, destination.len)) try readWindow(a, self, start, destination);
+        if (!self.check.absorb(self.reference, start, destination)) return error.CorruptStore;
     }
 
     pub fn release(self: *ContentWindow) void {
@@ -142,27 +151,31 @@ pub const ContentReader = struct {
     active: bool = true,
 
     pub fn open(self: *ContentReader, location: ContentLocation) void {
-        self.* = .{ .window = .of(location.content_id, location.reference), .store = location.store };
+        self.* = .{ .window = .of(location.content_id, location.reference, .range), .store = location.store };
+    }
+
+    pub fn openStream(self: *ContentReader, location: ContentLocation) void {
+        self.* = .{ .window = .of(location.content_id, location.reference, .{ .stream = null }), .store = location.store };
     }
 
     pub fn read(self: *ContentReader, start: u64, destination: []u8) !usize {
         std.debug.assert(self.active);
-        return readContent(self.store, &self.window, start, destination);
+        const wanted = try self.window.fills(start, destination);
+        self.window.prepareRead(start, wanted);
+        return readContent(self.store, &self.window, start, destination[0..wanted], null);
     }
 
     pub fn readWithAccess(self: *ContentReader, a: anytype, start: u64, destination: []u8) !usize {
         std.debug.assert(self.active and a.store == self.store);
         const wanted = try self.window.fills(start, destination);
-        try readWindow(a, &self.window, start, destination[0..wanted]);
-        if (!self.window.absorb(start, destination[0..wanted])) return error.CorruptStore;
+        try self.window.readHeld(a, start, destination[0..wanted]);
         if (@import("builtin").is_test) _ = self.store.testing_content_work.read.fetchAdd(wanted, .monotonic);
         return wanted;
     }
 
     pub fn readRange(self: *ContentReader, start: u64, destination: []u8) !usize {
         std.debug.assert(self.active and destination.len > 0);
-        if (destination.len > content_window_bytes) return error.WindowTooLarge;
-        if (start > self.window.reference.length) return error.RangeOutOfBounds;
+        std.debug.assert(!self.window.may_prefetch);
         return self.read(start, destination);
     }
 
@@ -318,28 +331,29 @@ pub fn contentIdOf(a: anytype, reference: ContentReference, private: bool) !i64 
     return @intCast(row.content_id.get());
 }
 
-pub fn readContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8) !usize {
-    const count = try readOwnedContent(self, window, start, destination);
-    if (!window.absorb(start, destination[0..count])) return store_core.fence(self, error.CorruptStore);
-    return count;
-}
+pub const DigestWitness = struct {
+    check: *DigestCheck,
+    reference: ContentReference,
 
-fn readOwnedContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8) !usize {
-    const wanted = try window.fills(start, destination);
-    if (!window.copyInline(start, destination, wanted)) {
-        if (wanted != 0) window.prepareRead(start, wanted);
-        try self.queue().run(readOwnedContentHeld, .{ self, window, start, destination[0..wanted] });
+    fn verify(self: DigestWitness, start: u64, bytes: []const u8) error{CorruptStore}!void {
+        std.debug.assert(start == self.check.position);
+        if (!self.check.absorb(self.reference, start, bytes)) return error.CorruptStore;
     }
-    if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(wanted, .monotonic);
-    return wanted;
+};
+
+pub fn readContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
+    try self.queue().run(readOwnedContentHeld, .{ self, window, start, destination, witness });
+    if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(destination.len, .monotonic);
+    return destination.len;
 }
 
-fn readOwnedContentHeld(self: *Store, window: *ContentWindow, start: u64, destination: []u8) !void {
+fn readOwnedContentHeld(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !void {
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();
-    try entry.finish(Ordinary.none, readWindow(&a, window, start, destination));
+    try entry.finish(Ordinary.none, window.readHeld(&a, start, destination));
+    if (witness) |check| try entry.finish(Ordinary.none, check.verify(start, destination));
 }
 
 fn readWindow(a: anytype, window: *ContentWindow, start: u64, destination: []u8) !void {

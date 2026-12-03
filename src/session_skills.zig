@@ -246,7 +246,7 @@ fn eachReference(allocator: std.mem.Allocator, io: std.Io, text: Text, visitor: 
         },
         .stored => |stored| {
             var reader: storage.ContentReader = undefined;
-            reader.open(try stored.store.openContent(stored.reference));
+            reader.openStream(try stored.store.openContent(stored.reference));
             defer reader.close();
             const buffer = try allocator.alloc(u8, protocol.content_window_bytes);
             defer allocator.free(buffer);

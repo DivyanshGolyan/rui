@@ -80,7 +80,7 @@ pub const Reply = struct {
         none,
         json: []u8,
         report: store_module.SessionReport,
-        content: struct { reader: store_module.ContentReader = undefined, public: bool },
+        content: struct { reader: store_module.ContentReader = undefined },
     } = .none,
     absolute_deadline: ?i128 = null,
     inactivity_deadline: i128 = 0,
@@ -119,10 +119,7 @@ pub const Reply = struct {
     pub fn fill(self: *Reply) !void {
         const wanted: usize = @intCast(@min(self.end - self.offset, self.window.len));
         const count = switch (self.body) {
-            .content => |*value| if (value.public)
-                try value.reader.readRange(self.offset, self.window[0..@max(wanted, 1)])
-            else
-                try value.reader.read(self.offset, self.window[0..wanted]),
+            .content => |*value| try value.reader.read(self.offset, self.window[0..wanted]),
             .report => |*value| try value.read(self.offset, self.window[0..wanted]),
             .none, .json => unreachable,
         };
@@ -170,7 +167,7 @@ pub const Reply = struct {
             },
             .content => |value| {
                 std.debug.assert(self.body == .none);
-                self.body = .{ .content = .{ .public = value.public } };
+                self.body = .{ .content = .{} };
                 try self.setContent(value.location, value.start, value.stream, value.public);
             },
         }
@@ -209,7 +206,7 @@ pub const Reply = struct {
     }
 
     fn setContent(self: *Reply, location: store_module.ContentLocation, from: u64, stream: bool, public: bool) !void {
-        self.body.content.reader.open(location);
+        if (stream) self.body.content.reader.openStream(location) else self.body.content.reader.open(location);
         self.offset = from;
         const length = if (stream) location.reference.length - from else @min(location.reference.length - from, protocol.content_window_bytes);
         self.end = from + length;

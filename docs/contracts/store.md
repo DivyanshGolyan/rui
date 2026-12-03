@@ -263,12 +263,12 @@ A canonical Content Reference is a durable identity, not an open file or transfe
 The Store reuses one read-only blob handle only within a locked entry point and closes it before releasing access.
 Logical readers retain identities, copied windows and decoding cursors, never SQLite handles or read transactions across socket delivery, callbacks or preparation yields.
 For streaming content whose length or known encoded extent exceeds 1 MiB, each reader optionally owns one 128 KiB heap window of copied source bytes, never shared; allocation happens outside Store access, and its failure keeps the original bounded reads rather than fencing the Host.
-One hundred such readers own at most 12.5 MiB of additional payload.
+One hundred such readers own at most 12.5 MiB of additional payload. Explicit range reads fetch only the requested bounded window.
 Private continuation access remains exclusive to the Operation-bound provider view.
 
 Committed content remains available for saved requests, historical Operation views and recovery; temporary cleanup cannot invalidate it, and V1 selects no canonical-content garbage collection or lease.
 Read failures cannot masquerade as EOF or a successful prefix; missing or corrupt required content follows the Host-wide storage-fault boundary.
-Content readers hold no decode window; each hashes what it reads in order from the start and checks the digest at the end.
+Content readers hold no decode window. A traversal from the start hashes what it reads and checks the digest at the end under the same Store access as the final read.
 
 #### Connection recovery and representation bounds
 
