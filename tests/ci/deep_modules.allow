@@ -86,7 +86,6 @@ shallow-module codecs/json_document
 shallow-module codex_credential_policy
 shallow-module execution
 shallow-module host_reply
-shallow-module output_format
 shallow-module platform
 shallow-module providers
 shallow-module server_host
