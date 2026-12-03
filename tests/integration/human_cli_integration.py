@@ -756,7 +756,8 @@ def persistent_copy_case():
     store = state / "store"
     here = state / "here"
     here.mkdir()
-    answer = "Run:\n```sh\nzig build\n```\nThen:\n```py\nprint('é')\n```\nDone."
+    code = "  print('é')"
+    answer = "Run:\n```sh\nzig build\n```\nThen:\n  ~~~~ py extra info\n" + code + "\n~~~~~ \t\nDone."
     limit = 75_000
     block = ("x" * 99 + "\n") * 749 + "x" * 100
     large = "```\n" + block + "\n```\nLarge done."
@@ -779,6 +780,8 @@ def persistent_copy_case():
             assert capture.clipboard == [] and not any(here.iterdir()), capture.clipboard
             terminal_step(master, "Copy request", "Done.", composer=True)
             lines = current_screen(master).split("\n")
+            assert any(line.strip() == "print('é')" for line in lines), lines
+            assert not any("~~~~" in line for line in lines), lines
             row = next(index for index, line in enumerate(lines) if line.strip() == "Done.")
             column = lines[row].index("Done.")
             capture.clipboard.clear()
@@ -805,7 +808,7 @@ def persistent_copy_case():
                         b"\x1b[B" * 6 + b"\x1b[C" * 2 + b"\r")
             assert capture.clipboard[-1] == osc52(answer), capture.clipboard
             panel_frame(master, lambda frame: "Copy last answer" not in frame, b"\x1b")
-            assert sent("/copy code") == osc52("print('é')")
+            assert sent("/copy code") == osc52(code)
             name = f"rui-{session}-answer.md"
             terminal_step(master, "/copy file", f"Saved to ./{name}", composer=True)
             saved = here / name
