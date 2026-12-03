@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,8 +9,9 @@ export type Step =
 	| { kind: "reply"; status: number; body: string }
 	| { kind: "reply_then_exit"; status: number; body: string }
 	| { kind: "reply_then_fence"; status: number; body: string }
-	| { kind: "hold"; status: number; body: string }
+	| { kind: "hold"; status: number; body: string; receipt?: string; partial?: boolean }
 	| { kind: "fence" }
+	| { kind: "echo" }
 	| { kind: "exit" }
 	| { kind: "late_fence" };
 
@@ -52,18 +53,18 @@ process.on("SIGUSR1", () => {
   pump(lineSocket);
 });
 const frameOf = (value) => { const json = Buffer.from(JSON.stringify(value)); const out = Buffer.alloc(4 + json.length); out.writeUInt32BE(json.length, 0); json.copy(out, 4); return out; };
-const instance = ${JSON.stringify(INSTANCE)};
+const instance = attempt === 0 ? ${JSON.stringify(INSTANCE)} : attempt.toString(16).padStart(32, "0");
 const store = ${JSON.stringify(STORE)};
 const fenceLine = ${JSON.stringify(fenceLine)};
 let bytes = Buffer.alloc(0), server;
 const sockets = new Set();
-const held = [];
+const record = (name, state) => fs.writeFileSync(path.join(path.dirname(attemptFile), name + "." + state), "");
 const fenceAndExit = () => process.stdout.write(fenceLine, () => process.exit(1));
-const respond = (socket, status, body, done) => {
+const head = (status, body) => {
   const reason = status === 200 ? "OK" : status === 500 ? "Internal Server Error" : "Service Unavailable";
-  socket.end("HTTP/1.1 " + status + " " + reason + "\r\nContent-Length: " + Buffer.byteLength(body) + "\r\nConnection: close\r\n\r\n" + body, done);
+  return "HTTP/1.1 " + status + " " + reason + "\r\nContent-Length: " + Buffer.byteLength(body) + "\r\nConnection: close\r\n\r\n";
 };
-process.on("SIGUSR2", () => { for (const [socket, status, body] of held.splice(0)) respond(socket, status, body); });
+const respond = (socket, status, body, done) => socket.end(head(status, body) + body, done);
 process.stdin.on("data", chunk => {
   bytes = Buffer.concat([bytes, chunk]);
   if (server || bytes.length < 4 || bytes.length < 4 + bytes.readUInt32BE()) return;
@@ -73,6 +74,7 @@ process.stdin.on("data", chunk => {
   fs.rmSync(socketPath, { force: true });
   server = net.createServer(socket => {
     sockets.add(socket);
+    socket.on("error", () => socket.destroy());
     socket.on("close", () => sockets.delete(socket));
     let input = "";
     let upgraded = false;
@@ -119,7 +121,17 @@ process.stdin.on("data", chunk => {
       if (step.kind === "fence") return fenceAndExit();
       if (step.kind === "exit") return process.exit(1);
       if (step.kind === "late_fence") { socket.destroy(); server.close(); return setTimeout(fenceAndExit, 3000); }
-      if (step.kind === "hold") return held.push([socket, step.status, step.body]);
+      if (step.kind === "echo") {
+        const sentInstance = /x-rui-host-instance: ([a-f0-9]+)/i.exec(input.slice(0, end))?.[1];
+        return respond(socket, 200, JSON.stringify({ sentInstance, body: input.slice(end + 4) }));
+      }
+      if (step.kind === "hold") {
+        if (step.receipt) socket.once("close", () => record(step.receipt, "closed"));
+        const reportHeld = () => { if (step.receipt) record(step.receipt, "held"); };
+        if (step.partial) socket.write(head(step.status, step.body) + step.body.slice(0, 1), reportHeld);
+        else reportHeld();
+        return;
+      }
       if (step.kind === "reply_then_exit") return respond(socket, step.status, step.body, () => process.exit(1));
       if (step.kind === "reply_then_fence") return respond(socket, step.status, step.body, fenceAndExit);
       return respond(socket, step.status, step.body);
@@ -140,11 +152,11 @@ function settings(directory: string): HostSettings {
 	};
 }
 
-export async function openScripted(...plans: Step[][]): Promise<{ rui: Rui; close: () => Promise<void> }> {
+export async function openScripted(...plans: Step[][]) {
 	return openScriptedLine([], ...plans);
 }
 
-export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][]): Promise<{ rui: Rui; close: () => Promise<void> }> {
+export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][]) {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-store-failed-")));
 	const executable = join(directory, "host.cjs");
 	writeFileSync(executable, hostScript(plans, join(directory, "attempts"), lineFrames), { mode: 0o700 });
@@ -152,6 +164,21 @@ export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][
 	const alive = setInterval(() => {}, 100);
 	return {
 		rui,
+		receipt(name: string, state: "held" | "closed", signal: AbortSignal): Promise<void> {
+			const file = join(directory, `${name}.${state}`);
+			return new Promise((resolve, reject) => {
+				signal.throwIfAborted();
+				const watcher = watch(directory, { signal }, check);
+				watcher.once("error", reject);
+				watcher.once("close", () => { if (signal.aborted) reject(signal.reason); });
+				function check() {
+					if (!existsSync(file)) return;
+					resolve();
+					watcher.close();
+				}
+				check();
+			});
+		},
 		close: async () => {
 			clearInterval(alive);
 			await rui.close();

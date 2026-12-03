@@ -1,4 +1,5 @@
-import { request } from "node:http";
+import { isUtf8 } from "node:buffer";
+import { request, type IncomingMessage } from "node:http";
 
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
 import type { components } from "./wire.ts";
@@ -16,6 +17,7 @@ export interface Post {
 	instance?: string;
 	environment?: Buffer;
 	limits?: ReplyLimits;
+	signal?: AbortSignal;
 }
 
 export interface ReplyLimits {
@@ -28,7 +30,18 @@ export class ConnectionError extends Error {
 	override readonly name = "ConnectionError";
 }
 
+export class HostFenceReply extends RuiRequestError {
+	readonly kind: "store" | "dispatch";
+
+	constructor(kind: HostFenceReply["kind"]) {
+		if (kind === "store") super("invocation_error", "canonical_store_failure");
+		else super("host_unavailable", "dispatch_fenced");
+		this.kind = kind;
+	}
+}
+
 export function post(call: Post): Promise<Buffer> {
+	if (call.signal?.aborted) return Promise.reject(call.signal.reason);
 	const json = Buffer.from(call.body);
 	const payload = call.environment ? Buffer.concat([call.environment, json]) : json;
 	const headers: Record<string, string> = {
@@ -40,37 +53,49 @@ export function post(call: Post): Promise<Buffer> {
 	if (call.environment !== undefined) headers["X-Rui-Environment-Bytes"] = String(call.environment.length);
 	return new Promise((resolve, reject) => {
 		const outgoing = request({ socketPath: call.socketPath, path: call.path, method: "POST", headers, agent: false });
+		let incoming: IncomingMessage | undefined;
+		const cleanup = () => call.signal?.removeEventListener("abort", abort);
+		const succeed = (reply: Buffer) => { cleanup(); resolve(reply); };
+		const fail = (error: unknown) => { cleanup(); reject(error); };
+		const abort = () => {
+			fail(call.signal?.reason);
+			incoming?.destroy();
+			outgoing.destroy();
+		};
+		call.signal?.addEventListener("abort", abort, { once: true });
 		const idle = call.limits?.idleMs ?? TRANSFER_IDLE_MS;
 		outgoing.setTimeout(idle);
 		outgoing.on("timeout", () => outgoing.destroy(new Error("the Host made no progress in time")));
-		outgoing.on("error", (error) => reject(new ConnectionError(error.message, { cause: error })));
-		outgoing.on("response", (incoming) => {
+		outgoing.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
+		outgoing.on("response", (response) => {
+			incoming = response;
 			outgoing.setTimeout(idle);
 			const chunks: Buffer[] = [];
 			let length = 0;
-			incoming.on("data", (chunk: Buffer) => {
-				if (call.limits?.prefix !== undefined && incoming.statusCode === 200) {
+			response.on("data", (chunk: Buffer) => {
+				const prefix = call.limits?.prefix;
+				if (prefix !== undefined && response.statusCode === 200) {
 					chunks.push(chunk);
 					length += chunk.length;
-					if (length >= (call.limits?.prefix ?? Infinity)) {
-						incoming.destroy();
-						resolve(Buffer.concat(chunks).subarray(0, call.limits?.prefix));
+					if (length >= prefix) {
+						response.destroy();
+						succeed(Buffer.concat(chunks).subarray(0, prefix));
 					}
 					return;
 				}
 				length += chunk.length;
 				const max = call.limits?.max ?? MAX_REPLY_BYTES;
 				if (length > max) {
-					incoming.destroy(new Error(`the reply exceeds ${max} bytes`));
+					response.destroy(new Error(`the reply exceeds ${max} bytes`));
 					return;
 				}
 				chunks.push(chunk);
 			});
-			incoming.on("error", (error) => reject(new ConnectionError(error.message, { cause: error })));
-			incoming.on("end", () => {
+			response.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
+			response.on("end", () => {
 				const reply = Buffer.concat(chunks);
-				if (incoming.statusCode === 200) return resolve(reply);
-				reject(refusal(incoming.statusCode, reply));
+				if (response.statusCode === 200) return succeed(reply);
+				fail(refusal(response.statusCode, reply));
 			});
 		});
 		outgoing.end(payload);
@@ -78,16 +103,50 @@ export function post(call: Post): Promise<Buffer> {
 }
 
 export function refusal(status: number | undefined, reply: Buffer): Error {
+	const text = reply.toString("utf8");
 	let parsed: (components["schemas"]["ErrorReply"] & { answer?: Partial<Extract<RequestAnswer, { code: string }>> }) | undefined;
 	try {
-		parsed = JSON.parse(reply.toString("utf8"));
+		parsed = JSON.parse(text);
 	} catch {
 	}
 	if (parsed && typeof parsed.code === "string" && typeof parsed.type === "string") {
+		if (parsed.version === WIRE_VERSION) {
+			const store = status === 500 && parsed.type === "invocation_error" && parsed.code === "canonical_store_failure";
+			const dispatch = status === 503 && parsed.type === "host_unavailable" && parsed.code === "dispatch_fenced";
+			if ((store || dispatch) && isUtf8(reply) && hasUniqueFenceFields(text)) return new HostFenceReply(store ? "store" : "dispatch");
+		}
 		return new RuiRequestError(parsed.type, parsed.code);
 	}
 	if (parsed?.answer && typeof parsed.answer.code === "string" && typeof parsed.answer.status === "string") {
 		return new RuiRequestError(parsed.answer.status, parsed.answer.code);
 	}
 	return new RuiRequestError("invocation_error", `http_${status ?? "unknown"}`);
+}
+
+function hasUniqueFenceFields(json: string): boolean {
+	// JSON.parse validates syntax but has already discarded duplicate object keys.
+	const punctuation = /[{}\[\]"\\]/g;
+	const colon = /\s*:/y;
+	const seen = new Set<string>();
+	let depth = 0;
+	let quote = -1;
+	for (let token; (token = punctuation.exec(json)) !== null;) {
+		const char = token[0];
+		if (quote !== -1) {
+			if (char === "\\") punctuation.lastIndex++;
+			if (char !== '"') continue;
+			colon.lastIndex = punctuation.lastIndex;
+			if (depth === 1 && colon.test(json)) {
+				const key: unknown = JSON.parse(json.slice(quote, punctuation.lastIndex));
+				if (key === "version" || key === "type" || key === "code") {
+					if (seen.has(key)) return false;
+					seen.add(key);
+				}
+			}
+			quote = -1;
+		} else if (char === '"') quote = token.index;
+		else if (char === "{" || char === "[") depth++;
+		else if (char === "}" || char === "]") depth--;
+	}
+	return seen.size === 3;
 }

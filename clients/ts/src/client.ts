@@ -15,7 +15,7 @@ import { resolveBinary } from "./binary.ts";
 import { TRANSPORT_ENVIRONMENT } from "./host-environment.ts";
 import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError } from "./errors.ts";
 import { models, reloadTools, Session, Sessions, setPaused, type AgentSpec, type ModelSummary, type ToolReloadOutcome } from "./sessions.ts";
-import { ConnectionError, post, WIRE_VERSION, type ReplyLimits } from "./transport.ts";
+import { ConnectionError, HostFenceReply, post, WIRE_VERSION, type ReplyLimits } from "./transport.ts";
 import type { components } from "./wire.ts";
 
 type Schemas = components["schemas"];
@@ -61,7 +61,8 @@ interface Host {
 	instance: string;
 	info: HostInfo;
 	exited: Promise<Exit>;
-	output: Promise<void>;
+	exitObserved: AbortSignal;
+	outputObserved: AbortSignal;
 	fenced: Promise<RuiStartError>;
 }
 
@@ -97,6 +98,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	#host: Host | undefined;
 	#child: ChildProcess | undefined;
 	#waiters: Waiter[] = [];
+	readonly #exchanges = new Set<(error: Error) => void>();
 	#backoff = FIRST_RESTART_MS;
 	#restart: NodeJS.Timeout | undefined;
 	#closing: Promise<void> | undefined;
@@ -202,43 +204,61 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		}
 	}
 
-	async call(path: string, body: string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer> {
-		let retried = false;
-		for (;;) {
+	call(path: string, body: string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer> {
+		return this.exchange(path, () => body, environment, limits);
+	}
+
+	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer> {
+		if (this.#storeFailed) return Promise.reject(this.#storeFailed);
+		return new Promise((resolve, reject) => {
+			const cancellation = new AbortController();
+			const fail = (error: unknown) => {
+				if (!this.#exchanges.delete(fail)) return;
+				reject(error);
+				cancellation.abort(error);
+			};
+			this.#exchanges.add(fail);
+			void this.#runExchange(path, build, environment, limits, cancellation.signal).then((reply) => {
+				if (this.#exchanges.delete(fail)) resolve(reply);
+			}, fail);
+		});
+	}
+
+	async #runExchange(path: string, build: (store: string) => string, environment: Buffer | undefined, limits: ReplyLimits | undefined, signal: AbortSignal): Promise<Buffer> {
+		let body: string | undefined;
+		for (let retried = false; ; retried = true) {
 			const host = await this.#ready();
+			signal.throwIfAborted();
+			body ??= build(host.info.store);
 			try {
 				return await post({
 					socketPath: this.#launch.socketPath,
 					path,
 					body,
 					instance: host.instance,
+					signal,
 					...(environment ? { environment } : {}),
 					...(limits ? { limits } : {}),
 				});
 			} catch (error) {
-				await this.#retryAfter(host, error, retried);
-				retried = true;
+				await this.#retryAfter(host, error, retried, signal);
 			}
 		}
 	}
 
-	async #retryAfter(host: Host, error: unknown, retried: boolean): Promise<void> {
+	async #retryAfter(host: Host, error: unknown, retried: boolean, signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
 		if (this.#storeFailed) throw this.#storeFailed;
-		if (error instanceof RuiRequestError && isCanonicalFailure(error)) throw this.#latchStoreFailed(error);
-		if (error instanceof RuiRequestError && isDispatchFenced(error)) {
-			await settle(host);
+		if (error instanceof HostFenceReply) {
+			if (error.kind === "store") throw this.#latchStoreFailed(error);
+			await settle(host, signal);
 			throw this.#storeFailed ?? error;
 		}
 		const stopping = error instanceof RuiRequestError && error.code === "host_stopping";
 		if (!(error instanceof ConnectionError || stopping)) throw error;
-		const gone = await settle(host);
+		const gone = await settle(host, signal);
 		if (this.#storeFailed) throw this.#storeFailed;
 		if (!gone || retried) throw new RuiUnavailableError("the Rui Host did not answer", { cause: error });
-	}
-
-	async exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer> {
-		const host = await this.#ready();
-		return this.call(path, build(host.info.store), environment, limits);
 	}
 
 	get pid(): number | undefined {
@@ -250,8 +270,8 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	#ready(): Promise<Host> {
-		if (this.#closing) return Promise.reject(new RuiUnavailableError("the Rui client is closed"));
 		if (this.#storeFailed) return Promise.reject(this.#storeFailed);
+		if (this.#closing) return Promise.reject(new RuiUnavailableError("the Rui client is closed"));
 		if (this.#host) return Promise.resolve(this.#host);
 		const failed = this.#dead;
 		if (failed) return Promise.reject(failed);
@@ -266,7 +286,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		for (const waiter of this.#waiters.splice(0)) waiter.resolve(host);
 		void host.fenced.then((cause) => this.#latchStoreFailed(cause));
 		void host.exited.then(async (exit) => {
-			await drained(host);
+			await waitForObservation(host.outputObserved, OUTPUT_GRACE_MS);
 			if (this.#closing || this.#host !== host) return;
 			this.#host = undefined;
 			this.emit("exit", { ...exit, restarting: this.#storeFailed === undefined });
@@ -278,6 +298,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		if (this.#storeFailed) return this.#storeFailed;
 		this.#storeFailed = new RuiStoreFailedError({ cause });
 		clearTimeout(this.#restart);
+		for (const fail of this.#exchanges) fail(this.#storeFailed);
 		this.#fail(this.#storeFailed);
 		return this.#storeFailed;
 	}
@@ -494,7 +515,10 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 				child.stdout?.on("data", watch);
 				void outputEnded.then(() => fenceIn(pending));
 				ready = true;
-				return { child, instance: info.instance, info, exited, output: outputEnded, fenced };
+				return {
+					child, instance: info.instance, info, exited, fenced,
+					exitObserved: observe(exited), outputObserved: observe(outputEnded),
+				};
 			}
 			await sleep(READY_POLL_MS);
 		}
@@ -524,33 +548,34 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 	}
 }
 
-function isCanonicalFailure(error: RuiRequestError): boolean {
-	return error.type === "invocation_error" && error.code === "canonical_store_failure";
+function observe(done: Promise<unknown>): AbortSignal {
+	const observed = new AbortController();
+	void done.then(() => observed.abort());
+	return observed.signal;
 }
 
-function isDispatchFenced(error: RuiRequestError): boolean {
-	return error.type === "host_unavailable" && error.code === "dispatch_fenced";
-}
-
-async function bounded<T>(done: Promise<T>, ms: number, fallback: T): Promise<T> {
-	const cancel = new AbortController();
-	try {
-		return await Promise.race([done, sleep(ms, fallback, { signal: cancel.signal })]);
-	} catch {
-		return fallback;
-	} finally {
-		cancel.abort();
-	}
-}
-
-async function settle(host: Host): Promise<boolean> {
-	const gone = await bounded(host.exited.then(() => true), CLOSE_GRACE_MS, false);
-	if (gone) await drained(host);
+async function settle(host: Host, signal?: AbortSignal): Promise<boolean> {
+	const gone = await waitForObservation(host.exitObserved, CLOSE_GRACE_MS, signal);
+	if (gone) await waitForObservation(host.outputObserved, OUTPUT_GRACE_MS, signal);
 	return gone;
 }
 
-async function drained(host: Host): Promise<void> {
-	await bounded(host.output, OUTPUT_GRACE_MS, undefined);
+function waitForObservation(observed: AbortSignal, ms: number, signal?: AbortSignal): Promise<boolean> {
+	signal?.throwIfAborted();
+	if (observed.aborted) return Promise.resolve(true);
+	const interruption = signal ? AbortSignal.any([observed, signal]) : observed;
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			interruption.removeEventListener("abort", wake);
+			resolve(false);
+		}, ms);
+		const wake = () => {
+			clearTimeout(timer);
+			if (signal?.aborted) reject(signal.reason);
+			else resolve(true);
+		};
+		interruption.addEventListener("abort", wake, { once: true });
+	});
 }
 
 async function createInterfaceAlias(launch: Launch): Promise<void> {
