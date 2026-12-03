@@ -279,7 +279,9 @@ const Fence = struct {
         const marker = content[0];
         var run: u8 = 3;
         while (run < content.len and content[run] == marker) : (run += 1) {}
-        if (marker == '`' and std.mem.indexOfScalar(u8, content[run..], '`') != null) return null;
+        const info = content[run..];
+        if (std.mem.indexOfScalar(u8, info, '\r') != null) return null;
+        if (marker == '`' and std.mem.indexOfScalar(u8, info, '`') != null) return null;
         return .{ .marker = marker, .run = run, .indent = indent };
     }
 
@@ -1461,6 +1463,8 @@ test "bounded complete top-level fences render literal deindented rows at every 
         .{ "````\nx\n```\n`````\n", code_on ++ "x\n" ++ row_break ++ "```\n" ++ code_off },
         .{ "```bad `info`\n# Next\n", "```bad `info`\n\x1b[1mNext\x1b[0m\n" },
         .{ "    ~~~bad indent\n# Next\n", "    ~~~bad indent\n\x1b[1mNext\x1b[0m\n" },
+        .{ "```\r\nx\r\n```\r\n# Next\n", "```\\x0d\nx\\x0d\n```\\x0d\n\x1b[1mNext\x1b[0m\n" },
+        .{ "~~~\r\nx\r\n~~~\r\n# Next\n", "~~~\\x0d\nx\\x0d\n~~~\\x0d\n\x1b[1mNext\x1b[0m\n" },
         .{ "~~~ pending\n# Literal\n", "~~~ pending\n# Literal\n" },
         .{ "~~~", "~~~" },
     };
@@ -1577,6 +1581,8 @@ test "the last code block is the last complete fenced block" {
         .{ "````\nx\n```\n`````\n", "x\n```" },
         .{ "```a b\nx\n```\n", "x" },
         .{ "```a `b`\nx\n", null },
+        .{ "```\r\nx\r\n```", null },
+        .{ "~~~\r\nx\r\n~~~", null },
         .{ "    ~~~\nx\n", null },
         .{ " ~~~~ info `word`\n   raw\n~~~\n````\n~~~~ info\n ~~~~~ \t", "   raw\n~~~\n````\n~~~~ info" },
         .{ "~~~\nx\n" ++ @as([300]u8, @splat('~')) ++ " \t", "x" },
