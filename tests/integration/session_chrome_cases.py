@@ -770,18 +770,23 @@ def configure_refresh_case():
         with Chrome("rui-chrome-configure-refresh.", [fixture.sse_answer("r", "q", "m", "DONE")[0]]) as chrome:
             verify_private_chrome(chrome)
             session = chrome.session(model="gpt-6.1-terra")
+            initial = json.loads(private_chrome_command(chrome, "session", "inspect", "--store", chrome.store, "--session", session))
             master, caller, opened = chrome.open(session, lambda frame: "gpt-6.1-terra" in frame,
                                                  columns=120, height=36)
             marker = "high" if field == "effort" else "gpt-6.1-terra"
             click = footer_click(opened, marker=marker)
-            picker = chrome.frame(master, click, lambda frame: "✓" in frame)
             def hold_current(response):
-                statuses.append(json.loads(response.split(b"\r\n\r\n", 1)[1]))
+                current = json.loads(response.split(b"\r\n\r\n", 1)[1])
+                # Opening the picker can request Current even when its cached choices are already visible.
+                if current["session"]["revision"] == initial["session"]["revision"]:
+                    return response
+                statuses.append(current)
                 captured.set()
                 assert release.wait(15), "Current gate not released"
                 return response
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
             try:
+                picker = chrome.frame(master, click, lambda frame: "✓" in frame)
                 if field == "model":
                     # Enter picks what the filter shows, so wait for the typed filter before picking.
                     chrome.frame(master, b"gpt-5.5", lambda frame: re.search(r"│\s+gpt-5\.5\s+│", frame) is not None)

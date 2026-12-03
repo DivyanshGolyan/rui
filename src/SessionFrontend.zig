@@ -3860,6 +3860,14 @@ const HeldFrontend = struct {
         return createWithDrafts("unused", null);
     }
 
+    fn withEmptySkills() !*HeldFrontend {
+        const held = try create();
+        errdefer held.destroy();
+        const ask = held.self.skills.ask("").?;
+        try std.testing.expect(held.self.skills.answer(ask.read, .{}, "") == null);
+        return held;
+    }
+
     fn createWithDrafts(id: []const u8, drafts: ?*session_drafts.Drafts) !*HeldFrontend {
         const held = try std.testing.allocator.create(HeldFrontend);
         errdefer std.testing.allocator.destroy(held);
@@ -4114,7 +4122,7 @@ test "App Session draws with the width method its Overview currently reports, no
 test "App Session binds the hover role to every widget it owns with a hover style at every depth" {
     for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
         errdefer std.debug.print("depth={s}\n", .{@tagName(depth)});
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         held.caps = .{ .depth = depth };
         try held.keys("/c");
@@ -5041,7 +5049,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
 }
 
 test "Up, Down and Enter take a row only from a list the latest frame drew" {
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     try held.settle();
     try stepKeys(held, "/\x1b[B");
@@ -5052,7 +5060,7 @@ test "Up, Down and Enter take a row only from a list the latest frame drew" {
 }
 
 test "Enter takes a drawn command through its existing conversation action" {
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     const self = &held.self;
     try stepKeys(held, "/un");
@@ -5065,7 +5073,7 @@ test "Enter takes a drawn command through its existing conversation action" {
 
 test "a key on a draft changed since the latest frame acts on that draft's list when the frame drew one" {
     {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
         try held.settle();
@@ -5076,7 +5084,7 @@ test "a key on a draft changed since the latest frame acts on that draft's list 
         try std.testing.expect(!std.mem.startsWith(u8, try barShows(held), "! Unknown command"));
         try std.testing.expectEqualStrings("", self.input.composition().bytes);
     }
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     try stepKeys(held, "/");
     try held.settle();
@@ -5110,7 +5118,7 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
         .{ .text = "/eff later", .caret = "/eff".len, .cursor = "/effort".len, .draft = "/effort later" },
     };
     for (cases) |case| for ([_][]const u8{ "\r", "\t", "\x1b[9u" }) |key| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
         errdefer std.debug.print("row acceptance: text={s} key={any}\n", .{ case.text, key });
@@ -5276,7 +5284,7 @@ test "Tab outside a drawn slash row retains footer navigation and the draft" {
         .{ .text = "/eff", .closed = true },
         .{ .text = "/eff", .rejected = true },
     }) |case| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
         _ = self.input.append(case.text);
@@ -5294,7 +5302,7 @@ test "Tab outside a drawn slash row retains footer navigation and the draft" {
 }
 
 test "pasted Tab beside a drawn row stays in the draft" {
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     _ = held.self.input.append("/eff");
     _ = try held.draw();
@@ -5307,7 +5315,7 @@ test "pasted Tab beside a drawn row stays in the draft" {
 }
 
 test "a key before a new Session's first frame finds no list the previous Session drew" {
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     const self = &held.self;
     try held.settle();
@@ -5321,7 +5329,7 @@ test "a key before a new Session's first frame finds no list the previous Sessio
 }
 
 test "a fresh Session draws its own command list after the first frame" {
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     const self = &held.self;
     try stepKeys(held, "/set");
@@ -6557,7 +6565,7 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
         .{ .state = null, .command = "/unarchive", .accepted = false, .refusal = "Archive actions are available once the chat opens." },
     };
     for (cases) |case| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -6579,7 +6587,7 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
 
     const InputPath = enum { tab, click, enter };
     for (std.enums.values(InputPath)) |path| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         var overview: ArchiveOverview = .{ .state = undefined };
         try overview.init();
@@ -11503,7 +11511,7 @@ test "repair details own their page identity and one Escape returns without inhe
 
 test "repair details keep explicit command cancellation and return to the adopted Action" {
     for ([_]bool{ false, true }) |action| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
         self.files.details = try held.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
@@ -11697,7 +11705,7 @@ test "chat info supplies the one bottom footer after the input and both dividers
 test "App Session Escape closes drawn command list before leaving chat" {
     for ([_]struct { width: u16, height: u16 }{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 } }) |size| {
         for ([_][]const u8{ "/", "/ne" }) |draft| for ([_]bool{ false, true }) |new_skills| {
-            const held = try HeldFrontend.create();
+            const held = try HeldFrontend.withEmptySkills();
             defer held.destroy();
             held.size = .{ .width = size.width, .height = size.height };
             held.root.size = .{ .width = size.width, .height = size.height };
@@ -11741,7 +11749,7 @@ test "App Session palette total budget stays between input rules and reserves fe
         .{ .width = 140, .height = 40, .more = "2 more" },
         .{ .width = 46, .height = 30, .more = "5 more" },
     }) |case| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         held.size = .{ .width = case.width, .height = case.height };
         const before = try held.draw();
@@ -11784,7 +11792,7 @@ test "App Session palette total budget stays between input rules and reserves fe
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/new") == null);
     }
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     const before = try held.draw();
     const input_before = Find.widget(before, held.self.app_input.widget()).?;
@@ -11827,7 +11835,7 @@ test "App Session palette clicks follow Enter for command words options and valu
         .{ .draft = "/ren", .word = "rename ", .after = "/rename " },
     }) |case| {
         errdefer std.debug.print("draft={s}, word={s}\n", .{ case.draft, case.word });
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         try captureInfo(held, "Palette");
         held.self.line.read = .{ .revision = 1, .end = 1 };
@@ -11876,7 +11884,7 @@ test "App Session palette clicks follow Enter for command words options and valu
 }
 
 test "App Session palette refuses clicks on stale drafts closed lists and during paste or approval" {
-    const held = try HeldFrontend.create();
+    const held = try HeldFrontend.withEmptySkills();
     defer held.destroy();
     try held.keys("/r");
     _ = try held.draw();
@@ -11917,7 +11925,7 @@ test "App Session rejected editor clicks retain Enter refusal effects" {
         .{ .reason = .edit_rejected, .clears = false, .notice = "! Input rejected; nothing sent. Enter plain text or paste again." },
     };
     for (cases) |case| for ([_]bool{ false, true }) |pointer| {
-        const held = try HeldFrontend.create();
+        const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
         _ = self.input.append("/eff");
