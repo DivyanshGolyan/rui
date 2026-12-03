@@ -114,10 +114,13 @@ const Drawn = struct {
     height: u16 = 0,
     visible: Feed.Visible = .{ .first = 0 },
     links: []const LinkRegion = &.{},
+    retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
 };
 /// The reveal as last drawn: its row, and the copy mark's cells when the window holds the message's whole text.
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
+const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
+const RetryHit = union(enum) { link: u64, padding };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -412,18 +415,42 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
     self.drawn.links = links.items;
 }
 
-pub fn drawnRetryOffer(self: *const Self) ?u64 {
-    const retry = self.drawn.quote.presentation.retry orelse return null;
-    return retry.offer;
+/// Save the visible cells belonging to the rendered hint before the resident feed can change.
+fn drawnRetry(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void {
+    if (self.drawn.quote.presentation.retry == null) return;
+    var regions: std.ArrayList(RetryRegion) = .empty;
+    const width = surface.size.width;
+    for (0..surface.size.height) |row| {
+        const cells = surface.buffer[row * width ..][0..width];
+        var decorated = false;
+        var col: usize = 0;
+        while (col < width) {
+            const start = col;
+            col += 1;
+            const part = resident.retryCell(cells[start]) orelse continue;
+            decorated = true;
+            if (part == .separator) continue;
+            while (col < width and resident.retryCell(cells[col]) == .hint) col += 1;
+            try regions.append(arena, .{ .rect = .{ .row = @intCast(row), .col = @intCast(start), .width = @intCast(col - start) } });
+        }
+        if (decorated) for (cells) |cell| {
+            if (self.window.document.cellOffset(cell) != null) break;
+        } else try regions.append(arena, .{ .rect = .{ .row = @intCast(row), .width = width }, .padding = true });
+    }
+    self.drawn.retry_regions = regions.items;
 }
 
-fn retryAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?resident.RetryHit {
-    if (self.drawn.quote.presentation.retry == null or self.drawn.quote.revision != self.window.revision or at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
-    const frame = self.drawn.quote;
-    const position = self.window.positionAtWith(self.drawn.visible, @intCast(at.row), .{ .width = self.drawn.width, .method = frame.method }, frame.presentation) orelse return null;
-    const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
-    defer gpa.free(cells);
-    return self.window.retryAt(position, cells, @intCast(at.col), self.drawn.quote.presentation);
+pub fn drawnRetryOffer(self: *const Self) ?u64 {
+    for (self.drawn.retry_regions) |region| if (!region.padding) return self.drawn.quote.presentation.retry.?.offer;
+    return null;
+}
+
+fn retryAt(self: *const Self, at: Cell) ?RetryHit {
+    if (at.row < 0 or at.col < 0 or at.col >= self.drawn.width or at.row >= self.drawn.height) return null;
+    for (self.drawn.retry_regions) |region| if (region.rect.contains(@intCast(at.col), @intCast(at.row))) {
+        return if (region.padding) .padding else .{ .link = self.drawn.quote.presentation.retry.?.offer };
+    };
+    return null;
 }
 
 fn heldKind(purpose: Purpose) interruption.Held {
@@ -474,7 +501,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             self.retry_press = null;
             ctx.consumeEvent();
             if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return;
-            const hit = try self.retryAt(ctx.alloc, at) orelse return;
+            const hit = self.retryAt(at) orelse return;
             if (hit != .link or hit.link != pressed.offer) return;
             if (handler.on_retry) |retry| try retry(handler.userdata, ctx, hit.link);
             return;
@@ -501,7 +528,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 }
                 purpose = .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
             }
-            if (purpose == .copy and handler.on_retry != null) if (try self.retryAt(ctx.alloc, at)) |hit| {
+            if (purpose == .copy and handler.on_retry != null) if (self.retryAt(at)) |hit| {
                 if (hit == .link) self.retry_press = .{ .cell = at, .offer = hit.link };
                 ctx.consumeEvent();
                 return;
@@ -647,6 +674,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     try self.drawnLinks(ctx.arena, surface);
+    try self.drawnRetry(ctx.arena, surface);
     try self.drawHover(ctx, surface);
     if (self.selection) |*held| {
         if (held.phase == .cancelled) return surface;
@@ -804,7 +832,6 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     if (surface.size.width == 0) return;
     var peer_hover: selecting.PeerHover = .{};
     var targets: std.ArrayList(Hover.Rect) = .empty;
-    const scratch = try ctx.cell_arena.alloc(vaxis.Cell, surface.size.width);
     // A clickable line is one target however many rows it wraps onto, so hovering any of its rows lights all of them.
     const Line = struct { offset: usize, fold: ?resident.FoldHit, target: usize, lit: bool };
     var lines: std.ArrayList(Line) = .empty;
@@ -814,7 +841,6 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         const point = self.window.pointAt(position.offset);
         const fold = if (handler.on_fold != null) self.foldHit(position) else null;
         const open_row = fold != null or (handler.on_click != null and (self.window.document.toolHeading(position.offset) or (if (point) |p| self.messageAt(p) != null else false)));
-        const retry = if (handler.on_retry != null) self.window.retryColumns(position, scratch, self.presentation()) else null;
         const cells = surface.buffer[row * surface.size.width ..][0..surface.size.width];
         if (open_row) {
             const last: ?*Line = if (lines.items.len == 0) null else &lines.items[lines.items.len - 1];
@@ -830,15 +856,17 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         // A sent message's rows are clickable, but keep their tint: a click reveals the message's time.
         if (!open_row and handler.on_click != null and self.window.document.saidAt(position.offset) == .sent)
             try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
-        if (retry) |columns| {
-            const rect: Hover.Rect = .{ .row = @intCast(row), .col = columns.start, .width = columns.end - columns.start };
-            try targets.append(arena, rect);
-            if (self.hover.contains(rect)) for (cells[columns.start..columns.end]) |*cell| {
-                cell.style = Hover.underlined(cell.style);
-            };
-        }
         if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &targets, arena);
     }
+    if (handler.on_retry != null) for (self.drawn.retry_regions) |region| {
+        if (region.padding) continue;
+        const rect = region.rect;
+        try targets.append(arena, rect);
+        const start = @as(usize, @intCast(rect.row)) * surface.size.width + @as(usize, @intCast(rect.col));
+        if (self.hover.contains(rect)) for (surface.buffer[start..][0..rect.width]) |*cell| {
+            cell.style = Hover.underlined(cell.style);
+        };
+    };
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| {
         try targets.append(arena, mark);
         if (self.hover.contains(mark)) for (surface.buffer[@as(usize, @intCast(mark.row)) * surface.size.width ..][@intCast(mark.col)..][0..mark.width]) |*cell| {
@@ -1035,6 +1063,88 @@ const RetryClicks = struct {
 
 fn retryMouse(view: *Self, ctx: *vxfw.EventContext, at: Cell, kind: vaxis.Mouse.Type) !void {
     try view.widget().handleEvent(ctx, .{ .mouse = .{ .col = @intCast(at.col), .row = @intCast(at.row), .button = .left, .mods = .{}, .type = kind } });
+}
+
+test "retry frame exposes a keyboard offer only while hint cells are visible" {
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "older text\n" } },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× Provider unreachable\n" } },
+    });
+    var anchor: Feed = .{};
+    var clicks: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    view.present(.{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u64{ 10, 20 }) |position| {
+        anchor.apply(.{ .pin = .{ .key = .{ .position = position } } });
+        const surface = try testFrame(&view, arena.allocator(), 8, 1);
+        try std.testing.expectEqualStrings(if (position == 10) "o" else "×", testCell(surface, 0, 0));
+        try std.testing.expectEqual(@as(?u64, null), view.drawnRetryOffer());
+    }
+    anchor.follow();
+    _ = try testFrame(&view, arena.allocator(), 8, 2);
+    try std.testing.expectEqual(@as(?u64, 91), view.drawnRetryOffer());
+}
+
+test "retry frame keeps a painted press and release across an unrelated resident fill" {
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
+    var anchor: Feed = .{};
+    var clicks: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(std.testing.allocator);
+    const at: Cell = .{ .row = 3, .col = 42 };
+    try retryMouse(&view, &ctx, at, .press);
+    try window.prepend(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = "earlier conversation\n" } }});
+    try retryMouse(&view, &ctx, at, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+}
+
+test "retry frame paints the largest escaped stored failure report with its hint" {
+    const protocol = @import("protocol.zig");
+    const failure = @import("failure_report.zig");
+    var message: [failure.max_stored_bytes]u8 = undefined;
+    for (0..message.len / 2) |i| message[i * 2 ..][0..2].* = "\xc2\x85".*;
+    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
+    try code.set("retry_exhausted");
+    const item: protocol.ActivityItem = .{ .position = 20, .at = 1, .value = .{ .turn_ended = .{
+        .session = .{ .bytes = "k7m2qx".*, .len = 6 },
+        .turn = 8,
+        .operation = 1,
+        .ending = .provider_unavailable,
+        .code = code,
+        .content = null,
+        .report = try failure.Report.restore(null, false, &message, false),
+    } } };
+    const Sink = struct {
+        doc: viewport.Sized(4096, true) = .{},
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            try self.doc.append(bytes);
+        }
+        pub fn excluding(_: *@This(), _: u64) void {}
+    };
+    var sink: Sink = .{};
+    _ = try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, true, "", .{ .viewport = .unicode }, .none);
+    try sink.doc.prepare();
+    try std.testing.expectEqual(message.len / 2, std.mem.count(u8, sink.doc.text(), "\\u0085"));
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = resident.Text.fromDocument(&sink.doc) }});
+    var anchor: Feed = .{};
+    var clicks: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
+    try std.testing.expectEqual(@as(?u64, 91), view.drawnRetryOffer());
 }
 
 test "FeedView retry click hits only painted suffix cells including wrapped tails at every width" {
