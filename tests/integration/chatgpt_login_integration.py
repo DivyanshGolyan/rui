@@ -204,8 +204,9 @@ def run():
         interrupted = Login(url)
         interrupted.link(base)
         interrupted.process.send_signal(signal.SIGINT)
-        code, _, _ = interrupted.finish()
+        code, _, shown = interrupted.finish()
         assert code == 1 and not credential_file.exists() and not endpoint.token_requests, code
+        assert "Sign-in cancelled. Nothing was saved." in shown and "internal" not in shown, shown
         real = Login(None)
         real_link = real.link(ISSUER, "/api/accounts/authorize?")
         assert real_link["client_id"] == "dynamic_agent_client" and "id_token_hint" not in real_link, real_link

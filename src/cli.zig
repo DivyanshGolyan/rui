@@ -335,7 +335,8 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .host_serve => unreachable,
         .host_set, .host_unset, .host_settings => try hostSettings(init, command, parsed),
         .defaults_inspect, .defaults_configure => try setup(init, parsed, .command_line),
-        .auth_login => try login(init, parsed.positional.?, parsed.has("device-code"), parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint"), codex_auth.login),
+        .auth_login => login(init, parsed.positional.?, parsed.has("device-code"), parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint"), codex_auth.login) catch |err|
+            return if (err == error.LoginInterrupted) loginCancelled() else err,
         .auth_logout => try planLogout(init, parsed.positional.?, parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint")),
         .auth_status => {
             const readiness = localReadiness(init);
@@ -1608,11 +1609,8 @@ fn saveApiKey(init: std.process.Init) !void {
     defer std.crypto.secureZero(u8, &buffer);
     const line: []const u8 = if (stdin.isTty(init.io) catch false) blk: {
         const entered = TerminalEditor.readSecretLine(init.io, &buffer, "Paste your OpenAI API key, then press Enter (it is not shown): ") catch |err| {
+            if (err == error.SecretEntryInterrupted) return error.LoginInterrupted;
             try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
-            if (err == error.SecretEntryInterrupted) {
-                try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Key entry cancelled. Nothing was saved.\n");
-                return error.LoginInterrupted;
-            }
             if (err == error.StreamTooLong) break :blk &buffer;
             return err;
         };
@@ -1636,6 +1634,13 @@ fn saveApiKey(init: std.process.Init) !void {
         return err;
     };
     _ = try finishLogin(init, .openai, "Rui: OpenAI API key saved. A Host started from now on serves openai; stop and restart a running Host to add it.\n");
+}
+
+// Every way to sign in stops at its publication gate when Ctrl+C arrives first, so a cancelled sign-in saved nothing.
+fn loginCancelled() error{Reported} {
+    stderr.diagnostic("\nrui auth login: Sign-in cancelled. Nothing was saved.\n", .{});
+    recordExit(.unclassified);
+    return error.Reported;
 }
 
 fn loginInterrupted() bool {
