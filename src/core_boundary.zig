@@ -16,7 +16,7 @@ const allowed_std = [_][]const u8{
     "std.testing.expectError", "std.unicode.utf8ValidateSlice",  "std.unicode.utf8ByteSequenceLength",
     "std.unicode.utf8Decode",  "std.unicode.utf8Encode",         "std.bit_set",
     "std.unicode.Utf8View",    "std.EnumSet",                    "std.crypto.hash.sha2.Sha256",
-    "std.StringHashMap",       "std.Uri",
+    "std.StringHashMap",       "std.Uri",                        "std.crypto.sign.mldsa.MLDSA87",
 };
 
 const allowed_std_exact = [_][]const u8{
