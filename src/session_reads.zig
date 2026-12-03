@@ -2256,6 +2256,7 @@ test "session_reads long Session opening and visible fill each cost one page of 
     var host: FakeHost = .{ .history = 10_000, .history_users = true, .tail = &.{}, .end = 10_000 };
     var job: Job = .{ .opening = true, .line_read = .{ .revision = 1, .end = 10_000 } };
     try host.read(&job);
+    try std.testing.expectEqual(@as(usize, 1), host.pages);
     try std.testing.expectEqual(@as(usize, 16), host.contents);
     try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
     try std.testing.expect(!job.result.at_start and job.result.at_end);
@@ -2268,7 +2269,7 @@ test "session_reads long Session opening and visible fill each cost one page of 
     try host.read(&job);
     try std.testing.expectEqual(@as(usize, 32), host.contents);
     try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
-    try std.testing.expectEqual(@as(usize, 3), host.pages);
+    try std.testing.expectEqual(@as(usize, 2), host.pages);
 }
 
 test "session_reads row caps never split UTF-8 scalars or presentation controls" {
