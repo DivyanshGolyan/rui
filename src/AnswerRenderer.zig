@@ -844,15 +844,20 @@ fn linkByte(self: *Renderer, byte: u8) !void {
 }
 
 fn endLink(self: *Renderer) !void {
+    var replayed_label = false;
     while (self.link != .none) {
         switch (self.link) {
             .bare => try self.showBare(),
             .local => try self.showLocal(),
             .local_literal => self.moveLink(.end),
-            .text => if (self.link_label.hasOpenCode() and std.mem.indexOf(u8, self.held[0..self.link_len], "](") != null)
-                try self.recoverLabel()
-            else
-                try self.dropHeld(.bare_web),
+            .text => {
+                if (!replayed_label and self.link_label.hasOpenCode() and
+                    std.mem.indexOf(u8, self.held[0..self.link_len], "](") != null)
+                {
+                    replayed_label = true;
+                    try self.recoverLabel();
+                } else try self.dropHeld(.bare_web);
+            },
             else => try self.dropHeld(.replay),
         }
     }
@@ -1869,6 +1874,7 @@ test "content_link_render SUI-26 link targets and labels" {
         try expectRendered("[[a]](https://x)", comptime linked("https://x", "[a]"));
         try expectRendered("[a [b](/uri)](/other)", "[a " ++ comptime linked("file:///uri", "b") ++ "](" ++ linked("file:///other", "/other") ++ ")");
         try expectRendered("[not a `link](/foo`)", "[not a \x1b[94mlink](/foo\x1b[0m)");
+        try expectRendered("[foo`](/uri)`", "[foo\x1b[94m](/uri)\x1b[0m");
         try expectRendered("[label ` unmatched](/uri)", comptime linked("file:///uri", "label ` unmatched"));
         try expectRendered("[label `` mismatch `](/uri)", comptime linked("file:///uri", "label `` mismatch `"));
         try expectRendered("[review](rui-session&#58;k7m2qx)", comptime linked("rui-session:k7m2qx", "review"));

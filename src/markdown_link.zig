@@ -18,7 +18,7 @@ pub const Label = struct {
     const Result = enum { hold, complete, reject };
 
     pub fn hasOpenCode(self: Label) bool {
-        return self.opening_ticks != 0;
+        return self.opening_ticks != 0 and self.opening_ticks != self.ticks;
     }
 
     pub fn useCodeLookahead(self: *Label, suffix: []const u8) void {
