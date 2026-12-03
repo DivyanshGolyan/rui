@@ -4937,7 +4937,7 @@ test "overview Archived window effect runs one job and its reply becomes the win
     try std.testing.expectEqual(session_list.ArchivedCursor.head, Window.last);
     try std.testing.expect(overview.state.find("k7m2qx".*) != null);
     try std.testing.expectEqual(@as(usize, 1), overview.state.order.items.len);
-    try std.testing.expect(!overview.state.archived.inflight);
+    try std.testing.expect(overview.state.archived.inflight == null);
     try std.testing.expect(overview.state.archived.at_head);
     try std.testing.expectEqualSlices(u8, "k7m2qx", &Seen.now.line.session);
     try std.testing.expectEqual(@as(u64, 3), Seen.now.line.position);

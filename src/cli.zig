@@ -2707,7 +2707,7 @@ fn confirmSessionConfigured(init: std.process.Init, requester: client.Requests, 
 }
 
 pub fn sessionStatus(io: std.Io, current: *const protocol_reply.Current, rows: std.Io.File, taken: *status_page.Session, shown: ?*const status_page.Session, actions: std.Io.File) anyerror!bool {
-    try takeStatus(taken, current);
+    try session_reads.takeStatus(taken, current);
     const Digest = struct {
         hash: std.hash.Wyhash = .init(0),
         count: u64 = 0,
@@ -2786,46 +2786,6 @@ test "chat info inspection takes Session facts from Current and detects changes"
     reply.current.archive_state = .archived;
     try std.testing.expect(try sessionStatus(io, &reply.current, file, &taken[1], &taken[0], listed));
     try std.testing.expectEqual(protocol.SessionArchiveState.archived, taken[1].archive_state);
-}
-
-fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Current) !void {
-    const settings = &current.settings;
-    taken.archive_state = current.archive_state;
-    try taken.session.set(settings.reference.slice());
-    taken.label.len = 0;
-    if (settings.label) |label| try taken.label.set(label.slice());
-    try taken.workspace.set(settings.workspace.slice());
-    taken.provider = @import("connection.zig").Name.parse(settings.connection.value.slice()) orelse return error.InvalidSession;
-    try taken.model.set(settings.model.slice());
-    taken.effort = if (settings.reasoning_effort) |effort| effort.value else null;
-    taken.effort_override = settings.reasoning_effort_override != null;
-    taken.permission = switch (settings.permission_mode.value) {
-        .ask => .ask,
-        .bypass => .bypass,
-    };
-    taken.tools = settings.tools.names;
-    taken.loaded_tools = settings.loaded_tools.names;
-    taken.instructions = settings.instructions.value.identity().length != 0;
-    taken.compaction_trigger = if (settings.compaction_trigger) |tokens| tokens.value else null;
-    taken.compaction_override = settings.compaction_trigger_override != null;
-    taken.context_estimate = if (settings.context_estimate.value orelse null) |estimate| estimate.value else null;
-    taken.output_reservation = settings.output_reservation.value;
-    taken.reservation_override = settings.output_reservation_override != null;
-    const work = &taken.work;
-    work.state = std.meta.activeTag(current.work.state.value);
-    work.approvals = current.actionable_count;
-    work.current_message = null;
-    if (current.selected_message) |selected| {
-        work.current_message = .{ .len = 0 };
-        try work.current_message.?.set(selected.slice());
-    }
-    work.indeterminate = current.first_indeterminate;
-    work.indeterminate_count = current.indeterminate_count;
-    work.recent_count = current.recent_count;
-    for (current.recent[0..current.recent_count], work.recent[0..current.recent_count]) |*from, *to| {
-        try to.message.set(from.message.slice());
-        try to.outcome.set(from.outcome.slice());
-    }
 }
 
 fn writeSafeFieldTo(out: *std.Io.Writer, label: []const u8, value: []const u8) !void {

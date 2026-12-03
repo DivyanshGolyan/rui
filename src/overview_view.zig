@@ -1167,18 +1167,48 @@ pub const ArchivedAnswer = struct {
 };
 
 pub const ArchivedWindow = struct {
+    const Empty = enum { loading, failed, confirmed };
+    const Retry = struct { at_ms: u64, failed: bool };
+
     epoch: u32 = 0,
     at_head: bool = false,
     more_below: bool = false,
-    inflight: bool = false,
+    inflight: ?ArchivedRead = null,
     reanchor: bool = false,
-    failed: bool = false,
-    retry_ms: u64 = 0,
+    retry: ?Retry = null,
     refresh: ?session_list.ArchivedCursor = null,
 
+    fn empty(self: *const ArchivedWindow) Empty {
+        if (self.retry) |retry| if (retry.failed) return .failed;
+        if (!self.at_head or self.more_below or self.reanchor or self.inflight != null or self.refresh != null) return .loading;
+        return .confirmed;
+    }
+
     fn leave(self: *ArchivedWindow) void {
+        if (self.inflight) |read| if (read.epoch == self.epoch and read.from == .head) {
+            self.refresh = .head;
+        };
         self.epoch +%= 1;
-        self.failed = false;
+        self.retry = null;
+    }
+
+    fn restart(self: *ArchivedWindow) void {
+        self.epoch +%= 1;
+        self.retry = null;
+        self.reanchor = true;
+        self.refresh = null;
+    }
+
+    fn settle(self: *ArchivedWindow, read: ArchivedRead) bool {
+        const pending = self.inflight orelse return false;
+        if (!std.meta.eql(read, pending)) return false;
+        self.inflight = null;
+        return read.epoch == self.epoch;
+    }
+
+    fn deferRead(self: *ArchivedWindow, read: ArchivedRead, at_ms: u64, failed: bool) void {
+        self.retry = .{ .at_ms = at_ms, .failed = failed };
+        if (!self.reanchor and self.refresh == null) self.refresh = read.from;
     }
 };
 
@@ -2136,7 +2166,9 @@ const RowPresentation = struct {
 pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
     const selected_before = state.cursor.selected;
     const upgrading_before = state.upgrading();
+    const archived_before = state.archived.empty();
     var effects = try stepEvent(state, event);
+    if (state.archive == .archived and state.order.items.len == 0 and state.archived.empty() != archived_before) state.presentation_revision +%= 1;
     // host_link follows a running Upgrade's custody of the Host, whatever changed it.
     if (upgrading_before != state.upgrading()) state.linked(.{ .upgrade = if (state.upgrading()) .holds else .released }, &effects);
     const moved = !std.meta.eql(selected_before, state.cursor.selected);
@@ -2146,7 +2178,7 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
 
 fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
+        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -2434,6 +2466,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             if (facts) |host| {
                 if (state.read_instance) |known| if (!std.mem.eql(u8, &known, &host.instance)) {
                     _ = state.walked(.host_changed, &effects);
+                    state.archived.restart();
                 };
                 state.read_instance = host.instance;
             }
@@ -2548,7 +2581,9 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     }
     if (changed and !released) try arrange(state);
     if (redraw or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
-    if (state.archived.failed and now_ms >= state.archived.retry_ms) state.archived.failed = false;
+    if (state.archived.retry) |retry| if (now_ms >= retry.at_ms) {
+        state.archived.retry = null;
+    };
     // The roster is wanted from the first tick until the Overview is left.
     state.linked(.{ .interest = state.interest() }, effects);
     state.linked(.tick, effects);
@@ -2596,7 +2631,7 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
         const restart = state.walked(.restart, effects);
         state.full_restarts +%= 1;
-        restartArchivedAtHead(state);
+        state.archived.restart();
         effects.add(.{ .list = restart.start.? });
         return;
     }
@@ -2607,7 +2642,7 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
     state.upgrade.reobserved();
     if (held != state.holdsHost()) state.presentation_revision +%= 1;
     try readFirstLines(state, effects);
-    if (answer.delta == .full) restartArchivedAtHead(state);
+    if (answer.delta == .full) state.archived.restart();
 }
 
 fn rejectPage(state: *State, page: Page, effects: *Effects) void {
@@ -2827,25 +2862,27 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
 }
 
 fn archivedAnswer(state: *State, answer: ArchivedAnswer, effects: *Effects) error{OutOfMemory}!void {
-    state.archived.inflight = false;
-    if (answer.read.epoch != state.archived.epoch) return;
-    if (answer.page == null or !state.accepts(answer.page.?.since)) {
-        state.archived.failed = true;
-        state.archived.retry_ms = state.now_ms + list_interval_ms;
-        if (!state.archived.reanchor and state.archived.refresh == null) state.archived.refresh = answer.read.from;
+    if (!state.archived.settle(answer.read)) return;
+    const retry_at = state.now_ms + list_interval_ms;
+    const page = answer.page orelse {
+        state.archived.deferRead(answer.read, retry_at, true);
+        return;
+    };
+    if (!state.accepts(page.since)) {
+        state.archived.deferRead(answer.read, retry_at, false);
         return;
     }
-    const page = answer.page.?;
     if (page.rows.len == 0 and answer.read.from != .head) {
-        restartArchivedAtHead(state);
+        state.archived.restart();
         return;
     }
     try placeArchived(state, answer.read, page);
+    state.presentation_revision +%= 1;
     try readFirstLines(state, effects);
 }
 
 fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
-    if (state.archive != .archived or state.archived.inflight or state.archived.failed) return;
+    if (state.archive != .archived or state.archived.inflight != null or state.archived.retry != null) return;
     if (state.archived.reanchor) return readArchived(state, effects, .head);
     if (state.archived.refresh) |from| {
         state.archived.refresh = null;
@@ -2879,7 +2916,7 @@ fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
     const bounds = archivedBounds(state);
     const shown = state.order.items.len;
     if (bounds.first == null) {
-        if (state.archived.at_head) return;
+        if (state.archived.at_head and !state.archived.more_below) return;
         return readArchived(state, effects, .head);
     }
     if (state.archived.more_below and shown -| (focus.end -| 1) <= screen) return readArchived(state, effects, .{ .below = bounds.last.? });
@@ -2895,8 +2932,9 @@ fn archivedFocus(state: *const State) Focus {
 }
 
 fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCursor) void {
-    state.archived.inflight = true;
-    effects.add(.{ .read_archived = .{ .from = from, .rows = archived_page_rows, .epoch = state.archived.epoch } });
+    const read: ArchivedRead = .{ .from = from, .rows = archived_page_rows, .epoch = state.archived.epoch };
+    state.archived.inflight = read;
+    effects.add(.{ .read_archived = read });
 }
 
 fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
@@ -2912,13 +2950,6 @@ fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
     }
     const top = first orelse return null;
     return .{ .first = state.rows.items[state.order.items[top]].reference, .last = state.rows.items[state.order.items[last]].reference };
-}
-
-fn restartArchivedAtHead(state: *State) void {
-    state.archived.epoch +%= 1;
-    state.archived.failed = false;
-    state.archived.reanchor = true;
-    state.archived.refresh = null;
 }
 
 fn workChanged(old: session_work.Work, work: session_work.Work) bool {
@@ -3947,15 +3978,13 @@ fn decode(bytes: []const u8) struct { codepoint: u21, len: usize } {
 
 fn emptyLine(built: *Spans, state: *const State) error{OutOfMemory}![]const Span {
     built.begin();
-    const text = if (!state.walk.listed)
-        try std.fmt.allocPrint(built.arena, "Loading{s}", .{built.glyphs.ellipsis})
-    else if (state.archive == .archived)
-        "No archived chats."
-    else if (state.archive == .all)
-        "No chats yet."
-    else
-        "No chats yet.";
-    _ = try built.put(1, text, built.width -| 2, .{ .colour = .quiet });
+    const empty: ArchivedWindow.Empty = if (state.archive == .archived) state.archived.empty() else if (state.walk.listed) .confirmed else .loading;
+    const text = switch (empty) {
+        .loading => try std.fmt.allocPrint(built.arena, "Loading{s}", .{built.glyphs.ellipsis}),
+        .failed => "Couldn't load archived chats.",
+        .confirmed => if (state.archive == .archived) "No archived chats." else "No chats yet.",
+    };
+    _ = try built.put(1, text, built.width -| 2, .{ .colour = if (empty == .failed) .failure else .quiet });
     return built.finish();
 }
 
@@ -7666,19 +7695,24 @@ test "an empty Archived page off the head re-reads the head in a new epoch" {
     state.size = .{ .width = 80, .height = 2 };
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
-    _ = try step(&state, .{ .archived = .{ .read = effects.slice()[0].read_archived, .page = hostPage(&host, .head, &buffer) } });
+    var head = hostPage(&host, .head, &buffer);
+    head.more_below = true;
+    _ = try step(&state, .{ .archived = .{ .read = effects.slice()[0].read_archived, .page = head } });
     const epoch = state.archived.epoch;
 
-    const stale = try step(&state, .{ .archived = .{ .read = .{ .from = .{ .below = 28 }, .rows = archived_page_rows, .epoch = epoch }, .page = .{ .since = testToken(0), .rows = &.{}, .first = null, .last = null, .more_above = true, .more_below = false } } });
+    const moved = try selectRowBelow(&state, 2);
+    const below = moved.slice()[0].read_archived;
+    try std.testing.expectEqual(session_list.ArchivedCursor{ .below = 28 }, below.from);
+    const stale = try step(&state, .{ .archived = .{ .read = below, .page = .{ .since = testToken(0), .rows = &.{}, .first = null, .last = null, .more_above = true, .more_below = false } } });
     try std.testing.expectEqual(@as(usize, 1), stale.slice().len);
     const restart = stale.slice()[0].read_archived;
     try std.testing.expectEqual(session_list.ArchivedCursor.head, restart.from);
     try std.testing.expectEqual(epoch +% 1, restart.epoch);
-    try std.testing.expect(state.archived.inflight);
+    try std.testing.expect(state.archived.inflight != null);
 
     const empty_head = try step(&state, .{ .archived = .{ .read = restart, .page = .{ .since = testToken(0), .rows = &.{}, .first = null, .last = null, .more_above = false, .more_below = false } } });
     try std.testing.expectEqual(@as(usize, 0), empty_head.slice().len);
-    try std.testing.expect(!state.archived.inflight);
+    try std.testing.expect(state.archived.inflight == null);
     try std.testing.expect(state.archived.at_head);
 }
 
@@ -7757,6 +7791,69 @@ fn countReads(effects: Effects) usize {
     return reads;
 }
 
+fn expectArchivedEmpty(state: *const State, unicode_text: []const u8, ascii_text: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), Lines.count(state));
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |use_unicode| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const row = (try Lines.at(arena.allocator(), state, 0, width, .{ .unicode = use_unicode }, 0)).?;
+        const text = try segmentText(arena.allocator(), row.segments);
+        try std.testing.expectEqualStrings(if (use_unicode) unicode_text else ascii_text, std.mem.trim(u8, text, " "));
+        try std.testing.expect(row.heading and row.target == null and !row.spins);
+    };
+}
+
+fn expectArchivedHead(effects: Effects) !ArchivedRead {
+    try std.testing.expectEqual(@as(usize, 1), countReads(effects));
+    for (effects.slice()) |effect| if (effect == .read_archived) {
+        try std.testing.expectEqual(session_list.ArchivedCursor.head, effect.read_archived.from);
+        return effect.read_archived;
+    };
+    unreachable;
+}
+
+test "Archived empty copy settles only from its current window read" {
+    for ([_]bool{ false, true }) |roster_listed| {
+        var state = if (roster_listed) try opened(&.{}) else try testState();
+        defer state.deinit();
+        var page: ArchivedPage = .{ .since = testToken(1), .rows = &.{}, .first = null, .last = null, .more_above = false, .more_below = false };
+        const first = try expectArchivedHead(try step(&state, .{ .clicked = .{ .target = .archived } }));
+        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+
+        var foreign = page;
+        foreign.since.instance = @splat(0xcd);
+        const before_foreign = state.presentation_revision;
+        try expectEffects(&.{}, try step(&state, .{ .archived = .{ .read = first, .page = foreign } }));
+        try std.testing.expectEqual(before_foreign, state.presentation_revision);
+        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+
+        const first_retry = try expectArchivedHead(try step(&state, .{ .tick = state.now_ms + list_interval_ms }));
+        _ = try step(&state, .{ .archived = .{ .read = first_retry, .page = null } });
+        try expectArchivedEmpty(&state, "Couldn't load archived chats.", "Couldn't load archived chats.");
+        const before_retry = state.presentation_revision;
+        const second_retry = try expectArchivedHead(try step(&state, .{ .tick = state.now_ms + list_interval_ms }));
+        try std.testing.expect(state.presentation_revision != before_retry);
+        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        _ = try step(&state, .{ .archived = .{ .read = second_retry, .page = page } });
+        try expectArchivedEmpty(&state, "No archived chats.", "No archived chats.");
+
+        _ = try step(&state, .{ .clicked = .{ .target = .sessions } });
+        try std.testing.expectEqual(@as(usize, 0), countReads(try step(&state, .{ .clicked = .{ .target = .archived } })));
+        try expectArchivedEmpty(&state, "No archived chats.", "No archived chats.");
+
+        var host: Host = .{ .instance = @splat(0x11), .started_at = test_now_s + 1, .slots = 2, .slots_in_use = 0 };
+        const replaced = try expectArchivedHead(try step(&state, .{ .host = host }));
+        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        host.instance = @splat(0x22);
+        try std.testing.expectEqual(@as(usize, 0), countReads(try step(&state, .{ .host = host })));
+        const current = try expectArchivedHead(try step(&state, .{ .archived = .{ .read = replaced, .page = null } }));
+        try expectArchivedEmpty(&state, "Loading…", "Loading.");
+        page.since.instance = host.instance;
+        _ = try step(&state, .{ .archived = .{ .read = current, .page = page } });
+        try expectArchivedEmpty(&state, "No archived chats.", "No archived chats.");
+    }
+}
+
 test "archive filter switch keeps the roster and reads the window once per entry" {
     const row = session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "private active title" });
     const archived = session("bbbbbb", .{ .stopped = .{ .since = test_now_s - 1, .cause = .stop } }, .{ .label = "saved title", .archive_state = .archived, .archive_seq = 7 });
@@ -7769,18 +7866,19 @@ test "archive filter switch keeps the roster and reads the window once per entry
     try std.testing.expectEqual(@as(usize, 1), effects.len);
     const read = effects.slice()[0].read_archived;
     try std.testing.expect(read.from == .head);
-    try std.testing.expect(state.archived.inflight);
+    try std.testing.expect(state.archived.inflight != null);
+    try expectArchivedEmpty(&state, "Loading…", "Loading.");
     var stale = read;
     stale.epoch +%= 1;
-    const retry = try step(&state, .{ .archived = .{ .read = stale, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = 7, .last = 7, .more_above = false, .more_below = false } } });
+    const revision = state.presentation_revision;
+    const ignored = try step(&state, .{ .archived = .{ .read = stale, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = 7, .last = 7, .more_above = false, .more_below = false } } });
     try std.testing.expect(state.find(archived.reference) == null);
-    try std.testing.expectEqual(@as(usize, 1), retry.slice().len);
-    const again = retry.slice()[0].read_archived;
-    try std.testing.expect(again.from == .head and again.epoch == read.epoch);
-    try std.testing.expect(state.archived.inflight);
-    _ = try step(&state, .{ .archived = .{ .read = again, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = 7, .last = 7, .more_above = false, .more_below = false } } });
+    try expectEffects(&.{}, ignored);
+    try std.testing.expectEqual(revision, state.presentation_revision);
+    try expectArchivedEmpty(&state, "Loading…", "Loading.");
+    _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(0), .rows = &.{archived}, .first = 7, .last = 7, .more_above = false, .more_below = false } } });
     try std.testing.expect(state.find(archived.reference) != null);
-    try std.testing.expect(!state.archived.inflight);
+    try std.testing.expect(state.archived.inflight == null);
     effects = .{};
     try changeArchiveView(&state, .active, &effects);
     try std.testing.expectEqual(@as(usize, 0), effects.len);
@@ -7908,7 +8006,7 @@ test "archive tab flips keep one Archived read in flight and drop its stale answ
         };
     }
     try std.testing.expectEqual(@as(usize, 0), flipped);
-    try std.testing.expect(state.archived.inflight);
+    try std.testing.expect(state.archived.inflight != null);
 
     var buffer: [window_test_page]Listed = undefined;
     const landed = try step(&state, .{ .archived = .{ .read = read, .page = hostPage(&host, .head, &buffer) } });
@@ -7921,9 +8019,9 @@ test "archive tab flips keep one Archived read in flight and drop its stale answ
         else => {},
     };
     try std.testing.expectEqual(@as(usize, 1), outstanding);
-    try std.testing.expect(state.archived.inflight);
+    try std.testing.expect(state.archived.inflight != null);
     try serveWindow(&state, &host, landed);
-    try std.testing.expect(!state.archived.inflight);
+    try std.testing.expect(state.archived.inflight == null);
     try expectWindowMatchesHost(&state, &host);
 }
 
@@ -7953,7 +8051,7 @@ test "a failed Archived read keeps its rows and the list interval retries it" {
     };
     try std.testing.expect(read != null and read.?.from == .below);
     _ = try step(&state, .{ .archived = .{ .read = read.?, .page = null } });
-    try std.testing.expect(state.archived.failed);
+    try std.testing.expect(state.archived.retry != null);
     try std.testing.expectEqual(held, heldArchived(&state));
 
     const quiet = try step(&state, .{ .tick = state.now_ms });
@@ -7969,7 +8067,7 @@ test "a failed Archived read keeps its rows and the list interval retries it" {
     };
     try std.testing.expect(asked_again);
     try serveWindow(&state, &host, retried);
-    try std.testing.expect(!state.archived.failed);
+    try std.testing.expect(state.archived.retry == null);
     try std.testing.expect(heldArchived(&state) > held);
     try expectWindowMatchesHost(&state, &host);
 }
@@ -8077,15 +8175,19 @@ test "a failed re-anchor stays owed until a head answer lands" {
     };
     try std.testing.expect(head != null and head.?.from == .head);
     _ = try step(&state, .{ .archived = .{ .read = head.?, .page = null } });
-    try std.testing.expect(state.archived.failed);
+    try std.testing.expect(state.archived.retry != null);
     try std.testing.expect(state.archived.reanchor);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const retained = (try Lines.at(arena.allocator(), &state, 0, 80, .{}, 0)).?;
+    try std.testing.expectEqual(Target{ .open = host[0].reference }, retained.target.?);
 
     const quiet = try step(&state, .{ .tick = state.now_ms });
     try std.testing.expectEqual(@as(usize, 0), countReads(quiet));
     const retried = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     try std.testing.expectEqual(@as(usize, 1), countReads(retried));
     try serveWindow(&state, &grown, retried);
-    try std.testing.expect(!state.archived.failed and !state.archived.reanchor);
+    try std.testing.expect(state.archived.retry == null and !state.archived.reanchor);
     try std.testing.expect(state.find(newer.reference) != null);
     try expectWindowMatchesHost(&state, &grown);
 }
@@ -9024,7 +9126,11 @@ test "archive admission reports only a new ledger request across every surface c
             _ = try step(&state, .{ .tick = test_now_s * 1000 });
             if (archive == .archived) {
                 _ = try respond(&state, .full, testToken(1), &.{});
-                _ = try step(&state, .{ .archived = .{ .read = .{ .from = .head, .rows = 40, .epoch = state.archived.epoch }, .page = .{ .since = testToken(0), .rows = &.{session(&ref, .{ .working = ago(1) }, .{ .archive_state = .archived, .archive_seq = 5 })}, .first = 5, .last = 5, .more_above = false, .more_below = false } } });
+                var effects: Effects = .{};
+                try changeArchiveView(&state, .archived, &effects);
+                const read = effects.slice()[0].read_archived;
+                _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(0), .rows = &.{session(&ref, .{ .working = ago(1) }, .{ .archive_state = .archived, .archive_seq = 5 })}, .first = 5, .last = 5, .more_above = false, .more_below = false } } });
+                try changeArchiveView(&state, .all, &effects);
                 state.cursor.selected = .{ .session = ref };
             } else _ = try respond(&state, .full, testToken(1), &.{session(&ref, .{ .working = ago(1) }, .{ .archive_state = archive })});
             if (held != .none) {
@@ -9241,7 +9347,6 @@ test "Enter opens the selected Session and Settings rather than creating" {
 test "empty overview rows state only the empty archive filter without removed input or commands" {
     const cases = [_]struct { filter: ArchiveFilter, text: []const u8 }{
         .{ .filter = .active, .text = "No chats yet." },
-        .{ .filter = .archived, .text = "No archived chats." },
         .{ .filter = .all, .text = "No chats yet." },
     };
     for (cases) |case| {
@@ -11265,14 +11370,15 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         state.size = .{ .width = 80, .height = 24 };
         _ = try step(&state, .{ .tick = test_now_s * 1000 });
         _ = try respond(&state, .full, testToken(1), input[0..total]);
-        if (archive == .archived) {
+        if (archive == .archived or filter == .archived) {
             var host: [12]Listed = undefined;
-            for (0..total) |index| host[index] = fixture[index].listed;
+            const archived_count = if (archive == .archived) total else 0;
+            for (0..archived_count) |index| host[index] = fixture[index].listed;
             var window: Effects = .{};
             try changeArchiveView(&state, .archived, &window);
-            try serveWindowWith(12, &state, host[0..total], window);
+            try serveWindowWith(12, &state, host[0..archived_count], window);
         }
-        if (filter != .archived or archive != .archived) {
+        if (filter != .archived) {
             state.archive = filter;
             try arrange(&state);
         }

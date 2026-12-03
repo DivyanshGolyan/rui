@@ -70,6 +70,47 @@ pub const Requests = *const fn (std.process.Init, client.ReadContext, []const u8
 pub const SavedRequests = slash_commands.Requests(protocol.max_key_bytes);
 pub const Status = *const fn (std.Io, *const protocol_reply.Current, std.Io.File, *status_page.Session, ?*const status_page.Session, std.Io.File) anyerror!bool;
 
+pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Current) !void {
+    const settings = &current.settings;
+    taken.archive_state = current.archive_state;
+    try taken.session.set(settings.reference.slice());
+    taken.label.len = 0;
+    if (settings.label) |label| try taken.label.set(label.slice());
+    try taken.workspace.set(settings.workspace.slice());
+    taken.provider = @import("connection.zig").Name.parse(settings.connection.value.slice()) orelse return error.InvalidSession;
+    try taken.model.set(settings.model.slice());
+    taken.effort = if (settings.reasoning_effort) |effort| effort.value else null;
+    taken.effort_override = settings.reasoning_effort_override != null;
+    taken.permission = switch (settings.permission_mode.value) {
+        .ask => .ask,
+        .bypass => .bypass,
+    };
+    taken.tools = settings.tools.names;
+    taken.loaded_tools = settings.loaded_tools.names;
+    taken.instructions = settings.instructions.value.identity().length != 0;
+    taken.compaction_trigger = if (settings.compaction_trigger) |tokens| tokens.value else null;
+    taken.compaction_override = settings.compaction_trigger_override != null;
+    taken.context_estimate = if (settings.context_estimate.value orelse null) |estimate| estimate.value else null;
+    taken.output_reservation = settings.output_reservation.value;
+    taken.reservation_override = settings.output_reservation_override != null;
+    const work = &taken.work;
+    work.actions = 0;
+    work.state = std.meta.activeTag(current.work.state.value);
+    work.approvals = current.actionable_count;
+    work.current_message = null;
+    if (current.selected_message) |selected| {
+        work.current_message = .{ .len = 0 };
+        try work.current_message.?.set(selected.slice());
+    }
+    work.indeterminate = current.first_indeterminate;
+    work.indeterminate_count = current.indeterminate_count;
+    work.recent_count = current.recent_count;
+    for (current.recent[0..current.recent_count], work.recent[0..current.recent_count]) |*from, *to| {
+        try to.message.set(from.message.slice());
+        try to.outcome.set(from.outcome.slice());
+    }
+}
+
 pub const Inspection = union(enum) { requests, command, copy: Copy };
 
 pub const Copy = slash_commands.Copy;
@@ -219,7 +260,7 @@ pub const Job = struct {
     open_status: bool = false,
     watch_status: bool = false,
     status_shown: ?*const status_page.Session = null,
-    status_taken: *status_page.Session = undefined,
+    status_taken: ?*status_page.Session = null,
     status_actions: std.Io.File = undefined,
     line_read: ?Moment = null,
     hint_wanted: bool = false,
@@ -538,8 +579,13 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         if (job.open_status or job.watch_status or line_stale) {
             const current = try View.currentWith(reads, job.files.scratch);
             if (line_stale or job.open_status) Line.take(&job.result.line, &current, .{ .revision = page.facts.work.revision, .end = page.facts.end });
-            if (job.open_status or job.watch_status) {
-                job.result.status = try job.status(task.io, &current, job.files.scratch, job.status_taken, if (job.open_status) null else job.status_shown, job.status_actions);
+            if (job.status_taken) |taken| {
+                if (job.open_status or job.watch_status) {
+                    job.result.status = try job.status(task.io, &current, job.files.scratch, taken, if (job.open_status) null else job.status_shown, job.status_actions);
+                } else {
+                    try takeStatus(taken, &current);
+                    job.result.status = true;
+                }
             }
         }
         job.result.latest_ending = if (job.opening) null else job.latest_ending;

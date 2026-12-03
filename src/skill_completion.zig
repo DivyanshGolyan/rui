@@ -87,13 +87,40 @@ pub const Reads = struct {
     held: ?Held = null,
 
     const Numbered = struct { read: u64, prefix: Prefix };
-    pub const Held = struct { read: u64, prefix: Prefix, page: skill_suggestions.Page };
+    pub const Held = struct {
+        read: u64,
+        prefix: Prefix,
+        page: skill_suggestions.Page,
+
+        fn covers(self: *const Held, typed: []const u8) bool {
+            return std.mem.startsWith(u8, typed, self.prefix.slice()) and
+                (typed.len == self.prefix.len or self.page.total == self.page.entries.len);
+        }
+    };
+
+    fn covering(self: *const Reads, typed: []const u8) ?*const Held {
+        const held = if (self.held) |*page| page else return null;
+        return if (held.covers(typed)) held else null;
+    }
+
+    fn failedFor(self: *const Reads, typed: []const u8) bool {
+        const failed = if (self.failed) |*prefix| prefix else return false;
+        return std.mem.eql(u8, failed.slice(), typed);
+    }
+
+    pub fn waiting(self: *const Reads, draft: []const u8, caret: usize, context: slash_commands.Context) bool {
+        const word = skillWordAt(draft, caret) orelse return false;
+        const typed = word.name(draft);
+        if (word.slash == 0) {
+            const exact = slash_commands.conversation.nameOf(typed);
+            if (exact) |name| if (!slash_commands.conversationArchiveEligible(name, context.archive_state)) return false;
+        }
+        return typed.len <= max_prefix_bytes and !self.failedFor(typed) and self.covering(typed) == null;
+    }
 
     pub fn ask(self: *Reads, typed: []const u8) ?Ask {
         if (typed.len > max_prefix_bytes or self.pending != null) return null;
-        if (self.failed) |*failed| if (std.mem.eql(u8, failed.slice(), typed)) return null;
-        if (self.held) |*held| if (std.mem.startsWith(u8, typed, held.prefix.slice()) and
-            (typed.len == held.prefix.len or held.page.total == held.page.entries.len)) return null;
+        if (self.failedFor(typed) or self.covering(typed) != null) return null;
         self.last += 1;
         self.pending = .{ .read = self.last, .prefix = .of(typed) };
         return .{ .read = self.last, .prefix = self.pending.?.prefix.slice() };
@@ -105,9 +132,10 @@ pub const Reads = struct {
         self.pending = null;
         self.failed = null;
         const now = typed orelse return page;
-        if (!std.mem.startsWith(u8, now, pending.prefix.slice())) return page;
+        const incoming: Held = .{ .read = read, .prefix = pending.prefix, .page = page };
+        if (!incoming.covers(now)) return page;
         const replaced = if (self.held) |held| held.page else null;
-        self.held = .{ .read = read, .prefix = pending.prefix, .page = page };
+        self.held = incoming;
         return replaced;
     }
 
@@ -149,7 +177,7 @@ pub const Reads = struct {
             const exact = slash_commands.conversation.nameOf(typed);
             if (exact) |name| if (!slash_commands.conversationArchiveEligible(name, context.archive_state)) return null;
         }
-        const held = if (self.held) |*kept| (if (std.mem.startsWith(u8, typed, kept.prefix.slice())) kept else null) else null;
+        const held = self.covering(typed);
         const none: skill_suggestions.Page = .{};
         const page = if (held) |kept| &kept.page else &none;
         var source = ((if (held) |kept| kept.read else 0) << 32) | (@as(u32, @intCast(word.slash)) + 1);
@@ -764,8 +792,11 @@ test "skill ranking is identical for fresh and reused complete or truncated prev
             var text: [80]u8 = undefined;
             const draft = try std.fmt.bufPrint(&text, "use /{s}", .{case.query});
             const direct = fresh.shown(&fresh_rows, draft, draft.len, 1, .{}, null).?;
-            const reused = cached.shown(&cached_rows, draft, draft.len, 1, .{}, null).?;
-            try Check.lists(case.names, &prior, draft, direct, reused);
+            try std.testing.expectEqual(needs_read, cached.waiting(draft, draft.len, .{}));
+            const reused = cached.shown(&cached_rows, draft, draft.len, 1, .{}, null);
+            if (needs_read) {
+                try std.testing.expect(reused == null);
+            } else try Check.lists(case.names, &prior, draft, direct, reused.?);
             if (next) |pending| {
                 try std.testing.expect(cached.answer(pending.read, testPage(case.page), case.query) != null);
                 const replaced = cached.shown(&cached_rows, draft, draft.len, 1, .{}, null).?;
@@ -782,10 +813,7 @@ test "skill ranking is identical for fresh and reused complete or truncated prev
     try std.testing.expect(cached.ask("re") == null);
     const next = cached.ask("rev").?;
     const draft = "use /rev";
-    const waiting = cached.shown(&cached_rows, draft, draft.len, 1, .{}, null).?;
-    try std.testing.expectEqual(@as(usize, 2), waiting.list.count);
-    try std.testing.expectEqualStrings("/a-review", waiting.list.entries[0].shown);
-    try std.testing.expectEqualStrings("/re-review", waiting.list.entries[1].shown);
+    try std.testing.expect(cached.shown(&cached_rows, draft, draft.len, 1, .{}, null) == null);
     _ = cached.answer(next.read, testPage(&full), "rev");
     var fresh: Reads = .{};
     var fresh_rows: Rows = .{};
@@ -828,6 +856,9 @@ test "skill reads drop an answer the word moved past, or one a reset left behind
     try std.testing.expect(reads.answer(3, testPage(&entries), "re") != null);
     try std.testing.expectEqual(@as(?Reads.Held, null), reads.held);
     try std.testing.expectEqual(@as(?skill_suggestions.Page, null), reads.answer(4, testPage(&entries), "re"));
+    const broader = reads.ask("r").?;
+    try std.testing.expect(reads.answer(broader.read, .{ .entries = &entries, .total = 2 }, "re") != null);
+    try std.testing.expect(reads.ask("re") == null);
     try std.testing.expectEqual(@as(usize, 1), reads.reset().?.entries.len);
 }
 

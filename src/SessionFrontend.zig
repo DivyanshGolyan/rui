@@ -428,7 +428,7 @@ fn modalFocus(raw: *anyopaque) bool {
 
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const pick = self.menu.drawn_pick orelse return false;
+    const pick = self.menu.drawnPick() orelse return false;
     return self.app_hooks.root.input.field == .input and self.app_consent.request == null and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
 }
 
@@ -1001,7 +1001,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const how: ?slash_menu.How = if (input.pasted)
         null
     else if (tab)
-        (if (self.menu.drawn_pick) |pick| .{ .pick = pick } else null)
+        (if (self.menu.drawnPick()) |pick| .{ .pick = pick } else null)
     else if (input.key == .enter)
         .enter
     else
@@ -1300,7 +1300,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     } else null;
     self.app_document.present(.{ .caps = caps, .document = pages.page });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
-    const menu_frame = self.menu.frame(self.menuSource());
+    const menu_frame = self.menu.frame(if (self.app_consent.request == null) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
     self.app_card.present(caps, keyboard);
@@ -1315,10 +1315,10 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
     });
     var palette: ?vxfw.Widget = null;
-    if (self.app_consent.request == null) if (menu_frame) |shown| {
-        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .shown = shown });
+    if (menu_frame) |frame| {
+        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .frame = frame });
         palette = self.app_palette.widget();
-    };
+    }
     const now_ms = self.nowMs();
     const said = self.lender.line(self.lender.context, self.live.work.actions.stop);
     const browsing = screen.view != .feed or !screen.anchor.following();
@@ -1819,7 +1819,7 @@ fn draftSafeToLeave(self: *const Self) bool {
 fn startInput(self: *Self) void {
     self.footer = .{};
     self.input.init();
-    self.menu.reset();
+    self.menu = .{};
 }
 
 pub const Back = union(enum) {
@@ -2243,6 +2243,59 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try held.keys("/review another change\r");
     try std.testing.expectEqualStrings("/review another change", held.self.input.composition().bytes);
     try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.intent.?.message));
+}
+
+test "slash preview keeps its height and exposes no picks while a capped page cannot answer" {
+    const Entry = skill_suggestions.Entry;
+    const first = [_]Entry{
+        .{ .name = "arc-first", .description = "First capture" },
+        .{ .name = "ar-second", .description = "Second capture" },
+        .{ .name = "ar-third", .description = "Third capture" },
+    };
+    const answer = [_]Entry{
+        .{ .name = "arc-first", .description = "First capture" },
+        .{ .name = "arc-new", .description = "New capture" },
+    };
+    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = size;
+        const self = &held.self;
+        var stage: []const u8 = "first reply";
+        errdefer std.debug.print("slash preview width={d} stage={s}\n", .{ size.width.?, stage });
+        defer _ = self.skills.reset();
+        _ = self.input.append("use /ar");
+        const initial = self.skills.ask("ar").?;
+        try std.testing.expect(self.skills.answer(initial.read, .{ .entries = &first, .total = first.len + 1 }, "ar") == null);
+        stage = "ranked frame";
+        const before = try held.draw();
+        const origin = surfaceOrigin(before, self.app_input.widget(), 0, 0).?;
+        const stale = self.menu.drawnPick().?;
+        stage = "edited draft";
+        _ = self.input.append("c");
+        const read = self.skills.ask("arc").?;
+        try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
+        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
+        stage = "waiting frame";
+        const waiting = try held.draw();
+        try std.testing.expectEqual(origin, surfaceOrigin(waiting, self.app_input.widget(), 0, 0).?);
+        const text = try held.rendered(waiting);
+        errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Loading skills") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
+        try std.testing.expect(self.menu.drawnPick() == null);
+        stage = "settled reply";
+        try std.testing.expect(self.skills.answer(read.read, .{ .entries = &answer, .total = answer.len }, "arc") != null);
+        try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
+        stage = "settled frame";
+        const settled = try held.shown();
+        errdefer std.debug.print("settled frame:\n{s}\n", .{settled});
+        try std.testing.expect(std.mem.indexOf(u8, settled, "/arc-new") != null);
+        try std.testing.expect(std.mem.indexOf(u8, settled, "Loading skills") == null);
+        try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
+        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
+    }
 }
 
 test "Enter, Esc and Ctrl-G read every draft as the grammar does, with and without a drawn list" {
@@ -3288,6 +3341,8 @@ fn settleReader(self: *Self) !void {
         self.reading.phase = .activity;
     };
     if (end != .complete and (phase == .message or phase == .tool)) self.expansion.reading = null;
+    if (end == .failed and (phase == .activity or phase == .permission) and (self.job.opening or self.job.open_status or self.job.watch_status))
+        self.app_info.capture(.failed);
     if (lost) {
         self.reading.pending_diagnostic = null;
         self.inspection.command_running = false;
@@ -3596,7 +3651,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
                 _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
             };
             if (self.job.accepted) |probe| if (result.accepted) |verdict| self.settleAccepted(probe.key, verdict);
-            if (self.job.open_status or self.job.watch_status) try self.applyStatus();
+            if (result.status or self.job.open_status or self.job.watch_status) try self.applyStatus();
             if (result.line) |*line| self.line = line.*;
             if (result.hint) |*hint| self.hint = hint.*;
             self.live.view = result.live;
@@ -3735,11 +3790,11 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
 fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.inspection.status == null) return;
     if (self.job.result.status) self.inspection.status = @intFromBool(self.job.status_taken == &self.inspection.sessions[1]);
-    if (!info_save.awaitingCurrent(self.info_effect) or self.job.open_status) {
+    if (self.job.open_status) {
         self.inspection.status_requested = false;
         self.info_effect = info_save.step(self.info_effect, .status_refreshed);
     }
-    if ((self.info_open or self.footer.pending != null) and !self.app_info.hasChoice() and self.app_info.pending == null) self.app_info.refresh();
+    self.app_info.capture(if (self.info_open or self.footer.pending != null) .shown else .retained);
 }
 
 fn leaveFor(self: *Self, _: Inspection) !void {
@@ -5131,7 +5186,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
         _ = self.input.append("please /rev");
         _ = try held.draw();
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawn_pick.? }) != null);
+        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) != null);
         switch (change) {
             .narrowed => _ = self.input.append("i"),
             .changed => {
@@ -5144,7 +5199,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         const draft = self.input.composition();
         const expected = try std.testing.allocator.dupe(u8, draft.bytes);
         defer std.testing.allocator.free(expected);
-        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawn_pick.? }) == null);
+        try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) == null);
         try held.keys("\t");
         try std.testing.expectEqualStrings(expected, self.input.composition().bytes);
         try std.testing.expectEqual(draft.cursor, self.input.composition().cursor);
@@ -5184,7 +5239,7 @@ test "Tab and pointer refuse effort rows from the previous model until repaint" 
         try self.line.model.set("unlisted-model");
         _ = self.input.append("/effort ");
         _ = try held.draw();
-        const pick = self.menu.drawn_pick.?;
+        const pick = self.menu.drawnPick().?;
         try std.testing.expectEqualStrings("none", self.menu.shown.?.list.entries[pick.index].word);
         try self.line.model.set("gpt-4o");
         if (pointer) {
@@ -5197,7 +5252,7 @@ test "Tab and pointer refuse effort rows from the previous model until repaint" 
         try std.testing.expect(self.submission.intent == null);
         self.app_hooks.root.input.field = .input;
         _ = try held.draw();
-        const fresh = self.menu.drawn_pick.?;
+        const fresh = self.menu.drawnPick().?;
         try std.testing.expectEqualStrings("default", self.menu.shown.?.list.entries[fresh.index].word);
         if (pointer) {
             var ctx = held.context();
@@ -5444,6 +5499,9 @@ test "End on an empty draft stays at latest and never leaves the conversation" {
     try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
 }
 
+const idleCurrentForTest =
+    "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"context_estimate\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"archive_state\":\"active\",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"first_message\":null,\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+
 test "permission resolved between the activity scan and Current keeps the frontend open without approval" {
     const Host = struct {
         fn respond(listener: *std.Io.net.Server, route: []const u8, body: []const u8) !void {
@@ -5511,9 +5569,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     var page = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writePage(&page, &facts);
     try Host.respond(&listener, "/v1/activity-page", page.buffered());
-    const resolved =
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"context_estimate\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"archive_state\":\"active\",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"first_message\":null,\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
-    try Host.respond(&listener, "/v1/inspect-session", resolved);
+    try Host.respond(&listener, "/v1/inspect-session", idleCurrentForTest);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, struct {
         fn completed(frontend: *Self) !bool {
             return frontend.reader.completed();
@@ -5665,6 +5721,82 @@ fn captureInfo(held: *HeldFrontend, label: []const u8) !void {
     self.job.result.status = true;
     try self.applyStatus();
     self.poll_at = std.math.maxInt(i96);
+}
+
+test "Chat info opens from the accepted opening Current and preserves its fields through a failed refresh" {
+    const wire = @import("testing/fake_host.zig");
+    const Host = struct {
+        report: []const u8,
+        pub fn answer(host: *@This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            const request = try wire.readRequest(fd, &buffer) orelse return;
+            if (request.is("/v1/inspect-session")) return wire.respond(fd, "200 OK", "application/json", "", host.report);
+            if (!request.is("/v1/activity-page")) return error.UnexpectedRequest;
+            var page: protocol.ActivityFacts = .{ .direction = .backward, .end = 0, .aggregates = .{ .as_of = 0 }, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
+            try page.work.workspace.set("/w");
+            var out = std.Io.Writer.fixed(&buffer);
+            try activity_reply.writePage(&out, &page);
+            wire.respond(fd, "200 OK", "application/json", "", out.buffered());
+        }
+    };
+    const Open = struct {
+        size: vxfw.MaxSize,
+        measured: bool,
+        fn fail(_: *anyopaque, _: *Task) !void {
+            return error.ConnectionResetByPeer;
+        }
+        pub fn run(case: *@This(), _: *Host, _: std.Io.Dir, store: []const u8) !void {
+            {
+                const cold = try FeedFixture.createWithDrafts("k7m2qx", null);
+                defer cold.destroy();
+                const held = cold.held;
+                held.size = case.size;
+                held.self.reading.opening = true;
+                try held.self.launch(held.self.freeze(.activity), fail);
+                try held.keys("\x1bi");
+                const waiting = try held.shown();
+                try std.testing.expect(std.mem.indexOf(u8, waiting, "Loading") != null);
+                try std.testing.expect(std.mem.indexOf(u8, waiting, "Permissions") == null);
+                try held.keys("\r");
+                try std.testing.expectError(error.ConnectionResetByPeer, held.self.settleReader());
+                try std.testing.expect(try rowWith(held, "Couldn't read chat") != null);
+                try held.keys("\x1b");
+                try std.testing.expect(!held.self.info_open);
+            }
+            const fixture = try FeedFixture.createWithDrafts("k7m2qx", null);
+            defer fixture.destroy();
+            const held = fixture.held;
+            held.size = case.size;
+            const self = &held.self;
+            self.store = store;
+            self.reading.opening = true;
+            try held.keys("draft");
+            try self.launch(self.freeze(.activity), reads.scan);
+            try self.settleReader();
+            try std.testing.expect(!self.info_open);
+            try held.keys("\x1bi");
+            const warm = try held.shown();
+            try std.testing.expect(std.mem.indexOf(u8, warm, "ask first") != null);
+            try std.testing.expect(std.mem.indexOf(u8, warm, "gpt-5.5") != null);
+            try std.testing.expect(std.mem.indexOf(u8, warm, "unavailable") == null);
+            try std.testing.expectEqual(case.measured, std.mem.indexOf(u8, warm, "Context") != null);
+            if (case.measured) try std.testing.expect(std.mem.indexOf(u8, warm, "0 of 64") != null);
+            try self.launch(self.freeze(.activity), fail);
+            try std.testing.expectError(error.ConnectionResetByPeer, self.settleReader());
+            const stale = try held.shown();
+            try std.testing.expect(std.mem.indexOf(u8, stale, "Couldn't refresh") != null);
+            try std.testing.expect(std.mem.indexOf(u8, stale, "ask first") != null);
+            try held.keys("\x1b");
+            try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
+        }
+    };
+    for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| for ([_]bool{ false, true }) |measured| {
+        const measured_report = try std.mem.replaceOwned(u8, std.testing.allocator, idleCurrentForTest, "\"compaction_trigger\":null,\"context_estimate\":null", "\"compaction_trigger\":\"64\",\"context_estimate\":\"0\"");
+        defer std.testing.allocator.free(measured_report);
+        var host: Host = .{ .report = if (measured) measured_report else idleCurrentForTest };
+        var open: Open = .{ .size = size, .measured = measured };
+        try wire.withHost(&host, &open);
+    };
 }
 
 test "chat info opens from the chat line above the input at 140 and 46 columns and Escape closes only the top choice" {
@@ -5923,8 +6055,8 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
         checkpoint = "freeze activity";
         const job = self.freeze(.activity);
         try std.testing.expect(job.open_status and job.watch_status);
-        status_page.sample(job.status_taken);
-        try job.status_taken.label.set("Late inspection");
+        status_page.sample(job.status_taken.?);
+        try job.status_taken.?.label.set("Late inspection");
         job.result.status = true;
         try self.launch(job, struct {
             fn complete(_: *anyopaque, _: *Task) !void {}
@@ -6453,7 +6585,7 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
         const draft = if (path == .enter) "/archive" else "/arch";
         try sendKeys(&held.self, draft);
         _ = try held.draw();
-        const pick = held.self.menu.drawn_pick.?;
+        const pick = held.self.menu.drawnPick().?;
         try std.testing.expectEqualStrings("/archive", held.self.menu.shown.?.list.entries[pick.index].shown);
         held.self.line.archive_state = .archived;
         switch (path) {
@@ -11788,7 +11920,7 @@ test "App Session rejected editor clicks retain Enter refusal effects" {
         self.input.editors[self.input.active].rejected = case.reason;
         if (pointer) {
             var ctx = held.context();
-            try appSelectCommand(self, &ctx, self.menu.drawn_pick.?);
+            try appSelectCommand(self, &ctx, self.menu.drawnPick().?);
         } else try held.keys("\r");
         try std.testing.expectEqualStrings(if (case.clears) "" else "/eff", self.input.composition().bytes);
         try std.testing.expectEqualStrings(case.notice, try barShows(held));
