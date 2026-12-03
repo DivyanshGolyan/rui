@@ -1856,7 +1856,7 @@ def main():
     match = re.match(r"rui (0\.[0-9]+\.[0-9]+) \(", version_output)
     assert match, "supply a native release-identity actor (production owners), not an unreleased build"
     version = match[1]
-    configured_artifacts = os.environ.get("RUI_UPGRADE_FAILURES") or os.environ.get("RUI_FAILURE_ARTIFACTS")
+    configured_artifacts = os.environ.get("RUI_UPGRADE_FAILURES")
     artifacts = pathlib.Path(configured_artifacts).resolve() if configured_artifacts else None
     if artifacts is not None:
         artifacts.mkdir(parents=True, exist_ok=True)

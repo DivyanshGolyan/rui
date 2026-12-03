@@ -11,6 +11,7 @@ import resource
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -282,6 +283,51 @@ def database_hashes(store):
             for path in store.glob("rui.sqlite3*")}
 
 
+STORE_FILES = ("rui.sqlite3", "rui.sqlite3-wal", "rui.sqlite3-shm", "rui.backup")
+MAX_DIAGNOSTIC_HASH_BYTES = 32 * 1024 * 1024
+
+
+def summarize_store(store):
+    files = dict.fromkeys(STORE_FILES)
+    try:
+        directory = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return dict.fromkeys(STORE_FILES, {"present": False})
+    except OSError:
+        return files
+    try:
+        for name in files:
+            try:
+                named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(named.st_mode):
+                    continue
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(name, flags, dir_fd=directory), "rb", buffering=0) as stream:
+                    before = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(before.st_mode) or not os.path.samestat(named, before):
+                        continue
+                    files[name] = {"present": True, "size": before.st_size}
+                    if before.st_size > MAX_DIAGNOSTIC_HASH_BYTES:
+                        continue
+                    digest = hashlib.sha256()
+                    remaining = before.st_size
+                    while remaining and (chunk := stream.read(min(1024 * 1024, remaining))):
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+                    after = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if (remaining == 0 and os.path.samestat(before, after)
+                            and (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                            == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                        files[name]["sha256"] = digest.hexdigest()
+            except FileNotFoundError:
+                files[name] = {"present": False}
+            except OSError:
+                pass
+    finally:
+        os.close(directory)
+    return files
+
+
 def stop_detached(dialect, binary, store):
     deadline = time.monotonic() + 10
 
@@ -316,14 +362,21 @@ def main():
     previous, candidate = args.previous.resolve(), args.candidate.resolve()
     if args.previous_source_build and (args.running_host or previous == candidate):
         parser.error("--previous-source-build requires a distinct historical source checkout")
-    if not args.running_host:
-        previous_format = supported_format(previous)
-        candidate_minimum, candidate_format = supported_range(candidate)
-        supported = candidate_minimum <= previous_format <= candidate_format
+    previous_format = candidate_format = preinstall_main_file_format = None
+    scenario = ("plain-start" if args.plain_start else "running" if args.running_host else
+                "current" if previous == candidate else "historical")
+    phase = "prepare"
     os.environ.setdefault("ZIG_GLOBAL_CACHE_DIR", str(pathlib.Path.home() / ".cache/zig"))
-    directory = tempfile.mkdtemp(prefix="rui-upgrade-", dir=os.environ.get("RUI_UPGRADE_FAILURES"))
+    local_failures = os.environ.get("RUI_UPGRADE_FAILURES")
+    directory = tempfile.mkdtemp(prefix="rui-upgrade-", dir=local_failures)
+    root = pathlib.Path(directory)
+    store = root / "store"
     host_released = True
     try:
+        if not args.running_host:
+            previous_format = supported_format(previous)
+            candidate_minimum, candidate_format = supported_range(candidate)
+            supported = candidate_minimum <= previous_format <= candidate_format
         root = canonical_fixture_root(directory)
         home, workspace, store = root / "home", root / "workspace", root / "store"
         home.mkdir()
@@ -359,16 +412,29 @@ def main():
         thread.start()
         seed = None
         attempted_restart = False
+        detached_released = False
+
+        def reap_seed():
+            if seed is not None:
+                stop_process(seed)
 
         def stop_installed_host():
-            nonlocal host_released
+            nonlocal detached_released
             if args.running_host:
                 stop_detached(candidate_cli, publisher, store)
-                host_released = True
             elif attempted_restart:
                 stop_detached(dialect, binary, store)
+            else:
+                stop_detached(previous_cli, previous_artifact, store)
+            detached_released = True
+
+        def confirm_release():
+            nonlocal host_released
+            host_released = detached_released and (seed is None or seed.poll() is not None)
+            assert host_released, "Store ownership release unconfirmed"
 
         try:
+            phase = "seed"
             host_released = False
             seed, ready = start_ready_process(
                 dialect.host_arguments(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
@@ -389,6 +455,7 @@ def main():
             before = dialect.inspect_session(store, session)["session"]
             for field, value in configuration.items():
                 assert before[dialect.binding_name if field == "binding" else field] == value, (field, value, before)
+            phase = "install"
             if args.running_host:
                 state, shown = dialect.host_status(previous_artifact, store, 5)
                 assert state == "ready" and seed.poll() is None, shown
@@ -403,7 +470,8 @@ def main():
                 stop_process(seed)
                 seed = None
                 with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro&immutable=1", uri=True)) as database:
-                    assert database.execute("PRAGMA user_version").fetchone()[0] == previous_format
+                    preinstall_main_file_format = database.execute("PRAGMA user_version").fetchone()[0]
+                    assert preinstall_main_file_format == previous_format
                 before_hashes = database_hashes(store)
                 assert "rui.sqlite3" in before_hashes
                 print("Previous build saved the exact answer and released the Store", flush=True)
@@ -421,6 +489,7 @@ def main():
             assert hashlib.sha256(previous_artifact.read_bytes()).digest() == previous_hash, "old build changed"
             fixture.RUI = binary
             dialect = candidate_cli = Dialect(binary)
+            phase = "startup"
             if args.running_host and args.plain_start:
                 plain_start(binary, store, seed, root)
                 def candidate_ready():
@@ -477,6 +546,7 @@ def main():
                     stop_detached(dialect, binary, store)
                     attempted_restart = False
                     print(f"Breaking format {previous_format}→{candidate_format} {' '.join(command)} refused in {elapsed:.3f}s; SQLite hashes unchanged", flush=True)
+            phase = "verify"
             if not args.running_host and not supported:
                 fixture.RUI = previous_artifact
                 dialect = previous_cli
@@ -501,19 +571,26 @@ def main():
                 assert dialect.read_result(store, "upgrade-message") == expected, "new work changed the saved answer"
                 print("Running-release semantics passed: providers, active capacity, Bash, pause and fresh work at the retained endpoint", flush=True)
         finally:
+            stop_first = not args.running_host and attempted_restart
+            host_disposals = ((stop_installed_host, reap_seed) if stop_first
+                              else (reap_seed, stop_installed_host))
             dispose_all(
-                lambda: stop_process(seed) if args.running_host and seed is not None else None,
-                stop_installed_host,
-                lambda: stop_process(seed) if not args.running_host and seed is not None else None,
+                *host_disposals,
+                confirm_release,
                 endpoint.shutdown,
                 endpoint.server_close,
                 lambda: thread.join(timeout=5),
             )
     except BaseException:
-        if args.running_host and host_released and not os.environ.get("RUI_UPGRADE_FAILURES"):
+        host_process.preserve_failure_metadata(root / host_process.UPGRADE_SUMMARY_NAME, lambda: {
+            "scenario": scenario, "phase": phase, "previous_format": previous_format,
+            "candidate_format": candidate_format, "preinstall_main_file_format": preinstall_main_file_format,
+            "release_confirmed": host_released,
+            "files": summarize_store(store) if host_released else dict.fromkeys(STORE_FILES),
+        })
+        host_process.retain_failure_state("previous release upgrade failure state", root)
+        if host_released and not local_failures and (args.running_host or os.environ.get("RUI_FAILURE_ARTIFACTS")):
             dispose_all(lambda: shutil.rmtree(directory))
-        else:
-            print(f"Upgrade failure state retained at {directory}; confirm Host release before removal", flush=True)
         raise
     else:
         shutil.rmtree(directory)
