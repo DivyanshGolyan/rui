@@ -359,17 +359,18 @@ def fixture_answer(text, n, answers="echo"):
 - The retry draft is ready.
 """
     if "compact rich answer" in text:
-        return """## What I changed
+        return """What I changed
+==============
 
 1. `retry.zig` checks the deadline. See the [design sketch](</tmp/Session retry.md>).
 
-```zig
+~~~zig
 pub fn next(self: *Retry, now: i64) ?u64 {
     if (now >= self.deadline) return null; // expired
 
     return 2;
 }
-```
+~~~
 
 | Case | Before | After |
 | --- | --- | --- |
