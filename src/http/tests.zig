@@ -810,16 +810,16 @@ test "a read cap defers expiry only for streams on that connection" {
     // Its first frame follows the fourth frame's tail in the socket. With the frozen clock it is still overdue, so the next
     // read must carry that frame: wait until a frame's worth is queued instead of leaving it to socket scheduling.
     const Frame = struct {
-        fn queued(socket: std.posix.fd_t) !bool {
-            const bytes = os.socket.unreadBytes(socket) orelse return error.Unexpected;
+        harness: *Harness,
+        socket: std.posix.fd_t,
+
+        fn queued(self: @This()) !bool {
+            try self.harness.peer.pump();
+            const bytes = os.socket.unreadBytes(self.socket) orelse return error.Unexpected;
             return bytes >= 17 * 1024;
         }
     };
-    const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 3 * std.time.ns_per_s;
-    while (!try Frame.queued(busy_socket)) {
-        if (std.Io.Clock.awake.now(std.testing.io).nanoseconds > deadline) return error.Timeout;
-        try harness.peer.pump();
-    }
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), Frame{ .harness = harness, .socket = busy_socket }, Frame.queued);
     try harness.client.drive(&harness.receiver);
     try std.testing.expect(starved.responseLength() > 0);
     try std.testing.expectEqual(@as(usize, 0), harness.client.finishedCount());
