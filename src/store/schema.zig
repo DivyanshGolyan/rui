@@ -3115,8 +3115,10 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
 
 /// Formats 75 and 76 retained the baseline command table and extended only its kind range.
 fn historicalCoreCommand(comptime max_kind: []const u8) []const u8 {
+    const baseline = @embedFile("migration_baseline.sqlite.sql");
+    @setEvalBranchQuota(10 * baseline.len + 1000);
     const create = "CREATE TABLE core_command(";
-    const body = std.mem.cut(u8, @embedFile("migration_baseline.sqlite.sql"), create).?[1];
+    const body = std.mem.cut(u8, baseline, create).?[1];
     const statement = std.mem.cutScalar(u8, body, ';').?[0];
     const before, const after = std.mem.cut(u8, statement, "kind BETWEEN 1 AND 5").?;
     return create ++ before ++ "kind BETWEEN 1 AND " ++ max_kind ++ after;
