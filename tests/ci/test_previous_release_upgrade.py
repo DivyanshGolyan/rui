@@ -100,7 +100,8 @@ sys.exit(f"unexpected fixture command {args}")
                     if operation == "collection":
                         destination.touch()
                     env = {"HOME": str(case), "TMPDIR": str(case), "RUI_FAILURE_ARTIFACTS": str(destination),
-                           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath}
+                           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath,
+                           "PYTHONPATH": os.pathsep.join(path for path in sys.path if os.path.isabs(path))}
                     if operation == "local retention":
                         env["RUI_UPGRADE_FAILURES"] = str(case)
                     result = subprocess.run(
