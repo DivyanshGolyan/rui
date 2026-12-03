@@ -3900,6 +3900,8 @@
         {
           "label": "Fence specimen",
           "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
           "messages": [
             "Show the top-level fence specimen."
           ]
