@@ -8,6 +8,7 @@ const chatgpt_plan_wire = @import("chatgpt_plan_wire.zig");
 const model_list = @import("model_list.zig");
 const credential_policy = @import("codex_credential_policy.zig");
 const provider_transport = @import("provider.zig");
+const host_headers = @import("host_headers.zig");
 const turn_states = @import("turn_states.zig");
 const provider_route = @import("provider_route.zig");
 const provider_name = @import("provider_name.zig");
@@ -291,7 +292,7 @@ fn validateAuthenticationEndpoint(target: []const u8, ca_file: ?[]const u8, auth
 const validateKeyEndpoint = @import("endpoint_value.zig").validateKeyEndpoint;
 
 pub const Headers = struct {
-    entries: [4]http.Field = undefined,
+    entries: [4 + connection.max_extra_headers]http.Field = undefined,
     length: usize = 0,
     credentials: *provider_transport.Credentials = undefined,
     credential: ?*provider_transport.SharedCredential = null,
@@ -357,6 +358,20 @@ pub const Headers = struct {
         self.length = 2;
     }
 
+    /// Appends a connection's own headers after the credential's. The caller has checked them: literal values only,
+    /// at most `max_extra_headers`, none of them host-owned names.
+    fn addExtra(self: *Headers, extra: []const connection.Header) error{UnservedHeader}!void {
+        if (extra.len > connection.max_extra_headers) return error.UnservedHeader;
+        for (extra) |header| {
+            const value = switch (header.from) {
+                .literal => |text| text,
+                .claim => return error.UnservedHeader,
+            };
+            self.entries[self.length] = .{ .name = header.name, .value = value, .borrowed = true };
+            self.length += 1;
+        }
+    }
+
     pub fn fields(self: *const Headers) []const http.Field {
         return self.entries[0..self.length];
     }
@@ -380,6 +395,13 @@ pub const Served = struct {
     web_search: bool = false,
     list: ?Listing = null,
     policy: ?*const connection.Connection = null,
+
+    /// Every header a request to this connection carries besides the codec's: the credential's, then the
+    /// connection's own extras. Model calls and model listings both come through here.
+    pub fn requestHeaders(self: Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
+        try self.credential.fields(url, ca_file, lease, shared, headers);
+        if (self.policy) |own| try headers.addExtra(own.headers);
+    }
 };
 
 pub const none: Providers = .{};
@@ -472,6 +494,46 @@ fn testRecord(account_id: []const u8, fedramp: bool, access: []const u8, generat
     try record.account_id.set(account_id);
     try record.access_token.set(access);
     return record;
+}
+
+test "a connection's literal headers follow its credential's, claims and overflow are refused, codec headers are host-owned" {
+    var credentials: provider_transport.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    const mine = [_]connection.Header{
+        .{ .name = "x-team", .from = .{ .literal = "payments" } },
+        .{ .name = "x-region", .from = .{ .literal = "in" } },
+    };
+    var served: Served = .{ .endpoint = "https://gateway.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-test", .fixture = false } } };
+    var own: connection.Connection = undefined;
+    own.headers = &mine;
+    served.policy = &own;
+    {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try served.requestHeaders(served.endpoint, null, null, &credentials, &headers);
+        const entries = headers.fields();
+        try std.testing.expectEqual(@as(usize, 4), entries.len);
+        try std.testing.expectEqualStrings("authorization", entries[0].name);
+        try std.testing.expectEqualStrings("x-team", entries[2].name);
+        try std.testing.expectEqualStrings("payments", entries[2].value);
+        try std.testing.expectEqualStrings("x-region", entries[3].name);
+    }
+    const claim = [_]connection.Header{.{ .name = "x-id", .from = .{ .claim = "account_id" } }};
+    own.headers = &claim;
+    {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(served.endpoint, null, null, &credentials, &headers));
+    }
+    const too_many: [connection.max_extra_headers + 1]connection.Header = @splat(.{ .name = "x-a", .from = .{ .literal = "a" } });
+    own.headers = &too_many;
+    {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(served.endpoint, null, null, &credentials, &headers));
+    }
+    inline for (.{ @import("codecs/responses.zig").RequestHeader, @import("codecs/messages.zig").RequestHeader }) |Names| {
+        for (std.enums.values(Names)) |name| try std.testing.expect(host_headers.reservedForConnection(@tagName(name)));
+    }
 }
 
 test "an API key goes only over https or to a loopback fixture, with no account" {

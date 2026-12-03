@@ -357,7 +357,7 @@ test "HST connections: SH-154 seal refuses each shape this Rui version does not 
         .{ .from = "\"placement\":\"bearer\"", .to = "\"placement\":\"x-api-key\"", .field = "credential", .why = "only as a bearer token" },
         .{ .from = "\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"saved\"},\"placement\":\"bearer\"}", .to = "\"credential\":{\"kind\":\"openai-device\",\"client_id\":\"app_x\",\"audience\":\"https://alpha.example/v1\"}", .field = "credential", .why = "openai-responses/2 dialect" },
         .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]", .field = "formats", .why = "exactly one format" },
-        .{ .from = "\"headers\":[]", .to = "\"headers\":[{\"name\":\"x-team\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}}]", .field = "headers", .why = "no extra headers" },
+        .{ .from = "\"headers\":[]", .to = "\"headers\":[{\"name\":\"x-t0\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t1\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t2\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t3\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t4\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}}]", .field = "headers", .why = "at most 4 extra headers" },
         .{ .from = "\"refusals\":[]", .to = "\"refusals\":[{\"status\":403,\"body_contains\":\"x\",\"means\":\"key_rejected\"}]", .field = "refusals", .why = "no refusal rules" },
     };
     for (cases) |case| {

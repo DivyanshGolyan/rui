@@ -1438,8 +1438,8 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     defer headers.deinit();
     var source: ?store_module.ModelCatalogSource = null;
     var fields: [1]http.Field = undefined;
-    const request_fields: []const http.Field = if (listingCredential(run, kind)) |credential| fields: {
-        try credential.fields(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
+    const request_fields: []const http.Field = if (run.settings.providers.listed(kind)) |found| fields: {
+        try found.served.requestHeaders(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
         work.credential = headers.takeCredential();
         break :fields headers.fields();
     } else fields: {
@@ -2700,7 +2700,7 @@ fn launchPreparedRequest(
     const served = run.settings.providers.get(request.provider).?;
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    served.credential.fields(served.endpoint, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
+    served.requestHeaders(served.endpoint, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
         request.deinit(run.shared.io, run.scratch_budget.?);
         run.shared.lifecycle.fenceDispatch("provider preparation", err);
         finishCustodyNow(run, slot);
