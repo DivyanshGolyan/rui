@@ -30,17 +30,30 @@ _rui_path() {
     fi
     _rui_state=$("$2/bin/rui" --installation-path-state </dev/null 2>/dev/null) || _rui_state=
     if [ "$_rui_state" = missing ] && [ "$3" = released-install ] && [ "$1" = "$HOME/.local" ] \
-        && [ -z "${RUI_NO_MODIFY_PATH:-}" ] && _rui_rc=$(_rui_profile) && _rui_add_path "$_rui_rc"; then
+        && [ -z "${RUI_NO_MODIFY_PATH:-}" ] && _rui_configure_path; then
         printf 'Added ~/.local/bin to your PATH in %s. Open a new terminal to use it.\n' "$(_rui_show "$_rui_rc")"
         return 0
     fi
     "$2/bin/rui" --installation-path </dev/null || :
 }
 
-# _rui_profile -> the startup file a new terminal's shell reads, or failure for
-# a shell whose syntax differs (fish): the advice covers those. Terminals start
-# Bash as a login shell on macOS, which reads only the first of .bash_profile,
-# .bash_login and .profile that exists, so never create one ahead of another.
+_rui_configure_path() {
+    _rui_line='export PATH="$HOME/.local/bin:$PATH"'
+    if [ "${SHELL##*/}" = fish ]; then
+        case ${XDG_CONFIG_HOME:-} in
+            /*) _rui_config=$XDG_CONFIG_HOME ;;
+            *) _rui_config=$HOME/.config ;;
+        esac
+        _rui_rc=$_rui_config/fish/config.fish
+        mkdir -p "${_rui_rc%/*}" 2>/dev/null || return
+        _rui_line='fish_add_path --path --move "$HOME/.local/bin"'
+    else
+        _rui_rc=$(_rui_profile) || return
+    fi
+    _rui_add_path "$_rui_rc" "$_rui_line"
+}
+
+# Bash login on macOS reads only the first existing startup file.
 _rui_profile() {
     case ${SHELL##*/} in
         zsh) printf '%s/.zshrc' "${ZDOTDIR:-$HOME}" ;;
@@ -50,21 +63,23 @@ _rui_profile() {
                 if [ -e "$HOME/$_rui_f" ]; then printf '%s/%s' "$HOME" "$_rui_f"; return 0; fi
             done
             printf '%s/.bash_profile' "$HOME" ;;
-        fish) return 1 ;;
         *) printf '%s/.profile' "$HOME" ;;
     esac
 }
 
 _rui_add_path() {
-    _rui_line='export PATH="$HOME/.local/bin:$PATH"'
-    if [ -f "$1" ] && grep -qxF "$_rui_line" "$1"; then return 0; fi
+    if [ -f "$1" ]; then
+        if grep -qxF "$2" "$1" 2>/dev/null; then return 0
+        elif [ "$?" -ne 1 ]; then return 1
+        fi
+    fi
     {
         if [ -s "$1" ]; then
             if [ -n "$(tail -c 1 "$1")" ]; then printf '\n'; fi
             printf '\n'
         fi
-        printf '# Added by the Rui installer\n%s\n' "$_rui_line"
-    } >>"$1" 2>/dev/null
+        printf '# Added by the Rui installer\n%s\n' "$2"
+    } 2>/dev/null >>"$1"
 }
 
 _rui_target() {

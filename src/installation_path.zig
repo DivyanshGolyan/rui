@@ -46,13 +46,21 @@ fn field(writer: *std.Io.Writer, value: []const u8) !void {
     try text.finish(writer);
 }
 
+pub const Dialect = enum { bourne, fish };
+const fish_advice = "  fish_add_path --path --move \"$HOME/.local/bin\"\n";
+
 pub fn write(writer: *std.Io.Writer, observation: *const Observation, home: []const u8) !void {
+    return writeForShell(writer, observation, home, .bourne);
+}
+
+pub fn writeForShell(writer: *std.Io.Writer, observation: *const Observation, home: []const u8, dialect: Dialect) !void {
     switch (observation.state) {
         .selected => {},
         .unavailable => try writer.writeAll("Could not establish PATH selection. Use the installation destination explicitly; bundled/custom application binaries are not changed.\n"),
         .shadowed => {
             try writer.writeAll("Your PATH finds another rui first, at ");
             try field(writer, observation.other.?);
+            if (dialect == .fish) return writer.writeAll(". Put the installation directory first:\n" ++ fish_advice);
             try writer.writeAll(". Put ");
             try field(writer, home);
             try writer.writeAll("/.local/bin before it in your PATH, then run hash -r (Bash) or rehash (Zsh).\n");
@@ -64,7 +72,9 @@ pub fn write(writer: *std.Io.Writer, observation: *const Observation, home: []co
                 try writer.writeAll(", which finds another rui at ");
                 try field(writer, other);
             }
-            try writer.writeAll(". Add the installation directory to your shell profile, then open a new terminal:\n  export PATH=");
+            try writer.writeAll(". Add the installation directory to your shell profile, then open a new terminal:\n");
+            if (dialect == .fish) return writer.writeAll(fish_advice);
+            try writer.writeAll("  export PATH=");
             var scratch: [std.fs.max_path_bytes]u8 = undefined;
             const bin = try std.fmt.bufPrint(&scratch, "{s}/.local/bin", .{home});
             try TerminalText.writeShellWord(writer, bin);
@@ -101,17 +111,54 @@ test "installation PATH observes physical directories, first executable and miss
     var observation = try inspect(allocator, io, home, shadowed);
     defer observation.deinit(allocator);
     try std.testing.expectEqual(.shadowed, observation.state);
-    var bytes: [4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&bytes);
-    try write(&writer, &observation, home);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "hash -r") != null);
+    const first = try std.fs.path.join(allocator, &.{ home, "other/rui" });
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings(first, observation.other.?);
 }
 
-test "installation PATH advice sanitizes other executable and quotes destination" {
-    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer writer.deinit();
-    const observation: Observation = .{ .state = .missing, .other = "/other/\x1b[31mrui\nnext" };
-    try write(&writer.writer, &observation, "/home/synthetic ' quoted");
-    try std.testing.expect(std.mem.indexOfScalar(u8, writer.written(), 0x1b) == null);
-    try std.testing.expect(std.mem.indexOf(u8, writer.written(), "export PATH=$'/home/synthetic \\' quoted/.local/bin':\"$PATH\"") != null);
+test "installation PATH advice renders each observation for the selected shell" {
+    const home = "/home/synthetic ' quoted";
+    const other = "/other/\x1b[31mrui\nnext";
+    const shown_other = "/other/\\x1b[31mrui\\nnext";
+    const unavailable = "Could not establish PATH selection. Use the installation destination explicitly; bundled/custom application binaries are not changed.\n";
+    const shadowed = "Your PATH finds another rui first, at " ++ shown_other;
+    const missing = home ++ "/.local/bin is not on your PATH";
+    const new_terminal = ". Add the installation directory to your shell profile, then open a new terminal:\n";
+    const bourne_path = "  export PATH=$'/home/synthetic \\' quoted/.local/bin':\"$PATH\"\n";
+    const fish_path = "  fish_add_path --path --move \"$HOME/.local/bin\"\n";
+    const cases = [_]struct { observation: Observation, bourne: []const u8, fish: []const u8 }{
+        .{ .observation = .{ .state = .selected }, .bourne = "", .fish = "" },
+        .{ .observation = .{ .state = .unavailable }, .bourne = unavailable, .fish = unavailable },
+        .{
+            .observation = .{ .state = .shadowed, .other = other },
+            .bourne = shadowed ++ ". Put " ++ home ++ "/.local/bin before it in your PATH, then run hash -r (Bash) or rehash (Zsh).\n",
+            .fish = shadowed ++ ". Put the installation directory first:\n" ++ fish_path,
+        },
+        .{
+            .observation = .{ .state = .missing },
+            .bourne = missing ++ new_terminal ++ bourne_path,
+            .fish = missing ++ new_terminal ++ fish_path,
+        },
+        .{
+            .observation = .{ .state = .missing, .other = other },
+            .bourne = missing ++ ", which finds another rui at " ++ shown_other ++ new_terminal ++ bourne_path,
+            .fish = missing ++ ", which finds another rui at " ++ shown_other ++ new_terminal ++ fish_path,
+        },
+    };
+    for (cases) |case| {
+        for ([_]struct { dialect: Dialect, expected: []const u8 }{
+            .{ .dialect = .bourne, .expected = case.bourne },
+            .{ .dialect = .fish, .expected = case.fish },
+        }) |shell| {
+            var bytes: [4096]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&bytes);
+            try writeForShell(&writer, &case.observation, home, shell.dialect);
+            std.testing.expectEqualStrings(shell.expected, writer.buffered()) catch |err| {
+                std.debug.print("PATH advice for {s}, {s}, alternate executable: {}\n", .{
+                    @tagName(shell.dialect), @tagName(case.observation.state), case.observation.other != null,
+                });
+                return err;
+            };
+        }
+    }
 }
