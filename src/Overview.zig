@@ -159,11 +159,27 @@ pub const Operations = struct {
     open: *const fn (*Self, *vxfw.EventContext) anyerror!void,
     /// Opens the live line. Test doubles keep the default, which polls as an older Host would make it.
     dial: *const fn (*Self, client.Requests, ?*const [16]u8) anyerror!Dialed = refuseLine,
+    /// Restarts this Store's Host so it reads its saved settings. Test doubles keep the default, which has no Host to restart.
+    restart: *const fn (*Self, client.Requests) anyerror!Restarted = unavailableRestart,
 };
+
+/// What a restart of this Store's Host came to, in the words the upgrade report uses for the same outcome.
+pub const Restarted = struct {
+    words: protocol.Bounded(64) = .{},
+    category: @import("host_activation.zig").Category = .failed,
+    /// Set when the restart left the Host's state unconfirmed or failed, so a departure says so.
+    failure: ?anyerror = null,
+};
+
+fn unavailableRestart(_: *Self, _: client.Requests) anyerror!Restarted {
+    var out: Restarted = .{};
+    out.words.set("no Host to restart here") catch unreachable;
+    return out;
+}
 
 pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };
 
-pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .create = createSession, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine };
+pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .create = createSession, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore };
 
 pub const Left = struct {
     session: view.Reference,
@@ -322,13 +338,14 @@ const Job = union(enum) {
     models: ModelWork,
     defaults: DefaultsEdit,
     move: MoveRequest,
+    restart,
 
     const Quiescence = enum { cancel_read, settle_effect };
 
     fn quiescence(self: Job) Quiescence {
         return switch (self) {
             .host, .dial, .list, .archived, .lines, .models => .cancel_read,
-            .start_host, .create, .stop, .archive, .pin, .defaults, .move => .settle_effect,
+            .start_host, .create, .stop, .archive, .pin, .defaults, .move, .restart => .settle_effect,
         };
     }
 
@@ -352,6 +369,7 @@ const Answer = union(enum) {
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
     moved: @import("host_start.zig").MoveResult,
+    restarted: Restarted,
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -380,6 +398,9 @@ hooks: Hooks,
 ops: Operations,
 state: view.State,
 defaults_save: AppSettings.SaveState = .idle,
+/// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
+restart_shown: AppSettings.RestartView = .idle,
+restart_words: protocol.Bounded(64) = .{},
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
 last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
@@ -1397,6 +1418,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
             overview.last_move = .{ .name = name, .what = .moving };
         }
+        fn restartHost(raw: *anyopaque) void {
+            const overview = owner(raw);
+            if (overview.state.left or overview.job_count == max_jobs or overview.restart_shown == .running) return;
+            overview.queue(.restart);
+            overview.restart_shown = .running;
+        }
+        fn restartOf(raw: *anyopaque) AppSettings.Restart {
+            const overview = owner(raw);
+            return .{ .view = overview.restart_shown, .words = overview.restart_words.slice() };
+        }
         fn movedOf(raw: *anyopaque, name: @import("connection.zig").Name) ?@import("connections_panel.zig").Moved {
             const last = owner(raw).last_move orelse return null;
             return if (last.name.eql(name)) last.what else null;
@@ -1405,7 +1436,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1598,6 +1629,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             const readiness: preferences.Readinesses = .initFill(.configured);
             _ = try preferences.update(self.options.home, edit.edit, &readiness);
         },
+        .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
         .move => |request| {
             var failure: @import("start_report.zig").Failure = undefined;
             self.answer = .{ .moved = try @import("host_start.zig").moveSavedConnection(self.init, self.options.store, request.name.slice(), request.direction, &failure) };
@@ -1712,6 +1744,19 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 answer.* = .none;
                 return self.event(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } });
             },
+        },
+        .restart => {
+            if (outcome) |_| {
+                self.restart_words = answer.restarted.words;
+                self.restart_shown = .{ .done = answer.restarted.category };
+                // The Host that answered before the restart is gone; read the one that is there now.
+                self.queueHost(null);
+                if (self.state.left) if (answer.restarted.failure) |err| return err;
+            } else |err| {
+                self.restart_words.set("could not restart the Host") catch unreachable;
+                self.restart_shown = .{ .done = .failed };
+                if (self.state.left) return err;
+            }
         },
         .move => |request| {
             const what: @import("connections_panel.zig").Moved = if (outcome) |_| switch (answer.moved) {
@@ -2310,6 +2355,28 @@ fn archiveSession(self: *Self, requests: client.Requests, input: client.SessionA
     defer captured.close(io);
     var buffer: client.ReplyBuffer = .{};
     return reply.record(requests.sendCaptured(&captured, .{ .map = self.init.environ_map }, &buffer), captured.identity().key.slice());
+}
+
+/// The saved settings were already in use when the Host was current, so the report's "already on selected build" reads as what it means here.
+fn restartStore(self: *Self, requests: client.Requests) !Restarted {
+    const activation = @import("host_activation.zig");
+    const gpa = self.init.gpa;
+    var batch = try @import("host_restart_all.zig").restart(self.init, gpa, .{ .home = self.options.home, .scope = .{ .store = self.options.store }, .cancellation = requests.cancellation });
+    defer batch.deinit(gpa);
+    const selected = batch.selected(self.options.store);
+    var out: Restarted = .{ .category = switch (selected) {
+        .outcome => |outcome| activation.category(outcome),
+        .failed => .failed,
+    } };
+    const words = switch (selected) {
+        .outcome => |outcome| if (outcome == .already_ready) "no saved change to apply" else activation.words(outcome),
+        .failed => activation.selectedWords(selected),
+    };
+    out.words.set(words) catch unreachable;
+    batch.result() catch |err| {
+        out.failure = err;
+    };
+    return out;
 }
 
 fn pinSession(self: *Self, requests: client.Requests, input: client.SessionPinInput, reply: *Reply) !void {
@@ -6672,6 +6739,40 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     backend.move_connection.?(backend.context, other, .up);
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, other));
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
+}
+
+test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {
+    const Fake = struct {
+        fn restarted(_: *Self, _: client.Requests) anyerror!Restarted {
+            var out: Restarted = .{ .category = .restarted };
+            out.words.set("restarted") catch unreachable;
+            return out;
+        }
+    };
+    var cancellation: client.Cancellation = .{};
+    var ops = fake_operations;
+    ops.restart = Fake.restarted;
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const backend = overview.settingsBackend();
+    try std.testing.expect(backend.restart_of.?(backend.context).view == .idle);
+    backend.restart_host.?(backend.context);
+    try std.testing.expect(backend.restart_of.?(backend.context).view == .running);
+    // A second ask while the first runs is not queued.
+    const queued = overview.job_count;
+    backend.restart_host.?(backend.context);
+    try std.testing.expectEqual(queued, overview.job_count);
+    try std.testing.expect(try rig.settle() == null);
+    const shown = backend.restart_of.?(backend.context);
+    try std.testing.expect(shown.view == .done);
+    try std.testing.expectEqualStrings("restarted", shown.words);
+    // A restart that fails reaches the departure, which has no row left to show it on.
+    _ = try overview.event(.leave);
+    overview.job = .restart;
+    overview.answer = .none;
+    try std.testing.expectError(error.HostRefused, overview.deliver(error.HostRefused));
+    try std.testing.expect(backend.restart_of.?(backend.context).view == .done);
 }
 
 test "A reorder asked before the terminal leaves is written and reported on departure, whatever it came to" {

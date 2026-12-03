@@ -14,13 +14,16 @@ const max_line = 96;
 const lines_per_connection = 10;
 /// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
 const max_account_cells = 37;
-const max_lines = connection.max_served * lines_per_connection;
+const max_lines = connection.max_served * lines_per_connection + 2;
 const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
 
 /// What a reorder just did to this connection's place in host.json; the running Host serves the old order until it restarts.
 pub const Moved = enum { moving, up, down, first, last, absent, failed, uncertain };
+
+/// What the last "restart now" came to; the Host belongs to no one connection, so its line sits under them all.
+pub const Host = union(enum) { none, running, done: []const u8 };
 
 /// What Settings knows about one connection beyond the Host's facts.
 pub const Note = struct { check: Check = .idle, moved: ?Moved = null };
@@ -50,6 +53,23 @@ pub const Rows = struct {
             const first = rows.len;
             rows.addConnection(index, fact, if (index < notes.len) notes[index] else .{}, now, unicode);
             rows.spans[index] = .{ .first = first, .end = rows.len };
+        }
+        return rows.fields[0..rows.len];
+    }
+
+    /// Adds the Host's own line under the blocks, after a blank row; it belongs to no connection.
+    pub fn withHost(rows: *Rows, shown: []const Panel.Field, host: Host, unicode: bool) []const Panel.Field {
+        std.debug.assert(shown.len == rows.len);
+        switch (host) {
+            .none => return shown,
+            .running => {
+                if (rows.len > 0) rows.add("", "", .{});
+                rows.add("", "{s}", .{if (unicode) "restarting the Host…" else "restarting the Host..."});
+            },
+            .done => |words| {
+                if (rows.len > 0) rows.add("", "", .{});
+                rows.add("", "Host: {s}", .{words});
+            },
         }
         return rows.fields[0..rows.len];
     }
@@ -379,6 +399,49 @@ test "SUI-252 a reorder result sits under the connection it moved, says whether 
         try std.testing.expectEqualStrings("|  access ok", text(both[1], &buffer));
         try std.testing.expectEqualStrings(case.want, text(both[2], &buffer));
         for (both) |field| try std.testing.expect(rowCells(field) <= 40);
+    }
+}
+
+test "SUI-254 the Host's restart line sits under every connection after a blank row, and fits the narrowest dialog for every outcome the restart reports" {
+    const now: u64 = 1_800_000_000;
+    const facts = [_]protocol.ConnectionFact{
+        served("work", "API key", .key_file, null),
+        served("home", "ChatGPT", .chatgpt_plan, null),
+    };
+    const activation = @import("host_activation.zig");
+    var rows: Rows = .{};
+    var buffer: [128]u8 = undefined;
+    const plain = rows.build(&facts, &.{}, now, true).len;
+    try std.testing.expectEqual(plain, rows.withHost(rows.build(&facts, &.{}, now, true), .none, true).len);
+    const running = rows.withHost(rows.build(&facts, &.{}, now, true), .running, true);
+    try std.testing.expectEqual(plain + 2, running.len);
+    try std.testing.expectEqualStrings("|", text(running[plain], &buffer));
+    try std.testing.expectEqualStrings("|restarting the Host…", text(running[plain + 1], &buffer));
+    const ascii = rows.withHost(rows.build(&facts, &.{}, now, false), .running, false);
+    for (ascii[plain + 1].value) |byte| try std.testing.expect(byte < 0x80);
+    // Every word the report can give for the Host's own outcome fits, wherever it falls.
+    const outcomes = [_]activation.Outcome{
+        .not_needed,                                        .superseded,                   .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } },
+        .{ .ready = .{ .instance = @splat(0), .pid = 1 } }, .{ .client_incompatible = 1 }, .replacement_observed,
+        .cancelled,                                         .{ .failed = .stopping },      .{ .unconfirmed = .verifying },
+    };
+    for (outcomes) |outcome| {
+        const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
+        for (done) |field| try std.testing.expect(rowCells(field) <= 40);
+    }
+    for (std.enums.values(activation.Limitation)) |limitation| {
+        const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(.{ .unsupported = .of(limitation) }) }, true);
+        for (done) |field| try std.testing.expect(rowCells(field) <= 40);
+    }
+    for (std.enums.values(activation.Stage)) |stage| {
+        for ([_]activation.Outcome{ .{ .failed = stage }, .{ .unconfirmed = stage } }) |outcome| {
+            const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
+            for (done) |field| try std.testing.expect(rowCells(field) <= 40);
+        }
+    }
+    for ([_]activation.TargetStep{ .resolving, .checking }) |step| {
+        const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(.{ .target_unusable = step }) }, true);
+        for (done) |field| try std.testing.expect(rowCells(field) <= 40);
     }
 }
 

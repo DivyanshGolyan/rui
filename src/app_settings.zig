@@ -45,8 +45,14 @@ pub const Backend = struct {
     move_connection: ?*const fn (*anyopaque, connection.Name, connection_order.Direction) void = null,
     /// What the saved document last answered for that connection's reorder, `.moving` while it is being written.
     moved_of: ?*const fn (*anyopaque, connection.Name) ?connections_panel.Moved = null,
+    /// Restarts the Host so it reads its saved settings, and says what that came to.
+    restart_host: ?*const fn (*anyopaque) void = null,
+    restart_of: ?*const fn (*anyopaque) Restart = null,
     seconds: ?*const fn (*anyopaque) u64 = null,
 };
+
+pub const RestartView = union(enum) { idle, running, done: @import("host_activation.zig").Category };
+pub const Restart = struct { view: RestartView = .idle, words: []const u8 = "" };
 
 pub const ConnectionsSnapshot = struct { facts: protocol.Connections, now: u64 };
 
@@ -65,6 +71,7 @@ connection_rows: connections_panel.Rows = .{},
 connection_facts: ?ConnectionsSnapshot = null,
 /// What the last draw showed beside each connection, so a tick redraws only when a check moves.
 shown_notes: [connection.max_served]Note = @splat(.{}),
+shown_restart: RestartView = .idle,
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 values: preferences.Values = .{},
@@ -89,7 +96,7 @@ pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = 
 
 /// The Connections reference adds its one key to the Settings box's bottom edge.
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
-    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · esc" } else edges;
+    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
 }
 
 pub fn hasChoice(self: *const Self) bool {
@@ -113,7 +120,7 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
     return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
 }
 
-const ConnectionKey = enum { check, up, down };
+const ConnectionKey = enum { check, up, down, restart };
 
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
@@ -121,6 +128,7 @@ fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (key.matches('c', .{})) return .check;
     if (key.matches('u', .{})) return .up;
     if (key.matches('d', .{})) return .down;
+    if (key.matches('r', .{})) return .restart;
     return null;
 }
 
@@ -386,6 +394,30 @@ fn askCheck(self: *Self) void {
     check(backend.context, name);
 }
 
+/// `r` restarts the Host so it reads what was saved; the Host's line shows the outcome.
+fn askRestart(self: *Self) void {
+    const backend = self.backend orelse return;
+    const restart = backend.restart_host orelse return;
+    restart(backend.context);
+}
+
+fn restartView(self: *const Self) RestartView {
+    const backend = self.backend orelse return .idle;
+    const of = backend.restart_of orelse return .idle;
+    return of(backend.context).view;
+}
+
+fn hostLine(self: *const Self) connections_panel.Host {
+    const backend = self.backend orelse return .none;
+    const of = backend.restart_of orelse return .none;
+    const found = of(backend.context);
+    return switch (found.view) {
+        .idle => .none,
+        .running => .running,
+        .done => .{ .done = found.words },
+    };
+}
+
 /// The selected block is the connection `u` and `d` move; the backend writes it and the result shows on its block.
 fn askMove(self: *Self, direction: connection_order.Direction) void {
     const backend = self.backend orelse return;
@@ -444,6 +476,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             const drawn = if (self.connection_facts) |facts| facts.now else null;
             self.readConnections();
             if (connections_refresh.redraw(drawn, if (self.connection_facts) |facts| facts.now else null)) ctx.redraw = true;
+            if (!std.meta.eql(self.restartView(), self.shown_restart)) ctx.redraw = true;
             if (self.connection_facts) |snapshot| {
                 var now_notes: [connection.max_served]Note = @splat(.{});
                 const read = self.readNotes(snapshot.facts.slice(), &now_notes);
@@ -460,6 +493,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 .check => self.askCheck(),
                 .up => self.askMove(.up),
                 .down => self.askMove(.down),
+                .restart => self.askRestart(),
             }
             return ctx.consumeAndRedraw();
         };
@@ -480,7 +514,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
         const keys = keys_panel.panel(caps);
         const next: Panel.KeyList = if (self.reference != .connections) keys else if (self.connection_facts) |snapshot| .{
-            .fields = self.connection_rows.build(snapshot.facts.slice(), self.readNotes(snapshot.facts.slice(), &self.shown_notes), snapshot.now, caps.unicode),
+            .fields = self.connection_rows.withHost(self.connection_rows.build(snapshot.facts.slice(), self.readNotes(snapshot.facts.slice(), &self.shown_notes), snapshot.now, caps.unicode), self.hostLine(), caps.unicode),
             .blocks = self.connection_rows.blocks(),
             .single_column = true,
             .style = keys.style,
@@ -491,6 +525,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .style = keys.style,
             .strong = keys.strong,
         };
+        self.shown_restart = self.restartView();
         self.reference_list.present(next);
         var surface = try self.reference_list.widget().draw(ctx);
         surface.widget = self.widget();
@@ -533,12 +568,14 @@ const Fixture = struct {
     moved_count: usize = 0,
     /// What the saved document last answered, per connection moved.
     move_shown: ?connections_panel.Moved = null,
+    restarts: usize = 0,
+    restart_shown: Restart = .{},
     clock: u64 = 0,
     last_edit: ?preferences.Edit = null,
     status: ?upgrade_status.Run = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 0 } }, .outcome = .unchanged } },
 
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .moved_of = movedOf, .seconds = seconds };
+        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .moved_of = movedOf, .restart_host = restartHost, .restart_of = restartOf, .seconds = seconds };
     }
     fn connections(raw: *anyopaque) ?ConnectionsSnapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -562,6 +599,14 @@ const Fixture = struct {
     fn movedOf(raw: *anyopaque, name: connection.Name) ?connections_panel.Moved {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return if (self.moved_count > 0 and self.moved[self.moved_count - 1].?.name.eql(name)) self.move_shown else null;
+    }
+    fn restartHost(raw: *anyopaque) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.restarts += 1;
+    }
+    fn restartOf(raw: *anyopaque) Restart {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        return self.restart_shown;
     }
     fn checkOf(raw: *anyopaque, name: connection.Name) ConnectionCheck {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1380,7 +1425,7 @@ test "SUI-251 c checks the selected connection of the open Connections reference
     page.select(.connections);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.reference_open);
-    try std.testing.expectEqualStrings("c check · u/d move · esc", page.edgeLabels().leave);
+    try std.testing.expectEqualStrings("c check · u/d move · r restart · esc", page.edgeLabels().leave);
     // A draw places the blocks the selection moves over.
     _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
     // The router asks takesKey first; without it the key never reaches the page.
@@ -1459,6 +1504,55 @@ test "SUI-253 u and d move the selected connection of the open Connections refer
     try press(&page, &ctx, vaxis.Key.down);
     try press(&page, &ctx, 'u');
     try std.testing.expect(fixture.moved[cases.len].?.name.eql(connection.Name.parse("home").?));
+}
+
+test "SUI-255 r restarts the Host from the open Connections reference, shows the Host's line under every connection, and redraws when it changes" {
+    const now: u64 = 1_800_000_000;
+    var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = now };
+    snapshot.facts.items[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("API key").?, .route = .key_file };
+    snapshot.facts.len = 1;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = .{ .snapshot = snapshot };
+    var page: Self = .{ .backend = fixture.backend() };
+    try page.refresh();
+    page.bind();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    // On the Settings page itself, r is not a Connections key.
+    try std.testing.expect(!page.takesKey(.{ .codepoint = 'r' }));
+    try press(&page, &ctx, 'r');
+    try std.testing.expectEqual(@as(usize, 0), fixture.restarts);
+    page.select(.connections);
+    try press(&page, &ctx, vaxis.Key.enter);
+    const dc: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 44, .height = 20 }, .cell_size = .{} };
+    _ = try page.widget().draw(dc);
+    try std.testing.expect(page.takesKey(.{ .codepoint = 'r' }));
+    try std.testing.expectEqualStrings("c check · u/d move · r restart · esc", page.edgeLabels().leave);
+    try press(&page, &ctx, 'r');
+    try std.testing.expectEqual(@as(usize, 1), fixture.restarts);
+    const Shown = struct { view: RestartView, words: []const u8, line: []const u8 };
+    const shown = [_]Shown{
+        .{ .view = .running, .words = "", .line = "restarting the Host…" },
+        .{ .view = .{ .done = .restarted }, .words = "restarted", .line = "Host: restarted" },
+        .{ .view = .{ .done = .failed }, .words = "stop failed", .line = "Host: stop failed" },
+    };
+    for (shown) |case| {
+        fixture.restart_shown = .{ .view = case.view, .words = case.words };
+        // A tick sees the change and redraws; the next draws it and a second tick sees nothing new.
+        ctx.redraw = false;
+        try page.widget().handleEvent(&ctx, .tick);
+        try std.testing.expect(ctx.redraw);
+        const drawn = try page.widget().draw(dc);
+        var text: std.Io.Writer.Allocating = .init(arena.allocator());
+        for (0..drawn.size.height) |row| {
+            for (0..drawn.size.width) |col| try text.writer.writeAll(drawn.readCell(@intCast(col), @intCast(row)).char.grapheme);
+            try text.writer.writeByte('\n');
+        }
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), case.line) != null);
+        ctx.redraw = false;
+        try page.widget().handleEvent(&ctx, .tick);
+        try std.testing.expect(!ctx.redraw);
+    }
 }
 
 test "SUI-183 App settings Connections opens a read-only reference of each served connection and its usage" {
