@@ -30,8 +30,8 @@ test "the Palette draws a /word's skill rows with their descriptions" {
     _ = reads.answer(1, .{ .entries = &entries, .total = entries.len }, "rev");
     const draft = "please /rev this";
     var menu: slash_menu.Menu = .{};
-    const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = "please /rev".len, .revision = 1, .skills = &reads } }).?;
-    var palette: Palette = .{ .menu = &menu, .shown = shown };
+    const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = "please /rev".len, .revision = 1, .skills = &reads } }).?.ranked;
+    var palette: Palette = .{ .menu = &menu, .frame = .{ .ranked = shown } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
@@ -61,9 +61,9 @@ test "the Palette bolds each row's match, in both its name and its description, 
             var reads: skill_completion.Reads = .{};
             _ = reads.answer(reads.ask("").?.read, .{ .entries = &entries, .total = entries.len }, "");
             var menu: slash_menu.Menu = .{};
-            const shown = menu.frame(.{ .draft = .{ .bytes = "/help", .caret = 5, .revision = 1, .skills = &reads } }).?;
-            var palette: Palette = .{ .menu = &menu, .shown = shown };
-            palette.present(.{ .caps = caps, .shown = shown });
+            const shown = menu.frame(.{ .draft = .{ .bytes = "/help", .caret = 5, .revision = 1, .skills = &reads } }).?.ranked;
+            var palette: Palette = .{ .menu = &menu, .frame = .{ .ranked = shown } };
+            palette.present(.{ .caps = caps, .frame = .{ .ranked = shown } });
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 5 }, .cell_size = .{} };
@@ -128,10 +128,10 @@ test "the Palette maps description matches through normalization and clipping wi
                     _ = reads.answer(reads.ask("verify").?.read, .{ .entries = &entries, .total = entries.len }, "verify");
                     const draft = "use /verify";
                     var menu: slash_menu.Menu = .{};
-                    const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = draft.len, .revision = 1, .skills = &reads } }).?;
+                    const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = draft.len, .revision = 1, .skills = &reads } }).?.ranked;
                     shown.highlight = selected;
-                    var palette: Palette = .{ .menu = &menu, .shown = shown };
-                    palette.present(.{ .caps = caps, .shown = shown });
+                    var palette: Palette = .{ .menu = &menu, .frame = .{ .ranked = shown } };
+                    palette.present(.{ .caps = caps, .frame = .{ .ranked = shown } });
                     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                     defer arena.deinit();
                     const column = 8;
@@ -183,8 +183,8 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
     };
     for ([_][]const u8{ "/craft", "use /craft" }) |draft| {
         var menu: slash_menu.Menu = .{};
-        const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = draft.len, .revision = 1, .skills = &reads } }).?;
-        var palette: Palette = .{ .menu = &menu, .shown = shown };
+        const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = draft.len, .revision = 1, .skills = &reads } }).?.ranked;
+        var palette: Palette = .{ .menu = &menu, .frame = .{ .ranked = shown } };
         for (cases) |case| {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
@@ -213,8 +213,8 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
     _ = narrow_reads.answer(narrow_reads.ask("craft").?.read, .{ .entries = &staggered, .total = staggered.len }, "craft");
     var narrow_menu: slash_menu.Menu = .{};
     const narrow_draft = "use /craft";
-    const narrow_shown = narrow_menu.frame(.{ .draft = .{ .bytes = narrow_draft, .caret = narrow_draft.len, .revision = 1, .skills = &narrow_reads } }).?;
-    var narrow_palette: Palette = .{ .menu = &narrow_menu, .shown = narrow_shown };
+    const narrow_shown = narrow_menu.frame(.{ .draft = .{ .bytes = narrow_draft, .caret = narrow_draft.len, .revision = 1, .skills = &narrow_reads } }).?.ranked;
+    var narrow_palette: Palette = .{ .menu = &narrow_menu, .frame = .{ .ranked = narrow_shown } };
     for ([_][2][]const u8{
         .{ "/craft-check", "/help  Craft…" },
         .{ "/craft-check", "/help  Craft …" },
@@ -233,9 +233,9 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
     var requests: commands.Requests(8) = .{};
     requests.offer(.zero, null, "a界");
     var menu: slash_menu.Menu = .{};
-    const shown = menu.frame(.{ .requests = .{ .revision = 1, .source = 1, .list = requests.list(null).? } }).?;
+    const shown = menu.frame(.{ .requests = .{ .revision = 1, .source = 1, .list = requests.list(null).? } }).?.ranked;
     for (std.enums.values(vaxis.gwidth.Method)) |method| {
-        var palette: Palette = .{ .menu = &menu, .shown = shown, .caps = .{ .width = method } };
+        var palette: Palette = .{ .menu = &menu, .frame = .{ .ranked = shown }, .caps = .{ .width = method } };
         for (14..19) |width| {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();

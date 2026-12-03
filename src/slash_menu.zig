@@ -18,26 +18,54 @@ pub const How = union(enum) { enter, pick: Pick };
 
 pub const Accepted = struct { pick: Pick };
 
+pub const Waiting = struct { revision: u64, rows: u16 };
+pub const Frame = union(enum) { ranked: *commands.Shown, waiting: Waiting };
+
 pub const Menu = struct {
     shown: ?commands.Shown = null,
     rows: skills.Rows = .{},
-    drawn_pick: ?Pick = null,
     closed_draft_revision: ?u64 = null,
+    painted: ?Painted = null,
 
-    pub fn frame(self: *Menu, source: Source) ?*commands.Shown {
-        self.shown = build(&self.rows, self.shown, source);
-        self.keepClosed(source);
-        if (self.shown == null) self.drawn_pick = null;
-        return if (self.shown) |*shown| shown else null;
+    const Painted = struct {
+        rows: u16,
+        content: union(enum) { pick: Pick, waiting: u64 },
+    };
+
+    pub fn drawnPick(self: *const Menu) ?Pick {
+        const painted = self.painted orelse return null;
+        return switch (painted.content) {
+            .pick => |pick| pick,
+            .waiting => null,
+        };
     }
 
-    pub fn drew(self: *Menu, visible: bool, pick: Pick) void {
-        const shown = if (self.shown) |*shown| shown else {
-            self.drawn_pick = null;
-            return;
+    pub fn frame(self: *Menu, source: Source) ?Frame {
+        if (waiting(source)) {
+            self.shown = null;
+            const revision = source.draft.revision;
+            if (self.closed_draft_revision == revision) {
+                self.painted = null;
+                return null;
+            }
+            return .{ .waiting = .{ .revision = revision, .rows = if (self.painted) |last| last.rows else 1 } };
+        }
+        self.shown = build(&self.rows, self.shown, source);
+        self.keepClosed(source);
+        if (self.shown) |*shown| return .{ .ranked = shown };
+        self.painted = null;
+        return null;
+    }
+
+    pub fn drew(self: *Menu, height: u16, rendered: Frame) void {
+        self.painted = switch (rendered) {
+            .ranked => painted: {
+                const shown = if (self.shown) |*current_list| current_list else break :painted null;
+                shown.drew(height != 0);
+                break :painted if (shown.seen == .drawn) .{ .rows = height, .content = .{ .pick = shown.pick(shown.highlight) } } else null;
+            },
+            .waiting => |pending| if (height != 0) .{ .rows = height, .content = .{ .waiting = pending.revision } } else null,
         };
-        shown.drew(visible);
-        self.drawn_pick = if (shown.seen == .drawn) pick else null;
     }
 
     pub fn current(self: *Menu, source: Source) ?*commands.Shown {
@@ -48,15 +76,18 @@ pub const Menu = struct {
     }
 
     pub fn closeIfDrawn(self: *Menu, source: Source) bool {
-        const drawn = if (self.drawn_pick) |pick| switch (source) {
+        const drawn = if (self.drawnPick()) |pick| switch (source) {
             .draft => |draft| pick.revision == draft.revision,
             else => false,
         } else false;
+        const pending = source == .draft and if (self.painted) |last| switch (last.content) {
+            .pick => false,
+            .waiting => |revision| revision == source.draft.revision,
+        } else false;
         const current_list = self.current(source);
         const shown = current_list orelse if (drawn) (if (self.shown) |*list| list else null) else null;
-        const list = shown orelse return false;
-        list.close();
-        self.drawn_pick = null;
+        if (shown) |list| list.close() else if (!pending) return false;
+        self.painted = null;
         if (source == .draft) self.closed_draft_revision = source.draft.revision;
         return true;
     }
@@ -91,18 +122,19 @@ pub const Menu = struct {
         shown.highlight = taken.pick.index;
         return shown;
     }
-
-    pub fn reset(self: *Menu) void {
-        self.shown = null;
-        self.drawn_pick = null;
-        self.closed_draft_revision = null;
-    }
 };
+
+fn waiting(source: Source) bool {
+    return switch (source) {
+        .draft => |draft| draft.skills.waiting(draft.bytes, draft.caret, draft.context),
+        else => false,
+    };
+}
 
 fn build(rows: *skills.Rows, previous: ?commands.Shown, source: Source) ?commands.Shown {
     return switch (source) {
         .none => null,
-        .draft => |draft| draft.skills.shown(rows, draft.bytes, draft.caret, draft.revision, draft.context, previous),
+        .draft => |draft| if (waiting(source)) null else draft.skills.shown(rows, draft.bytes, draft.caret, draft.revision, draft.context, previous),
         .requests => |requests| commands.Shown.nextOf(previous, requests.revision, requests.source, requests.list),
     };
 }
@@ -124,14 +156,14 @@ const MenuTest = struct {
         @memset(std.mem.asBytes(&self.menu.rows), 0);
         self.load(&entries);
         self.source = self.draft("use /re and /re", "use /re".len, 7);
-        const shown = self.menu.frame(self.source).?;
+        const shown = self.menu.frame(self.source).?.ranked;
         self.first_pick = shown.pick(0);
         switch (start) {
-            .none => self.menu.reset(),
-            .hidden => self.menu.drew(false, self.first_pick),
-            .drawn => self.menu.drew(true, self.first_pick),
+            .none => self.menu = .{},
+            .hidden => self.menu.drew(0, .{ .ranked = shown }),
+            .drawn => self.menu.drew(1, .{ .ranked = shown }),
             .closed => {
-                self.menu.drew(true, self.first_pick);
+                self.menu.drew(1, .{ .ranked = shown });
                 std.debug.assert(self.menu.closeIfDrawn(self.source));
             },
         }
@@ -149,7 +181,7 @@ const MenuTest = struct {
     }
 
     fn draw(self: *MenuTest, visible: bool) void {
-        if (self.menu.frame(self.source)) |shown| self.menu.drew(visible, shown.pick(shown.highlight));
+        if (self.menu.frame(self.source)) |presented| self.menu.drew(if (visible) 1 else 0, presented);
     }
 
     fn requests(revision: u64, source: u64, reversed: bool) Source {
@@ -239,7 +271,7 @@ test "slash_menu sequence domain crosses every starting visibility with menu eve
                     }
                     how = .{ .pick = pressed };
                 },
-                .reset => held.menu.reset(),
+                .reset => held.menu = .{},
             }
             const accepted = held.menu.accepting(held.source, how);
             try std.testing.expectEqual(case.accepted[column], if (accepted) |taken| taken.pick.index else null);
@@ -250,7 +282,7 @@ test "slash_menu sequence domain crosses every starting visibility with menu eve
             }
             if (case.event == .reset) {
                 try std.testing.expect(held.menu.shown == null);
-                try std.testing.expect(held.menu.drawn_pick == null);
+                try std.testing.expect(held.menu.drawnPick() == null);
             }
         }
     }
@@ -260,13 +292,13 @@ test "slash_menu Enter follows edits and pending arrows while Tab keeps the last
     for ([_]bool{ false, true }) |wheel| {
         var held: MenuTest = undefined;
         held.init(.drawn);
-        const drawn = held.menu.drawn_pick.?;
+        const drawn = held.menu.drawnPick().?;
         if (wheel) held.menu.shown.?.move(true) else held.menu.current(held.source).?.move(true);
         const enter = held.menu.accepting(held.source, .enter).?;
         const tab = held.menu.accepting(held.source, .{ .pick = drawn }).?;
         try std.testing.expectEqual(@as(usize, 1), enter.pick.index);
         try std.testing.expectEqual(@as(usize, 0), tab.pick.index);
-        try std.testing.expectEqual(drawn, held.menu.drawn_pick.?);
+        try std.testing.expectEqual(drawn, held.menu.drawnPick().?);
         const selected = held.menu.accept(held.source, enter);
         try std.testing.expectEqualStrings("/review", selected.list.entries[selected.highlight].shown);
         held.source = held.draft("use /rev and /re", "use /rev".len, 8);
@@ -276,7 +308,7 @@ test "slash_menu Enter follows edits and pending arrows while Tab keeps the last
         const current = held.menu.accept(held.source, edited);
         try std.testing.expectEqualStrings("/review", current.list.entries[0].shown);
         held.draw(true);
-        try std.testing.expect(held.menu.accepting(held.source, .{ .pick = held.menu.drawn_pick.? }) != null);
+        try std.testing.expect(held.menu.accepting(held.source, .{ .pick = held.menu.drawnPick().? }) != null);
     }
 }
 
@@ -289,7 +321,7 @@ test "slash_menu acceptance is pure and materializes an edited winner absent fro
     try std.testing.expectEqualStrings("/recap", held.menu.shown.?.list.entries[0].shown);
     const before = held.menu.shown.?;
     const before_text = held.menu.rows.text;
-    const before_pick = held.menu.drawn_pick;
+    const before_pick = held.menu.drawnPick();
     held.source = held.draft("use /rev", "use /rev".len, 9);
     var decision: ?Accepted = null;
     for (0..3) |_| {
@@ -297,7 +329,7 @@ test "slash_menu acceptance is pure and materializes an edited winner absent fro
         try std.testing.expectEqual(@as(usize, 0), decision.?.pick.index);
         try std.testing.expect(held.menu.accepting(held.source, .{ .pick = before_pick.? }) == null);
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&before_text), std.mem.asBytes(&held.menu.rows.text));
-        try std.testing.expectEqualDeep(before_pick, held.menu.drawn_pick);
+        try std.testing.expectEqualDeep(before_pick, held.menu.drawnPick());
         const after = held.menu.shown.?;
         try std.testing.expectEqual(before.revision, after.revision);
         try std.testing.expectEqual(before.source, after.source);
@@ -339,7 +371,7 @@ test "slash_menu close persists until edit and reopens hidden before a frame dra
             held.draw(true);
             try std.testing.expect(held.menu.accepting(held.source, .enter) != null);
         }
-        held.menu.reset();
+        held.menu = .{};
         try std.testing.expect(held.menu.current(held.source) == null);
         try std.testing.expect(held.menu.accepting(held.source, .{ .pick = held.first_pick }) == null);
         held.draw(false);
@@ -358,7 +390,7 @@ test "slash_menu close authority survives refresh navigation and repaint in ever
         errdefer std.debug.print("menu sequence {any}\n", .{sequence});
         var held: MenuTest = undefined;
         held.init(.drawn);
-        const old_pick = held.menu.drawn_pick.?;
+        const old_pick = held.menu.drawnPick().?;
         var refreshed = false;
         var closed = false;
         for (sequence) |event| {
@@ -390,7 +422,7 @@ test "slash_menu close authority survives refresh navigation and repaint in ever
 test "slash_menu close refuses an undrawn or edited replacement after refresh" {
     var held: MenuTest = undefined;
     held.init(.drawn);
-    const old_pick = held.menu.drawn_pick.?;
+    const old_pick = held.menu.drawnPick().?;
     held.load(&.{.{ .name = "renew", .description = "New rows" }});
     held.source = held.draft("use /ren and /re", "use /ren".len, 8);
     try std.testing.expect(held.menu.current(held.source) == null);
@@ -407,7 +439,7 @@ test "slash_menu changed skill rows refuse every acceptance until repaint includ
     for ([_]bool{ false, true }) |edit| {
         var held: MenuTest = undefined;
         held.init(.drawn);
-        const drawn = held.menu.drawn_pick.?;
+        const drawn = held.menu.drawnPick().?;
         held.load(&.{.{ .name = "renew", .description = "Replacement source" }});
         if (edit) held.source = held.draft("use /ren and /re", "use /ren".len, 8);
         try std.testing.expect(held.menu.accepting(held.source, .enter) == null);
@@ -431,7 +463,7 @@ test "slash_menu caret moves retain only the same word's drawn authority" {
     held.draw(true);
     held.menu.current(held.source).?.move(true);
     held.draw(true);
-    const drawn = held.menu.drawn_pick.?;
+    const drawn = held.menu.drawnPick().?;
     for ("a /".len.."a /re".len + 1) |caret| {
         held.source.draft.caret = caret;
         const accepted = held.menu.accepting(held.source, .{ .pick = drawn }).?;
@@ -441,7 +473,7 @@ test "slash_menu caret moves retain only the same word's drawn authority" {
     try std.testing.expect(held.menu.accepting(held.source, .enter) == null);
     try std.testing.expect(held.menu.accepting(held.source, .{ .pick = drawn }) == null);
     held.draw(true);
-    const second = held.menu.drawn_pick.?;
+    const second = held.menu.drawnPick().?;
     try std.testing.expect(second.source != drawn.source);
     try std.testing.expectEqual(@as(usize, 0), second.index);
     try std.testing.expect(held.menu.accepting(held.source, .{ .pick = second }) != null);
@@ -459,7 +491,7 @@ test "slash_menu effort model changes are new hidden lists until drawn" {
         held.draw(true);
         held.menu.shown.?.highlight = held.menu.shown.?.list.count - 1;
         held.draw(true);
-        const drawn = held.menu.drawn_pick.?;
+        const drawn = held.menu.drawnPick().?;
         try std.testing.expectEqualStrings("default", held.menu.shown.?.list.entries[drawn.index].word);
         held.source.draft.context.model = after;
         const same = std.mem.eql(u8, before, after);
@@ -489,7 +521,7 @@ test "slash_menu empty draft requests preserve pending selection and reject repl
     held.source = MenuTest.requests(7, 90, false);
     try std.testing.expect(held.menu.accepting(held.source, .enter) == null);
     held.draw(true);
-    const drawn = held.menu.drawn_pick.?;
+    const drawn = held.menu.drawnPick().?;
     held.menu.current(held.source).?.move(true);
     const taken = held.menu.accepting(held.source, .enter).?;
     try std.testing.expectEqual(@as(usize, 1), taken.pick.index);
@@ -513,9 +545,9 @@ test "slash_menu empty draft requests preserve pending selection and reject repl
     try std.testing.expect(held.menu.current(held.source) == null);
     held.draw(true);
     try std.testing.expect(held.menu.accepting(held.source, .enter) != null);
-    held.menu.reset();
+    held.menu = .{};
     try std.testing.expect(held.menu.shown == null);
-    try std.testing.expect(held.menu.drawn_pick == null);
+    try std.testing.expect(held.menu.drawnPick() == null);
 }
 
 test "slash_menu exact first ranking and name and description match spans survive acceptance" {
@@ -543,7 +575,7 @@ test "slash_menu exact first ranking and name and description match spans surviv
     for (names, marks, 0..) |name, mark, index| {
         try std.testing.expectEqualStrings(name, held.menu.shown.?.list.entries[index].shown);
         try std.testing.expectEqualDeep(mark, held.menu.shown.?.list.entries[index].matches);
-        var pressed = held.menu.drawn_pick.?;
+        var pressed = held.menu.drawnPick().?;
         pressed.index = index;
         const accepted = held.menu.accepting(held.source, .{ .pick = pressed }).?;
         const shown = held.menu.accept(held.source, accepted);
@@ -576,15 +608,18 @@ test "slash_menu every caret and skill preview preserves rows whenever drawn aut
                 }
                 held.source = held.draft(draft, from, 7);
                 held.source.draft.context.model = "gpt-5.5";
-                const before = held.menu.frame(held.source) orelse continue;
+                const before = switch (held.menu.frame(held.source) orelse continue) {
+                    .waiting => continue,
+                    .ranked => |shown| shown,
+                };
                 before.highlight = before.list.count - 1;
-                held.menu.drew(true, before.pick(before.highlight));
+                held.menu.drew(1, .{ .ranked = before });
                 for (0..draft.len + 1) |to| {
                     errdefer std.debug.print("slash_menu caret preview={s} draft={s} from={d} to={d}\n", .{ @tagName(preview), draft, from, to });
                     held.source.draft.caret = to;
                     const token = held.menu.accepting(held.source, .enter) orelse continue;
                     var other: Menu = .{};
-                    const after = other.frame(held.source).?;
+                    const after = other.frame(held.source).?.ranked;
                     after.highlight = token.pick.index;
                     try std.testing.expectEqual(before.source, token.pick.source);
                     try std.testing.expectEqual(before.highlight, token.pick.index);
@@ -673,14 +708,14 @@ test "slash_menu runtime baseline sequences preserve exact first rows and drawn 
             held.init(.none);
             held.load(&entries);
             held.source = held.draft("Use /re", "Use /re".len, 1);
-            const shown = held.menu.frame(held.source).?;
+            const shown = held.menu.frame(held.source).?.ranked;
             const drawn = shown.pick(0);
             switch (start) {
-                .none => held.menu.reset(),
-                .hidden => held.menu.drew(false, drawn),
-                .drawn => held.menu.drew(true, drawn),
+                .none => held.menu = .{},
+                .hidden => held.menu.drew(0, .{ .ranked = shown }),
+                .drawn => held.menu.drew(1, .{ .ranked = shown }),
                 .closed => {
-                    held.menu.drew(true, drawn);
+                    held.menu.drew(1, .{ .ranked = shown });
                     shown.close();
                 },
             }

@@ -83,6 +83,7 @@ home: []const u8 = "",
 session: status.Session = undefined,
 ready: bool = false,
 read_failed: bool = false,
+capture_failed: bool = false,
 panel: Panel = .{ .props = .{ .title = "Chat", .action_gap = 1, .natural_height = true, .top_rule = false } },
 fields: [rename_row]Panel.Field = undefined,
 actions: [3][]const u8 = undefined,
@@ -202,6 +203,11 @@ fn cancelEdit(self: *Self) void {
     self.pasting = false;
 }
 
+pub fn capture(self: *Self, outcome: enum { failed, retained, shown }) void {
+    self.capture_failed = outcome == .failed;
+    if (outcome == .shown and !self.hasChoice() and self.pending == null) self.refresh();
+}
+
 pub fn refresh(self: *Self) void {
     self.closeStandaloneChoice();
     self.readSession();
@@ -211,11 +217,8 @@ fn readSession(self: *Self) void {
     self.cancelEdit();
     self.backend.read(self.backend.context, &self.session) catch {
         self.read_failed = true;
-        self.ready = false;
-        self.failures[0] = " · couldn't read chat";
         return;
     };
-    if (self.read_failed) self.failures[0] = null;
     self.read_failed = false;
     self.ready = true;
 }
@@ -442,6 +445,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (was_pending) ctx.redraw = true;
         return;
     }
+    if (!self.ready and self.standalone == null) {
+        ctx.consume_event = true;
+        return;
+    }
     if (input == .paste_start) self.pasting = true;
     defer if (input == .paste_end) {
         self.pasting = false;
@@ -591,6 +598,18 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     self.bind();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.bodyWidget());
+    if (!self.ready) {
+        const caps = self.backend.caps(self.backend.context);
+        const notice: Footer = .{
+            .left = if (self.read_failed or self.capture_failed) "Couldn't read chat" else if (caps.unicode) "Loading…" else "Loading...",
+            .right = "",
+            .left_inset = 3,
+            .style = widget_style.of(caps, .{ .colour = .quiet }),
+        };
+        var surface = try notice.widget().draw(ctx);
+        surface.widget = self.bodyWidget();
+        return surface;
+    }
     const name = try safe(ctx.arena, self.title());
     var panel_props = self.panel.props;
     panel_props.title = if (show_title) name else "";
@@ -648,11 +667,14 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const caps = self.backend.caps(self.backend.context);
     const name = try safe(ctx.arena, self.title());
+    const refresh_label = if (caps.unicode) " Couldn't refresh · esc " else " Couldn't refresh . esc ";
+    const show_refresh = self.ready and (self.capture_failed or self.read_failed) and
+        ctx.max.size().width >= ctx.stringWidth(refresh_label) + 2;
     // Only the labels: on the composer box's bottom edge the chat chrome turns the ground around them into the box's line,
     // leaving one ground cell either side of each, so the name starts two cells in and esc ends one cell early.
     const footer: Footer = .{
         .left = try Panel.displayText(ctx.arena, name, caps.unicode),
-        .right = "esc ",
+        .right = if (show_refresh) refresh_label else "esc ",
         .left_inset = 2,
         .style = widget_style.of(caps, .{ .colour = .quiet }),
     };
@@ -1451,9 +1473,8 @@ test "Chat info Context appears only for measured estimates regardless of work o
     };
     fixture.fail_read = true;
     page.refresh();
-    const unavailable = try dumpWidget(page.bodyWidget(), arena.allocator(), 99, 14);
-    try std.testing.expect(std.mem.indexOf(u8, unavailable, "Context") == null);
-    try std.testing.expect(std.mem.indexOf(u8, unavailable, "unknown") == null);
+    const retained = try dumpWidget(page.bodyWidget(), arena.allocator(), 99, 14);
+    try std.testing.expect(std.mem.indexOf(u8, retained, "31,200 of 244,800") != null);
 }
 
 test "SUI-171 Chat info Context shows the Host reported threshold" {
