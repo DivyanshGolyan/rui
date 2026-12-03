@@ -83,7 +83,7 @@ test "CLI-32 unconfirmed handover preserves exit certainty" {
         .{ .outcome = .{ .refused = .{ .stage = .starting, .failure = @import("start_report.zig").Failure.init(.settings_invalid, "start refused") } }, .status = null },
     };
     for (cases) |case| try std.testing.expectEqual(case.status, handover(case.outcome));
-    for (std.enums.values(activation.Limitation)) |limitation| try std.testing.expectEqual(@as(?Status, null), handover(.{ .unsupported = limitation }));
+    for (std.enums.values(activation.Limitation)) |limitation| try std.testing.expectEqual(@as(?Status, null), handover(.{ .unsupported = .of(limitation) }));
     for (std.enums.values(activation.TargetStep)) |step| try std.testing.expectEqual(@as(?Status, null), handover(.{ .target_unusable = step }));
     for (std.enums.values(activation.Stage)) |stage| {
         const effect: activation.EffectTag = switch (stage) {

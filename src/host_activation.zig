@@ -17,6 +17,21 @@ pub const Limitation = enum {
     not_start_eligible,
 };
 
+/// Why a Host was left running: the rule that held it back, and the check's own
+/// cause (an error name or the identity fact that differed) when one refused.
+pub const Unsupported = struct {
+    limitation: Limitation,
+    cause: protocol.Bounded(64) = .{},
+
+    pub fn of(limitation: Limitation) Unsupported {
+        return .{ .limitation = limitation };
+    }
+
+    pub fn because(limitation: Limitation, cause: []const u8) Unsupported {
+        return .{ .limitation = limitation, .cause = protocol.Bounded(64).from(cause[0..@min(cause.len, 64)]) catch unreachable };
+    }
+};
+
 pub const Stage = enum { stopping, awaiting_retirement, starting, verifying };
 
 pub const TargetStep = enum { resolving, checking };
@@ -51,7 +66,7 @@ pub const Outcome = union(enum) {
     already_ready: struct { instance: protocol.InstanceId, pid: c_int },
     ready: struct { instance: protocol.InstanceId, pid: c_int },
     client_incompatible: c_int,
-    unsupported: Limitation,
+    unsupported: Unsupported,
     replacement_observed,
     cancelled,
     faulted: struct { effect: EffectTag, cause: protocol.Bounded(64) },
@@ -129,8 +144,8 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
         .{ .selected = .{ .outcome = .superseded }, .step = .attach },
         .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach },
         .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach },
-        .{ .selected = .{ .outcome = .{ .unsupported = .not_start_eligible } }, .step = .keep_incompatible },
-        .{ .selected = .{ .outcome = .{ .unsupported = .inaccessible } }, .step = .keep_incompatible },
+        .{ .selected = .{ .outcome = .{ .unsupported = .of(.not_start_eligible) } }, .step = .keep_incompatible },
+        .{ .selected = .{ .outcome = .{ .unsupported = .of(.inaccessible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .target_unusable = .checking } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .cancelled }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .refused = .{ .stage = .checking, .failure = start_report.Failure.init(.settings_invalid, "refused") } } }, .step = .report },
@@ -188,7 +203,7 @@ pub const Same = struct { running: Running, settings: ?settings_handoff.Digest }
 pub const Facts = struct {
     eligibility: union(enum) {
         absent,
-        unsupported: Limitation,
+        unsupported: Unsupported,
         managed: struct {
             order: std.math.Order,
             environment_parses: bool,
@@ -238,7 +253,7 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
     if (facts.census == .replaced) return .{ .done = .replacement_observed };
     if (cancelled and facts.same_executable == null) return .{ .done = .cancelled };
     if (managed.order == .gt) return .{ .done = .superseded };
-    if (!managed.environment_parses) return .{ .done = .{ .unsupported = .configuration_unavailable } };
+    if (!managed.environment_parses) return .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
     if (facts.target_failed) |step| return .{ .done = .{ .target_unusable = step } };
     const same = facts.same_executable orelse return .resolve_target;
     var running: ?Same = null;
@@ -247,12 +262,12 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
         .changed => return .{ .done = .replacement_observed },
         .same => |value| if (value.settings == null) return .{ .done = .{ .already_ready = value.running } } else value,
     };
-    if (!(facts.sources orelse return .reconstruct_sources)) return .{ .done = .{ .unsupported = .configuration_unavailable } };
+    if (!(facts.sources orelse return .reconstruct_sources)) return .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
     const checked: settings_handoff.Digest = switch (facts.check orelse return .check_target) {
         .cancelled => return .{ .done = .cancelled },
         .unavailable => return .{ .done = .{ .target_unusable = .checking } },
         .refused => |failure| return .{ .done = .{ .refused = .{ .stage = .checking, .failure = failure } } },
-        .untyped, .bad_frame => return .{ .done = .{ .unsupported = .target_capability } },
+        .untyped, .bad_frame => return .{ .done = .{ .unsupported = .of(.target_capability) } },
         .ok => |digest| digest,
     };
     if (running) |same_host| if (std.mem.eql(u8, &same_host.settings.?, &checked)) return .{ .done = .{ .already_ready = same_host.running } };
@@ -264,7 +279,7 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
     }
     switch (facts.snapshot orelse return .snapshot) {
         .unreadable => return .{ .done = .{ .unconfirmed = .stopping } },
-        .changed => return .{ .done = .{ .unsupported = .configuration_unavailable } },
+        .changed => return .{ .done = .{ .unsupported = .of(.configuration_unavailable) } },
         .same => {},
     }
     switch (facts.stop orelse return .stop) {
@@ -364,7 +379,7 @@ pub fn words(outcome: Outcome) []const u8 {
         .already_ready => "already on selected build",
         .ready => "restarted",
         .client_incompatible => "restarted; client incompatible",
-        .unsupported => |limitation| switch (limitation) {
+        .unsupported => |held| switch (held.limitation) {
             .inaccessible => "Host inaccessible",
             .incompatible => "Host protocol unsupported",
             .ownership_status => "Host status unavailable",
@@ -540,16 +555,16 @@ const sh60 = struct {
         .{ .outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 42 } }, .category = .current, .guides = false, .safe = true },
         .{ .outcome = .{ .ready = .{ .instance = @splat(2), .pid = 43 } }, .category = .restarted, .guides = false, .safe = true },
         .{ .outcome = .{ .client_incompatible = 44 }, .category = .restarted, .guides = false, .safe = false },
-        .{ .outcome = .{ .unsupported = .inaccessible }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .incompatible }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .ownership_status }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .ownership_observation }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .ownership_directory_unavailable }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .ownership_directory_mismatch }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .ownership_confirmation }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .application_owned }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .configuration_unavailable }, .category = .skipped, .guides = true, .safe = true },
-        .{ .outcome = .{ .unsupported = .target_capability }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.inaccessible) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.incompatible) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.ownership_status) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.ownership_observation) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.ownership_directory_unavailable) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.ownership_directory_mismatch) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.ownership_confirmation) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.application_owned) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.configuration_unavailable) }, .category = .skipped, .guides = true, .safe = true },
+        .{ .outcome = .{ .unsupported = .of(.target_capability) }, .category = .skipped, .guides = true, .safe = true },
         .{ .outcome = .replacement_observed, .category = .failed, .guides = true, .safe = false },
         .{ .outcome = .cancelled, .category = .failed, .guides = true, .safe = true },
         .{ .outcome = .{ .faulted = .{ .effect = .resolve_target, .cause = fault_cause } }, .category = .failed, .guides = true, .safe = true },
@@ -640,7 +655,7 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
     }
 
     const ready: Outcome = .{ .ready = .{ .instance = @splat(1), .pid = 42 } };
-    const unrelated: Line = .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .application_owned } } };
+    const unrelated: Line = .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } };
     for ([_]@FieldType(Line, "place"){ .own, .unverified_store, .unlocated }) |place| {
         const concern: Line = .{ .place = place, .state = .{ .failed = sh60.entry_failure } };
         for ([_][2]Line{ .{ unrelated, concern }, .{ concern, unrelated } }) |lines| {
@@ -685,7 +700,7 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
         .{ .lines = &.{
             .{ .place = .own, .state = .{ .outcome = ready } },
             .{ .place = .own, .state = .{ .outcome = .{ .client_incompatible = 7 } } },
-            .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .application_owned } } },
+            .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } },
             .{ .place = .other, .state = .{ .outcome = .{ .already_ready = .{ .instance = @splat(3), .pid = 9 } } } },
         }, .restarted = 2, .current = 1, .skipped = 1, .guidance = .other_stores, .own = .{ .outcome = ready }, .safe = true },
         .{ .lines = &.{
@@ -789,7 +804,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
     const Eligibility_ = @FieldType(Facts, "eligibility");
     var eligibilities: [1 + std.enums.values(Limitation).len + 6]Eligibility_ = undefined;
     eligibilities[0] = .absent;
-    for (std.enums.values(Limitation), 1..) |reason, index| eligibilities[index] = .{ .unsupported = reason };
+    for (std.enums.values(Limitation), 1..) |reason, index| eligibilities[index] = .{ .unsupported = .because(reason, @tagName(reason)) };
     var index: usize = 1 + std.enums.values(Limitation).len;
     for ([_]std.math.Order{ .lt, .eq, .gt }) |order| for ([_]bool{ false, true }) |parses| {
         eligibilities[index] = .{ .managed = .{ .order = order, .environment_parses = parses } };
@@ -821,7 +836,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                     if (census == .replaced) break :expected .{ .done = .replacement_observed };
                     if (cancelled and same_executable == null) break :expected .{ .done = .cancelled };
                     if (managed.order == .gt) break :expected .{ .done = .superseded };
-                    if (!managed.environment_parses) break :expected .{ .done = .{ .unsupported = .configuration_unavailable } };
+                    if (!managed.environment_parses) break :expected .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
                     if (target_failed) |step| break :expected .{ .done = .{ .target_unusable = step } };
                     const same = same_executable orelse break :expected .resolve_target;
                     var running_same: ?@FieldType(fixture.Current, "same") = null;
@@ -830,12 +845,12 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                         .changed => break :expected .{ .done = .replacement_observed },
                         .same => |value| if (value.settings == null) break :expected .{ .done = .{ .already_ready = value.running } } else value,
                     };
-                    if (!(sources orelse break :expected .reconstruct_sources)) break :expected .{ .done = .{ .unsupported = .configuration_unavailable } };
+                    if (!(sources orelse break :expected .reconstruct_sources)) break :expected .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
                     const checked_digest: settings_handoff.Digest = switch (check orelse break :expected .check_target) {
                         .cancelled => break :expected .{ .done = .cancelled },
                         .unavailable => break :expected .{ .done = .{ .target_unusable = .checking } },
                         .refused => break :expected .{ .done = .{ .refused = .{ .stage = .checking, .failure = fixture.refusal } } },
-                        .untyped, .bad_frame => break :expected .{ .done = .{ .unsupported = .target_capability } },
+                        .untyped, .bad_frame => break :expected .{ .done = .{ .unsupported = .of(.target_capability) } },
                         .ok => |digest| digest,
                     };
                     if (running_same) |value| if (value.settings) |settings| {
@@ -849,7 +864,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                     }
                     switch (snapshot orelse break :expected .snapshot) {
                         .unreadable => break :expected .{ .done = .{ .unconfirmed = .stopping } },
-                        .changed => break :expected .{ .done = .{ .unsupported = .configuration_unavailable } },
+                        .changed => break :expected .{ .done = .{ .unsupported = .of(.configuration_unavailable) } },
                         .same => {},
                     }
                     break :expected .stop;

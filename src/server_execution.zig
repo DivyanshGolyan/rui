@@ -1,5 +1,6 @@
 const std = @import("std");
 const provider_route = @import("provider_route.zig");
+const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
@@ -325,6 +326,8 @@ test "MRF-14 a completion that never decoded its output records no evidence, so 
 const ProviderSlot = struct {
     owner: AttemptOwner,
     rejection: providers.Credential.Rejection = .settle,
+    /// The connection's own rules for reading a refused request; they live as long as the run's settings.
+    refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
 };
 
@@ -1427,7 +1430,7 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
             work.generation = null;
             continue;
         }
-        if (listingCredential(run, kind)) |credential| if (credential.leased()) {
+        if (slotConnection(run, kind)) |found| if (found.served.credential.leased()) {
             work.auth = .waiting;
             continue;
         };
@@ -1435,9 +1438,10 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
     }
 }
 
-fn listingCredential(run: *Run, kind: listing_slot.ListingSlot) ?providers.Credential {
-    const found = run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind) orelse return null;
-    return found.served.credential;
+/// The connection a listing slot reads for: its model list, or else its usage. Every request a slot sends takes its
+/// credential and headers from here, so a slot never sends a request as a connection other than the one it reads for.
+fn slotConnection(run: *Run, kind: listing_slot.ListingSlot) ?providers.Providers.Listed {
+    return run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind);
 }
 
 /// A device-code sign-in lists no models, so its connection's listing slot reads ChatGPT's usage endpoint instead: the
@@ -1481,8 +1485,8 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     defer headers.deinit();
     var source: ?store_module.ModelCatalogSource = null;
     var fields: [1]http.Field = undefined;
-    const request_fields: []const http.Field = if (listingCredential(run, kind)) |credential| fields: {
-        try credential.fields(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
+    const request_fields: []const http.Field = if (slotConnection(run, kind)) |found| fields: {
+        try found.served.requestHeaders(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
         work.credential = headers.takeCredential();
         break :fields headers.fields();
     } else fields: {
@@ -2641,7 +2645,7 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, slots: []Executi
     for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| {
         if (work.auth != .waiting) continue;
         work.auth = .requested;
-        worker.request(listingCredential(run, kind).?.signIn().?);
+        worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
         return true;
     }
     return false;
@@ -2774,7 +2778,7 @@ fn launchPreparedRequest(
     const served = run.settings.providers.get(request.provider).?;
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    served.credential.fields(served.endpoint, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
+    served.requestHeaders(served.endpoint, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
         request.deinit(run.shared.io, run.scratch_budget.?);
         run.shared.lifecycle.fenceDispatch("provider preparation", err);
         finishCustodyNow(run, slot);
@@ -2783,6 +2787,7 @@ fn launchPreparedRequest(
     moveSlot(run, slot, .provider, .{
         .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
         .rejection = served.credential.rejection(lease),
+        .refusals = if (served.policy) |own| own.refusals else &.{},
     });
     const active = &slot.provider;
     active.transfer.start(reactor, request, binding, .{
@@ -2883,7 +2888,7 @@ fn completeTransfer(
             if (evidence.disposition.answered()) {
                 answered_response = active.transfer.takeResponse();
                 const response = &answered_response.?;
-                error_response = model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, &workspace.provider_failure);
+                error_response = model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
                 if (error_response == .unreadable) stderr.print("rui: provider error capture unreadable for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(error_response.unreadable) });
             }
         },
@@ -3877,7 +3882,7 @@ test "HTTP error capture retires before execution custody" {
         Boundary.response_fd = response.file.handle;
         if (kind == 1) {
             response.length += 1;
-            const unreadable = model_adapter.interpretErrorResponse(&workspace.value.decode, slot.provider.transfer.codec(), io, response.file, response.length, 400, &workspace.value.provider_failure);
+            const unreadable = model_adapter.interpretErrorResponse(&workspace.value.decode, slot.provider.transfer.codec(), io, response.file, response.length, 400, &.{}, &workspace.value.provider_failure);
             try std.testing.expectEqual(execution.ErrorResponse{ .unreadable = error.ShortSealedRead }, unreadable);
         }
         completeTransfer(&run, workspace.value, &slot, .{

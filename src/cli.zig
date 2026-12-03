@@ -415,8 +415,8 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
         .incompatible => .incompatible,
         .access_failure => .access_failure,
     } else .store_unavailable;
-    var shown: codex_auth.Shown = undefined;
-    const account = if (reader != .command_line and readiness.get(provider_route.nameOf(.chatgpt)).usable()) accountDetails(init, &shown) else null;
+    var shown: [2]codex_auth.Shown = undefined;
+    const accounts: defaults_report.Accounts = if (reader != .command_line) accountsOf(init, &readiness, &shown) else .{};
     const facts: defaults_report.Facts = .{
         .changed = changed,
         .values = values,
@@ -425,7 +425,7 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
         .store_available = available_store != null,
         .readiness = &readiness,
         .host = report_host,
-        .account = account,
+        .accounts = accounts,
         .openai_key = overlay.key_source,
         .reader = reader,
         .names = signInNames(),
@@ -444,9 +444,17 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     try output.flush();
 }
 
-fn accountDetails(init: std.process.Init, shown: *codex_auth.Shown) ?defaults_report.Account {
+/// Reads each usable ChatGPT sign-in's account from its own credential file; `shown` holds the emails the result borrows.
+fn accountsOf(init: std.process.Init, readiness: *const provider_selection.Readinesses, shown: *[2]codex_auth.Shown) defaults_report.Accounts {
+    return .{
+        .plan = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) accountDetails(init, .chatgpt, &shown[0]) else null,
+        .device = if (readiness.get(provider_route.nameOf(.codex)).usable()) accountDetails(init, .codex, &shown[1]) else null,
+    };
+}
+
+fn accountDetails(init: std.process.Init, comptime provider: protocol.Provider, shown: *codex_auth.Shown) ?defaults_report.Account {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = signInPath(init, .chatgpt, &path_buffer) catch return null;
+    const path = signInPath(init, provider, &path_buffer) catch return null;
     codex_auth.localSignIn(path, codex_auth.nowSeconds(init.io), shown) catch return null;
     if (!shown.status.usable()) return null;
     var result: defaults_report.Account = .{ .email = shown.email.slice() };
@@ -470,12 +478,12 @@ fn signInNames() defaults_report.Names {
 }
 
 fn writeSignIns(init: std.process.Init, readiness: *const provider_selection.Readinesses) !void {
-    var shown: codex_auth.Shown = undefined;
-    const account = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) accountDetails(init, &shown) else null;
+    var shown: [2]codex_auth.Shown = undefined;
+    const accounts = accountsOf(init, readiness, &shown);
     var buffer: [1024]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const names = signInNames();
-    try defaults_report.writeSignIns(&output.interface, readiness, account, &names, null);
+    try defaults_report.writeSignIns(&output.interface, readiness, accounts, &names, null);
     try output.flush();
 }
 

@@ -30,12 +30,14 @@ const InlineInput = union(enum) {
 /// `render` is performed by the handler before the state is applied; the others are performed by `applyInline`.
 const InlineEffect = enum { open, promote, append, literal, overflow, unsupported_run, render, reset };
 const InlineOutcome = struct { state: InlineState, effect: InlineEffect };
-const LinkEvent = enum { start_text, start_local, start_bare, close_text, open_target, local_literal, end };
+const LinkEvent = enum { start_text, start_local, start_bare, close_text, open_target, open_angle, close_angle, local_literal, end };
 const Link = enum {
     none,
     text,
     text_closed,
     target,
+    angle_target,
+    angle_closed,
     bare,
     local,
     local_literal,
@@ -47,6 +49,8 @@ const Link = enum {
             .start_bare => if (link == .none) .bare else null,
             .close_text => if (link == .text) .text_closed else null,
             .open_target => if (link == .text_closed) .target else null,
+            .open_angle => if (link == .target) .angle_target else null,
+            .close_angle => if (link == .angle_target) .angle_closed else null,
             .local_literal => if (link == .local) .local_literal else null,
             .end => .none,
         };
@@ -759,16 +763,31 @@ fn linkByte(self: *Renderer, byte: u8) !void {
             self.moveLink(.open_target);
         } else return self.dropLink(byte),
         .target => switch (byte) {
+            '<' => if (self.link_len == self.link_text_end + 2) {
+                self.moveLink(.open_angle);
+            },
             '(' => self.link_depth += 1,
             ')' => if (self.link_depth == 0) {
                 const target = self.held[self.link_text_end + 2 .. self.link_len];
-                if (!TerminalText.linkTarget(target) and self.markdownLocalParts(target) == null and
-                    !(self.destination == .viewport and session_id.fromLink(target) != null)) return self.dropLink(byte);
-                return self.showText();
+                if (self.markdownLocalParts(target)) |parts| return self.showText(.{ .local = parts });
+                if (TerminalText.linkTarget(target) or (self.destination == .viewport and session_id.fromLink(target) != null)) {
+                    return self.showText(.{ .address = target });
+                }
+                return self.dropLink(byte);
             } else {
                 self.link_depth -= 1;
             },
             else => if (byte <= ' ' or byte == 0x7f or byte == '[') return self.dropLink(byte),
+        },
+        .angle_target => switch (byte) {
+            '>' => self.moveLink(.close_angle),
+            else => if (byte < ' ' or byte == 0x7f or byte == '<') return self.dropLink(byte),
+        },
+        .angle_closed => {
+            if (byte != ')') return self.dropLink(byte);
+            const target = self.held[self.link_text_end + 3 .. self.link_len - 1];
+            const parts = self.markdownLocalParts(target) orelse return self.dropLink(byte);
+            return self.showText(.{ .local = parts });
         },
     }
     if (self.link_len == self.held.len) return self.dropLink(byte);
@@ -930,14 +949,10 @@ fn localEnds(byte: u8) bool {
     return byte == ' ' or byte == '\t' or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
 }
 
-fn showText(self: *Renderer) !void {
+fn showText(self: *Renderer, target: Target) !void {
     const text_end = self.link_text_end;
-    const length = self.link_len;
     self.releaseHeld(.end);
-    const target = self.held[text_end + 2 .. length];
-    if (self.markdownLocalParts(target)) |parts| {
-        try self.openTarget(.{ .local = parts });
-    } else try self.openTarget(.{ .address = target });
+    try self.openTarget(target);
     for (self.held[1..text_end]) |byte| try self.prose(byte);
     try self.closeLink();
 }
@@ -1715,6 +1730,11 @@ test "content_link_render SUI-26 link targets and labels" {
     {
         const long = "https://" ++ @as([TerminalText.max_link_bytes]u8, @splat('a'));
         try expectRendered(long ++ " ok", long ++ " ok");
+        const angle_label = @as([fence_limit - "[](</tmp/ok>".len]u8, @splat('a'));
+        const after = " " ++ comptime linked("file:///tmp/next", "next");
+        try expectRendered("[" ++ angle_label ++ "](</tmp/ok>) [next](/tmp/next)", comptime linked("file:///tmp/ok", &angle_label) ++ after);
+        const overflow = "[" ++ angle_label ++ "b](</tmp/ok>)";
+        try expectRendered(overflow ++ " [next](/tmp/next)", overflow ++ after);
         const text = @as([fence_limit - "[](https://x)".len + 1]u8, @splat('a'));
         try expectRendered("[" ++ text ++ "](https://x)", comptime linked("https://x", &text));
         try expectRendered("[" ++ text ++ "a](https://x)", "[" ++ text ++ "a](" ++ comptime linked("https://x", "https://x") ++ ")");
@@ -1759,6 +1779,11 @@ test "content_link_render SUI-26 link targets and labels" {
         }) |case| try expectRendered(case[0] ++ " /tmp/ok;", case[1] ++ " " ++ comptime linked("file:///tmp/ok", "/tmp/ok") ++ ";");
     }
     {
+        try expectRendered("[x](</tmp/a\x1b>)", "[x](</tmp/a\\x1b>)");
+        try expectRendered("[x](</tmp/a\u{202e}>)", "[x](</tmp/a\\u202e>)");
+        const angle_body = @as([TerminalText.max_link_bytes - "file:///".len]u8, @splat('a'));
+        try expectRendered("[x](</" ++ angle_body ++ ">)", comptime linked("file:///" ++ angle_body, "x"));
+        try expectRendered("[x](</" ++ angle_body ++ "a>)", "[x](</" ++ angle_body ++ "a>)");
         const prefix = "file:///home/a%20%C3%A9/";
         const body = @as([TerminalText.max_link_bytes - prefix.len]u8, @splat('a'));
         try expectRenderedHome("~/" ++ body ++ ";", comptime linked(prefix ++ body, "~/" ++ body) ++ ";", "/home/a é");
@@ -1794,6 +1819,12 @@ test "content_link_render SUI-26 link targets and labels" {
         const cases = [_]struct { input: []const u8, home: []const u8, output: []const u8 }{
             .{ .input = "[here](~/é(a):2), [web](https://x) /tmp/z;", .home = "/home/test", .output = comptime linked("file:///home/test/%C3%A9%28a%29", "here") ++ ", " ++ linked("https://x", "web") ++ " " ++ linked("file:///tmp/z", "/tmp/z") ++ ";" },
             .{ .input = "[x](/tmp/a:12:3) [y](/tmp/a:abc)", .home = "", .output = comptime linked("file:///tmp/a", "x") ++ " " ++ linked("file:///tmp/a%3Aabc", "y") },
+            .{ .input = "[design sketch](</tmp/Session retry.md>)", .home = "", .output = comptime linked("file:///tmp/Session%20retry.md", "design sketch") },
+            .{ .input = "[note](</tmp/My [draft].md>)", .home = "", .output = comptime linked("file:///tmp/My%20%5Bdraft%5D.md", "note") },
+            .{ .input = "[x](<~/a (b):12:3>)", .home = "/home/test", .output = comptime linked("file:///home/test/a%20%28b%29", "x") },
+            .{ .input = "[x](<//host/a>) [y](<./a>)", .home = "", .output = "[x](<//host/a>) [y](<./a>)" },
+            .{ .input = "[x](</tmp/a b> title) [ok](/tmp/ok)", .home = "", .output = "[x](</tmp/a b> title) " ++ comptime linked("file:///tmp/ok", "ok") },
+            .{ .input = "[x](</tmp/a b", .home = "", .output = "[x](</tmp/a b" },
             .{ .input = "[x](~/a)", .home = "", .output = "[x](~/a)" },
             .{ .input = "[x](//host/a) [x](./a)", .home = "/home/test", .output = "[x](//host/a) [x](./a)" },
             .{ .input = "[Tool loading docs](/Users/divyanshgolyan/code/personal/rui/docs/using-rui.md:316)", .home = "", .output = comptime linked("file:///Users/divyanshgolyan/code/personal/rui/docs/using-rui.md", "Tool loading docs") },

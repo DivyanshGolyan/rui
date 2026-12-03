@@ -1,6 +1,7 @@
 const std = @import("std");
 const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
+const connection = @import("connection.zig");
 const execution = @import("execution.zig");
 const failure_report = @import("failure_report.zig");
 const json = @import("codecs/json.zig");
@@ -27,7 +28,20 @@ pub const ProviderFailure = struct {
     }
 };
 
-pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, body: std.Io.File, length: u64, status: u16, failure: *ProviderFailure) execution.ErrorResponse {
+/// The first of a connection's own refusal rules that names this status and a text found in the body.
+fn configuredRefusal(rules: []const connection.RefusalRule, status: u16, bytes: []const u8) ?execution.ErrorResponse {
+    for (rules) |rule| {
+        if (rule.status != status or std.mem.indexOf(u8, bytes, rule.body_contains) == null) continue;
+        return switch (rule.means) {
+            .sign_in_required => .{ .credential = .sign_in_required },
+            .key_rejected => .{ .credential = .key_rejected },
+            .refused_for_access => .{ .refusal = .model_unavailable },
+        };
+    }
+    return null;
+}
+
+pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, body: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, failure: *ProviderFailure) execution.ErrorResponse {
     failure.clear();
     if (status < 400 or status >= 600) return .ordinary;
     const bytes = pages.mapReadOnly(io, body, length) catch |err| return .{ .unreadable = switch (err) {
@@ -39,6 +53,10 @@ pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, bod
     codecs.classify(codec, &decode.classify, bytes, found);
     readReport(&failure.report, bytes, found.report);
     failure.refusal = found.refusal;
+    if (configuredRefusal(rules, status, bytes)) |configured| {
+        if (configured == .refusal) failure.refusal = configured.refusal;
+        return configured;
+    }
     if (codecs.effortChangeRefused(codec, &decode.classify, status, bytes)) return .effort_change_refused;
     if (status == 429) if (found.refusal) |refusal| if (transport_policy.Quota.admits(refusal)) {
         return .{ .quota = .{ .refusal = refusal, .resets_at = found.resets_at } };
@@ -800,7 +818,7 @@ fn classifyForTesting(tmp: *std.testing.TmpDir, codec: protocol.Codec, body: []c
     const file = try tmp.dir.createFile(std.testing.io, "error-body", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
     try file.writeStreamingAll(std.testing.io, body);
-    out.response = classify(&testing_decode, codec, std.testing.io, file, length, status, &out.failure);
+    out.response = classify(&testing_decode, codec, std.testing.io, file, length, status, &.{}, &out.failure);
 }
 
 fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
