@@ -551,24 +551,33 @@ test "a Store at the maximum path backs itself up before a migration" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const baseline = store_schema.migration_baseline;
+    var fixture = try @import("../history.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
+    defer fixture.deinit();
     var store_buffer: [protocol.max_store_bytes]u8 = undefined;
     const store_path = try createMaximumCanonicalStore(&tmp, &store_buffer);
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}{s}", .{ store_path, platform.database_suffix });
     try std.testing.expectEqual(@as(usize, platform.max_database_path_bytes), database.len);
     {
-        var storage: Store = undefined;
-        try opening.open(&storage, io, database, store_path);
-        defer storage.close() catch unreachable;
-        _ = try configureTestSession(&storage, "migration-session");
+        const selector = try sqlite.prepare(fixture.raw.?, "UPDATE store_meta SET meta_value=?1 WHERE meta_key='store_selector'");
+        defer _ = c.sqlite3_finalize(selector);
+        try sqlite.bindText(selector, 1, store_path);
+        try sqlite.expectDone(selector);
     }
-    const raw = try openRaw(database);
-    defer _ = c.sqlite3_close(raw);
-    try sqlite.exec(raw, "UPDATE store_meta SET meta_value='7' WHERE meta_key='format';PRAGMA user_version=7");
-    try std.testing.expectError(error.MigrationBrokeForeignKey, store_schema.migrate(io, raw, store_path, 7, &.{.{ .from = 7, .sqlite = &.{"DELETE FROM session"}, .mysql = &.{} }}, null));
+    fixture.deinit();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.rename(fixture.path(), cwd, database, io);
+
+    var storage: Store = undefined;
+    try opening.open(&storage, io, database, store_path);
+    defer storage.close() catch unreachable;
+    try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
     var backup_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const backup = try std.fmt.bufPrint(&backup_buffer, "{s}/rui.backup", .{store_path});
-    try std.testing.expect((try std.Io.Dir.cwd().statFile(io, backup, .{})).size > 0);
+    const raw = try openRaw(backup);
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(baseline, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
 }
 
 fn objectSql(comptime name: []const u8) [:0]const u8 {
@@ -772,4 +781,110 @@ test "schema 88 creator migration names the Session that sent each Session's fir
     try std.testing.expect(try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE source_kind=2 AND sender_session_ref IS NOT NULL") > 0);
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE (source_kind=2)<>(sender_session_ref IS NOT NULL)"));
     try store_schema.openExisting(std.testing.io, raw, root, null, null);
+}
+
+test "a migration requires a complete durable backup and can retry after backup failure" {
+    const io = std.testing.io;
+    const backup_name = "store.backup";
+    const baseline = store_schema.migration_baseline;
+    const wal_row = "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND label='backup WAL row'";
+    const Failure = struct {
+        const Phase = enum { partial_copy, busy_close, file_sync, rename, directory_sync };
+        threadlocal var phase: Phase = .file_sync;
+        threadlocal var replaced: bool = false;
+        threadlocal var injected: bool = false;
+
+        fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            if (!replaced and phase == .file_sync) {
+                injected = true;
+                return error.NoSpaceLeft;
+            }
+            if (replaced and phase == .directory_sync) {
+                injected = true;
+                return error.InputOutput;
+            }
+            return io.vtable.fileSync(userdata, file);
+        }
+
+        fn rename(userdata: ?*anyopaque, stage: std.Io.Dir, source: []const u8, target: std.Io.Dir, destination: []const u8) std.Io.Dir.RenameError!void {
+            if (!std.mem.eql(u8, destination, backup_name)) return io.vtable.dirRename(userdata, stage, source, target, destination);
+            if (phase == .rename) {
+                injected = true;
+                return error.AccessDenied;
+            }
+            try io.vtable.dirRename(userdata, stage, source, target, destination);
+            replaced = true;
+        }
+
+        fn expectSnapshot(path: []const u8) !void {
+            const raw = try openRaw(path);
+            defer _ = c.sqlite3_close(raw);
+            const journal = sqlite.diagnosticTextPragma(raw, "PRAGMA journal_mode") orelse return error.PragmaReadFailed;
+            try std.testing.expectEqualStrings("delete", journal.slice());
+            try std.testing.expectEqual(baseline, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
+            try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, wal_row));
+            try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'"));
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.fileSync = Failure.sync;
+    vtable.dirRename = Failure.rename;
+    const failing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    for (std.enums.values(Failure.Phase)) |phase| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var fixture = try @import("../history.zig").build(io, .sqlite, &tmp, &.{ .format = baseline });
+        defer fixture.deinit();
+        const journal = sqlite.diagnosticTextPragma(fixture.raw.?, "PRAGMA journal_mode=WAL") orelse return error.PragmaReadFailed;
+        try std.testing.expectEqualStrings("wal", journal.slice());
+        try sqlite.dbConfig(fixture.raw.?, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1);
+        try fixture.exec("PRAGMA wal_autocheckpoint=0;UPDATE session SET label='backup WAL row' WHERE session_ref='d8mv7p'");
+        fixture.deinit();
+        try std.testing.expect((try tmp.dir.statFile(io, "store.sqlite3-wal", .{})).size > 32);
+
+        var backup_buffer: [platform.max_database_path_bytes]u8 = undefined;
+        const backup = try std.fmt.bufPrint(&backup_buffer, "{s}/" ++ backup_name, .{fixture.root()});
+        {
+            const raw = try openRaw(backup);
+            defer _ = c.sqlite3_close(raw);
+            try sqlite.exec(raw, "CREATE TABLE earlier(value INTEGER);INSERT INTO earlier VALUES(418)");
+        }
+        const earlier = try tmp.dir.readFileAlloc(io, backup_name, std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(earlier);
+        Failure.phase = phase;
+        Failure.replaced = false;
+        Failure.injected = false;
+        var storage: Store = undefined;
+        {
+            store_schema.testing_backup_fault = switch (phase) {
+                .partial_copy => .partial_copy,
+                .busy_close => .busy_close,
+                else => .none,
+            };
+            defer store_schema.testing_backup_fault = .none;
+            try std.testing.expectError(error.MigrationBackupFailed, opening.open(&storage, failing_io, fixture.path(), fixture.root()));
+        }
+        try std.testing.expectEqual(phase != .partial_copy and phase != .busy_close, Failure.injected);
+        {
+            const source = try openRaw(fixture.path());
+            defer _ = c.sqlite3_close(source);
+            try std.testing.expectEqual(baseline, try sqlite.pragmaInt(source, "PRAGMA user_version"));
+            try std.testing.expectEqual(baseline, try sqlite.pragmaInt(source, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'"));
+            try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(source, wal_row));
+        }
+        if (phase == .directory_sync) {
+            try Failure.expectSnapshot(backup);
+        } else {
+            const actual = try tmp.dir.readFileAlloc(io, backup_name, std.testing.allocator, .limited(1024 * 1024));
+            defer std.testing.allocator.free(actual);
+            try std.testing.expectEqualSlices(u8, earlier, actual);
+        }
+        var entries = tmp.dir.iterate();
+        while (try entries.next(io)) |entry| try std.testing.expect(entry.kind != .directory);
+
+        try opening.open(&storage, io, fixture.path(), fixture.root());
+        defer storage.close() catch unreachable;
+        try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
+        try Failure.expectSnapshot(backup);
+    }
 }
