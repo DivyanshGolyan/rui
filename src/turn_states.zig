@@ -39,6 +39,13 @@ pub const PerConnection = struct {
         return .{ .epoch = replayed.epoch, .value = replayed.value };
     }
 
+    /// The epoch a request outside a Turn (a usage read) runs under: the same owner rule a Turn's replay applies.
+    pub fn bind(self: *PerConnection, served: connection.Name, owner: TurnStates.Owner) u64 {
+        const epoch = self.get(served).bind(owner);
+        if (self.usage) |usage| usage.begin(served, epoch);
+        return epoch;
+    }
+
     pub fn deinit(self: *PerConnection) void {
         for (self.tables.values[0..self.tables.len]) |*table| table.deinit();
         self.* = undefined;
@@ -66,16 +73,22 @@ pub const TurnStates = struct {
     };
 
     pub fn replay(self: *TurnStates, turn_id: u64, owner: Owner) Replay {
+        _ = self.bind(owner);
+        const entry = self.find(turn_id) orelse return .{ .epoch = self.epoch, .value = "" };
+        self.uses += 1;
+        entry.used = self.uses;
+        return .{ .epoch = self.epoch, .value = entry.held.?.value };
+    }
+
+    /// A new owner drops the previous owner's values and starts the next epoch; the same owner keeps its epoch.
+    pub fn bind(self: *TurnStates, owner: Owner) u64 {
         if (self.owner == null or !std.mem.eql(u8, &self.owner.?, &owner)) {
             for (self.entries) |*entry| if (entry.held != null) release(entry);
             self.owner = owner;
             self.epoch += 1;
             self.uses = 0;
         }
-        const entry = self.find(turn_id) orelse return .{ .epoch = self.epoch, .value = "" };
-        self.uses += 1;
-        entry.used = self.uses;
-        return .{ .epoch = self.epoch, .value = entry.held.?.value };
+        return self.epoch;
     }
 
     pub fn capture(self: *TurnStates, turn_id: u64, epoch: u64, value: []const u8) void {
@@ -253,4 +266,27 @@ test "CM-74 the routing table's owner epochs drop and refuse a connection's usag
     usage.record(reading(work, work_back.epoch, 40));
     try std.testing.expectEqual(@as(u64, 40), usage.get(work).?.observed_at);
     try std.testing.expectEqual(@as(u64, 11), usage.get(home).?.observed_at);
+}
+
+test "USG-5 a usage read binds the owner the way a Turn does: the same owner keeps the epoch and its Turn values, a new owner starts the next epoch and drops the old reading" {
+    const names = [_]connection.Name{connection.Name.parse("work").?};
+    var storage: [2]TurnStates.Entry = @splat(.{});
+    var usage: ConnectionUsage = .init(std.testing.io);
+    var states: PerConnection = undefined;
+    states.init(&names, &storage, &usage);
+    defer states.deinit();
+    const work = names[0];
+    const a: TurnStates.Owner = @splat(1);
+    const b: TurnStates.Owner = @splat(2);
+    const turn = states.get(work).replay(1, a);
+    states.get(work).capture(1, turn.epoch, "sticky");
+    try std.testing.expectEqual(turn.epoch, states.bind(work, a));
+    try std.testing.expectEqualStrings("sticky", states.get(work).replay(1, a).value);
+    usage.record(.{ .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")), .provider = work, .epoch = turn.epoch, .status = 200, .observed_at = 5, .seen = 1, .primary = .{ .used = .{ .value = 1 }, .minutes = .{ .value = 300 } } });
+    try std.testing.expect(usage.get(work) != null);
+    const next = states.bind(work, b);
+    try std.testing.expect(next != turn.epoch);
+    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
+    try std.testing.expectEqualStrings("", states.get(work).replay(1, b).value);
+    try std.testing.expectEqual(next, states.get(work).replay(1, b).epoch);
 }

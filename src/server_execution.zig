@@ -40,6 +40,8 @@ const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const usage_fetch = @import("usage_fetch.zig");
+const UsageAsks = @import("UsageAsks.zig");
 const model_refusals = @import("model_refusals.zig");
 const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
@@ -183,6 +185,7 @@ pub const Shared = struct {
     retention: *output_retention.Queue,
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
+    usage_asks: *UsageAsks,
     environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
     github_environment: ?*const std.process.Environ.Map = null,
@@ -559,6 +562,7 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
             .retention = host.retention,
             .model_lists = &host.model_lists,
             .usage = &host.usage,
+            .usage_asks = &host.usage_asks,
             .environments = host.environments,
             .allowance_diagnostic = &host.allowance_diagnostic,
         };
@@ -761,6 +765,8 @@ const ListingWork = struct {
     response: ?[]u8,
     url: ?[]const u8 = null,
     generation: ?u64 = null,
+    // The owner epoch a usage read was sent under, so its reading is admitted only while that sign-in still owns the name.
+    usage_epoch: u64 = 0,
     auth: enum { none, waiting, requested } = .none,
 };
 
@@ -842,6 +848,12 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         if (kind != .catalog) if (url) |owned| run.shared.allocator.free(owned);
     };
     for (listing_slot.ListingSlot.all) |kind| {
+        if (usageRead(run.settings.providers, kind)) |found| {
+            var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
+            const url = usage_fetch.url(&url_buffer, found.served.endpoint).?;
+            listing_urls.set(kind, run.shared.allocator.dupe(u8, url) catch continue);
+            continue;
+        }
         const found = run.settings.providers.listed(kind) orelse continue;
         const served = found.served;
         const name = found.name;
@@ -1032,6 +1044,7 @@ const NativeTurn = struct {
         if (self.run.shared.model_lists.takeWork()) |catalog| {
             startListings(self.run, self.reactor, &self.workspace.listings, catalog);
         }
+        if (self.run.shared.usage_asks.take()) startUsageReads(self.run, self.reactor, &self.workspace.listings);
         const observed = self.now();
         if (self.measurement.last_service_at) |last| {
             self.run.shared.probes.traceServiceBoundary(
@@ -1422,8 +1435,37 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
 }
 
 fn listingCredential(run: *Run, kind: listing_slot.ListingSlot) ?providers.Credential {
-    const found = run.settings.providers.listed(kind) orelse return null;
+    const found = run.settings.providers.listed(kind) orelse usageRead(run.settings.providers, kind) orelse return null;
     return found.served.credential;
+}
+
+/// A device-code sign-in lists no models, so its connection's listing slot reads ChatGPT's usage endpoint instead: the
+/// one source of a reading between model calls, so a reset ChatGPT made since the last call reaches Settings.
+fn usageRead(served: *const providers.Providers, kind: listing_slot.ListingSlot) ?providers.Providers.Listed {
+    const index = kind.connectionIndex() orelse return null;
+    if (index >= served.table.len) return null;
+    const entry = &served.table.values[index];
+    if (entry.credential != .chatgpt_device or entry.list != null) return null;
+    var buffer: [providers.Connected.max_url_bytes]u8 = undefined;
+    _ = usage_fetch.url(&buffer, entry.endpoint) orelse return null;
+    return .{ .name = served.table.names[index], .served = entry };
+}
+
+/// Reads the usage of each device-code connection whose reading is missing or a minute old and that has no read under way.
+noinline fn startUsageReads(run: *Run, reactor: ?*provider.Reactor, works: *listing_slot.ListingArray(ListingWork)) void {
+    const active = reactor orelse return;
+    const now: u64 = @intCast(@max(std.Io.Clock.real.now(run.shared.io).toSeconds(), 0));
+    for (listing_slot.ListingSlot.all) |kind| {
+        const found = usageRead(run.settings.providers, kind) orelse continue;
+        const work = works.getPtr(kind);
+        if (active.listings.get(kind) != null or work.auth != .none) continue;
+        if (active.listing_endpoints.get(kind) == null or !usage_fetch.stale(run.shared.usage.get(found.name), now)) continue;
+        if (found.served.credential.leased()) {
+            work.auth = .waiting;
+            continue;
+        }
+        startLeasedListing(run, active, kind, work, null);
+    }
 }
 
 fn startLeasedListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork, lease: ?*const providers.Lease) void {
@@ -1450,12 +1492,18 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
         };
         break :fields &.{};
     };
-    work.response = try pages.mapZeroed(u8, if (kind == .catalog) max_catalog_response_bytes else model_list.max_response_bytes);
+    if (usageRead(run.settings.providers, kind)) |found| {
+        work.usage_epoch = run.turn_states.bind(found.name, found.served.credential.routingOwner(lease));
+    }
+    const response_limit: usize = if (kind == .catalog) max_catalog_response_bytes else if (usageRead(run.settings.providers, kind) != null) usage_fetch.max_response_bytes else model_list.max_response_bytes;
+    work.response = try pages.mapZeroed(u8, response_limit);
     try reactor.startListing(kind, &work.fetch, request_fields, work.response.?);
 }
 
 fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, err: anyerror) void {
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, generation, err);
+    // A failed usage read leaves the last reading, whose age Settings shows; the next ask reads again.
+    if (usageRead(run.settings.providers, kind) != null) return;
     stderr.print("rui: models.dev catalog unavailable ({s}); the saved catalog stands\n", .{@errorName(err)});
 }
 
@@ -1466,7 +1514,28 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, error.ListingRefused);
     const body = work.response.?[0..@intCast(stream.responseLength())];
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
+    if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, body);
     saveCatalogAnswer(run.shared.store, work, stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
+}
+
+/// A usage read's windows are admitted exactly as a model call's usage headers are, under the epoch it was sent with.
+fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, body: []const u8) void {
+    const windows = usage_fetch.parse(body);
+    run.shared.usage.record(.{
+        .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")),
+        .provider = name,
+        .epoch = epoch,
+        .status = 200,
+        .observed_at = std.Io.Clock.real.now(run.shared.io).toSeconds(),
+        .seen = @intCast(std.Io.Clock.awake.now(run.shared.io).nanoseconds),
+        .primary = allowanceOf(windows.primary),
+        .secondary = allowanceOf(windows.secondary),
+    });
+}
+
+fn allowanceOf(maybe: ?@import("protocol.zig").UsageWindow) provider.AllowanceWindow {
+    const window = maybe orelse return .{};
+    return .{ .used = .{ .value = window.used_percent }, .minutes = .{ .value = window.minutes }, .reset_at = if (window.reset_at) |at| .{ .value = at } else .missing };
 }
 
 noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {

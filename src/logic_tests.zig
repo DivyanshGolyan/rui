@@ -238,6 +238,7 @@ const cores = .{
     .{ "upgrade_run.zig", @import("upgrade_run.zig") },
     .{ "upgrade_status.zig", @import("upgrade_status.zig") },
     .{ "url.zig", @import("url") },
+    .{ "usage_fetch.zig", @import("usage_fetch.zig") },
     .{ "utf8_validation.zig", @import("utf8_validation.zig") },
     .{ "ViewportPosition.zig", @import("ViewportPosition.zig") },
     .{ "widgets/Feed.zig", @import("widgets/Feed.zig") },

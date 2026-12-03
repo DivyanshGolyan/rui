@@ -392,6 +392,8 @@ Missing, malformed or conflicting fields stay unavailable without refusing the s
 The Host keeps the latest readable observation per served connection name in memory only (`ConnectionUsage`, `host_info` `usage`).
 A reading belongs to the owner epoch its request started under, so another account's first request drops it and a late reply of an older epoch is never kept, even if that account returns (CM-71).
 A signed-out connection keeps its reading until another request starts, since `host_info` reads no credentials.
+Headers arrive only with a model call, so a reading would outlive a window ChatGPT reset or another client used since; a `host_info` read therefore asks, at most once a minute, for a fresh reading of each device-code connection whose reading is missing or a minute old (`usage_fetch.zig`, `UsageAsks.zig`, USG-1 to USG-7).
+The execution thread sends `GET …/backend-api/wham/usage` (the source the Codex app reads) on that connection's listing slot, which a device-code sign-in leaves free because it lists no models, with the same credential and owner binding a Turn uses; its main limit becomes the same two windows, admitted by the same epoch rule. A failed read leaves the last reading and its age.
 
 Token claims decoded from a trusted-TLS-peer token are routing metadata, not verified identity, and refresh preserves the account binding.
 Access tokens may be opaque or compact (a compact one needs a valid consumed `exp`): the pinned first-party login tests accept opaque tokens without `exp`, so mandatory `exp` would reject supported exchanges.

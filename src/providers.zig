@@ -148,6 +148,7 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
 }
 
 pub const api_models_endpoint = responsesBase(api_endpoint).? ++ "/models";
+pub const managed_usage_endpoint = @import("usage_fetch.zig").managedUrl(managed_endpoint);
 
 pub const Authentication = codex_auth.Source;
 
@@ -304,7 +305,7 @@ pub const Headers = struct {
                 !std.mem.eql(u8, access, codex_auth.fixture_access_token) or
                 !std.mem.eql(u8, account_id, codex_auth.fixture_account_id))
                 return error.InvalidManagedFixture;
-        } else if (!std.mem.eql(u8, target, managed_endpoint)) return error.ManagedEndpointMismatch;
+        } else if (!std.mem.eql(u8, target, managed_endpoint) and !std.mem.eql(u8, target, managed_usage_endpoint)) return error.ManagedEndpointMismatch;
         if (access.len == 0 or account_id.len == 0)
             return error.InvalidCredentialHeader;
         for (access) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidCredentialHeader;
@@ -575,6 +576,25 @@ test "a Host's served set names each provider it serves and its credential" {
     try std.testing.expectEqual(Authentication{ .path = "/c", .wire = .codex_device }, providers.get(provider_route.nameOf(.codex)).?.credential.signIn().?);
     try std.testing.expectEqual(Authentication{ .path = "/p", .wire = .chatgpt_plan }, providers.get(provider_route.nameOf(.chatgpt)).?.credential.signIn().?);
     try std.testing.expect(!acceptsOutputSchema(.chatgpt_device) and acceptsOutputSchema(.chatgpt_plan));
+}
+
+test "USG-6 a device-code sign-in sends its credential to ChatGPT's responses and usage URLs only" {
+    var lease: Lease = undefined;
+    lease.record = try testRecord("device-account", false, "device-access", 4);
+    var credentials: provider_transport.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    const device: Credential = .{ .chatgpt_device = .{ .path = "/c" } };
+    try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/wham/usage", managed_usage_endpoint);
+    for ([_][]const u8{ managed_endpoint, managed_usage_endpoint }) |target| {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try device.fields(target, null, &lease, &credentials, &headers);
+        try std.testing.expectEqualStrings("Bearer device-access", headers.fields()[0].value);
+        try std.testing.expectEqualStrings("device-account", headers.fields()[1].value);
+    }
+    var refused: Headers = .{};
+    for ([_][]const u8{ api_endpoint, api_models_endpoint, "https://chatgpt.com/backend-api/wham/usage/x", "https://chatgpt.com/backend-api/codex/models", "http://chatgpt.com/backend-api/wham/usage" }) |target|
+        try std.testing.expectError(error.ManagedEndpointMismatch, device.fields(target, null, &lease, &credentials, &refused));
+    try std.testing.expectEqual(@as(?*provider_transport.SharedCredential, null), credentials.head);
 }
 
 test "a ChatGPT plan sign-in sends a bearer and user-agent, only to OpenAI's API" {
