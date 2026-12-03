@@ -765,7 +765,17 @@ test "logout says how it left each ChatGPT login, and fails while either may rem
         try std.testing.expect(!seen.get(row[0]).contains(row[1]));
         seen.getPtr(row[0]).insert(row[1]);
     }
-    for (std.enums.values(Readiness)) |state| try std.testing.expectEqual(std.enums.values(Readiness).len, seen.get(state).count());
+    const signInState = struct {
+        fn includes(state: Readiness) bool {
+            return switch (state) {
+                .configured, .renewal_due, .missing, .refresh_required, .credential_error => true,
+                .deferred_command => false,
+            };
+        }
+    }.includes;
+    for (std.enums.values(Readiness)) |browser| for (std.enums.values(Readiness)) |device| {
+        try std.testing.expectEqual(signInState(browser) and signInState(device), seen.get(browser).contains(device));
+    };
     for (rows) |row| {
         const said = logoutReceipt(.{ .browser = row[2], .device_code = row[3] });
         const lines = [_]?[]const u8{ said.done, said.browser, said.device_code };
@@ -2246,13 +2256,19 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
+    var startup: server.StartupLifetime = undefined;
+    try startup.start(host_start.shutdownPolicy(settings));
+    defer startup.deinit();
     var connected: providers.Connected = .{};
+    defer connected.wipe();
     var failure: ?start_report.Failure = null;
-    host_start.resolveConnections(init, settings, &connected, &preparation_failure) catch |err| {
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{ .serving = .{ .deadline = deadline, .cancel = startup.cancellation() } }) catch |err| {
+        if (err == error.Cancelled) return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, error.EffectAwareShutdown);
         failure = preparation_failure;
         return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, err);
     };
-    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure));
+    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure, &startup));
 }
 
 const HostAdmissionSource = union(enum) { layered: *const cli_args.Parsed, frozen: []const u8 };
@@ -2271,7 +2287,8 @@ fn admitHost(init: std.process.Init, source: HostAdmissionSource, selected: []co
 
 fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *host_settings.Settings, failure: *start_report.Failure, attempt: host_start.Attempt) !host_settings.Prepared {
     var connected: providers.Connected = .{};
-    host_start.resolveConnections(init, settings, &connected, failure) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
+    defer connected.wipe();
+    host_start.resolveConnections(init, settings, &connected, failure, .admission) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
     const served = providers.fromSettings(settings, &connected);
     if (try served.proxyRefusal(std.heap.c_allocator)) |reason| {
         var text: [start_report.max_refusal_message_bytes]u8 = undefined;

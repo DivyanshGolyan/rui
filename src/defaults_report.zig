@@ -211,6 +211,7 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
             try writer.print("Next Session: {s} / {s} (", .{ shownOf(names, selected.provider), selected.model });
             switch (selected.readiness) {
                 .configured => try writer.writeAll("local credential configured; remote acceptance not checked"),
+                .deferred_command => try writer.writeAll("credential command will be checked at Host startup; key not yet checked"),
                 .renewal_due => try writer.writeAll("local credential usable; renewal due at dispatch; remote acceptance not checked"),
                 .missing => if (login.len != 0) try writer.print("credential missing; run `{s}`. No fallback", .{login}) else try writer.writeAll("credential missing. No fallback"),
                 .refresh_required => try writer.writeAll("credential refresh required; login may be required. No fallback"),
@@ -234,6 +235,7 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
 
 fn chatgptLines(writer: *std.Io.Writer, plan: provider_selection.Readiness, device: provider_selection.Readiness, names: *const Names, account: ?Account) !void {
     switch (plan) {
+        .deferred_command => try writer.writeAll("ChatGPT: credential command will be checked at Host startup.\n"),
         .configured, .renewal_due => {
             try writer.writeAll("ChatGPT: signed in");
             if (account) |details| {
@@ -247,6 +249,7 @@ fn chatgptLines(writer: *std.Io.Writer, plan: provider_selection.Readiness, devi
         .credential_error => try writer.writeAll("ChatGPT: error reading private Rui credential; inspect it before use.\n"),
     }
     switch (device) {
+        .deferred_command => try writer.writeAll("ChatGPT (device code): credential command will be checked at Host startup.\n"),
         .missing => {},
         .configured => try writer.writeAll("ChatGPT (device code): signed in (remote acceptance not checked).\n"),
         .renewal_due => try writer.writeAll("ChatGPT (device code): signed in; renewal due at dispatch (remote acceptance not checked).\n"),
@@ -279,6 +282,7 @@ fn hostProvidersLine(connections: protocol.Connections, names: *const Names, buf
 pub fn writeSignIns(writer: *std.Io.Writer, readiness: *const provider_selection.Readinesses, account: ?Account, names: *const Names, source: ?KeySource) !void {
     try chatgptLines(writer, readiness.get(provider_route.nameOf(.chatgpt)), readiness.get(provider_route.nameOf(.codex)), names, account);
     switch (readiness.get(provider_route.nameOf(.openai))) {
+        .deferred_command => try writer.writeAll("OpenAI API key: credential command will be checked at Host startup.\n"),
         .configured, .renewal_due => if (source) |key| switch (key) {
             .file => |path| {
                 try writer.writeAll("OpenAI API key: found in file ");
@@ -338,6 +342,17 @@ test "CLI-30 the defaults report is a function of its facts" {
         const device_renew = "ChatGPT (device code): a renewal did not finish; sign in again with `rui auth login chatgpt --device-code`.\n";
         const device_error = "ChatGPT (device code): error reading private Rui credential; inspect it before use.\n";
         const cases = [_]struct { Readiness, Readiness, ?[]const u8, ?[]const u8 }{
+            .{ .deferred_command, .configured, "ChatGPT: credential command will be checked at Host startup.\n", device_on },
+            .{ .deferred_command, .renewal_due, "ChatGPT: credential command will be checked at Host startup.\n", device_due },
+            .{ .deferred_command, .missing, "ChatGPT: credential command will be checked at Host startup.\n", null },
+            .{ .deferred_command, .refresh_required, "ChatGPT: credential command will be checked at Host startup.\n", device_renew },
+            .{ .deferred_command, .credential_error, "ChatGPT: credential command will be checked at Host startup.\n", device_error },
+            .{ .deferred_command, .deferred_command, "ChatGPT: credential command will be checked at Host startup.\n", "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .configured, .deferred_command, signed_in, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .renewal_due, .deferred_command, signed_in, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .missing, .deferred_command, null, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .refresh_required, .deferred_command, plan_renew, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .credential_error, .deferred_command, plan_error, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
             .{ .configured, .configured, signed_in, device_on },
             .{ .configured, .renewal_due, signed_in, device_due },
             .{ .configured, .missing, signed_in, null },
@@ -402,6 +417,7 @@ test "CLI-30 the defaults report is a function of its facts" {
             }
         }
         const unusable = [_]struct { Readiness, []const u8 }{
+            .{ .deferred_command, "ChatGPT: credential command will be checked at Host startup.\nOpenAI API key: missing.\n" },
             .{ .missing, "ChatGPT: not signed in; sign in with `rui auth login chatgpt` (add --device-code to use a code instead of the browser).\nOpenAI API key: missing.\n" },
             .{ .refresh_required, "ChatGPT: a renewal did not finish; sign in again with `rui auth login chatgpt`.\nOpenAI API key: missing.\n" },
             .{ .credential_error, "ChatGPT: error reading private Rui credential; inspect it before use.\nOpenAI API key: missing.\n" },
@@ -420,6 +436,7 @@ test "CLI-30 the defaults report is a function of its facts" {
 
     {
         const lines = [_]struct { Readiness, []const u8 }{
+            .{ .deferred_command, "OpenAI API key: credential command will be checked at Host startup.\n" },
             .{ .configured, "OpenAI API key: saved locally (remote acceptance not checked).\n" },
             .{ .renewal_due, "OpenAI API key: saved locally (remote acceptance not checked).\n" },
             .{ .missing, "OpenAI API key: missing.\n" },
@@ -549,6 +566,7 @@ test "CLI-30 the defaults report is a function of its facts" {
     }{
         .{ .provider = "", .model = "", .readiness = .missing, .provider_line = "Connection: not selected\n", .next = "Next Session: choose a connection with `rui defaults configure --connection codex|openai|chatgpt`; ChatGPT login: `rui auth login chatgpt`; OpenAI key: `rui auth login openai`.\n", .json = "\"next_session\":{\"status\":\"choose_provider\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .configured, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential configured; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"configured\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .deferred_command, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential command will be checked at Host startup; key not yet checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"deferred_command\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .renewal_due, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential usable; renewal due at dispatch; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"renewal_due\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .missing, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential missing; run `rui auth login chatgpt --device-code`. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"missing\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .refresh_required, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential refresh required; login may be required. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"refresh_required\"}" },

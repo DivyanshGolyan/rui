@@ -1428,7 +1428,6 @@ pub const Connections = struct {
             switch (entry.value.credential) {
                 .key => |key| {
                     if (key.placement != .bearer) return .{ .name = name, .field = "credential", .why = "this Rui version sends a key only as a bearer token" };
-                    if (key.source == .command) return .{ .name = name, .field = "credential.source", .why = "this Rui version reads a key from a file, an environment variable or the saved key, not from a command" };
                 },
                 .oauth => if (entry.value.formats[0].dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
                 .@"openai-device" => if (entry.value.formats[0].dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },

@@ -541,7 +541,7 @@ fn connectionReadiness(init: std.process.Init, served: *const served_connection.
                 .refresh_required => .refresh_required,
             };
         },
-        .key => {},
+        .key => |source| if (source == .command) return .deferred_command,
     }
     var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &key_buffer);
@@ -769,7 +769,9 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     return hs.seal(settings, failure);
 }
 
-pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure) !void {
+pub const ConnectionResolution = union(enum) { admission, serving: struct { deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool) } };
+
+pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution) !void {
     connected.wipe();
     for (settings.connections.entries) |*entry| {
         const served = &entry.value;
@@ -807,13 +809,16 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
         }
         var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
         defer std.crypto.secureZero(u8, &key_buffer);
-        const bytes = loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
+        const bytes = if (access == .key and access.key == .command) switch (mode) {
+            .admission => "admission-placeholder",
+            .serving => |serving| @import("command_key.zig").load(init, access.key.command, &key_buffer, serving.deadline, serving.cancel) catch |err| return connectionFailure(failure, name, field, err),
+        } else loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
         _ = connected.add(served.name, presentation, resolved.url, bytes, fixture) catch |err| return connectionFailure(failure, name, field, err);
     }
 }
 
 fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []const u8, err: anyerror) anyerror {
-    if (err == error.OutOfMemory) return err;
+    if (err == error.OutOfMemory or err == error.Cancelled) return err;
     var message: [start_report.max_refusal_message_bytes]u8 = undefined;
     failure.* = .init(.settings_invalid, std.fmt.bufPrint(&message, "connections.{s}.{s}: {s}", .{ name, field, @errorName(err) }) catch "connections: a connection cannot be served");
     return error.SettingsInvalid;
@@ -1670,7 +1675,7 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     try hs.apply(settings, arena.allocator(), "{}", .file, checks, &failure);
     var connected: providers.Connected = .{};
     defer connected.wipe();
-    try resolveConnections(init, settings, &connected, &failure);
+    try resolveConnections(init, settings, &connected, &failure, .admission);
     try std.testing.expectEqual(@as(usize, 0), connected.len);
 }
 
@@ -1694,7 +1699,7 @@ test "SH-176 a connection under a non-built-in name is served at its own URL and
         try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
         var connected: providers.Connected = .{};
         defer connected.wipe();
-        try resolveConnections(init, settings, &connected, &failure);
+        try resolveConnections(init, settings, &connected, &failure, .admission);
         try std.testing.expectEqual(@as(usize, 1), connected.len);
         const entry = &connected.entries[0];
         try std.testing.expectEqualStrings(name, entry.name.slice());
@@ -3414,4 +3419,120 @@ test "SH-155 connection key sources load a valid key and refuse missing, invalid
     const device: served_connection.Connection.Access = .{ .sign_in = .device };
     try std.testing.expectError(error.ConnectionUnserved, loadConnectionKey(init, "alpha", device, &key_buffer));
     try std.testing.expectError(error.ConnectionUnserved, connectionKeySource(init, "alpha", device, &path_buffer));
+}
+
+test "command key captures bounded stdout with a fixed cwd and restricted environment" {
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", "/synthetic-home");
+    try environment.put("SYNTHETIC_SECRET", "must-not-be-inherited");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    const command_key = @import("command_key.zig");
+    const deadline: std.Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = 1 }, .clock = .awake };
+    const clock = TestCommandClock{};
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var buffer: [api_key.max_key_bytes + 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const command = "test \"$PWD\" = / && test \"$HOME\" = /synthetic-home && test \"$PATH\" = /usr/local/bin:/usr/bin:/bin && test -z \"${SYNTHETIC_SECRET+x}\" && printf 'hidden-stderr' >&2 && printf 'synthetic-key\\n'";
+    try std.testing.expectEqualStrings("synthetic-key", try command_key.loadWithClock(init, command, &buffer, deadline, &cancelled, &clock));
+    try std.testing.expectError(error.CommandKeyFailed, command_key.loadWithClock(init, "printf 'secret' >&2; exit 4", &buffer, deadline, &cancelled, &clock));
+    try std.testing.expectError(error.InvalidApiKey, command_key.loadWithClock(init, "printf 'two words'", &buffer, deadline, &cancelled, &clock));
+    try std.testing.expectError(error.InvalidApiKey, command_key.loadWithClock(init, "true", &buffer, deadline, &cancelled, &clock));
+    try std.testing.expectError(error.InvalidApiKey, command_key.loadWithClock(init, "printf 'key\\n\\n'", &buffer, deadline, &cancelled, &clock));
+    try std.testing.expectEqual(@as(usize, api_key.max_key_bytes), (try command_key.loadWithClock(init, "printf '%01024d\\n' 0", &buffer, deadline, &cancelled, &clock)).len);
+    try std.testing.expectError(error.InvalidApiKey, command_key.loadWithClock(init, "printf '%02000d' 0", &buffer, deadline, &cancelled, &clock));
+    var expired = TestCommandClock{};
+    expired.expired.store(true, .release);
+    try std.testing.expectError(error.CommandKeyTimeout, command_key.loadWithClock(init, "sleep 30", &buffer, deadline, &cancelled, &expired));
+}
+
+const TestCommandClock = struct {
+    expired: std.atomic.Value(bool) = .init(false),
+    pub fn now(self: *const @This(), _: std.Io, _: std.Io.Clock) std.Io.Timestamp {
+        return .{ .nanoseconds = if (self.expired.load(.acquire)) 1 else 0 };
+    }
+};
+
+test "command key deadline stops running commands and descendants holding stdout" {
+    const poll = @import("test_poll");
+    const Observer = struct {
+        const Observation = extern struct { kind: c_int, value: c_int };
+        extern fn rui_bash_observe(pid: c_int, observation: *Observation) c_int;
+        dir: std.Io.Dir,
+        io: std.Io,
+        leader: ?std.posix.pid_t,
+        fn ready(self: @This()) bool {
+            self.dir.access(self.io, "ready", .{}) catch return false;
+            if (self.leader) |pid| {
+                var observation: Observation = undefined;
+                return rui_bash_observe(pid, &observation) == 1;
+            }
+            return true;
+        }
+    };
+    const Worker = struct {
+        init: std.process.Init,
+        command: []const u8,
+        deadline: std.Io.Clock.Timestamp,
+        clock: *const TestCommandClock,
+        cancelled: *const std.atomic.Value(bool),
+        done: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            var buffer: [api_key.max_key_bytes + 2]u8 = undefined;
+            defer std.crypto.secureZero(u8, &buffer);
+            _ = @import("command_key.zig").loadWithClock(self.init, self.command, &buffer, self.deadline, self.cancelled, self.clock) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    };
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", root);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    const deadline: std.Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = 1 }, .clock = .awake };
+    for ([_][]const u8{
+        "mkfifo \"$HOME/hold\"; echo $$ > \"$HOME/leader\"; echo ready > \"$HOME/ready\"; read -r value < \"$HOME/hold\"",
+        "mkfifo \"$HOME/hold\"; exec 1>&-; echo $$ > \"$HOME/leader\"; echo ready > \"$HOME/ready\"; read -r value < \"$HOME/hold\"",
+        "mkfifo \"$HOME/hold\"; echo $$ > \"$HOME/leader\"; (echo ready > \"$HOME/ready\"; read -r value < \"$HOME/hold\") & exit 0",
+    }, 0..) |command, case| {
+        var clock = TestCommandClock{};
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var worker: Worker = .{ .init = init, .command = command, .deadline = deadline, .clock = &clock, .cancelled = &cancelled };
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        var joined = false;
+        defer if (!joined) {
+            cancelled.store(true, .release);
+            thread.join();
+        };
+        const watchdog: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake });
+        const leader_ready = Observer{ .dir = dir.dir, .io = io, .leader = null };
+        poll.waitUntil(io, watchdog, leader_ready, Observer.ready) catch return error.TestHelperNotReady;
+        const leader_text = try dir.dir.readFileAlloc(io, "leader", std.testing.allocator, .limited(64));
+        defer std.testing.allocator.free(leader_text);
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, leader_text, " \r\n"), 10);
+        if (case == 2) poll.waitUntil(io, watchdog, Observer{ .dir = dir.dir, .io = io, .leader = pid }, Observer.ready) catch return error.TestHelperNotExited;
+        try std.testing.expect(!worker.done.load(.acquire));
+        clock.expired.store(true, .release);
+        poll.waitUntil(io, watchdog, &worker.done, poll.isSet) catch return error.TestHelperDidNotStop;
+        thread.join();
+        joined = true;
+        try std.testing.expectEqual(@as(?anyerror, error.CommandKeyTimeout), worker.failure);
+        try std.testing.expectEqual(@as(c_int, -1), std.c.kill(pid, @fromBackingInt(@intCast(0))));
+        try std.testing.expectEqual(std.posix.E.SRCH, std.posix.errno(-1));
+        try dir.dir.deleteFile(io, "ready");
+        try dir.dir.deleteFile(io, "leader");
+        try dir.dir.deleteFile(io, "hold");
+    }
 }
