@@ -1,12 +1,33 @@
 from dataclasses import dataclass
+import functools
 import hashlib
 import http.server
 import io
+from pathlib import Path
+import subprocess
 import tarfile
+import tempfile
 import threading
 
 import os_semantics
 from host_process import wait_for
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@functools.cache
+def fixture_signature(sums):
+    """SHA256SUMS.sig for a fixture digest list, signed by the release signer with the public fixture
+    seed that loopback release endpoints verify against."""
+    with tempfile.TemporaryDirectory(prefix="rui-release-sign-") as directory:
+        (Path(directory) / "SHA256SUMS").write_bytes(sums)
+        # A private local cache: the checkout may not be writable by the fixture user.
+        subprocess.run(["zig", "run", "--cache-dir", str(Path(directory) / "cache"),
+                        "--dep", "release_signature", "-Mroot=release/sign.zig",
+                        "-Mrelease_signature=src/release_signature.zig", "--", "--fixture", directory],
+                       cwd=ROOT, check=True, timeout=300)
+        return (Path(directory) / "SHA256SUMS.sig").read_bytes()
 
 
 class Gate:
@@ -56,6 +77,7 @@ class Releases:
         self.errors = []
         self.latest_location = None
         self.sums_name = None
+        self.signature = None
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -77,7 +99,9 @@ class Releases:
                     elif self.path == f"/releases/tag/v{owner.version}":
                         body = b"fixture release page; HTML is not release metadata"
                     elif self.path == owner.sums_path:
-                        body = f"{owner.digest}  {owner.sums_name or owner.name}\n".encode()
+                        body = owner.sums()
+                    elif self.path == owner.signature_path:
+                        body = owner.signature if owner.signature is not None else fixture_signature(owner.sums())
                     elif self.path == owner.archive_path:
                         body = owner.archive
                     else:
@@ -101,8 +125,12 @@ class Releases:
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
         self.archive_path = f"/releases/download/v{self.version}/{self.name}"
         self.sums_path = f"/releases/download/v{self.version}/SHA256SUMS"
+        self.signature_path = self.sums_path + ".sig"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+
+    def sums(self):
+        return f"{self.digest}  {self.sums_name or self.name}\n".encode()
 
     def gate_archive(self):
         gate = self.gates[self.archive_path] = Gate()

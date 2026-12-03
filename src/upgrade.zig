@@ -500,6 +500,7 @@ test "SH-76 Upgrade fact conversions preserve every classified error and receipt
         .{ error.InvalidReleaseChecksum, .release },
         .{ error.DuplicateReleaseChecksum, .release },
         .{ error.MissingReleaseChecksum, .release },
+        .{ error.InvalidReleaseSignature, .release },
         .{ error.InvalidReleaseEndpoint, .release },
         .{ error.UnsupportedReleasePlatform, .release },
         .{ error.InvalidManagedBuild, .preparation },

@@ -31,7 +31,7 @@ import os_semantics
 from host_process import canonical_fixture_root, dispose_all, start_ready_process, stop_process, wait_for
 from terminal_process import COLUMNS, ROWS, answers_to, terminal_process
 from terminal_screen import ScreenCapture, shown
-from upgrade_fixture import Gate, ReleaseArchive, Releases
+from upgrade_fixture import Gate, ReleaseArchive, Releases, fixture_signature
 
 
 terminal_process = functools.partial(terminal_process, eof=True)
@@ -224,6 +224,7 @@ def case(root, binary, releases, name):
             releases.status.clear()
             releases.latest_location = None
             releases.sums_name = None
+            releases.signature = None
         dispose_all(value.close, reset_publication)
         if complete:
             shutil.rmtree(value.root)
@@ -262,7 +263,8 @@ def discovery_cases(root, binary, releases):
         assert f"Latest published stable: {releases.version}" in output, output
         assert "Selected managed release: 0.1.0" in output, output
         assert "No running Hosts discovered now" in output
-        assert releases.requests[start:] == ["/releases/latest", "/releases/redirect", releases.sums_path]
+        assert releases.requests[start:] == ["/releases/latest", "/releases/redirect", releases.sums_path,
+                                             releases.signature_path]
         c.assert_unchanged()
         c.assert_no_host()
         for args in (("--bogus",), ("unexpected-message",), ("--check", "--check")):
@@ -297,6 +299,16 @@ def discovery_cases(root, binary, releases):
         releases.status["/releases/tag/v0.056.4"] = 200
         result = c.upgrade("--check", expect=6)
         assert "upgrade_release_invalid" in result, result
+        c.assert_unchanged()
+        c.assert_no_host()
+
+    with case(root, binary, releases, "unsigned-digests") as c:
+        c.old_selection()
+        # The digest list names the right archive, but no release key signed it.
+        releases.signature = b"\0" * len(fixture_signature(releases.sums()))
+        result = c.upgrade("--check", expect=6)
+        assert "upgrade_release_invalid" in result, result
+        assert releases.archive_path not in releases.requests, releases.requests
         c.assert_unchanged()
         c.assert_no_host()
 

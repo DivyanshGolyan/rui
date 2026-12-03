@@ -2,8 +2,9 @@
 //!
 //!     zig run --dep release_signature -Mroot=release/sign.zig -Mrelease_signature=src/release_signature.zig -- DIR
 //!
-//! reads the hex seed from RUI_RELEASE_SIGNING_SEED, writes DIR/SHA256SUMS.sig, checks it verifies,
-//! and prints the public key in hex: the key an installed Rui checks updates against.
+//! reads the hex seed from RUI_RELEASE_SIGNING_SEED, refuses one that does not derive the public key
+//! built into Rui, and writes DIR/SHA256SUMS.sig. Upgrade test fixtures pass `--fixture` first to sign
+//! with the public fixture seed instead.
 
 const std = @import("std");
 const signature = @import("release_signature");
@@ -12,25 +13,27 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 2) fail("usage: sign DIR", .{});
-    const seed_hex = init.environ_map.get("RUI_RELEASE_SIGNING_SEED") orelse fail("RUI_RELEASE_SIGNING_SEED is not set", .{});
-    var seed: [signature.seed_length]u8 = undefined;
-    const decoded = std.fmt.hexToBytes(&seed, std.mem.trim(u8, seed_hex, " \t\r\n")) catch fail("RUI_RELEASE_SIGNING_SEED is not hex", .{});
-    if (decoded.len != seed.len) fail("RUI_RELEASE_SIGNING_SEED must be {d} bytes of hex", .{seed.len});
+    const fixture = args.len == 3 and std.mem.eql(u8, args[1], "--fixture");
+    if (args.len != 2 and !fixture) fail("usage: sign [--fixture] DIR", .{});
+    const signer: signature.Signer = if (fixture) .fixture else .published;
+    const seed = if (fixture) signature.fixture_seed else releaseSeed(init.environ_map);
 
-    var dir = try std.Io.Dir.cwd().openDir(io, args[1], .{});
+    var dir = try std.Io.Dir.cwd().openDir(io, args[args.len - 1], .{});
     defer dir.close(io);
     const sums = try dir.readFileAlloc(io, "SHA256SUMS", arena, .limited(1024 * 1024));
     const pair: signature.KeyPair = .fromSeed(seed);
     const signed = pair.sign(sums);
-    const public_key = pair.publicKey();
-    try signature.verify(&public_key, sums, &signed);
+    const public_key = signer.publicKey();
+    signature.verify(&public_key, sums, &signed) catch fail("the seed does not derive the public key in src/release_signature.key", .{});
     try dir.writeFile(io, .{ .sub_path = signature.signature_name, .data = &signed });
+}
 
-    var buffer: [256]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &buffer);
-    try stdout.interface.print("{x}\n", .{&public_key});
-    try stdout.interface.flush();
+fn releaseSeed(environ: *const std.process.Environ.Map) [signature.seed_length]u8 {
+    const hex = environ.get("RUI_RELEASE_SIGNING_SEED") orelse fail("RUI_RELEASE_SIGNING_SEED is not set", .{});
+    var seed: [signature.seed_length]u8 = undefined;
+    const decoded = std.fmt.hexToBytes(&seed, std.mem.trim(u8, hex, " \t\r\n")) catch fail("RUI_RELEASE_SIGNING_SEED is not hex", .{});
+    if (decoded.len != seed.len) fail("RUI_RELEASE_SIGNING_SEED must be {d} bytes of hex", .{seed.len});
+    return seed;
 }
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {

@@ -237,7 +237,7 @@ test "joined installation cancellation retains the actual publication receipt" {
 test "a failed run says why in plain words, not an error name" {
     const cases = [_]struct { Operation, anyerror, []const u8 }{
         .{ .check, error.ReleaseDownloadFailed, "Upgrade check failed: Rui could not download release information or the archive from GitHub." },
-        .{ .check, error.InvalidReleaseVersion, "Upgrade check failed: Published stable release tag or platform checksums could not be validated." },
+        .{ .check, error.InvalidReleaseVersion, "Upgrade check failed: Published stable release tag, platform checksums or their signature could not be validated." },
         .{ .install, error.ReleaseChecksumMismatch, "Upgrade installation failed: Release preparation or validation failed." },
         .{ .check, error.ConnectionRefused, "Upgrade check failed: Rui could not finish it." },
     };

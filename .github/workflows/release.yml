@@ -89,11 +89,10 @@ jobs:
           cat dist/SHA256SUMS
           (cd dist && sha256sum --check --strict SHA256SUMS)
           test "$(wc -l < dist/SHA256SUMS)" = "$(find dist -name 'rui-*' | wc -l)"
-          # Signed by this workflow's own code at the main commit it runs from, never the release source.
-          public_key=$(RUI_RELEASE_SIGNING_SEED="$SIGNING_SEED" zig run -OReleaseSafe --dep release_signature \
-            -Mroot=release/sign.zig -Mrelease_signature=src/release_signature.zig -- dist)
-          { echo '### Release signing key'; echo; echo 'ML-DSA-87 public key (hex) that verified SHA256SUMS.sig:'; echo;
-            echo '```'; echo "$public_key"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # Signed by this workflow's own code at the main commit it runs from, never the release source,
+          # and only by the seed of the public key built into Rui.
+          RUI_RELEASE_SIGNING_SEED="$SIGNING_SEED" zig run -OReleaseSafe --dep release_signature \
+            -Mroot=release/sign.zig -Mrelease_signature=src/release_signature.zig -- dist
           python3 -B tests/ci/release.py installer "$VERSION" dist/SHA256SUMS dist/install.sh --source-root .release-source
           schema=$(echo "$VERSION" | cut -d . -f 2)
           {

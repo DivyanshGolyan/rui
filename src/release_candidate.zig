@@ -5,6 +5,7 @@ const client = @import("client.zig");
 const policy = @import("download_policy.zig");
 const process = @import("upgrade_process.zig");
 const upgrade_status = @import("upgrade_status.zig");
+const release_signature = @import("release_signature.zig");
 
 const download_origin = "https://ruicode.com";
 pub const default_endpoint = download_origin ++ "/releases/latest";
@@ -91,12 +92,12 @@ pub fn fetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8, cancella
 const release_tag_prefix = "/releases/tag/";
 const max_release_hops = 5;
 
-const Origins = struct { origin: []const u8, tag_origin: []const u8 };
+const Origins = struct { origin: []const u8, tag_origin: []const u8, signer: release_signature.Signer };
 
 fn origins(endpoint: []const u8) !Origins {
-    if (std.mem.eql(u8, endpoint, default_endpoint)) return .{ .origin = download_origin, .tag_origin = tag_origin };
+    if (std.mem.eql(u8, endpoint, default_endpoint)) return .{ .origin = download_origin, .tag_origin = tag_origin, .signer = .published };
     const fixture = try fixtureOrigin(endpoint);
-    return .{ .origin = fixture, .tag_origin = fixture };
+    return .{ .origin = fixture, .tag_origin = fixture, .signer = .fixture };
 }
 
 pub fn discover(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download) !ReleaseCandidate {
@@ -108,8 +109,20 @@ pub fn discover(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, 
     errdefer result.deinit(allocator);
     const sums = try fetch(allocator, io, result.checksum_url, cancellation, 1024 * 1024, diagnostic);
     defer allocator.free(sums);
-    result.sha256 = try checksum(sums, result.archive_name);
+    const signature_url = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.fs.path.dirnamePosix(result.checksum_url).?, release_signature.signature_name });
+    defer allocator.free(signature_url);
+    const signature = try fetch(allocator, io, signature_url, cancellation, release_signature.signature_length, diagnostic);
+    defer allocator.free(signature);
+    result.sha256 = try signedChecksum(found.signer, sums, signature, result.archive_name);
     return result;
+}
+
+/// The archive's digest, only from a digest list the release key signed: the download site's TLS
+/// certificate (RSA or elliptic curve) is never what makes a candidate genuine.
+pub fn signedChecksum(signer: release_signature.Signer, sums: []const u8, signature: []const u8, archive_name: []const u8) ![32]u8 {
+    const public_key = signer.publicKey();
+    try release_signature.verify(&public_key, sums, signature);
+    return checksum(sums, archive_name);
 }
 
 pub fn latestVersion(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download) !Version {
@@ -198,6 +211,19 @@ test "release checksum must uniquely name the pinned archive" {
     try std.testing.expectEqual(@as(u8, 0x01), digest[0]);
     try std.testing.expectError(error.MissingReleaseChecksum, checksum(row, "other.tar.gz"));
     try std.testing.expectError(error.DuplicateReleaseChecksum, checksum(row ++ row, "rui.tar.gz"));
+}
+
+test "an archive digest is trusted only from a digest list its release key signed" {
+    const sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  rui.tar.gz\n";
+    const fixture: release_signature.KeyPair = .fromSeed(release_signature.fixture_seed);
+    const signed = fixture.sign(sums);
+    const digest = try signedChecksum(.fixture, sums, &signed, "rui.tar.gz");
+    try std.testing.expectEqual(@as(u8, 0x01), digest[0]);
+    try std.testing.expectError(error.InvalidReleaseSignature, signedChecksum(.published, sums, &signed, "rui.tar.gz"));
+    try std.testing.expectError(error.InvalidReleaseSignature, signedChecksum(.fixture, sums, "", "rui.tar.gz"));
+    const other = release_signature.KeyPair.fromSeed(@splat(0x47)).sign(sums);
+    try std.testing.expectError(error.InvalidReleaseSignature, signedChecksum(.fixture, sums, &other, "rui.tar.gz"));
+    try std.testing.expectError(error.MissingReleaseChecksum, signedChecksum(.fixture, sums, &signed, "other.tar.gz"));
 }
 
 test "release endpoint injection accepts only loopback HTTP fixtures" {
