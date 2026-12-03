@@ -255,19 +255,19 @@ test "CM-74 the routing table's owner epochs drop and refuse a connection's usag
     usage.record(reading(work, work_a.epoch, 10));
     usage.record(reading(home, home_a.epoch, 11));
     _ = sink.replay(sink.context, work, 2, a);
-    try std.testing.expectEqual(@as(u64, 10), usage.get(work).?.observed_at);
+    try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     const work_b = sink.replay(sink.context, work, 3, b);
     try std.testing.expect(work_b.epoch != work_a.epoch);
-    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.fact(work).reading);
     usage.record(reading(work, work_a.epoch, 20));
-    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.fact(work).reading);
     const work_back = sink.replay(sink.context, work, 4, a);
     try std.testing.expect(work_back.epoch != work_a.epoch and work_back.epoch != work_b.epoch);
     usage.record(reading(work, work_a.epoch, 30));
-    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.fact(work).reading);
     usage.record(reading(work, work_back.epoch, 40));
-    try std.testing.expectEqual(@as(u64, 40), usage.get(work).?.observed_at);
-    try std.testing.expectEqual(@as(u64, 11), usage.get(home).?.observed_at);
+    try std.testing.expectEqual(@as(u64, 40), usage.fact(work).reading.?.observed_at);
+    try std.testing.expectEqual(@as(u64, 11), usage.fact(home).reading.?.observed_at);
 }
 
 test "USG-5 a usage read binds the owner the way a Turn does: the same owner keeps the epoch and its Turn values, a new owner starts the next epoch and drops the old reading" {
@@ -286,10 +286,10 @@ test "USG-5 a usage read binds the owner the way a Turn does: the same owner kee
     try std.testing.expectEqual(turn.epoch, sink.bind(sink.context, work, a));
     try std.testing.expectEqualStrings("sticky", states.get(work).replay(1, a).value);
     usage.record(.{ .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")), .provider = work, .epoch = turn.epoch, .status = 200, .observed_at = 5, .seen = 1, .primary = .{ .used = .{ .value = 1 }, .minutes = .{ .value = 300 } } });
-    try std.testing.expect(usage.get(work) != null);
+    try std.testing.expect(usage.fact(work).reading != null);
     const next = sink.bind(sink.context, work, b);
     try std.testing.expect(next != turn.epoch);
-    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
+    try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.fact(work).reading);
     try std.testing.expectEqualStrings("", states.get(work).replay(1, b).value);
     try std.testing.expectEqual(next, states.get(work).replay(1, b).epoch);
 }
