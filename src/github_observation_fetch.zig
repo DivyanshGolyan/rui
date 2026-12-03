@@ -521,6 +521,7 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             if (expected) |previous| if (previous != total) return false;
             expected = total;
             if (count > total) return false;
+            if (kind == .runs and count == total) return !has_next;
         }
         if (result.count < watch.observation_page_size) {
             return !has_next and (if (expected) |total| count == total else true);
@@ -627,7 +628,10 @@ const Fixture = struct {
                 if (self.mode == .cancelled) return error.Cancelled;
                 if (self.mode == .unreachable_network) return error.RequestFailed;
                 if (self.mode == .rate_limited) break :blk .{ .status = 429, .body = "", .retry_after = "30" };
-                if (self.mode == .checks_limit) break :blk .{ .body = self.check_pages[request.page - 1] };
+                if (self.mode == .checks_limit) break :blk .{
+                    .body = self.check_pages[request.page - 1],
+                    .link = if (request.page == self.check_pages.len) self.links[0] else null,
+                };
                 if (self.mode == .oversized_page) break :blk .{ .body = self.check_pages[self.check_pages.len - 1] };
                 break :blk .{ .body = "{\"total_count\":0,\"check_runs\":[]}", .link = self.links[0] };
             },
@@ -642,6 +646,24 @@ const Fixture = struct {
     }
 };
 
+const CheckPage = enum { exact, changed, duplicate, wrong_head };
+
+fn checkPage(allocator: std.mem.Allocator, page: usize, count: usize, total: usize, variation: CheckPage) ![]const u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try output.writer.print("{{\"total_count\":{d},\"check_runs\":[", .{total});
+    for (0..count) |index| {
+        if (index > 0) try output.writer.writeByte(',');
+        const last = index == count - 1;
+        const head = if (last and variation == .wrong_head) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" else "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const id = if (last and variation == .duplicate) 1 else page * watch.observation_page_size + index + 1;
+        const conclusion = if (last and variation == .changed) "failure" else "success";
+        try output.writer.print("{{\"head_sha\":\"{s}\",\"id\":{d},\"app\":{{\"id\":7}},\"check_suite\":{{\"id\":1}},\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"{s}\"}}", .{ head, id, conclusion });
+    }
+    try output.writer.writeAll("]}");
+    return output.toOwnedSlice();
+}
+
 test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
     const allocator = std.testing.allocator;
     var full: std.ArrayList(u8) = .empty;
@@ -652,47 +674,85 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         try full.appendSlice(allocator, "{\"state\":\"PENDING\"}");
     }
     try full.appendSlice(allocator, "]");
-    var check_pages: [watch.observation_page_limit + 1][]const u8 = undefined;
+    const total = watch.observation_page_limit * watch.observation_page_size;
+    var check_pages: [watch.observation_page_limit][]const u8 = undefined;
     var initialized: usize = 0;
     defer for (check_pages[0..initialized]) |body| allocator.free(body);
-    for (0..check_pages.len) |page| {
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(allocator);
-        const oversized = page == watch.observation_page_limit;
-        const page_count: usize = if (oversized) watch.observation_page_size + 1 else watch.observation_page_size;
-        const header = try std.fmt.allocPrint(allocator, "{{\"total_count\":{d},\"check_runs\":[", .{if (oversized) page_count else watch.observation_page_limit * watch.observation_page_size});
-        defer allocator.free(header);
-        try body.appendSlice(allocator, header);
-        for (0..page_count) |index| {
-            if (index > 0) try body.appendSlice(allocator, ",");
-            const run = try std.fmt.allocPrint(allocator, "{{\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":{d},\"app\":{{\"id\":7}},\"check_suite\":{{\"id\":1}},\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}}", .{page * 100 + index + 1});
-            defer allocator.free(run);
-            try body.appendSlice(allocator, run);
-        }
-        try body.appendSlice(allocator, "]}");
-        check_pages[page] = try body.toOwnedSlice(allocator);
+    for (&check_pages, 0..) |*body, page| {
+        body.* = try checkPage(allocator, page, watch.observation_page_size, total, .exact);
         initialized += 1;
     }
+    const oversized = try checkPage(allocator, 0, watch.observation_page_size + 1, watch.observation_page_size + 1, .exact);
+    defer allocator.free(oversized);
     const secret: transport.Secret = .{ .bytes = &.{} };
     const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
     const deadline = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
     var cancelled: std.atomic.Value(bool) = .init(false);
     var metadata_sets: watch.MetadataSets = undefined;
-    inline for (.{ Fixture.Mode.normal, .partial, .pages, .checks_limit, .oversized_page, .redirected }) |mode| {
-        var fixture: Fixture = .{ .mode = mode, .full_page = full.items, .check_pages = &check_pages };
+    inline for (.{ Fixture.Mode.normal, .partial, .pages, .oversized_page, .redirected }) |mode| {
+        var fixture: Fixture = .{ .mode = mode, .full_page = full.items, .check_pages = &.{oversized} };
         var retry: ?i64 = null;
         var graphql_backoff: SourceBackoff = .{};
         var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &graphql_backoff, &retry);
         defer result.deinit(allocator);
-        const runs_coverage: watch.Coverage = if (mode == .checks_limit or mode == .oversized_page) .partial else .complete;
+        const runs_coverage: watch.Coverage = if (mode == .oversized_page) .partial else .complete;
         const statuses_coverage: watch.Coverage = if (mode == .partial) .partial else .complete;
         const reviews_coverage: watch.Coverage = if (mode == .pages or mode == .redirected) .partial else .complete;
         try std.testing.expectEqual(runs_coverage, result.observation.runs_coverage);
         try std.testing.expectEqual(statuses_coverage, result.observation.statuses_coverage);
         try std.testing.expectEqual(reviews_coverage, result.observation.reviews_coverage);
         if (mode == .pages) try std.testing.expectEqual(@as(usize, 10), fixture.review_calls);
-        if (mode == .checks_limit) try std.testing.expectEqual(@as(usize, watch.observation_page_limit), fixture.check_calls);
         if (mode == .oversized_page) try std.testing.expectEqual(@as(usize, 1), fixture.check_calls);
+    }
+    var observer = watch.Watch.init(allocator, .{}, 1);
+    defer observer.deinit();
+    const link_prefix = "<https://api.github.com/repos/org/repo/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&filter=all&page=";
+    const next_link = link_prefix ++ "11>; rel=\"next\"";
+    const cases = [_]struct {
+        variation: CheckPage,
+        first_total: usize = total,
+        final_total: usize = total,
+        final_count: usize = watch.observation_page_size,
+        link: ?[]const u8 = null,
+        complete: bool = false,
+    }{
+        .{ .variation = .exact, .complete = true },
+        .{ .variation = .changed, .first_total = total + 1, .final_total = total + 1 },
+        .{ .variation = .changed, .first_total = total - 1, .final_total = total - 1 },
+        .{ .variation = .changed, .final_total = total + 1 },
+        .{ .variation = .changed, .final_count = watch.observation_page_size - 1 },
+        .{ .variation = .changed, .link = next_link },
+        .{ .variation = .duplicate },
+        .{ .variation = .wrong_head },
+        .{ .variation = .changed, .link = "<https://invalid.example/?page=11>; rel=\"prev\"" },
+        .{ .variation = .changed, .link = link_prefix ++ "9>; rel=\"prev\"", .complete = true },
+    };
+    for (cases) |case| {
+        var bodies = check_pages;
+        var replaced: usize = 0;
+        defer for (bodies[0..replaced]) |body| allocator.free(body);
+        if (case.first_total != total) for (bodies[0 .. bodies.len - 1], 0..) |*body, page| {
+            body.* = try checkPage(allocator, page, watch.observation_page_size, case.first_total, .exact);
+            replaced += 1;
+        };
+        const last = try checkPage(allocator, bodies.len - 1, case.final_count, case.final_total, case.variation);
+        defer allocator.free(last);
+        bodies[bodies.len - 1] = last;
+        var fixture: Fixture = .{ .mode = .checks_limit, .full_page = full.items, .check_pages = &bodies, .links = .{ case.link, null, null } };
+        var retry: ?i64 = null;
+        var graphql_backoff: SourceBackoff = .{};
+        var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &graphql_backoff, &retry);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, watch.observation_page_limit), fixture.check_calls);
+        try std.testing.expectEqual(if (case.complete) watch.Coverage.complete else .partial, result.observation.runs_coverage);
+        const decision = observer.step(.{ .observed = .{ .observation = result.observation, .seen_at = 1, .remaining_ms = 60_000 } });
+        if (case.variation == .changed and case.complete) {
+            try std.testing.expect(decision == .report and decision.report.detail == .check_changed);
+            const event = decision.report.detail.check_changed;
+            try std.testing.expectEqual(@as(u64, total), event.check.id);
+            try std.testing.expectEqualDeep(watch.CheckState{ .check_run = .{ .completed = .failure } }, event.check.state);
+            try std.testing.expectEqualDeep(@as(?watch.CheckState, .{ .check_run = .{ .completed = .success } }), event.previous);
+        } else try std.testing.expectEqual(.wait_ms, std.meta.activeTag(decision));
     }
     inline for (.{ Fixture.Mode.stale, .cancelled, .rate_limited, .unreachable_network }) |mode| {
         var fixture: Fixture = .{ .mode = mode, .full_page = full.items };
