@@ -54,17 +54,26 @@ pub fn begin(self: *Self, name: connection.Name, epoch: u64) void {
     self.latest.set(name, .{ .epoch = epoch }) catch {};
 }
 
+/// The epoch's owner names the account once, when its request starts; a name under any other epoch adds nothing.
+pub fn nameAccount(self: *Self, name: connection.Name, epoch: u64, account: []const u8) void {
+    const email = provider.AccountEmail.of(account);
+    if (email.slice() == null) return;
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    var kept: Kept = self.latest.get(name) orelse .{ .epoch = epoch };
+    if (kept.epoch != epoch) return;
+    kept.account = email;
+    self.latest.set(name, kept) catch {};
+}
+
 pub fn record(self: *Self, observation: provider.AllowanceObservation) void {
     const reading = readingOf(observation);
-    const named = observation.account.slice() != null;
-    if (!any(reading) and !named) return;
+    if (!any(reading)) return;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     var kept: Kept = self.latest.get(observation.provider) orelse .{ .epoch = observation.epoch };
     if (kept.epoch != observation.epoch) return;
-    // An account is named by the epoch's owner, so any observation under it names the same one.
-    if (named) kept.account = observation.account;
-    if (any(reading) and (kept.reading == null or kept.seen <= observation.seen)) {
+    if (kept.reading == null or kept.seen <= observation.seen) {
         kept.reading = reading;
         kept.seen = observation.seen;
     }
@@ -175,35 +184,32 @@ test "ACC-1 a connection's account and reading are one fact of its owner epoch: 
     const week: provider.AllowanceWindow = .{ .used = .{ .value = 40 }, .minutes = .{ .value = 10080 } };
     const work = connection.Name.parse("work").?;
     try std.testing.expectEqualStrings("", usage.fact(work).account.slice());
+    usage.begin(work, 1);
+    usage.nameAccount(work, 1, "ada@example.com");
     var ada = observed("work", 10, 10, week, .{});
     ada.epoch = 1;
-    ada.account = .of("ada@example.com");
-    usage.begin(work, 1);
     usage.record(ada);
     try std.testing.expectEqualStrings("ada@example.com", usage.fact(work).account.slice());
     try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
-    // An observation without windows still names the account; one without either changes nothing.
-    var named_only = observed("work", 12, 12, .{}, .{});
-    named_only.epoch = 1;
-    named_only.account = .of("ada@example.com");
-    usage.record(named_only);
+    // An observation without windows changes nothing.
+    var empty = observed("work", 12, 12, .{}, .{});
+    empty.epoch = 1;
+    usage.record(empty);
     try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     usage.begin(work, 2);
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
+    // A late epoch-1 observation or name adds nothing to epoch 2.
     ada.seen = 30;
     usage.record(ada);
+    usage.nameAccount(work, 1, "ada@example.com");
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
-    var bob = observed("work", 20, 20, .{}, .{});
-    bob.epoch = 2;
-    bob.account = .of("bob@example.com");
-    usage.record(bob);
+    usage.nameAccount(work, 2, "bob@example.com");
     const fact_b = usage.fact(work);
     try std.testing.expectEqualStrings("bob@example.com", fact_b.account.slice());
     try std.testing.expectEqual(@as(?Reading, null), fact_b.reading);
     // An email the wire cannot carry plainly is never kept.
-    var quoted = bob;
-    quoted.account = .of("bob\"x@example.com");
-    try std.testing.expectEqual(@as(?[]const u8, null), quoted.account.slice());
+    usage.nameAccount(work, 2, "bob\"x@example.com");
+    try std.testing.expectEqualStrings("bob@example.com", usage.fact(work).account.slice());
 }
 
 test "MRF-7 a refused model is read at the connection's latest begun epoch: a newer epoch ends it, a stale attempt cannot refuse under it, and a success clears it" {

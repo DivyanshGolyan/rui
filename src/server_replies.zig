@@ -733,7 +733,8 @@ test "CM-67 host info reads each served connection's usage and account by its na
     var usage: ConnectionUsage = .init(std.testing.io);
     const week: @import("provider.zig").AllowanceWindow = .{ .used = .{ .value = 7 }, .minutes = .{ .value = 10080 } };
     const work = connection.Name.parse("work").?;
-    usage.record(.{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .account = .of("ada@example.com"), .status = 200, .observed_at = 9, .primary = week, .secondary = .{} });
+    usage.nameAccount(work, 0, "ada@example.com");
+    usage.record(.{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .status = 200, .observed_at = 9, .primary = week, .secondary = .{} });
     var served: provider_route.Served = .{};
     try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true });
     try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true });
