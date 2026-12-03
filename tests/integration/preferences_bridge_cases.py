@@ -10,6 +10,7 @@ import h2_fixture
 import host_process
 from human_cli_fixture import open_new_chat, overview_frame, overview_title, terminal_exit
 import settings_fixture
+from typescript_configure_fixture import typescript_configure_witness
 from terminal_process import close_pty, open_pty, spawn
 
 
@@ -97,13 +98,15 @@ def preferences_bridge(binary, root, store_settings, env):
             finally:
                 close(seed)
 
-            helper = pathlib.Path(__file__).resolve().parents[2] / "clients/ts/test/fixtures/preferences-bridge.ts"
-            typed = subprocess.run(["node", "--experimental-strip-types", str(helper)], env=clean, cwd=workspace,
-                                   input=json.dumps({"binary": str(binary), "settings": document, "workspace": str(workspace)}),
-                                   capture_output=True, text=True, timeout=60)
-            assert typed.returncode == 0, typed
+            reports, requests = typescript_configure_witness(
+                "preferences-bridge.ts", {"binary": str(binary), "settings": document, "workspace": str(workspace)},
+                env=clean, cwd=workspace, timeout=60)
             assert not sock.exists(), "TypeScript Host retained the interface socket after close"
-            reports = json.loads(typed.stdout)
+            expected = {"reasoning_effort": "max", "permission_mode": "bypass"}
+            for index in range(3):
+                configurations = [request["configuration"] for request in requests
+                                  if request["key"] == f"preferences:typescript:{index}"]
+                assert configurations and all(config["preferences"] == expected for config in configurations), configurations
             assert [(r["session"]["model"], r["session"]["reasoning_effort"], r["session"]["permission_mode"])
                     for r in reports] == [("gpt-5.5", "max", "bypass"), ("gpt-6.1-sol", "low", "bypass"),
                                            ("gpt-5.5", "high", "ask")], reports

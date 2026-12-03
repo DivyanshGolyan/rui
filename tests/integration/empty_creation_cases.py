@@ -7,6 +7,7 @@ import host_process
 from human_cli_fixture import open_new_chat, overview_frame, overview_title, terminal_exit
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 import settings_fixture
+from typescript_configure_fixture import typescript_configure_witness
 from terminal_process import close_pty, open_pty, spawn
 
 
@@ -55,15 +56,11 @@ def empty_creation(binary, root, store_settings, env):
             "providers": {"openai": {"endpoint": "https://api.openai.com/v1/responses",
                                       "key": {"value": fixture_key}}},
         }
-        helper = pathlib.Path(__file__).resolve().parents[2] / "clients/ts/test/fixtures/empty-creation.ts"
-        typed = subprocess.run(["node", "--experimental-strip-types", str(helper)], env=clean, cwd=workspace,
-                               input=json.dumps({"binary": str(binary), "settings": document, "binding": binding}),
-                               capture_output=True, text=True, timeout=40)
-        assert typed.returncode == 0, typed
-        typescript = json.loads(typed.stdout)
-        assert len(typescript) == 1, typescript
-        resolved = check(typescript[0]["report"])
-        assert typescript[0]["request"]["configuration"] == binding, typescript[0]["request"]
+        report, requests = typescript_configure_witness(
+            "empty-creation.ts", {"binary": str(binary), "settings": document, "binding": binding},
+            env=clean, cwd=workspace, timeout=40)
+        assert len(requests) == 1 and requests[0]["configuration"] == binding, requests
+        resolved = check(report)
 
         host = subprocess.Popen([str(binary), "host", "serve", "--settings", "-"], env=clean,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

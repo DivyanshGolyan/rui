@@ -1,20 +1,9 @@
 import assert from "node:assert/strict";
-import { Rui, RuiRequestError, type HostSettings } from "../../src/index.ts";
+import { RuiRequestError, type HostSettings } from "../../src/index.ts";
 import { WIRE_VERSION } from "../../src/transport.ts";
+import { configureWitness } from "./configure-witness.ts";
 
-let input = "";
-for await (const chunk of process.stdin) input += chunk.toString();
-const { binary, settings, workspace } = JSON.parse(input) as {
-	binary: string; settings: HostSettings; workspace: string;
-};
-const rui = await Rui.connect(settings, { binary });
-try {
-	const requests: { configuration: { preferences?: unknown } }[] = [];
-	const call = rui.call.bind(rui);
-	rui.call = async (path, body, ...rest) => {
-		if (path === "/v1/configure") requests.push(JSON.parse(body));
-		return call(path, body, ...rest);
-	};
+await configureWitness<{ binary: string; settings: HostSettings; workspace: string }>(async (rui, { workspace }) => {
 	const preferences = { reasoningEffort: "max", permissionMode: "bypass" } as const;
 	const cases = [
 		{ workspace, connection: "openai", model: "gpt-5.5", preferences },
@@ -25,7 +14,6 @@ try {
 	for (const [index, spec] of cases.entries()) {
 		const idempotencyKey = `preferences:typescript:${index}`;
 		const session = await rui.sessions.create(spec, { idempotencyKey });
-		assert.deepEqual(requests.at(-1)!.configuration.preferences, { reasoning_effort: "max", permission_mode: "bypass" });
 		const replay = await rui.sessions.create(spec, { idempotencyKey });
 		assert.equal(replay.id, session.id);
 		const report = JSON.parse((await rui.call("/v1/inspect-session", JSON.stringify({
@@ -87,7 +75,5 @@ try {
 			{ idempotencyKey: "preferences:unsupported-explicit" }),
 		(error: unknown) => error instanceof RuiRequestError && error.code === "unsupported_reasoning_effort",
 	);
-	process.stdout.write(JSON.stringify(reports) + "\n");
-} finally {
-	await rui.close();
-}
+	return reports;
+});
