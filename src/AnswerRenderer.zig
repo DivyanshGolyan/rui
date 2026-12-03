@@ -1,5 +1,6 @@
 const std = @import("std");
 const TerminalText = @import("TerminalText.zig");
+const Block = @import("MarkdownBlock.zig");
 const Inline = @import("MarkdownInline.zig");
 const MarkdownLink = @import("markdown_link.zig");
 const citation_marker = @import("citation_marker.zig");
@@ -8,9 +9,10 @@ const gwidth = @import("terminal_width");
 const display_text = @import("display_text.zig");
 const Renderer = @This();
 
-const prefix_limit = 128;
+const prefix_limit = Block.prefix_limit;
+const Fence = Block.Fence;
 const span_limit = Inline.limit;
-const fence_limit = 4096;
+const fence_limit = Block.payload_limit;
 const Style = packed struct {
     bold: bool = false,
     italic: bool = false,
@@ -65,10 +67,7 @@ inline_state: Inline = .{},
 fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
-paragraph_len: usize = 0,
-paragraph_overflow: bool = false,
-container_indent: usize = 0,
-container_blank: bool = false,
+block: Block = .{},
 table_len: usize = 0,
 table_literal: bool = false,
 table_header: bool = false,
@@ -86,7 +85,6 @@ fence_closer: Fence.Closer = .{},
 line_style: bool = false,
 active_style: Style = .{},
 line_start: bool = true,
-literal_line: bool = false,
 terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
@@ -129,8 +127,7 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
             }
         }
         if (self.line_start and self.prefix_len == 0 and self.fence == null and byte == '|') {
-            try self.flushParagraph(false);
-            self.container_indent = 0;
+            try self.applyBlock(self.block.step(.table_start), "");
             self.held[0] = byte;
             self.table_len = 1;
             continue;
@@ -149,30 +146,14 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
             self.prefix[self.prefix_len] = byte;
             self.prefix_len += 1;
             const prefix = self.prefix[0..self.prefix_len];
-            if (prefix.len < 10 or (prefix.len < prefix_limit and (Fence.candidate(prefix) or Marker.parse(prefix) != null))) return;
+            if (Block.holdPrefix(prefix)) return;
             try self.flushPrefix(.held);
             return;
         }
         try self.flushPrefix(.line_end);
     }
-    if (self.paragraph_len != 0) {
-        try self.appendParagraph(&.{byte});
-        self.line_start = byte == '\n';
-        return;
-    }
-    if (byte == '\n') {
-        try self.endProseLine();
-        if (self.fence != null) {
-            self.held[self.fence_len] = byte;
-            self.fence_len += 1;
-            self.fence_body_start = self.fence_len;
-            self.fence_line_start = self.fence_len;
-        } else try self.safe(byte);
-        self.literal_line = false;
-        self.line_start = true;
-        return;
-    }
-    try self.prose(byte);
+    try self.applyBlock(self.block.step(.{ .body = byte }), &.{byte});
+    if (byte == '\n') self.line_start = true;
 }
 
 fn headingStyle(self: *Renderer, active: bool) !void {
@@ -199,29 +180,50 @@ fn paragraphText(self: *Renderer, bytes: []const u8, heading: bool) !void {
     }
 }
 
-fn flushParagraph(self: *Renderer, heading: bool) !void {
-    // A heading's final line ending comes from its underline.
-    const len = self.paragraph_len - @intFromBool(heading);
+fn applyBlock(self: *Renderer, effect: Block.Effect, bytes: []const u8) !void {
+    const len = effect.commit_len;
     if (len != 0) {
         // Inline links reuse held while rendering the committed paragraph.
         var storage: [fence_limit]u8 = undefined;
         @memcpy(storage[0..len], self.held[0..len]);
-        try self.paragraphText(storage[0..len], heading);
+        try self.paragraphText(storage[0..len], effect.action == .setext);
     }
-    self.paragraph_len = 0;
-    self.paragraph_overflow = false;
-}
-
-fn appendParagraph(self: *Renderer, bytes: []const u8) !void {
-    if (!self.paragraph_overflow and bytes.len <= self.held.len - self.paragraph_len) {
-        @memcpy(self.held[self.paragraph_len..][0..bytes.len], bytes);
-        self.paragraph_len += bytes.len;
-    } else {
-        if (!self.paragraph_overflow) {
-            try self.flushParagraph(false);
-            self.paragraph_overflow = true;
-        }
-        try self.paragraphText(bytes, false);
+    switch (effect.action) {
+        .none, .setext => {},
+        .retain => |offset| @memcpy(self.held[offset..][0..bytes.len], bytes),
+        .stream_paragraph => try self.paragraphText(bytes, false),
+        .prose => try self.proseSlice(bytes),
+        .literal => try self.safeSlice(bytes),
+        .line_end => {
+            try self.endProseLine();
+            if (self.fence != null) {
+                self.held[self.fence_len] = '\n';
+                self.fence_len += 1;
+                self.fence_body_start = self.fence_len;
+                self.fence_line_start = self.fence_len;
+            } else try self.safe('\n');
+        },
+        .atx => |start| {
+            try self.headingStyle(true);
+            try self.proseSlice(bytes[start..]);
+        },
+        .thematic_break => try self.safeSlice("───"),
+        .list => |marker| {
+            const bullet = self.destination == .viewport and marker.unordered;
+            try self.safeSlice(bytes[0..marker.start]);
+            if (bullet) try self.out.writeAll(TerminalText.leader_on);
+            try self.transition(.{ .bold = true });
+            try self.safeSlice(bytes[marker.start..marker.end]);
+            if (bullet) try self.out.writeAll(TerminalText.leader_off);
+            try self.transition(.{});
+            try self.safeSlice(bytes[marker.end .. marker.end + 1]);
+            try self.proseSlice(bytes[marker.end + 1 ..]);
+        },
+        .fence => |fence| {
+            @memcpy(self.held[0..bytes.len], bytes);
+            self.fence_len = bytes.len;
+            self.fence = fence;
+        },
     }
 }
 
@@ -233,7 +235,7 @@ pub fn finish(self: *Renderer) !void {
     if (self.line_start and self.prefix_len != 0) {
         try self.flushPrefix(.eof);
     }
-    try self.flushParagraph(false);
+    try self.applyBlock(self.block.step(.eof), "");
     if (self.fence != null and !self.fence_literal) {
         if (self.fence_closer.matches(self.fence.?)) {
             try self.renderFenceBody();
@@ -244,177 +246,12 @@ pub fn finish(self: *Renderer) !void {
     try self.terminal_text.finish(self.out);
 }
 
-/// A full candidate streams literally. Newline and EOF both complete a marker line,
-/// but only a newline can begin a fenced body.
-fn flushPrefix(self: *Renderer, cause: enum { held, line_end, eof }) !void {
-    if (!self.line_start) return;
+fn flushPrefix(self: *Renderer, end: Block.PrefixEnd) !void {
     self.line_start = false;
     const prefix = self.prefix[0..self.prefix_len];
     self.prefix_len = 0;
-    const content = std.mem.trimStart(u8, prefix, " \t");
-    const indentation = prefix.len - content.len;
-    if (content.len == 0) {
-        try self.flushParagraph(false);
-        self.container_blank = self.container_indent != 0;
-        return self.safeSlice(prefix);
-    }
-    const nested = self.container_indent != 0 and (indentation >= self.container_indent or prefix[0] == '\t');
-    if (self.container_blank and !nested) self.container_indent = 0;
-    self.container_blank = false;
-    if (Fence.candidate(prefix)) {
-        if (!nested) self.container_indent = 0;
-        try self.flushParagraph(false);
-        if (cause != .line_end) self.literal_line = true;
-        if (!self.literal_line) if (Fence.open(prefix)) |fence| {
-            @memcpy(self.held[0..prefix.len], prefix);
-            self.fence_len = prefix.len;
-            self.fence = fence;
-            return;
-        };
-        self.literal_line = true;
-    }
-    if (self.literal_line) return self.safeSlice(prefix);
-    if (Marker.parse(prefix)) |marker| {
-        if (cause == .held) {
-            try self.flushParagraph(false);
-            self.literal_line = true;
-            return self.safeSlice(prefix);
-        }
-        if (nested) return self.safeSlice(prefix);
-        if (!marker.separated and (marker.marker == '-' or marker.marker == '=')) {
-            if (self.paragraph_len != 0) return self.flushParagraph(true);
-            if (self.paragraph_overflow) {
-                self.paragraph_overflow = false;
-                return self.safeSlice(prefix);
-            }
-        }
-        if (marker.thematic()) {
-            self.container_indent = 0;
-            try self.flushParagraph(false);
-            return self.safeSlice("───");
-        }
-    }
-    var hashes: usize = 0;
-    while (hashes < prefix.len and hashes < 6 and prefix[hashes] == '#') : (hashes += 1) {}
-    if (hashes != 0 and hashes < prefix.len and prefix[hashes] == ' ') {
-        try self.flushParagraph(false);
-        self.container_indent = 0;
-        try self.headingStyle(true);
-        try self.proseSlice(prefix[hashes + 1 ..]);
-        return;
-    }
-    var indent: usize = 0;
-    while (indent < prefix.len and indent < 3 and prefix[indent] == ' ') : (indent += 1) {}
-    var end = indent;
-    if (end < prefix.len and std.mem.indexOfScalar(u8, "-*+", prefix[end]) != null) {
-        end += 1;
-    } else {
-        while (end < prefix.len and end - indent < 5 and std.ascii.isDigit(prefix[end])) : (end += 1) {}
-        if (end == indent or end >= prefix.len or prefix[end] != '.') end = indent else end += 1;
-    }
-    if (end > indent and end < prefix.len and prefix[end] == ' ') {
-        try self.flushParagraph(false);
-        if (!nested) self.container_indent = end + 1;
-        const bullet = self.destination == .viewport and end - indent == 1 and std.mem.indexOfScalar(u8, "-*+", prefix[indent]) != null;
-        try self.safeSlice(prefix[0..indent]);
-        if (bullet) try self.out.writeAll(TerminalText.leader_on);
-        try self.transition(.{ .bold = true });
-        try self.safeSlice(prefix[indent..end]);
-        if (bullet) try self.out.writeAll(TerminalText.leader_off);
-        try self.transition(.{});
-        try self.safeSlice(prefix[end .. end + 1]);
-        try self.proseSlice(prefix[end + 1 ..]);
-        return;
-    }
-    if (content[0] == '>') self.container_indent = 1;
-    if (self.container_indent != 0 or indentation > 3 or prefix[0] == '\t') {
-        try self.flushParagraph(false);
-        return self.proseSlice(prefix);
-    }
-    try self.appendParagraph(prefix);
+    try self.applyBlock(self.block.step(.{ .prefix = .{ .bytes = prefix, .end = end } }), prefix);
 }
-
-const Marker = struct {
-    marker: u8,
-    count: usize,
-    separated: bool,
-
-    fn parse(line: []const u8) ?Marker {
-        const content = std.mem.trimEnd(u8, line[Fence.indentLength(line)..], " \t");
-        if (content.len == 0 or std.mem.indexOfScalar(u8, "-*_=", content[0]) == null) return null;
-        var count: usize = 0;
-        for (content) |byte| {
-            if (byte == content[0]) count += 1 else if (byte != ' ' and byte != '\t') return null;
-        }
-        return .{ .marker = content[0], .count = count, .separated = count != content.len };
-    }
-
-    fn thematic(self: Marker) bool {
-        return self.marker != '=' and self.count >= 3;
-    }
-};
-
-const Fence = struct {
-    marker: u8,
-    run: u8,
-    indent: u2,
-
-    fn indentLength(line: []const u8) u2 {
-        var indent: u2 = 0;
-        while (indent < line.len and indent < 3 and line[indent] == ' ') : (indent += 1) {}
-        return indent;
-    }
-
-    fn candidate(line: []const u8) bool {
-        const content = line[indentLength(line)..];
-        return std.mem.startsWith(u8, content, "```") or std.mem.startsWith(u8, content, "~~~");
-    }
-
-    fn open(line: []const u8) ?Fence {
-        if (line.len >= prefix_limit or !candidate(line)) return null;
-        const indent = indentLength(line);
-        const content = line[indent..];
-        const marker = content[0];
-        var run: u8 = 3;
-        while (run < content.len and content[run] == marker) : (run += 1) {}
-        if (marker == '`' and std.mem.indexOfScalar(u8, content[run..], '`') != null) return null;
-        return .{ .marker = marker, .run = run, .indent = indent };
-    }
-
-    const Closer = struct {
-        phase: enum { indent, run, trailing, invalid } = .indent,
-        indent: u2 = 0,
-        run: u8 = 0,
-
-        fn push(self: *Closer, fence: Fence, byte: u8) void {
-            switch (self.phase) {
-                .indent => if (byte == ' ' and self.indent < 3) {
-                    self.indent += 1;
-                } else if (byte == fence.marker) {
-                    self.phase = .run;
-                    self.run = 1;
-                } else {
-                    self.phase = .invalid;
-                },
-                .run => if (byte == fence.marker) {
-                    self.run = @min(self.run + 1, fence.run);
-                } else if (self.matches(fence) and (byte == ' ' or byte == '\t')) {
-                    self.phase = .trailing;
-                } else {
-                    self.phase = .invalid;
-                },
-                .trailing => if (byte != ' ' and byte != '\t') {
-                    self.phase = .invalid;
-                },
-                .invalid => {},
-            }
-        }
-
-        fn matches(self: Closer, fence: Fence) bool {
-            return self.phase != .invalid and self.run == fence.run;
-        }
-    };
-};
 
 pub const LastCode = struct {
     pub const Range = struct { start: u64, length: u64 };
@@ -700,7 +537,6 @@ fn prose(self: *Renderer, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!
 }
 
 fn proseWithLinks(self: *Renderer, byte: u8, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
-    if (self.literal_line) return self.safe(byte);
     if (self.link != .none) return self.linkByte(byte);
     const before = self.boundary;
     self.boundary = boundaryAfter(byte);
@@ -2382,4 +2218,11 @@ test "Setext paragraph budget includes line endings and overflow makes forward p
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualStrings(expected, output.written());
     }
+}
+
+test "Setext stays literal after long indented list continuations at every split" {
+    try expectSplitRendering("- item\n         continuation\nTitle\n===", "\x1b[1m-\x1b[0m item\n         continuation\nTitle\n===");
+    try expectSplitRendering("- item\n          continuation\nTitle\n===", "\x1b[1m-\x1b[0m item\n          continuation\nTitle\n===");
+    try expectSplitRendering("- item\n\n          continuation\nTitle\n===", "\x1b[1m-\x1b[0m item\n\n          continuation\nTitle\n===");
+    try expectSplitRendering("- item\n          \nTitle\n===", "\x1b[1m-\x1b[0m item\n          \n\x1b[1mTitle\x1b[0m");
 }
