@@ -48,7 +48,7 @@ pub const Recalled = struct { position: u64, end: u64 };
 pub const Recall = struct {
     shown: ?Recalled = null,
     pending: i32 = 0,
-    reading: bool = false,
+    reader: enum { idle, current, stale } = .idle,
 };
 pub const Step = struct { from: ?Recalled, older: bool, revision: u64 };
 pub const Found = struct { at: Recalled, length: usize, slash: bool };
@@ -159,6 +159,7 @@ pub fn restoreWithImage(self: *Self, draft: Snapshot, attachment: ?Image) void {
 }
 
 pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, selected: bool) Event(@TypeOf(keys).Action) {
+    if (event == .paste_start) self.invalidateRecall();
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
     if (outcome == .action and self.image() != null and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
         return .{ .editor = .none };
@@ -286,35 +287,41 @@ pub fn deinit(self: *Self) void {
 fn changed(self: *Self) void {
     self.revision +%= 1;
     self.recall.shown = null;
+    self.invalidateRecall();
+}
+
+fn invalidateRecall(self: *Self) void {
     self.recall.pending = 0;
+    if (self.recall.reader == .current) self.recall.reader = .stale;
 }
 
 pub fn press(self: *Self, older: bool) enum { queued, typed } {
-    if (self.recall.shown == null and !self.draftEmpty()) return .typed;
+    if (self.editors[self.active].pasting() or (self.recall.shown == null and !self.draftEmpty())) return .typed;
     self.recall.pending += if (older) -1 else 1;
     return .queued;
 }
 
 pub fn nextStep(self: *Self) ?Step {
-    if (self.recall.reading or self.recall.pending == 0) return null;
+    if (self.recall.reader != .idle or self.recall.pending == 0) return null;
     const older = self.recall.pending < 0;
     if (!older and self.recall.shown == null) {
         self.recall.pending = 0;
         return null;
     }
     self.recall.pending += if (older) 1 else -1;
-    self.recall.reading = true;
+    self.recall.reader = .current;
     return .{ .from = self.recall.shown, .older = older, .revision = self.revision };
 }
 
 pub fn abandonStep(self: *Self) void {
-    self.recall.reading = false;
+    self.recall.reader = .idle;
     self.recall.pending = 0;
 }
 
 pub fn land(self: *Self, step: Step, found: ?Found) Landing {
-    self.recall.reading = false;
-    if (step.revision != self.revision) return .stale;
+    const current = self.recall.reader == .current;
+    self.recall.reader = .idle;
+    if (!current or step.revision != self.revision) return .stale;
     if (found) |sent| return .{ .show = sent };
     if (!step.older) {
         self.clear();
@@ -526,6 +533,61 @@ test "a recall step lands only on the draft it began from, one at a time" {
     try std.testing.expect(input.recall.shown == null);
     _ = input.press(false);
     try std.testing.expect(input.nextStep() == null);
+
+    const Ending = enum { empty, text, blurred, overflow };
+    const Arrival = enum { before_fragment, after_fragment, after_end };
+    for (std.enums.values(Ending)) |ending| for (std.enums.values(Arrival)) |arrival| {
+        if (ending == .empty and arrival == .after_fragment) continue;
+        errdefer std.debug.print("paste ending={s}, recall arrival={s}\n", .{ @tagName(ending), @tagName(arrival) });
+        input.restore(.{ .bytes = "abc", .cursor = 1, .anchor = newest.at });
+        try std.testing.expectEqual(.queued, input.press(true));
+        step = input.nextStep().?;
+        try std.testing.expectEqual(.queued, input.press(true));
+        _ = input.appEvent(keymap.every, .paste_start, true, false);
+        if (arrival != .before_fragment) _ = input.appEvent(keymap.every, .paste_start, true, false);
+        try std.testing.expectEqualStrings("abc", input.composition().bytes);
+        try std.testing.expectEqual(@as(usize, 1), input.composition().cursor);
+        try std.testing.expectEqual(@as(?Recalled, newest.at), input.snapshot().anchor);
+        if (arrival == .before_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
+        try std.testing.expectEqual(.typed, input.press(false));
+        try std.testing.expect(input.nextStep() == null);
+
+        switch (ending) {
+            .empty => {},
+            .text, .blurred => {
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "é" } }, true, false);
+                if (arrival == .after_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "y" } }, true, false);
+                if (ending == .blurred) _ = input.appEvent(keymap.every, .focus_out, true, false);
+            },
+            .overflow => {
+                const too_much: [capacity]u8 = @splat('x');
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = &too_much } }, true, false);
+                if (arrival == .after_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
+            },
+        }
+        const end = input.appEvent(keymap.every, .paste_end, false, false);
+        if (ending == .overflow) try std.testing.expectEqual(keymap.Refusal.paste_overflow, end.editor.refused);
+        const inserted = ending == .text or ending == .blurred;
+        try std.testing.expectEqualStrings(if (inserted) "aéybc" else "abc", input.composition().bytes);
+        try std.testing.expectEqual(@as(usize, if (inserted) 4 else 1), input.composition().cursor);
+        try std.testing.expect(input.nextStep() == null);
+
+        const recall_again = ending == .empty and arrival == .after_end;
+        if (recall_again) {
+            try std.testing.expectEqual(@as(?Recalled, newest.at), input.snapshot().anchor);
+            try std.testing.expectEqual(.queued, input.press(true));
+            try std.testing.expect(input.nextStep() == null);
+        }
+        if (arrival == .after_end) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
+        if (!recall_again) {
+            try std.testing.expect(input.nextStep() == null);
+            input.clear();
+            try std.testing.expectEqual(.queued, input.press(true));
+        }
+        const fresh = input.nextStep().?;
+        try std.testing.expectEqual(Landing{ .show = newest }, input.land(fresh, newest));
+    };
 }
 
 test "SessionInput retry loan preserves the whole active editor and recall even on scratch failure" {
@@ -541,7 +603,7 @@ test "SessionInput retry loan preserves the whole active editor and recall even 
     for ([_]bool{ false, true }) |rejected| {
         self.init();
         _ = self.typed("aéZ\x1b[D");
-        self.recall = .{ .shown = .{ .position = 7, .end = 9 }, .pending = -1, .reading = true };
+        self.recall = .{ .shown = .{ .position = 7, .end = 9 }, .pending = -1, .reader = .current };
         if (rejected) self.editors[self.active].rejected = .invalid;
         const editor = self.editors[self.active];
         const recall = self.recall;
