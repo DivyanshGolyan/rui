@@ -137,21 +137,12 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
                 request.dir = try sources.?.arena.allocator().dupe(u8, canonical);
                 seen.directory = .same;
             },
-            .confirm => seen.confirmed = confirmed: {
-                const confirmed = client.observeHostForUpgrade(allocator, io, directory, null) catch |err| {
-                    if (err == error.OutOfMemory) return err;
-                    break :confirmed refused(&cause, err);
-                };
-                if (observed.difference(confirmed)) |fact| {
-                    cause = @tagName(fact);
-                    break :confirmed false;
-                }
-                const started = identity.generation(observed.pid) catch |err| break :confirmed refused(&cause, err);
-                if (started != snapshot.?.started) {
-                    cause = "start_changed";
-                    break :confirmed false;
-                }
-                break :confirmed true;
+            .confirm => {
+                const confirmed = client.observeHostForUpgrade(allocator, io, directory, null);
+                if (confirmed) |_| {} else |err| if (err == error.OutOfMemory) return err;
+                const unconfirmed = confirmation(observed, confirmed, identity.generation(observed.pid), snapshot.?.started);
+                seen.confirmed = unconfirmed == null;
+                if (unconfirmed) |text| cause = text;
             },
         },
         .absent => return .absent,
@@ -162,6 +153,41 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
             return .{ .managed = .{ .observed = observed, .snapshot = snapshot.?, .sources = sources.?, .version = version } };
         },
     };
+}
+
+/// Why the last read does not confirm the observed Host, or null when the same
+/// process, instance, Store and start time still answer.
+fn confirmation(observed: client.HostControlObservation, confirmed: anyerror!client.HostControlObservation, started: anyerror!u64, snapshot_started: u64) ?[]const u8 {
+    const current = confirmed catch |err| return @errorName(err);
+    if (observed.difference(current)) |fact| return @tagName(fact);
+    const now = started catch |err| return @errorName(err);
+    return if (now == snapshot_started) null else "start_changed";
+}
+
+test "a Host is confirmed only by the same identity and start time, and a refusal names its cause" {
+    var observed: client.HostControlObservation = .{ .foreign = true, .pid = 7, .facts = .{ .instance = @splat(1), .active_capacity = 1 } };
+    try observed.facts.store.set("/store");
+    var other_pid = observed;
+    other_pid.pid = 8;
+    var other_instance = observed;
+    other_instance.facts.instance = @splat(2);
+    var other_store = observed;
+    try other_store.facts.store.set("/other");
+    const Row = struct { confirmed: anyerror!client.HostControlObservation, started: anyerror!u64, cause: ?[]const u8 };
+    for ([_]Row{
+        .{ .confirmed = observed, .started = 42, .cause = null },
+        .{ .confirmed = error.ForeignHostStatusFailed, .started = 42, .cause = "ForeignHostStatusFailed" },
+        .{ .confirmed = error.TransferInactive, .started = error.HostProcessSnapshotUnavailable, .cause = "TransferInactive" },
+        .{ .confirmed = other_pid, .started = 42, .cause = "pid_changed" },
+        .{ .confirmed = other_instance, .started = 42, .cause = "instance_changed" },
+        .{ .confirmed = other_store, .started = 42, .cause = "store_changed" },
+        .{ .confirmed = other_store, .started = 41, .cause = "store_changed" },
+        .{ .confirmed = observed, .started = error.HostProcessSnapshotUnavailable, .cause = "HostProcessSnapshotUnavailable" },
+        .{ .confirmed = observed, .started = 41, .cause = "start_changed" },
+    }) |row| {
+        const actual = confirmation(observed, row.confirmed, row.started, 42);
+        if (row.cause) |cause| try std.testing.expectEqualStrings(cause, actual.?) else try std.testing.expectEqual(null, actual);
+    }
 }
 
 fn refused(cause: *[]const u8, err: anyerror) bool {

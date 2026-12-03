@@ -1366,15 +1366,25 @@ test "upgrade lifecycle control equates a Host by process, instance and store, n
     var replacement = original;
     replacement.foreign = true;
     try std.testing.expect(original.isSameHost(replacement));
+    try std.testing.expectEqual(null, original.difference(replacement));
     replacement = original;
     replacement.facts.instance = @splat(2);
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.instance_changed, original.difference(replacement).?);
     replacement = original;
     replacement.pid += 1;
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.pid_changed, original.difference(replacement).?);
     replacement = original;
     try replacement.facts.store.set("/fixture/other");
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.store_changed, original.difference(replacement).?);
+    // The process is named first, then the instance, then the store.
+    replacement.pid += 1;
+    replacement.facts.instance = @splat(2);
+    try std.testing.expectEqual(.pid_changed, original.difference(replacement).?);
+    replacement.pid = original.pid;
+    try std.testing.expectEqual(.instance_changed, original.difference(replacement).?);
 }
 
 test "upgrade Host observation validates exact foreign rejection envelopes" {
