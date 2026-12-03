@@ -2154,6 +2154,16 @@ test "links inside image alt render their labels without opening targets" {
     try std.testing.expect(std.mem.endsWith(u8, output.written(), " " ++ comptime linked("file:///end", "ok")));
 }
 
+test "incomplete nested images do not protect links from outer link rejection" {
+    const inner = comptime linked("file:///p", "b");
+    const outer = comptime linked("file:///outer", "/outer");
+    try expectSplitRendering("[![a [b](/p)] z](/outer)", "[![a " ++ inner ++ "] z](" ++ outer ++ ")");
+    try expectSplitRendering("[![a [b](/p)](bad title)](/outer)", "[![a " ++ inner ++ "](bad title)](" ++ outer ++ ")");
+    try expectSplitRendering("[![a [b](/p)](/i)](/outer)", comptime linked("file:///outer", "a b"));
+    try expectSplitRendering("[![a ![b [c](/p)](bad title)](/i)](/outer)", comptime linked("file:///outer", "a ![b c](bad title)"));
+    try expectSplitRendering("[![a [b](/p) ![c [d](/q)](/j)](bad title)](/outer)", "[![a " ++ inner ++ " c d](bad title)](" ++ outer ++ ")");
+}
+
 test "line end recovers links exposed by unmatched code then emphasis" {
     const link = TerminalText.link_open ++ "file:///p" ++ TerminalText.link_end ++ "\x1b[4mok\x1b[0m" ++ TerminalText.link_close;
     try expectSplitRendering("` _x [ok](/p)", "` _x " ++ link);

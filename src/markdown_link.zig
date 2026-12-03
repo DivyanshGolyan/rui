@@ -6,6 +6,7 @@ pub const Label = struct {
 
     depth: u7 = 0,
     image_levels: u64 = 0,
+    pending_links: u64 = 0,
     image_marker: bool = false,
     nested_close: Nested = .none,
     nested_open: Nested = .none,
@@ -36,14 +37,22 @@ pub const Label = struct {
                 .complete => {
                     const nested = self.nested_open;
                     self.nested_open = .none;
-                    return if (nested == .link and !image and self.image_levels == 0) .reject else .hold;
+                    if (nested == .image) {
+                        _ = self.settlePending(.valid_image, image);
+                    } else if (!image) {
+                        if (self.image_levels == 0) return .reject;
+                        _ = self.settlePending(.link, image);
+                    }
+                    return .hold;
                 },
                 .reject => {
+                    const nested = self.nested_open;
                     self.nested_open = .none;
-                    if (self.nested_has_delimiter) return .reject;
+                    if (self.nested_has_delimiter or (nested == .image and self.settlePending(.invalid_image, image))) return .reject;
                 },
             }
         }
+        if (self.nested_close == .image and byte != '(' and self.settlePending(.invalid_image, image)) return .reject;
         if (self.literal_ticks and byte == '`') return .hold;
         self.literal_ticks = false;
         if (byte == '`' and !self.escaped) {
@@ -83,6 +92,22 @@ pub const Label = struct {
             else => {},
         }
         return .hold;
+    }
+
+    fn settlePending(self: *Label, event: enum { link, valid_image, invalid_image }, root_image: bool) bool {
+        if (event == .link) {
+            const bit = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
+            self.pending_links |= bit;
+            return false;
+        }
+        const bit = @as(u64, 1) << @as(u6, @intCast(self.depth));
+        if (self.pending_links & bit == 0) return false;
+        self.pending_links &= ~bit;
+        if (event == .valid_image or root_image) return false;
+        if (self.image_levels == 0) return true;
+        const parent = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
+        self.pending_links |= parent;
+        return false;
     }
 };
 
