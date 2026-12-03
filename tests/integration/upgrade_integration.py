@@ -866,7 +866,32 @@ def refused_source_cases(root, binary, releases):
                     extra = ("--settings", os.path.relpath(path, pathlib.Path.cwd()) if source == "relative-file-name" else path)
                 old, previous = c.start_host(extra=extra)
                 if source == "invalid-document":
+                    assert "settings_digest" not in previous, previous
+                    retained = os_semantics.process_executable(old.pid)
+                    assert retained is not None
+                    c.select(retained.parent.parent)
+                    c.binary = c.link
                     path.write_text('{"unknownFutureGroup":{}}')
+                    output = c.run("host", "restart", "--all", timeout=60)
+                    assert f"{c.store}: already on {releases.version}" in output, output
+                    assert old.poll() is None and c.status()["instance"] == previous["instance"], output
+                    c.run("host", "pause", "--store", c.store, "--instance", previous["instance"])
+
+                    path.write_text(json.dumps(settings))
+                    started = c.json("host", "start", "--store", c.store, "--set", "execution.activeCapacity=2", *extra)
+                    previous = c.status()
+                    old_pid = peer_pid(c.ready["socket"])
+                    assert started["instance"] == previous["instance"] and previous["settings_digest"], previous
+                    assert os_semantics.process_executable(old_pid) == retained
+                    output = c.run("host", "restart", "--all", timeout=60)
+                    assert f"{c.store}: already on {releases.version}" in output, output
+                    assert peer_pid(c.ready["socket"]) == old_pid and c.status()["instance"] == previous["instance"], output
+
+                    path.write_text('{"unknownFutureGroup":{}}')
+                    output = c.run("host", "restart", "--all", expect=6, timeout=60)
+                    assert "refused at checking" in output and '"code":"settings_invalid"' in output, (source, output)
+                    assert peer_pid(c.ready["socket"]) == old_pid and c.status()["instance"] == previous["instance"], (source, output)
+                    continue
             else:
                 build = c.build("retained-stdin-source")
                 extra = ("--settings", "-") if source == "stdin-file" else ("--set", "interface.lifetime=stdin", "--set", "providers={}")
@@ -879,11 +904,12 @@ def refused_source_cases(root, binary, releases):
                 settings_fixture.wait_for_host(runtime / "rui.sock", c.store, old)
                 c.ready = {"socket": str(runtime / "rui.sock")}
                 previous = c.status()
+            old_pid = peer_pid(c.ready["socket"])
             c.select(c.build("selected-target"))
             c.binary = c.link
             output = c.run("host", "restart", "--all", expect=6, timeout=60)
             assert "refused at checking" in output and '"code":"settings_invalid"' in output, (source, output)
-            assert old.poll() is None and c.status()["instance"] == previous["instance"], (source, output)
+            assert peer_pid(c.ready["socket"]) == old_pid and c.status()["instance"] == previous["instance"], (source, output)
     print("upgrade native: stdin, relative layers and invalid document refused before stop", flush=True)
 
 
