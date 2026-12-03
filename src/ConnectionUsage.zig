@@ -19,7 +19,9 @@ latest: connection_names.NameArray(Kept) = .{},
 // Refusals share this mutex because a refusal is read against the epoch `latest` holds.
 refusals: model_refusals = .{},
 
-const Kept = struct { reading: ?Reading = null, seen: i64 = 0, epoch: u64, account: provider.AccountEmail = .{} };
+// `account` is named when the epoch's request starts but is shown only once `observed`: an observation of that epoch
+// arrived, so a request that fails before its response head never confirms its account.
+const Kept = struct { reading: ?Reading = null, seen: i64 = 0, epoch: u64, account: provider.AccountEmail = .{}, observed: bool = false };
 
 /// A connection's reading and the account it was read for, taken together so neither is shown beside the other's peer.
 pub const Fact = protocol.UsageFact;
@@ -54,7 +56,8 @@ pub fn begin(self: *Self, name: connection.Name, epoch: u64) void {
     self.latest.set(name, .{ .epoch = epoch }) catch {};
 }
 
-/// The epoch's owner names the account once, when its request starts; a name under any other epoch adds nothing.
+/// The epoch's owner names the account once, when its request starts; it is shown after the epoch's first observation.
+/// A name under any other epoch adds nothing.
 pub fn nameAccount(self: *Self, name: connection.Name, epoch: u64, account: []const u8) void {
     const email = provider.AccountEmail.of(account);
     if (email.slice() == null) return;
@@ -68,12 +71,12 @@ pub fn nameAccount(self: *Self, name: connection.Name, epoch: u64, account: []co
 
 pub fn record(self: *Self, observation: provider.AllowanceObservation) void {
     const reading = readingOf(observation);
-    if (!any(reading)) return;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    var kept: Kept = self.latest.get(observation.provider) orelse .{ .epoch = observation.epoch };
+    var kept: Kept = self.latest.get(observation.provider) orelse if (any(reading)) Kept{ .epoch = observation.epoch } else return;
     if (kept.epoch != observation.epoch) return;
-    if (kept.reading == null or kept.seen <= observation.seen) {
+    kept.observed = true;
+    if (any(reading) and (kept.reading == null or kept.seen <= observation.seen)) {
         kept.reading = reading;
         kept.seen = observation.seen;
     }
@@ -84,7 +87,7 @@ pub fn fact(self: *Self, name: connection.Name) Fact {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const kept = self.latest.get(name) orelse return .{};
-    return .{ .reading = kept.reading, .account = kept.account.email };
+    return .{ .reading = kept.reading, .account = if (kept.observed) kept.account.email else .{} };
 }
 
 // Keyed on the epoch the failed attempt was routed under. Only a refusal from the connection's current epoch is admitted,
@@ -180,6 +183,8 @@ test "ACC-1 a connection's account and reading are one fact of its owner epoch: 
     try std.testing.expectEqualStrings("", usage.fact(work).account.slice());
     usage.begin(work, 1);
     usage.nameAccount(work, 1, "ada@example.com");
+    // A started request whose response head has not arrived (or never will) confirms no account.
+    try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
     var ada = observed("work", 10, 10, week, .{});
     ada.epoch = 1;
     usage.record(ada);
@@ -198,6 +203,11 @@ test "ACC-1 a connection's account and reading are one fact of its owner epoch: 
     usage.nameAccount(work, 1, "ada@example.com");
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
     usage.nameAccount(work, 2, "bob@example.com");
+    try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
+    // The epoch's own observation confirms the account even when it carries no readable windows.
+    var bob = observed("work", 40, 40, .{}, .{});
+    bob.epoch = 2;
+    usage.record(bob);
     const fact_b = usage.fact(work);
     try std.testing.expectEqualStrings("bob@example.com", fact_b.account.slice());
     try std.testing.expectEqual(@as(?Reading, null), fact_b.reading);
