@@ -222,7 +222,6 @@ pub fn archiveState(a: *ReadAccess, session: []const u8) !session_archive.State 
 pub const first_admission_join = " LEFT JOIN message_admission first_pick ON first_pick.admission_id=" ++
     "(SELECT m.admission_id FROM message_admission m @index(message_admission_session_id) " ++
     "WHERE m.session_ref=session.session_ref ORDER BY m.admission_id LIMIT 1)";
-pub const first_admission_column = "first_pick.admission_id";
 pub const first_pick_position_columns = "first_pick.admission_id AS first_admission,first_pick.admission_position AS first_position";
 pub const first_pick_content_columns = "first_content.byte_length AS first_length,first_content.digest AS first_digest," ++
     "first_content.private AS first_private,first_content.form AS first_form";
@@ -230,27 +229,6 @@ pub const first_pick_columns = first_pick_position_columns ++ ",first_work.admit
     "first_pick.sender_session_ref AS first_sender," ++ first_pick_content_columns;
 pub const first_pick_content_join = " LEFT JOIN session_admission first_work ON first_work.admission_id=first_pick.admission_id" ++
     " LEFT JOIN content first_content ON first_content.content_id=first_pick.content_id";
-
-pub const first_candidate_source = "SELECT " ++ first_admission_column ++ " AS admission_id FROM session" ++ first_admission_join ++ " WHERE session.session_ref=?1";
-const first_candidate = rsql.Read(.{
-    .sql = first_candidate_source,
-    .Args = struct { session: []const u8 },
-    .Row = struct { admission_id: ?rsql.Positive },
-    .cardinality = .optional,
-});
-
-pub const FirstCandidates = struct {
-    row: first_candidate.Result = null,
-
-    pub fn queue(first: *FirstCandidates, a: *ReadAccess, session: []const u8) void {
-        a.read(first_candidate, .{ .session = session }, &first.row);
-    }
-
-    pub fn admission(first: *const FirstCandidates) u64 {
-        const row = first.row orelse return 0;
-        return if (row.admission_id) |id| id.get() else 0;
-    }
-};
 
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
     return "SELECT a.admitted_at FROM message_admission m @index(message_admission_person) JOIN session_admission a ON a.admission_id=m.admission_id " ++
@@ -264,11 +242,6 @@ pub const person_message = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const first_message_columns = "m.admission_id AS first_admission,m.admission_position AS first_position,a.admitted_at AS first_admitted_at," ++
-    "m.sender_session_ref AS first_sender,first_content.byte_length AS first_length,first_content.digest AS first_digest,first_content.private AS first_private,first_content.form AS first_form";
-
-pub const first_content_join = "JOIN session_admission a ON a.admission_id=m.admission_id JOIN content first_content ON first_content.content_id=m.content_id";
-
 const FirstMessageColumns = struct {
     first_admission: ?rsql.Positive,
     first_position: ?rsql.Positive,
@@ -281,8 +254,9 @@ const FirstMessageColumns = struct {
 };
 
 pub const first_message = rsql.Read(.{
-    .sql = "SELECT " ++ first_message_columns ++ " FROM message_admission m " ++ first_content_join ++ " WHERE m.admission_id=?2 AND m.session_ref=?1",
-    .Args = struct { session: []const u8, first: u64 },
+    .sql = "SELECT " ++ first_pick_columns ++ " FROM message_admission first_pick @index(message_admission_session_id)" ++ first_pick_content_join ++
+        " WHERE first_pick.session_ref=?1 ORDER BY first_pick.admission_id LIMIT 1",
+    .Args = struct { session: []const u8 },
     .Row = FirstMessageColumns,
     .cardinality = .optional,
 });
@@ -307,9 +281,8 @@ pub fn sortedToolNames(names: ?[]const u8, sorted: [][]const u8) ![]const []cons
     return sorted[0..count];
 }
 
-pub fn firstMessage(row: anytype, first: u64) error{CorruptStore}!?session_list.FirstMessage {
-    if (first == 0) return null;
-    const admission = (row.first_admission orelse return error.CorruptStore).get();
+pub fn firstMessage(row: anytype) error{CorruptStore}!?session_list.FirstMessage {
+    const admission = (row.first_admission orelse return null).get();
     const metadata: content_domain.content_metadata.Row = .{
         .byte_length = row.first_length orelse return error.CorruptStore,
         .digest = row.first_digest orelse return error.CorruptStore,
@@ -504,11 +477,6 @@ comptime {
     if (Quota.max_bytes > store_schema.content_chunk_bytes) @compileError("a quota diagnostic is more than one content chunk");
 }
 
-fn latestTurnFromSql(comptime session: []const u8) []const u8 {
-    return "FROM turn t @index(turn_session_latest) JOIN model_operation o ON o.operation_id=t.operation_id " ++
-        "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1";
-}
-
 const unresolved_action = "a.resolution_code IS NULL";
 const awaiting_action = unresolved_action ++ " AND a.authorized=0";
 const running_action = unresolved_action ++ " AND a.attempt_ordinal=1";
@@ -575,12 +543,12 @@ fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, c
         "(SELECT @payload(content) FROM content WHERE content_id=" ++ o ++ "resolution_content_id AND byte_length<=" ++ std.fmt.comptimePrint("{d}", .{Quota.max_bytes}) ++
         " AND " ++ t ++ "outcome_code NOT IN ('completed','cancelled')) AS diagnostic," ++
         "(SELECT stopped_at FROM session_stop @index(session_stop_turn) WHERE selected_turn_id=" ++ t ++ "turn_id ORDER BY position LIMIT 1) AS stopped_at," ++
-        command_domain.retryOfferSql(session) ++ " AS retry_offer";
+        command_domain.retryOfferSql(turn, operation) ++ " AS retry_offer";
 }
 
 fn WorkLatest(comptime Args: type, comptime session: []const u8) type {
     return rsql.Read(.{
-        .sql = "SELECT " ++ latestColumnsSql("t", "o", session) ++ " " ++ latestTurnFromSql(session),
+        .sql = "SELECT " ++ latestColumnsSql("t", "o", session) ++ " " ++ command_domain.latestTurnFromSql(session),
         .Args = Args,
         .Row = WorkLatestRow,
         .cardinality = .each,
@@ -758,7 +726,7 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     "work_stop.command_key IS NOT NULL AS stop_found,work_stop.position AS stop_position,work_stop.stopped_at AS stop_at," ++
     "work_session.obligation_since AS owed_since," ++ obligation.backgroundSql(work_session_ref) ++ " AS background";
 
-pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.turn_id " ++ latestTurnFromSql(work_session_ref) ++ ") " ++
+pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.turn_id " ++ command_domain.latestTurnFromSql(work_session_ref) ++ ") " ++
     "LEFT JOIN model_operation work_operation ON work_operation.operation_id=work_turn.operation_id " ++
     "LEFT JOIN action_operation work_running ON work_running.action_id=(" ++ oldestRunningSql("a.action_id", "", work_live_operation) ++ ") " ++
     "LEFT JOIN model_tool_call work_running_call ON work_running_call.operation_id=work_running.parent_operation_id " ++
@@ -887,7 +855,6 @@ fn checkWorkFields(comptime Row: type) void {
 pub const work_rows_failures = .{.{ work_rows, error.TurnReadFailed }};
 
 pub const report_failures = .{
-    .{ first_candidate, error.SessionReadFailed },
     .{ person_message, error.SessionReadFailed },
     .{ first_message, error.CorruptStore },
 } ++ work_failures;

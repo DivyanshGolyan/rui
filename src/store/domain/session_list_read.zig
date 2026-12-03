@@ -416,7 +416,7 @@ fn readArchivedWindow(a: *ReadAccess, window: session_list.ArchivedWindow, gener
             .archive_seq = row.archive_seq.get(),
             .stopped_at = row.stopped_at.get(),
             .label = if (row.label) |*label| label.slice() else null,
-            .first = try report_domain.firstMessage(row, if (row.first_admission) |admission| admission.get() else 0),
+            .first = try report_domain.firstMessage(row),
             .first_prefix = firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
         };
         try visitor.archivedRow(&values);
@@ -855,7 +855,7 @@ fn rowValues(rows: []const ShownRow, rollups: []const Rollup, index: usize, now_
     const work = try rows[index].work.work(row.created_at.get(), now_ms);
     if ((if (row.first_awaiting_action) |id| id.get() else null) != work.first_action) return error.CorruptStore;
     const permission_mode = try configuration_domain.permissionMode(row.permission_mode);
-    const first_message = try report_domain.firstMessage(row, if (row.first_admission) |admission| admission.get() else 0);
+    const first_message = try report_domain.firstMessage(row);
     const clock = try stateChangeAt(.of(row), rows[index].work, work);
     return .{
         .archive_state = row.archive_state,

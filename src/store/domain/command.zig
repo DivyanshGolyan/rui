@@ -63,8 +63,11 @@ pub fn newestStopCutoff(comptime session: rules.Expr) rules.Expr {
 /// The newest stop's cutoff as a standalone statement: the subquery's own text, without its parentheses.
 const newest_stop_cutoff_rendered = rules.render(newestStopCutoff(rules.of("?1", .{})));
 pub const session_stop_cutoff_sql = newest_stop_cutoff_rendered[1 .. newest_stop_cutoff_rendered.len - 1];
-pub const pending_message_count_sql =
-    "SELECT count(*) AS pending FROM session_admission WHERE retry_turn_id IS NULL AND session_ref=?1 AND turn_id IS NULL AND admission_id>?2";
+pub fn pendingMessageCountSql(comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
+    return "SELECT count(*) AS pending FROM session_admission @index(session_admission_session_order) WHERE session_ref=" ++ session ++
+        " AND turn_id IS NULL AND admission_id>" ++ cutoff ++ " AND retry_turn_id IS NULL";
+}
+pub const pending_message_count_sql = pendingMessageCountSql("?1", "?2");
 
 pub const AcceptedMessage = command_reply.AcceptedMessage;
 
@@ -1922,22 +1925,28 @@ const pin_request = rsql.Read(.{
     .cardinality = .one,
 });
 
-/// A retry offer names the latest settled model failure until another admission or control supersedes it.
-pub fn retryOfferSql(comptime session: []const u8) []const u8 {
-    return "(SELECT failed.turn_id FROM session retry_session JOIN turn failed ON failed.turn_id=" ++
-        "(SELECT latest.turn_id FROM turn latest @index(turn_session_latest) WHERE latest.session_ref=retry_session.session_ref ORDER BY latest.turn_id DESC LIMIT 1) " ++
-        "JOIN model_operation failed_op ON failed_op.operation_id=failed.operation_id " ++
-        "WHERE retry_session.session_ref=" ++ session ++ " AND @served(retry_session.provider) AND retry_session.archive_seq IS NULL AND retry_session.obligation_since IS NULL " ++
-        "AND failed.outcome_code NOT IN ('completed','cancelled','" ++ @import("../../failure_class.zig").ordered_input_limit ++ "') AND (failed_op.resolution_code=failed.outcome_code OR " ++
-        "(failed_op.resolution_code='context_overflow' AND failed.outcome_code='ResourceExceeded')) " ++
-        "AND EXISTS(SELECT 1 FROM conversation_entry entry WHERE entry.session_ref=failed.session_ref AND entry.entry_kind=1) " ++
-        "AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("failed.session_ref", .{}), rules.of("source_stop.admission_cutoff>=failed.first_admission_id", .{}))) ++
-        " AND NOT " ++ @import("session_obligation.zig").backgroundSql("failed.session_ref") ++
-        " AND NOT EXISTS(SELECT 1 FROM session_admission retried WHERE retried.retry_turn_id=failed.turn_id))";
+pub fn latestTurnFromSql(comptime session: []const u8) []const u8 {
+    return "FROM turn t @index(turn_session_latest) JOIN model_operation o ON o.operation_id=t.operation_id " ++
+        "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1";
+}
+
+/// Evaluate the offer against the already selected latest Turn and its model Operation.
+pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) []const u8 {
+    const t = turn ++ ".";
+    const o = operation ++ ".";
+    const session = t ++ "session_ref";
+    return "CASE WHEN " ++ t ++ "outcome_code IS NULL THEN NULL WHEN " ++
+        t ++ "outcome_code NOT IN ('completed','cancelled','" ++ @import("../../failure_class.zig").ordered_input_limit ++ "') AND (" ++
+        o ++ "resolution_code=" ++ t ++ "outcome_code OR (" ++ o ++ "resolution_code='context_overflow' AND " ++ t ++ "outcome_code='ResourceExceeded')) " ++
+        "AND EXISTS(SELECT 1 FROM session target WHERE target.session_ref=" ++ session ++ " AND target.archive_seq IS NULL AND target.obligation_since IS NULL AND @served(target.provider)) " ++
+        "AND EXISTS(SELECT 1 FROM conversation_entry entry @index(conversation_entry_activity_user) WHERE entry.session_ref=" ++ session ++ " AND entry.entry_kind=1) " ++
+        "AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of(session, .{}), rules.of("source_stop.admission_cutoff>=" ++ t ++ "first_admission_id", .{}))) ++
+        " AND NOT " ++ @import("session_obligation.zig").backgroundSql(session) ++
+        " AND NOT EXISTS(SELECT 1 FROM session_admission retried WHERE retried.retry_turn_id=" ++ t ++ "turn_id) THEN " ++ t ++ "turn_id END";
 }
 
 const retry_target = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position," ++ retryOfferSql("s.session_ref") ++ " AS retry_offer FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
     .cardinality = .optional,

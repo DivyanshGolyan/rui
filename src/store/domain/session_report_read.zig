@@ -30,7 +30,6 @@ const tool_set = @import("tool_set.zig");
 const app_tools = @import("../../tool_record.zig").app_tools;
 const CurrentConfiguration = configuration_domain.CurrentConfiguration;
 const ReadAccess = reads_domain.ReadAccess;
-const FirstCandidates = report_domain.FirstCandidates;
 const SessionCounts = report_domain.SessionCounts;
 const WorkRead = report_domain.WorkRead;
 const archive_state = report_domain.archive_state;
@@ -331,7 +330,6 @@ const CurrentFacts = struct {
     compaction: model_admission_domain.CompactionRead,
     work: WorkRead,
     person: report_domain.person_message.Result = null,
-    first: FirstCandidates = .{},
     first_row: report_domain.first_message.Result = null,
     active: reads_domain.First(SelectedRow) = .{},
     queued: reads_domain.First(SelectedRow) = .{},
@@ -388,7 +386,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     a.readInto(set_names, .{ .set = current.tool_set_id, .loaded = current.loaded_tool_set_id orelse current.tool_set_id }, &facts.tools.row, &facts.tools_found);
     if (current.app_lane == null) return error.CorruptStore;
     a.readInto(app_names, .{ .lane = current.app_lane.?.slice() }, &facts.tools.app_row, &facts.tools.app_found);
-    facts.first.queue(a, session_ref);
+    a.read(report_domain.first_message, .{ .session = session_ref }, &facts.first_row);
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
     try runCurrent(a);
     try pressure.advance(&facts.compaction);
@@ -396,8 +394,6 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
 
     facts.counts.queuePending(a);
     if (facts.active.row == null) a.readEach(selected_queued, .{ .session = session_ref, .cutoff = facts.counts.stopCutoff() }, 1, &facts.queued);
-    const admission = facts.first.admission();
-    if (admission != 0) a.read(report_domain.first_message, .{ .session = session_ref, .first = admission }, &facts.first_row);
     const outcome = facts.work.outcome();
     if (outcome) |found| if (found.content_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.outcome);
     var work_more = facts.work.queue(a);
@@ -411,7 +407,6 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         if (!work_more and !compaction_more) break;
     }
     const counted = try facts.counts.judge();
-    if (admission != 0 and facts.first_row == null) return error.CorruptStore;
 
     if (!facts.tools_found.get()) return error.CorruptStore;
     const names = facts.tools;
@@ -424,7 +419,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     const permission_mode = try configuration_domain.permissionMode(current.permission_mode);
     const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange;
     const work = try facts.work.work(current.created_at, now_ms);
-    const first_message = if (facts.first_row) |*found| try report_domain.firstMessage(found, admission) else null;
+    const first_message = if (facts.first_row) |*found| try report_domain.firstMessage(found) else null;
     const selected = if (facts.active.row) |row| row.command_key else if (facts.queued.row) |row| row.command_key else null;
     const values: session_report.Current = .{
         .reference = session_ref,
