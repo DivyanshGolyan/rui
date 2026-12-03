@@ -1,4 +1,4 @@
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import hashlib
 import io
 import json
@@ -18,94 +18,122 @@ with patch.object(sys, "argv", [__file__, "rui"]):
 
 
 class UpgradeDiagnosticsTest(unittest.TestCase):
-    def test_summary_hashes_only_fixed_regular_files_with_bounded_work(self):
+    def test_seed_failure_reports_only_safe_evidence_and_keeps_the_primary_error(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "rui.sqlite3").write_bytes(b"data")
-            (root / "rui.sqlite3-wal").write_bytes(b"larger")
-            (root / "credentials").write_bytes(b"private")
-            (root / "rui.sqlite3-shm").symlink_to(root / "credentials")
-            expected = {
-                "rui.sqlite3": {"present": True, "size": 4, "sha256": hashlib.sha256(b"data").hexdigest()},
-                "rui.sqlite3-wal": {"present": True, "size": 6},
-                "rui.sqlite3-shm": None,
-                "rui.backup": {"present": False},
-            }
-            with patch.object(upgrade, "MAX_DIAGNOSTIC_HASH_BYTES", 4):
-                self.assertEqual(upgrade.summarize_store(root), expected)
-                os.mkfifo(root / "rui.backup")
-                self.assertEqual(upgrade.summarize_store(root), {**expected, "rui.backup": None})
+            root = Path(directory).resolve()
+            checkout = root / "checkout"
+            schema = checkout / "src/store/schema.zig"
+            schema.parent.mkdir(parents=True)
+            schema.write_text("pub const schema_version: u32 = 56;\n"
+                              "pub const migration_baseline: u32 = 51;\n")
+            (checkout / "THIRD_PARTY_NOTICES.md").touch()
+            actor = root / "rui"
+            actor.write_text("#!/usr/bin/env python3\n" + """\
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
 
-    def test_failure_after_seed_setup_retains_only_safe_evidence_and_the_primary_error(self):
-        for failed_operation in (None, "release", "summary", "collection", "removal", "local retention"):
-            with self.subTest(failed_operation=failed_operation), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory).resolve()
-                destination = root / "artifacts"
-                if failed_operation == "collection":
-                    destination.touch()
-                original = AssertionError("seed readiness failed")
-                cleanup_error = OSError(failed_operation)
-                binary = root / "rui"
-                binary.touch()
-                events = []
+args = sys.argv[1:]
+if args[-1] == "--help":
+    help_text = {
+        ("request", "inspect"): "Inspect a request",
+        ("host", "serve"): "--set SETTING",
+        ("session", "send"): "Requires: --session ID",
+        ("session", "start"): "Start a session",
+        ("host", "pause"): "Pause a Host",
+        ("session", "configure"): "--connection NAME",
+    }
+    print(help_text[tuple(args[:-1])])
+    sys.exit(0)
+if args[0] == "--publish-install":
+    binary = Path(args[1]) / ".local/bin/rui"
+    binary.parent.mkdir(parents=True)
+    shutil.copy2(Path(args[2]) / "bin/rui", binary)
+    sys.exit(0)
 
-                def fail_start(*args, **kwargs):
-                    store = Path(os.environ["HOME"]).parent / "store"
-                    store.mkdir()
-                    (store / "rui.sqlite3").write_bytes(b"synthetic private Store")
-                    raise original
-
-                def release(*args):
-                    events.append("release")
-                    if failed_operation == "release":
-                        raise cleanup_error
-
-                def fail_removal(*args):
-                    raise cleanup_error
-
-                with ExitStack() as stack:
-                    stack.enter_context(redirect_stderr(io.StringIO()))
-                    stack.enter_context(patch.object(sys, "argv", [__file__, str(ROOT), str(ROOT)]))
-                    stack.enter_context(patch.dict(os.environ, {"RUI_FAILURE_ARTIFACTS": str(destination)}))
-                    if failed_operation == "local retention":
-                        os.environ["RUI_UPGRADE_FAILURES"] = str(root)
-                    else:
-                        os.environ.pop("RUI_UPGRADE_FAILURES", None)
-                    stack.enter_context(patch.object(upgrade.tempfile, "tempdir", str(root)))
-                    stack.enter_context(patch.object(upgrade, "install", return_value=binary))
-                    stack.enter_context(patch.object(upgrade, "Dialect", autospec=True))
-                    stack.enter_context(patch.object(upgrade.fixture, "ROOT", root))
-                    stack.enter_context(patch.object(upgrade.fixture, "RUI", binary))
-                    stack.enter_context(patch.object(upgrade, "start_ready_process", side_effect=fail_start))
-                    stack.enter_context(patch.object(upgrade, "stop_detached", side_effect=release))
-                    if failed_operation == "summary":
-                        stack.enter_context(patch.object(upgrade, "summarize_store", side_effect=cleanup_error))
-                    if failed_operation == "removal":
-                        stack.enter_context(patch.object(upgrade.shutil, "rmtree", side_effect=fail_removal))
-                    with self.assertRaises(AssertionError) as failure:
-                        upgrade.main()
-                self.assertIs(failure.exception, original)
-                if failed_operation in ("release", "removal"):
-                    self.assertTrue(any("Fixture disposal" in note for note in getattr(original, "__notes__", ())))
-                self.assertEqual(events, ["release"])
-                retained = list(root.glob("rui-upgrade-*"))
-                self.assertEqual(bool(retained), failed_operation in ("release", "removal", "local retention"))
-                uploaded = [path for path in destination.rglob("*") if path.is_file()]
-                if failed_operation in ("summary", "collection"):
-                    self.assertEqual(uploaded, [])
-                    continue
-                summary, = uploaded
-                self.assertEqual(summary.name, "upgrade-summary.json")
-                report = json.loads(summary.read_text())
-                self.assertEqual((report["scenario"], report["phase"]), ("current", "seed"))
-                self.assertEqual(report["release_confirmed"], failed_operation != "release")
-                self.assertNotIn(str(root), summary.read_text())
-                self.assertNotIn(str(original), summary.read_text())
-                if failed_operation == "release":
-                    self.assertTrue(all(entry is None for entry in report["files"].values()))
-                else:
-                    self.assertEqual(report["files"]["rui.sqlite3"]["sha256"],
-                                     hashlib.sha256(b"synthetic private Store").hexdigest())
+store = Path(args[args.index("--store") + 1])
+database = store / "rui.sqlite3"
+operation = Path.cwd().name
+if args[:2] == ["host", "serve"]:
+    store.mkdir()
+    database.write_bytes(b"before release")
+    with (store / "rui.sqlite3-wal").open("wb") as wal:
+        wal.truncate(32 * 1024 * 1024 + 1)
+    credentials = store / "credentials"
+    credentials.write_bytes(b"private credentials")
+    (store / "rui.sqlite3-shm").symlink_to(credentials)
+    if operation == "local retention":
+        os.mkfifo(store / "rui.backup")
+    if operation == "summary":
+        (store.parent / "upgrade-summary.json").mkdir()
+    if operation == "removal":
+        store.chmod(0o500)
+    signal.alarm(15)
+    print("seed readiness refused", flush=True)
+    signal.pause()
+if args[:2] == ["host", "status"]:
+    print(json.dumps({"status": "ready" if database.read_bytes() == b"before release" else "unavailable"}))
+    sys.exit(0)
+if args[:2] == ["host", "pause"]:
+    if operation == "release":
+        sys.exit("Host pause refused")
+    database.write_bytes(b"after release")
+    sys.exit(0)
+sys.exit(f"unexpected fixture command {args}")
+""")
+            actor.chmod(0o700)
+            for operation, retains_fixture, uploads_summary in (
+                ("none", False, True),
+                ("release", True, True),
+                ("summary", False, False),
+                ("collection", False, False),
+                ("removal", True, True),
+                ("local retention", True, True),
+            ):
+                with self.subTest(operation=operation):
+                    case = root / operation
+                    case.mkdir()
+                    destination = case / "artifacts"
+                    if operation == "collection":
+                        destination.touch()
+                    env = {"HOME": str(case), "TMPDIR": str(case), "RUI_FAILURE_ARTIFACTS": str(destination),
+                           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath}
+                    if operation == "local retention":
+                        env["RUI_UPGRADE_FAILURES"] = str(case)
+                    result = subprocess.run(
+                        [sys.executable, "-B", ROOT / "tests/integration/previous_release_upgrade.py",
+                         "--candidate-release", actor, checkout, checkout],
+                        cwd=case, env=env, capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("HostStartError: malformed Host readiness: b'seed readiness refused'", result.stderr)
+                    if operation in ("release", "removal"):
+                        self.assertIn("Fixture disposal", result.stderr)
+                    retained = list(case.glob("rui-upgrade-*"))
+                    self.assertEqual(len(retained), int(retains_fixture), result.stderr)
+                    if operation == "release":
+                        self.assertIn(f"retained previous release upgrade failure state: {retained[0]}", result.stderr)
+                        self.assertEqual((retained[0] / "store/rui.sqlite3").read_bytes(), b"before release")
+                    uploaded = sorted(path.relative_to(destination).as_posix()
+                                      for path in destination.rglob("*") if path.is_file())
+                    self.assertEqual(uploaded, ["root-00/upgrade-summary.json"] if uploads_summary else [], result.stderr)
+                    if not uploads_summary:
+                        continue
+                    files = dict.fromkeys(("rui.sqlite3", "rui.sqlite3-wal", "rui.sqlite3-shm", "rui.backup"))
+                    if operation != "release":
+                        files.update({
+                            "rui.sqlite3": {"present": True, "size": len(b"after release"),
+                                            "sha256": hashlib.sha256(b"after release").hexdigest()},
+                            "rui.sqlite3-wal": {"present": True, "size": 32 * 1024 * 1024 + 1},
+                            "rui.backup": None if operation == "local retention" else {"present": False},
+                        })
+                    self.assertEqual(json.loads((destination / uploaded[0]).read_text()), {
+                        "scenario": "current", "phase": "seed", "previous_format": 56, "candidate_format": 56,
+                        "preinstall_main_file_format": None, "release_confirmed": operation != "release", "files": files,
+                    })
 
 
 class DialectTest(unittest.TestCase):

@@ -32,7 +32,7 @@ class FailureArtifactsTest(unittest.TestCase):
                 (state / name).write_text("private")
             (state / "upgrade-summary.json").write_text("fixture evidence")
             (state / "case" / "upgrade-summary.json").write_text("private")
-            (state / "escape.log").symlink_to(state / "credentials.json")
+            (state / "observation-failure-23.json").symlink_to(state / "credentials.json")
             for private in ("home", ".hidden"):
                 (state / private).mkdir()
                 (state / private / "probe.log").write_text("private")
