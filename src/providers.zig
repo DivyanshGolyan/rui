@@ -8,6 +8,7 @@ const chatgpt_plan_wire = @import("chatgpt_plan_wire.zig");
 const model_list = @import("model_list.zig");
 const credential_policy = @import("codex_credential_policy.zig");
 const provider_transport = @import("provider.zig");
+const host_headers = @import("host_headers.zig");
 const turn_states = @import("turn_states.zig");
 const provider_route = @import("provider_route.zig");
 const provider_name = @import("provider_name.zig");
@@ -531,7 +532,7 @@ test "a connection's literal headers follow its credential's, claims and overflo
         try std.testing.expectError(error.UnservedHeader, served.requestHeaders(served.endpoint, null, null, &credentials, &headers));
     }
     inline for (.{ @import("codecs/responses.zig").RequestHeader, @import("codecs/messages.zig").RequestHeader }) |Names| {
-        for (std.enums.values(Names)) |name| try std.testing.expect(provider_transport.hostField(@tagName(name)));
+        for (std.enums.values(Names)) |name| try std.testing.expect(host_headers.reservedForConnection(@tagName(name)));
     }
 }
 
