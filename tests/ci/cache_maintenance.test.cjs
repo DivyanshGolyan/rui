@@ -669,7 +669,10 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   assert.match(action, /WORK_OUTCOME: \$\{\{ inputs.work-outcome \}\}/);
   assert.match(action, /JOB_SUCCESS: \$\{\{ job.status == 'success' \}\}/);
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
-  assert.match(setup, /test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "RUI_CACHE_COMPILER_READY=true"/);
+  // The compiler is ready only once the pinned Zig action has verified its version, the step just before.
+  assert.match(setup, /- uses: \.\/\.github\/actions\/setup\/zig\n    - name: [^\n]+\n      shell: bash\n      run: \|\n        set -euo pipefail\n        echo "RUI_CACHE_COMPILER_READY=true"/);
+  const zig = readFileSync(`${__dirname}/../../.github/actions/setup/zig/action.yml`, 'utf8');
+  assert.match(zig, /set -euo pipefail\n[\s\S]*test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "\$RUNNER_TEMP\/rui-zig" >> "\$GITHUB_PATH"\n$/);
 });
 
 function publisherEnv(work = 'success') {

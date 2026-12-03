@@ -188,6 +188,8 @@ When a handoff or replacement failure prevents relaunch, a client that cannot sp
 
 `src/Installation.zig` is the sole final publication owner; source and release shell installers invoke the same staged native helper.
 Release discovery follows the redirects from `https://ruicode.com/releases/latest` one hop at a time without loading the tag page, to avoid GitHub's rate-limited JSON API; it derives pinned SHA256SUMS and archive URLs on `ruicode.com`, and the archive must appear exactly once in SHA256SUMS, which pins the candidate before download.
+Publication signs each release's SHA256SUMS with ML-DSA-87 ([release_signature.zig](../../src/release_signature.zig)) and publishes the signature as `SHA256SUMS.sig`, so an update's authenticity need not rest on the download site's RSA or elliptic-curve certificate.
+The seed is held only by the `release` environment, which only `main` may deploy.
 `upgrade_process.Download` owns curl options for CLI and terminal upgrades: one 300-second deadline across at most two attempts, a 10-second connection timeout each.
 Only curl exit 6 or 28 permits one IPv4 retry, and only with at least 10 seconds left on the deadline (configuration files disabled, so an early 28 is a connection-phase timeout, including DNS stalls after redirects); later downloads in that upgrade then use IPv4.
 Cancellation, signals, HTTP and certificate errors and exhausted deadlines never retry, the retry replaces a partial archive, and recovery changes neither system DNS nor certificate verification.

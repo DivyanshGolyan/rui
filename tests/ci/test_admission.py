@@ -1468,7 +1468,9 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertEqual(RELEASE.read_text().count('gh run download "$ARTIFACT_RUN"'), 2)
         self.assertNotIn('gh run download "$GITHUB_RUN_ID"', RELEASE.read_text())
         publication = RELEASE.read_text()
-        self.assertNotRegex(publication, r'zig build|\.github/actions/setup')
+        # It compiles only the release signer, never Rui: no build, no build caches.
+        self.assertNotRegex(publication, r'zig build|\.github/actions/setup(?!/zig\n)')
+        self.assertEqual(re.findall(r'zig run [^\n]*', publication), ['zig run -OReleaseSafe --dep release_signature \\'])
         self.assertIn('rui-digests/SHA256SUMS', publication)
         self.assertIn('sha256sum --check --strict SHA256SUMS', publication)
         self.assertIn('name: rui-digests', RELEASE_BUILD.read_text())

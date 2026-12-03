@@ -479,7 +479,7 @@ class BuildModuleTest(unittest.TestCase):
             with self.subTest(module=module):
                 result = select([module], "review", AVAILABLE)
                 selected = set(result["targets"])
-                self.assertEqual(result["typecheck_macos"], module.endswith(".zig"))
+                self.assertEqual(result["typecheck_macos"], module.endswith(".zig") or targets == BUILD_HUB)
                 owned = {step for step, owner in defined.items() if owner == module}
                 self.assertEqual(bool(selected), bool(owned & selectable) or bool(targets), module)
                 self.assertLessEqual(set(targets) if targets != BUILD_HUB else set(), AVAILABLE)
@@ -1743,7 +1743,7 @@ fi
                 if name == 'release.yml':
                     publisher = re.search(r'(?ms)^  publish:\n(.*?)(?=^  [\w-]+:|\Z)', workflow)[1]
                     self.assertIn("github.ref == 'refs/heads/main'", publisher)
-                    self.assertNotIn('uses: ./.github/actions/setup', publisher)
+                    self.assertNotRegex(publisher, r'(?m)uses: \./\.github/actions/setup$')
                     self.assertNotIn('uses: actions/cache', publisher)
                     trusted = re.search(r'(?ms)^      - uses: actions/checkout@.*?(?=^      - |\Z)', publisher)[0]
                     self.assertEqual([line.strip() for line in trusted.splitlines()[1:] if line.strip()], [
