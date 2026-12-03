@@ -4217,7 +4217,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         .held => |word| word,
     };
     const title_floor: usize = 24;
-    const useful_title_cells: usize = 3;
+    const min_title_with_suffix: usize = 3;
     const mark_and_gap: usize = 2;
     const inset: usize = 1;
     const row_width: usize = width;
@@ -4268,14 +4268,14 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     };
     var suffix_cells: usize = 0;
     for (&suffixes) |*suffix| {
-        if (suffix.cells > room -| useful_title_cells -| suffix_cells) suffix.cells = 0;
+        if (suffix.cells > room -| min_title_with_suffix -| suffix_cells) suffix.cells = 0;
         suffix_cells += suffix.cells;
     }
+    const title_room = room - suffix_cells;
+    const required_title = @min(title_room, title_floor, built.measure(name));
     const age_cells = built.measure(age);
-    const age_room = room -| (suffix_cells + age_cells + 1);
-    const show_age = age_cells != 0 and room > suffix_cells + age_cells and
-        (age_room >= useful_title_cells or age_room >= built.measure(name));
-    const name_room = if (show_age) age_room else room -| suffix_cells;
+    const show_age = age_cells != 0 and title_room >= required_title + age_cells + 1;
+    const name_room = if (show_age) title_room - age_cells - 1 else title_room;
     const used = try built.put(start_name, name, name_room, .{ .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet });
     var suffix_at = start_name + used;
     for (suffixes) |suffix| {
