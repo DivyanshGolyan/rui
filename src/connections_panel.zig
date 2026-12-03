@@ -342,19 +342,23 @@ test "SUI-183 a reset row fits the narrowest dialog for every window name agains
 }
 
 test "SUI-183 a bar names the part used, and only a window at its limit reads 100% used" {
+    const now: u64 = 1_800_000_000;
     const cases = [_]struct { f64, []const u8 }{
-        .{ 0, "5-hour  ░░░░░░░░░░  0% used" },
-        .{ 0.4, "5-hour  ░░░░░░░░░░  0% used" },
-        .{ 22, "5-hour  ██░░░░░░░░  22% used" },
-        .{ 99.4, "5-hour  ██████████  99% used" },
-        .{ 99.6, "5-hour  ██████████  99% used" },
-        .{ 100, "5-hour  ██████████  100% used" },
-        .{ 250, "5-hour  ██████████  100% used" },
+        .{ 0, "|  5-hour  ░░░░░░░░░░  0% used" },
+        .{ 0.4, "|  5-hour  ░░░░░░░░░░  0% used" },
+        .{ 22, "|  5-hour  ██░░░░░░░░  22% used" },
+        .{ 99.4, "|  5-hour  ██████████  99% used" },
+        .{ 99.6, "|  5-hour  ██████████  99% used" },
+        .{ 100, "|  5-hour  ██████████  100% used" },
+        .{ 250, "|  5-hour  ██████████  100% used" },
     };
     for (cases) |case| {
-        var bytes: [max_line]u8 = undefined;
-        var out: std.Io.Writer = .fixed(&bytes);
-        try writeBar(&out, .{ .used_percent = case[0], .minutes = 300, .reset_at = null }, nameWidth(300), true);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
+        const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = null };
+        const facts = [_]protocol.ConnectionFact{served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = null })};
+        var rows: Rows = .{};
+        const shown = rows.build(&facts, now, true);
+        var buffer: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("|  updated just now", text(shown[1], &buffer));
+        try std.testing.expectEqualStrings(case[1], text(shown[2], &buffer));
     }
 }
