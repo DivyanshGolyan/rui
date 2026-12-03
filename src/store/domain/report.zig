@@ -219,9 +219,10 @@ pub fn archiveState(a: *ReadAccess, session: []const u8) !session_archive.State 
     return archiveStateFromIntent(row);
 }
 
+// MySQL needs the leading index column in the correlated ORDER BY to stop at the first matching row.
 pub const first_admission_join = " LEFT JOIN message_admission first_pick ON first_pick.admission_id=" ++
     "(SELECT m.admission_id FROM message_admission m @index(message_admission_session_id) " ++
-    "WHERE m.session_ref=session.session_ref ORDER BY m.admission_id LIMIT 1)";
+    "WHERE m.session_ref=session.session_ref ORDER BY m.session_ref,m.admission_id LIMIT 1)";
 pub const first_pick_position_columns = "first_pick.admission_id AS first_admission,first_pick.admission_position AS first_position";
 pub const first_pick_content_columns = "first_content.byte_length AS first_length,first_content.digest AS first_digest," ++
     "first_content.private AS first_private,first_content.form AS first_form";

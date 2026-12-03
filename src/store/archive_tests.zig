@@ -1275,6 +1275,19 @@ fn expectNoScan(plan: []const u8, allowed: []const []const u8) !void {
     }
 }
 
+fn expectFirstMessageSeek(plan: []const u8) !void {
+    var previous: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, plan, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "Covering index lookup on m using message_admission_session_id (session_ref=") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, previous, "-> Limit: 1 row(s)") != null);
+            return;
+        }
+        previous = line;
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "MySQL plans the changed-page ancestor batch through the session key" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -1303,6 +1316,7 @@ test "MySQL plans a page's settings rows through the Session key, with no base-t
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .mysql) return;
+            const report_domain = @import("domain/report.zig");
             const session_list_read = @import("domain/session_list_read.zig");
             const mysql_testing = @import("mysql_testing.zig");
             var tmp = std.testing.tmpDir(.{});
@@ -1313,11 +1327,21 @@ test "MySQL plans a page's settings rows through the Session key, with no base-t
             const store = try PlanStore.populate(&storage, &tmp);
             const refs = store.page();
             var buffer: [65536]u8 = undefined;
-            const plan = try mysql_testing.plan(&storage, session_list_read.list_rows_source, .{ refs[0], refs[1], refs[2], refs[3], refs[4], refs[5], refs[6], refs[7] }, &buffer);
-            errdefer std.debug.print("MySQL plan for the page's settings rows:\n{s}", .{plan});
-            try expectNoScan(plan, &.{});
-            try expectKeyedOn(plan, "session", "session_ref");
-            try std.testing.expect(std.mem.indexOf(u8, plan, "message_admission_session_id") != null);
+            {
+                const plan = try mysql_testing.plan(&storage, session_list_read.list_rows_source, .{ refs[0], refs[1], refs[2], refs[3], refs[4], refs[5], refs[6], refs[7] }, &buffer);
+                errdefer std.debug.print("MySQL plan for the page's settings rows:\n{s}", .{plan});
+                try expectNoScan(plan, &.{});
+                try expectKeyedOn(plan, "session", "session_ref");
+                try expectFirstMessageSeek(plan);
+            }
+            {
+                const plan = try mysql_testing.plan(&storage, report_domain.first_message.made_from.sql, .{store.leaf.slice()}, &buffer);
+                errdefer std.debug.print("MySQL plan for Current's first Message:\n{s}", .{plan});
+                try expectNoScan(plan, &.{});
+                try std.testing.expect(std.mem.indexOf(u8, plan, "-> Sort") == null);
+                try std.testing.expect(std.mem.startsWith(u8, plan, "-> Limit: 1 row(s)"));
+                try std.testing.expect(std.mem.indexOf(u8, plan, "on first_pick using message_admission_session_id (session_ref=") != null);
+            }
         }
     }.run);
 }
@@ -1397,15 +1421,18 @@ test "MySQL plans each archiving candidate and page through its index" {
                 try expectNoScan(plan, &.{});
                 try std.testing.expect(std.mem.indexOf(u8, plan, candidate.index) != null);
             }
-            const window_pages = [_][]const u8{ session_list_read.archived_newest_source, session_list_read.archived_oldest_source };
-            inline for (window_pages) |source| {
+            const window_pages = .{
+                .{ .source = session_list_read.archived_newest_source, .anchor = @as(u64, 1000), .range = "(NULL < archive_seq < 1000) (reverse)" },
+                .{ .source = session_list_read.archived_oldest_source, .anchor = @as(u64, 0), .range = "(0 < archive_seq)" },
+            };
+            inline for (window_pages) |page| {
                 var buffer: [16384]u8 = undefined;
-                const plan = try mysql_testing.plan(&storage, source, .{ @as(u64, 1000), @as(u64, session_list.max_window_rows + 1) }, &buffer);
-                errdefer std.debug.print("MySQL plan for window page {s}:\n{s}", .{ source, plan });
+                const plan = try mysql_testing.plan(&storage, page.source, .{ page.anchor, @as(u64, session_list.max_window_rows + 1) }, &buffer);
+                errdefer std.debug.print("MySQL plan for window page {s}:\n{s}", .{ page.source, plan });
                 try expectNoScan(plan, &.{});
-                try std.testing.expect(std.mem.indexOf(u8, plan, "session_tab") != null);
-                try std.testing.expect(std.mem.indexOf(u8, plan, "turn_session_latest") != null);
-                try expectKeyedOn(plan, "u", "session_ref=");
+                try std.testing.expect(std.mem.indexOf(u8, plan, "Index range scan on session using session_tab over " ++ page.range) != null);
+                try std.testing.expect(std.mem.indexOf(u8, plan, "-> Sort") == null);
+                try expectFirstMessageSeek(plan);
             }
             const pages = [_]struct { source: []const u8, index: []const u8 }{
                 .{ .source = session_list_read.live_turn_source, .index = "turn_outcome_unpositioned" },
