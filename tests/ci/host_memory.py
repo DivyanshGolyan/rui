@@ -24,6 +24,9 @@ RAMP_RUNS = 5
 RAMP_FROM, RAMP_TO = 100, 1_000
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 PER_AGENT_BUDGET = 4_096
+# The README headline promises this many agents in this many bytes; test_host_memory keeps the two in step.
+HEADLINE_AGENTS = RAMP_TO
+HEADLINE_BUDGET = 8_000_000
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
 WORK_TURNS = 5
@@ -60,7 +63,7 @@ class Readings(NamedTuple):
     ramps: list | str
 
 
-def verdict(ramps, budget=PER_AGENT_BUDGET):
+def verdict(ramps, budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET):
     if isinstance(ramps, str):
         return Verdict(None, False, f"Host memory gate failed: per-agent cost not measured: {ramps}")
     if len(ramps) < MIN_RAMP_RUNS:
@@ -69,11 +72,13 @@ def verdict(ramps, budget=PER_AGENT_BUDGET):
                                     f"fewer than the {MIN_RAMP_RUNS} needed")
     median = statistics.median_high([ramp.delta for ramp in ramps])
     per_agent = median * 1024 // SLOPE_AGENTS
-    if median * 1024 <= SLOPE_AGENTS * budget:
-        return Verdict(per_agent, True, "Host memory gate passed: an agent waiting on the model costs "
-                                        f"{per_agent:,} bytes (median of {len(ramps)}), within the {budget:,}-byte budget.")
-    return Verdict(per_agent, False, "Host memory gate failed: an agent waiting on the model costs "
-                                     f"{per_agent:,} bytes (median of {len(ramps)}), past the {budget:,}-byte budget.")
+    total = statistics.median_high([ramp.at_to for ramp in ramps]) * 1024
+    cost = (f"an agent waiting on the model costs {per_agent:,} bytes (median of {len(ramps)}), "
+            f"{'within' if median * 1024 <= SLOPE_AGENTS * budget else 'past'} the {budget:,}-byte budget, "
+            f"and {HEADLINE_AGENTS:,} waiting agents take {total:,} bytes, "
+            f"{'within' if total <= headline_budget else 'past'} the {headline_budget:,}-byte headline budget.")
+    within = median * 1024 <= SLOPE_AGENTS * budget and total <= headline_budget
+    return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}")
 
 
 SCENARIOS = (

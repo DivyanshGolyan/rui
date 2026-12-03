@@ -206,7 +206,7 @@ The flag is not saved: a Host starts with it clear.
 Peer collaboration has no Rui-owned group lifecycle: operators compose ordinary Session stops over known addresses or stop the entire Host, unrelated work included.
 Iterating Session stops is not an atomic group fence, and a stopped Session's address stays reusable.
 Host shutdown preserves saved Sessions, history and pending input without inventing Session stops.
-No swarm registry, paused-Session phase, mandatory Host per collaboration or cross-Host containment is added.
+No fleet registry, paused-Session phase, mandatory Host per collaboration or cross-Host containment is added.
 
 ## Required evidence
 
