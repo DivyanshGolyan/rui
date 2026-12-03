@@ -1382,9 +1382,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             owner(raw).queueHost(null);
         }
         fn checkConnection(raw: *anyopaque, name: @import("connection.zig").Name) void {
-            const overview = owner(raw);
-            view.checkConnection(&overview.state, name);
-            overview.dispatch(.all) catch {};
+            view.checkConnection(&owner(raw).state, name);
         }
         fn connectionCheck(raw: *anyopaque, name: @import("connection.zig").Name) Refresh.Check {
             return view.connectionCheck(&owner(raw).state, name);
