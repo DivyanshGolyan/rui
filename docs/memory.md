@@ -28,3 +28,21 @@ The table also shows 100 agents waiting after five turns of Bash work, a Host wh
 [Rui: a hundred agents in 6 MB](https://divyanshgolyan.com/posts/hundred-agents/) compares 100 waiting agents across harnesses on one Mac on 26 November 2026, counting physical footprint at rui 0.97.1.
 Rui's Host took 6 MB; the next lightest, Codex app-server, took 168 MB.
 The post describes its method in full.
+
+## Comparison on Linux
+
+On 3 December 2026 one 4-core Linux cloud machine ran each harness against a fake model that accepts every request and never answers.
+Values are private memory (`Private_Dirty`) in MB, summed over every process the harness starts, median of 3 rounds.
+
+| Harness | 0 waiting agents | 1 | 10 | 100 |
+| --- | ---: | ---: | ---: | ---: |
+| Rui 0.105.8 | 2.5 | 4.6 | 5.0 | 5.2 |
+| pi SDK 1.7.0, all agents in one Node process | 58.5 | 61.6 | 69.2 | 111.7 |
+| Codex app-server 0.173.0 | 14.2 | 24.2 | 47.6 | 164.5 |
+| OpenCode 1.19.6 | 175.7 | 927.3 | 961.8 | 1,300.2 |
+
+Rui talks to the model over TLS and HTTP/2 and the others over plain HTTP.
+Rui's requests carry one tool, Bash; the others carry their default tools, so part of their memory pays for features Rui lacks.
+pi's 100-agent rounds ranged from 79.9 to 112.5 MB, and OpenCode's 1-agent rounds from 816.8 to 1,001.1 MB.
+fx was not measured in this run.
+Rui reads 5.2 MB here against 5.03 MB on the release runner, because each machine reads its own values.
