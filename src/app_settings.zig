@@ -41,6 +41,10 @@ pub const Backend = struct {
     /// Asks the Host to read one connection's model list, so the reference can say whether it works.
     check_connection: ?*const fn (*anyopaque, connection.Name) void = null,
     check_of: ?*const fn (*anyopaque, connection.Name) ConnectionCheck = null,
+    /// Moves a saved connection one place in host.json; the running Host serves the old order until it restarts.
+    move_connection: ?*const fn (*anyopaque, connection.Name, connection_order.Direction) void = null,
+    /// What the saved document last answered for that connection's reorder, `.moving` while it is being written.
+    moved_of: ?*const fn (*anyopaque, connection.Name) ?connections_panel.Moved = null,
     seconds: ?*const fn (*anyopaque) u64 = null,
 };
 
@@ -48,6 +52,8 @@ pub const ConnectionsSnapshot = struct { facts: protocol.Connections, now: u64 }
 
 const Reference = enum { keys, connections };
 const ConnectionCheck = @import("model_refresh_state.zig").Check;
+const Note = connections_panel.Note;
+const connection_order = @import("connection_order.zig");
 
 pub const Row = enum { model, effort, permissions, notifications, sign_in, version, memory, keys, connections };
 const row_count = std.enums.values(Row).len;
@@ -58,7 +64,7 @@ reference: Reference = .keys,
 connection_rows: connections_panel.Rows = .{},
 connection_facts: ?ConnectionsSnapshot = null,
 /// What the last draw showed beside each connection, so a tick redraws only when a check moves.
-shown_checks: [connection.max_served]ConnectionCheck = @splat(.idle),
+shown_notes: [connection.max_served]Note = @splat(.{}),
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 values: preferences.Values = .{},
@@ -83,7 +89,7 @@ pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = 
 
 /// The Connections reference adds its one key to the Settings box's bottom edge.
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
-    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check access · esc" } else edges;
+    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · esc" } else edges;
 }
 
 pub fn hasChoice(self: *const Self) bool {
@@ -104,12 +110,18 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
         if (self.reference_open and (name == .page_up or name == .page_down)) return true;
         if (@import("app_input.zig").keys.get(name) != null) return true;
     }
-    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.isCheckKey(key);
+    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
 }
 
-/// `c` asks a check only while the Connections reference is open; the router must hand it to the page.
-fn isCheckKey(self: *const Self, key: vaxis.Key) bool {
-    return self.reference_open and self.reference == .connections and key.matches('c', .{});
+const ConnectionKey = enum { check, up, down };
+
+/// The keys the open Connections reference acts on; the router must hand them to the page.
+fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
+    if (!self.reference_open or self.reference != .connections) return null;
+    if (key.matches('c', .{})) return .check;
+    if (key.matches('u', .{})) return .up;
+    if (key.matches('d', .{})) return .down;
+    return null;
 }
 
 pub fn takesPaste(self: *const Self) bool {
@@ -349,13 +361,16 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: Row, edit: preferences.Edit) 
     ctx.redraw = true;
 }
 
-/// What each listed connection shows, by position in the Host's list.
-fn readChecks(self: *const Self, facts: []const protocol.ConnectionFact, into: *[connection.max_served]ConnectionCheck) []const ConnectionCheck {
+/// What each listed connection shows beyond the Host's facts, by position in the Host's list.
+fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[connection.max_served]Note) []const Note {
     const backend = self.backend orelse return &.{};
-    const check_of = backend.check_of orelse return &.{};
     const count = @min(facts.len, connection.max_served);
-    for (facts[0..count], into[0..count]) |fact, *check| {
-        check.* = if (connection.Name.parse(fact.name.slice())) |name| check_of(backend.context, name) else .idle;
+    for (facts[0..count], into[0..count]) |fact, *note| {
+        const name = connection.Name.parse(fact.name.slice());
+        note.* = .{
+            .check = if (name) |parsed| if (backend.check_of) |check_of| check_of(backend.context, parsed) else .idle else .idle,
+            .moved = if (name) |parsed| if (backend.moved_of) |moved_of| moved_of(backend.context, parsed) else null else null,
+        };
     }
     return into[0..count];
 }
@@ -369,6 +384,17 @@ fn askCheck(self: *Self) void {
     if (self.reference_list.selected >= facts.len) return;
     const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
     check(backend.context, name);
+}
+
+/// The selected block is the connection `u` and `d` move; the backend writes it and the result shows on its block.
+fn askMove(self: *Self, direction: connection_order.Direction) void {
+    const backend = self.backend orelse return;
+    const move = backend.move_connection orelse return;
+    const snapshot = self.connection_facts orelse return;
+    const facts = snapshot.facts.slice();
+    if (self.reference_list.selected >= facts.len) return;
+    const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
+    move(backend.context, name, direction);
 }
 
 fn readConnections(self: *Self) void {
@@ -419,9 +445,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.readConnections();
             if (connections_refresh.redraw(drawn, if (self.connection_facts) |facts| facts.now else null)) ctx.redraw = true;
             if (self.connection_facts) |snapshot| {
-                var now_checks: [connection.max_served]ConnectionCheck = @splat(.idle);
-                const read = self.readChecks(snapshot.facts.slice(), &now_checks);
-                for (read, self.shown_checks[0..read.len]) |had, shown| {
+                var now_notes: [connection.max_served]Note = @splat(.{});
+                const read = self.readNotes(snapshot.facts.slice(), &now_notes);
+                for (read, self.shown_notes[0..read.len]) |had, shown| {
                     if (!std.meta.eql(had, shown)) ctx.redraw = true;
                 }
             }
@@ -429,10 +455,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (self.reference_open) {
-        if (input == .key_press and self.isCheckKey(input.key_press)) {
-            self.askCheck();
+        if (input == .key_press) if (self.connectionKey(input.key_press)) |pressed| {
+            switch (pressed) {
+                .check => self.askCheck(),
+                .up => self.askMove(.up),
+                .down => self.askMove(.down),
+            }
             return ctx.consumeAndRedraw();
-        }
+        };
         return self.reference_list.widget().handleEvent(ctx, input);
     }
     self.bind();
@@ -450,7 +480,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
         const keys = keys_panel.panel(caps);
         const next: Panel.KeyList = if (self.reference != .connections) keys else if (self.connection_facts) |snapshot| .{
-            .fields = self.connection_rows.build(snapshot.facts.slice(), self.readChecks(snapshot.facts.slice(), &self.shown_checks), snapshot.now, caps.unicode),
+            .fields = self.connection_rows.build(snapshot.facts.slice(), self.readNotes(snapshot.facts.slice(), &self.shown_notes), snapshot.now, caps.unicode),
             .blocks = self.connection_rows.blocks(),
             .single_column = true,
             .style = keys.style,
@@ -498,12 +528,17 @@ const Fixture = struct {
     checked: [4]?connection.Name = @splat(null),
     checked_count: usize = 0,
     check_shown: ConnectionCheck = .idle,
+    /// The connections `u` and `d` asked to move, in order, and what the saved file answers.
+    moved: [8]?struct { name: connection.Name, direction: connection_order.Direction } = @splat(null),
+    moved_count: usize = 0,
+    /// What the saved document last answered, per connection moved.
+    move_shown: ?connections_panel.Moved = null,
     clock: u64 = 0,
     last_edit: ?preferences.Edit = null,
     status: ?upgrade_status.Run = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 0 } }, .outcome = .unchanged } },
 
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .seconds = seconds };
+        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .moved_of = movedOf, .seconds = seconds };
     }
     fn connections(raw: *anyopaque) ?ConnectionsSnapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -518,6 +553,15 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         if (self.checked_count < self.checked.len) self.checked[self.checked_count] = name;
         self.checked_count += 1;
+    }
+    fn moveConnection(raw: *anyopaque, name: connection.Name, direction: connection_order.Direction) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        if (self.moved_count < self.moved.len) self.moved[self.moved_count] = .{ .name = name, .direction = direction };
+        self.moved_count += 1;
+    }
+    fn movedOf(raw: *anyopaque, name: connection.Name) ?connections_panel.Moved {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        return if (self.moved_count > 0 and self.moved[self.moved_count - 1].?.name.eql(name)) self.move_shown else null;
     }
     fn checkOf(raw: *anyopaque, name: connection.Name) ConnectionCheck {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1336,7 +1380,7 @@ test "SUI-251 c checks the selected connection of the open Connections reference
     page.select(.connections);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.reference_open);
-    try std.testing.expectEqualStrings("c check access · esc", page.edgeLabels().leave);
+    try std.testing.expectEqualStrings("c check · u/d move · esc", page.edgeLabels().leave);
     // A draw places the blocks the selection moves over.
     _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
     // The router asks takesKey first; without it the key never reaches the page.
@@ -1368,6 +1412,53 @@ test "SUI-251 c checks the selected connection of the open Connections reference
     try press(&page, &ctx, 'c');
     try std.testing.expectEqual(@as(usize, 2), fixture.checked_count);
     try std.testing.expectEqualStrings("esc", edges.leave);
+}
+
+test "SUI-253 u and d move the selected connection of the open Connections reference, show the saved file's answer under that connection alone, and act nowhere else" {
+    const now: u64 = 1_800_000_000;
+    var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = now };
+    snapshot.facts.items[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("API key").?, .route = .key_file };
+    snapshot.facts.items[1] = .{ .name = connection.Name.parse("home").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan };
+    snapshot.facts.len = 2;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = .{ .snapshot = snapshot };
+    var page: Self = .{ .backend = fixture.backend() };
+    try page.refresh();
+    page.bind();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    // On the Settings page itself, u and d are not Connections keys.
+    try std.testing.expect(!page.takesKey(.{ .codepoint = 'u' }));
+    try press(&page, &ctx, 'd');
+    try std.testing.expectEqual(@as(usize, 0), fixture.moved_count);
+    page.select(.connections);
+    try press(&page, &ctx, vaxis.Key.enter);
+    _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
+    try std.testing.expect(page.takesKey(.{ .codepoint = 'u' }) and page.takesKey(.{ .codepoint = 'd' }));
+    const Shown = struct { direction: u8, shown: connections_panel.Moved };
+    const cases = [_]Shown{
+        .{ .direction = 'u', .shown = .moving },
+        .{ .direction = 'd', .shown = .down },
+        .{ .direction = 'u', .shown = .first },
+        .{ .direction = 'd', .shown = .uncertain },
+        .{ .direction = 'd', .shown = .absent },
+        .{ .direction = 'u', .shown = .failed },
+    };
+    for (cases, 1..) |case, count| {
+        fixture.move_shown = case.shown;
+        try press(&page, &ctx, case.direction);
+        try std.testing.expectEqual(count, fixture.moved_count);
+        try std.testing.expect(fixture.moved[count - 1].?.name.eql(connection.Name.parse("work").?));
+        var notes: [connection.max_served]Note = @splat(.{});
+        const read = page.readNotes(snapshot.facts.slice(), &notes);
+        try std.testing.expectEqual(@as(?connections_panel.Moved, case.shown), read[0].moved);
+        try std.testing.expectEqual(@as(?connections_panel.Moved, null), read[1].moved);
+    }
+    try std.testing.expect(fixture.moved[0].?.direction == .up and fixture.moved[1].?.direction == .down);
+    // The second connection is the one moved once it is selected.
+    try press(&page, &ctx, vaxis.Key.down);
+    try press(&page, &ctx, 'u');
+    try std.testing.expect(fixture.moved[cases.len].?.name.eql(connection.Name.parse("home").?));
 }
 
 test "SUI-183 App settings Connections opens a read-only reference of each served connection and its usage" {
