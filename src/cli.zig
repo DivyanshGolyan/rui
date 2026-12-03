@@ -335,7 +335,8 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .host_serve => unreachable,
         .host_set, .host_unset, .host_settings => try hostSettings(init, command, parsed),
         .defaults_inspect, .defaults_configure => try setup(init, parsed, .command_line),
-        .auth_login => try login(init, parsed.positional.?, parsed.has("device-code"), parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint"), codex_auth.login),
+        .auth_login => login(init, parsed.positional.?, parsed.has("device-code"), parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint"), codex_auth.login) catch |err|
+            return if (err == error.LoginInterrupted) loginCancelled() else err,
         .auth_logout => try planLogout(init, parsed.positional.?, parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint")),
         .auth_status => {
             const readiness = localReadiness(init);
@@ -526,11 +527,11 @@ const PlanShown = struct {
         const again = " Nothing was saved; run rui auth login chatgpt again.\n";
         switch (self.shown) {
             .link => |link| try writer.print(
-                \\Sign in with ChatGPT. Open this link in a browser where you are already signed in to ChatGPT:
+                \\Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:
                 \\
                 \\{s}
                 \\
-                \\If the page says "Your session has ended", sign in to ChatGPT, then open the link again.
+                \\If the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.
                 \\If the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.
                 \\Waiting for the browser (Ctrl+C cancels)...
                 \\
@@ -561,7 +562,7 @@ const PlanShown = struct {
 
 test "the terminal shows each plan sign-in value in the words the login printed before it took a display" {
     for ([_]struct { chatgpt_plan_login.Shown, []const u8 }{
-        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. Open this link in a browser where you are already signed in to ChatGPT:\n\nhttps://example.test/x\n\nIf the page says \"Your session has ended\", sign in to ChatGPT, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (Ctrl+C cancels)...\n" },
+        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (Ctrl+C cancels)...\n" },
         .{ .{ .stray_paste = 1455 }, "rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:1455/auth/callback\n" },
         .{ .{ .failed = .{ .invalid_host_id = "/h/host-id" } }, "rui: /h/host-id does not hold a host id Rui wrote; move it aside and sign in again.\n" },
         .{ .{ .failed = .{ .refused = "access_denied" } }, "rui: ChatGPT did not grant the sign-in (access_denied). Nothing was saved.\n" },
@@ -1608,11 +1609,8 @@ fn saveApiKey(init: std.process.Init) !void {
     defer std.crypto.secureZero(u8, &buffer);
     const line: []const u8 = if (stdin.isTty(init.io) catch false) blk: {
         const entered = TerminalEditor.readSecretLine(init.io, &buffer, "Paste your OpenAI API key, then press Enter (it is not shown): ") catch |err| {
+            if (err == error.SecretEntryInterrupted) return error.LoginInterrupted;
             try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
-            if (err == error.SecretEntryInterrupted) {
-                try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Key entry cancelled. Nothing was saved.\n");
-                return error.LoginInterrupted;
-            }
             if (err == error.StreamTooLong) break :blk &buffer;
             return err;
         };
@@ -1636,6 +1634,13 @@ fn saveApiKey(init: std.process.Init) !void {
         return err;
     };
     _ = try finishLogin(init, .openai, "Rui: OpenAI API key saved. A Host started from now on serves openai; stop and restart a running Host to add it.\n");
+}
+
+// Every way to sign in stops at its publication gate when Ctrl+C arrives first, so a cancelled sign-in saved nothing.
+fn loginCancelled() error{Reported} {
+    stderr.diagnostic("\nrui auth login: Sign-in cancelled. Nothing was saved.\n", .{});
+    recordExit(.unclassified);
+    return error.Reported;
 }
 
 fn loginInterrupted() bool {

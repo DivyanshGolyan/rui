@@ -1507,6 +1507,10 @@
   },
   "components": {
     "schemas": {
+      "AccountEmail": {
+        "type": "string",
+        "x-rui-max-bytes": 320
+      },
       "ActionBackgroundConflictReply": {
         "type": "object",
         "properties": {
@@ -4581,6 +4585,16 @@
               "chatgpt_plan"
             ]
           },
+          "account": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountEmail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "usage": {
             "anyOf": [
               {
@@ -4596,6 +4610,7 @@
           "name",
           "label",
           "route",
+          "account",
           "usage"
         ],
         "additionalProperties": false

@@ -95,7 +95,8 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
         assert len(observed) == 3 and observed[0:1] == b"1" and set(observed) <= {48, 49}, "missing/malformed native witness"
         assert child.returncode == 1, "SIGINT must report invocation failure, not signal termination"
         assert b"scope-signal blocked=1" in child.stderr, "handler installation must be signal-masked"
-        assert b"[internal_unexpected]" in child.stderr, child.stderr
+        assert b"Sign-in cancelled. Nothing was saved." in child.stderr, child.stderr
+        assert b"internal" not in child.stderr, child.stderr
         assert b"auth.openai.com/codex/device" not in child.stderr
         assert not (root / ".config/rui/codex.json").exists()
         assert not (root / ".config/rui/preferences").exists()
@@ -142,7 +143,8 @@ def key_entry(binary, typed):
 def key_entry_journey(binary):
     code, output, home, before, after = key_entry(binary, b"sk-partial\x03")
     key = home / ".config" / "rui" / "openai.key"
-    assert code != 0 and b"Key entry cancelled" in output, (code, output)
+    assert code == 1 and b"Sign-in cancelled. Nothing was saved." in output, (code, output)
+    assert b"internal" not in output, output
     assert b"sk-partial" not in output, output
     assert after == before, "Ctrl+C left the terminal in key-entry mode"
     assert not key.exists()

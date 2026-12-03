@@ -501,6 +501,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AccountEmail: string;
         ActionBackgroundConflictReply: {
             /** @constant */
             version: "41";
@@ -1152,6 +1153,7 @@ export interface components {
             label: string;
             /** @enum {string} */
             route: "unserved" | "endpoint" | "chatgpt_device" | "key_file" | "chatgpt_plan";
+            account: components["schemas"]["AccountEmail"] | null;
             usage: components["schemas"]["UsageReading"] | null;
         };
         ContentText: {

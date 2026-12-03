@@ -58,6 +58,8 @@ pub const TurnStateSink = struct {
     context: *anyopaque,
     capture: *const fn (context: *anyopaque, key: TurnStateKey, value: []const u8) void,
     replay: *const fn (context: *anyopaque, served: connection.Name, turn_id: u64, owner: RoutingOwner) Replay,
+    /// The epoch a request outside a Turn runs under, by the same owner rule as `replay`.
+    bind: *const fn (context: *anyopaque, served: connection.Name, owner: RoutingOwner) u64,
 
     pub const Replay = struct { epoch: u64, value: []const u8 };
 };
@@ -100,10 +102,28 @@ pub const AllowanceWindow = struct {
     reset_at: AllowanceField(u64) = .missing,
 };
 
+/// The signed-in account's email, held only when the wire can carry it plainly (`protocol.plainAccount`); empty otherwise.
+pub const AccountEmail = struct {
+    email: protocol.AccountEmail = .{},
+
+    pub fn of(text: []const u8) AccountEmail {
+        var account: AccountEmail = .{};
+        if (protocol.plainAccount(text)) account.email.set(text) catch unreachable;
+        return account;
+    }
+
+    pub fn slice(self: *const AccountEmail) ?[]const u8 {
+        const text = self.email.slice();
+        return if (text.len == 0) null else text;
+    }
+};
+
 pub const AllowanceObservation = struct {
     binding: attempt.AttemptBinding,
     provider: connection.Name,
     epoch: u64 = 0,
+    /// The account whose credential the observed request used, so its usage is never shown under another account.
+    account: AccountEmail = .{},
     status: u16,
     observed_at: i64,
     seen: i64 = 0,
@@ -144,7 +164,7 @@ pub const AllowanceObservation = struct {
     }
 };
 
-pub const AllowanceSource = struct { binding: attempt.AttemptBinding, provider: connection.Name, epoch: u64 = 0 };
+pub const AllowanceSource = struct { binding: attempt.AttemptBinding, provider: connection.Name, epoch: u64 = 0, account: AccountEmail = .{} };
 
 pub const HeaderObservation = struct {
     turn_state: ?TurnStateSink = null,
@@ -292,6 +312,15 @@ pub const Reactor = struct {
     stopping: bool = false,
     failure: ?http.DriveError = null,
     wake: ?child_exit_wake.Wake,
+
+    /// Binds a request outside a Turn (a usage read) to its owner's epoch under the lock header capture and replay hold,
+    /// so an owner change never races a response's capture. Zero without a Turn state table.
+    pub fn bindOwner(self: *Reactor, served: connection.Name, owner: RoutingOwner) u64 {
+        const table = self.observation.turn_state orelse return 0;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return table.bind(table.context, served, owner);
+    }
 
     pub fn init(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
         return self.initWithProxy(allocator, io, options, http.proxyFromEnvironment());
@@ -507,6 +536,7 @@ pub const Reactor = struct {
                         .binding = source.binding,
                         .provider = source.provider,
                         .epoch = source.epoch,
+                        .account = source.account,
                         .status = head.status,
                         .observed_at = now_seconds,
                         .seen = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds),
@@ -750,6 +780,8 @@ pub const Transfer = struct {
         timing: ?*AttemptTiming = null,
         response_workspace_bytes: usize = 0,
         observe_allowance: bool = false,
+        /// The email of the account the credential signs in as, carried onto the usage this request observes.
+        account: []const u8 = "",
     };
 
     const RetainedRequest = struct {
@@ -795,7 +827,7 @@ pub const Transfer = struct {
             .credential = options.credential,
             .timing = options.timing,
             .allowance_source = if (options.observe_allowance)
-                .{ .binding = binding, .provider = request.provider }
+                .{ .binding = binding, .provider = request.provider, .account = .of(options.account) }
             else
                 null,
         };
@@ -1310,10 +1342,14 @@ const TurnStateRecord = struct {
     captures: usize = 0,
 
     fn sink(self: *TurnStateRecord) TurnStateSink {
-        return .{ .context = self, .capture = capture, .replay = replay };
+        return .{ .context = self, .capture = capture, .replay = replay, .bind = bind };
     }
 
     fn replay(_: *anyopaque, _: connection.Name, _: u64, _: RoutingOwner) TurnStateSink.Replay {
+        unreachable;
+    }
+
+    fn bind(_: *anyopaque, _: connection.Name, _: RoutingOwner) u64 {
         unreachable;
     }
 

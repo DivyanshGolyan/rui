@@ -16,6 +16,7 @@ const SessionEnvironments = @import("SessionEnvironments.zig");
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const UsageAsks = @import("UsageAsks.zig");
 const server_host = @import("server_host.zig");
 const execution_owner = @import("execution_owner.zig");
 const server_reply = @import("server_reply.zig");
@@ -64,6 +65,7 @@ pub const Shared = struct {
     retention: *output_retention.Queue,
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
+    usage_asks: *UsageAsks,
     scratch_used: *const std.atomic.Value(u64),
     environments: ?*SessionEnvironments,
 };
@@ -79,9 +81,9 @@ pub const Facts = struct {
     bash_home: ?[]const u8,
 };
 
-fn readingsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: *[connection.max_served]?protocol.UsageReading) []const ?protocol.UsageReading {
-    for (entries, 0..) |entry, index| out[index] = usage.get(entry.name);
-    return out[0..entries.len];
+/// Each connection's reading and account from one snapshot, so a reading is never shown under another account.
+fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: []protocol.UsageFact) void {
+    for (entries, out) |entry, *fact| fact.* = usage.fact(entry.name);
 }
 
 pub const Replies = struct {
@@ -89,6 +91,7 @@ pub const Replies = struct {
     allocator: std.mem.Allocator,
     lists: *ModelLists,
     usage: *ConnectionUsage,
+    usage_asks: *UsageAsks,
     lease: *const platform.StoreLease,
     store: *store_module.Store,
     lifecycle: *Lifecycle,
@@ -116,6 +119,7 @@ pub const Replies = struct {
             .allocator = shared.allocator,
             .lists = shared.model_lists,
             .usage = shared.usage,
+            .usage_asks = shared.usage_asks,
             .lease = shared.lease,
             .store = shared.store,
             .lifecycle = shared.lifecycle,
@@ -327,8 +331,13 @@ pub const Replies = struct {
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
         const entries = self.served.items();
-        var readings: [connection.max_served]?protocol.UsageReading = undefined;
-        const usage = readingsOf(self.usage, entries, &readings);
+        // Reading the Host's usage asks for fresher readings; the execution thread reads each stale device-code connection.
+        if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
+        // Off the worker's stack: sixteen facts with their emails are over a Host frame's 8 KiB.
+        const allocator = server_reply.allocatorOf(fd);
+        const facts = try allocator.alloc(protocol.UsageFact, entries.len);
+        defer allocator.free(facts);
+        factsOf(self.usage, entries, facts);
         try replyJson(fd, 200, protocol.max_host_info_response_bytes, host_reply.renderHostInfo, .{host_reply.HostInfo{
             .store = self.lease.paths.store_identity.slice(),
             .instance = self.instance,
@@ -339,7 +348,7 @@ pub const Replies = struct {
             .custody_occupied = self.execution.facts().custody_occupied,
             .paused = self.lifecycle.turnsHeld(),
             .connections = entries,
-            .usage = usage,
+            .facts = facts,
             .doublewrite = self.store.admissionDiagnostic().doublewrite,
             .settings_digest = self.settings_digest,
         }});
@@ -720,19 +729,19 @@ fn overlayConfiguration(base: *wire_request.Configuration, override: *const wire
     if (override.preferences) |preferences| base.preferences = preferences;
 }
 
-test "CM-67 host info reads each served connection's usage by its name, in served order" {
+test "CM-67 host info reads each served connection's usage and account by its name, in served order" {
     var usage: ConnectionUsage = .init(std.testing.io);
     const week: @import("provider.zig").AllowanceWindow = .{ .used = .{ .value = 7 }, .minutes = .{ .value = 10080 } };
     const work = connection.Name.parse("work").?;
-    usage.record(.{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .status = 200, .observed_at = 9, .primary = week, .secondary = .{} });
+    usage.record(.{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .account = .of("ada@example.com"), .status = 200, .observed_at = 9, .primary = week, .secondary = .{} });
     var served: provider_route.Served = .{};
     try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true });
     try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true });
-    var out: [connection.max_served]?protocol.UsageReading = undefined;
-    const readings = readingsOf(&usage, served.items(), &out);
-    try std.testing.expectEqual(@as(usize, 2), readings.len);
-    try std.testing.expectEqual(@as(?protocol.UsageReading, null), readings[0]);
-    try std.testing.expectEqual(@as(u64, 9), readings[1].?.observed_at);
+    var facts: [2]protocol.UsageFact = undefined;
+    factsOf(&usage, served.items(), &facts);
+    try std.testing.expectEqualDeep(protocol.UsageFact{}, facts[0]);
+    try std.testing.expectEqual(@as(u64, 9), facts[1].reading.?.observed_at);
+    try std.testing.expectEqualStrings("ada@example.com", facts[1].account.slice());
 }
 
 test "MRF-10 the model-list reply marks a model under the connection that refused it, a success clears the mark, and a newer epoch ends it" {
@@ -837,6 +846,7 @@ pub const testing_parts = if (builtin.is_test) struct {
             .retention = host.retention,
             .model_lists = &host.model_lists,
             .usage = &host.usage,
+            .usage_asks = &host.usage_asks,
             .scratch_used = &host.scratch_used,
             .environments = host.environments,
         };
