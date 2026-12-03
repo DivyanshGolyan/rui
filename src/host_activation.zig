@@ -229,18 +229,6 @@ pub const Effect = union(EffectTag) {
     done: Outcome,
 };
 
-fn keptRunning(facts: Facts) ?Running {
-    if (facts.same_executable != true) return null;
-    return switch (facts.current orelse return null) {
-        .same => |value| if (value.settings != null) value.running else null,
-        else => null,
-    };
-}
-
-fn keep(kept: ?Running, outcome: Outcome) Effect {
-    return .{ .done = if (kept) |running| .{ .already_ready = running } else outcome };
-}
-
 pub fn next(facts: Facts, cancelled: bool) Effect {
     const managed = switch (facts.eligibility) {
         .absent => return .{ .done = .not_needed },
@@ -251,8 +239,7 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
     if (cancelled and facts.same_executable == null) return .{ .done = .cancelled };
     if (managed.order == .gt) return .{ .done = .superseded };
     if (!managed.environment_parses) return .{ .done = .{ .unsupported = .configuration_unavailable } };
-    const kept = keptRunning(facts);
-    if (facts.target_failed) |step| return keep(kept, .{ .target_unusable = step });
+    if (facts.target_failed) |step| return .{ .done = .{ .target_unusable = step } };
     const same = facts.same_executable orelse return .resolve_target;
     var running: ?Same = null;
     if (same) running = switch (facts.current orelse return .confirm_current) {
@@ -260,12 +247,12 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
         .changed => return .{ .done = .replacement_observed },
         .same => |value| if (value.settings == null) return .{ .done = .{ .already_ready = value.running } } else value,
     };
-    if (!(facts.sources orelse return .reconstruct_sources)) return keep(kept, .{ .unsupported = .configuration_unavailable });
+    if (!(facts.sources orelse return .reconstruct_sources)) return .{ .done = .{ .unsupported = .configuration_unavailable } };
     const checked: settings_handoff.Digest = switch (facts.check orelse return .check_target) {
         .cancelled => return .{ .done = .cancelled },
-        .unavailable => return keep(kept, .{ .target_unusable = .checking }),
-        .refused => |failure| return keep(kept, .{ .refused = .{ .stage = .checking, .failure = failure } }),
-        .untyped, .bad_frame => return keep(kept, .{ .unsupported = .target_capability }),
+        .unavailable => return .{ .done = .{ .target_unusable = .checking } },
+        .refused => |failure| return .{ .done = .{ .refused = .{ .stage = .checking, .failure = failure } } },
+        .untyped, .bad_frame => return .{ .done = .{ .unsupported = .target_capability } },
         .ok => |digest| digest,
     };
     if (running) |same_host| if (std.mem.eql(u8, &same_host.settings.?, &checked)) return .{ .done = .{ .already_ready = same_host.running } };
@@ -744,6 +731,17 @@ const fixture = struct {
     const flags = [_]?bool{ null, false, true };
 
     fn expectEffect(expected: Effect, actual: Effect) !void {
+        try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+        if (expected == .done) {
+            try std.testing.expectEqual(std.meta.activeTag(expected.done), std.meta.activeTag(actual.done));
+            if (expected.done == .refused) {
+                const wanted = expected.done.refused;
+                const received = actual.done.refused;
+                try std.testing.expectEqual(wanted.stage, received.stage);
+                try std.testing.expectEqual(wanted.failure.code, received.failure.code);
+                return std.testing.expectEqualStrings(wanted.failure.message.slice(), received.failure.message.slice());
+            }
+        }
         try std.testing.expect(std.meta.eql(expected, actual));
     }
 
@@ -796,12 +794,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                     if (cancelled and same_executable == null) break :expected .{ .done = .cancelled };
                     if (managed.order == .gt) break :expected .{ .done = .superseded };
                     if (!managed.environment_parses) break :expected .{ .done = .{ .unsupported = .configuration_unavailable } };
-                    const kept_running: ?Running = if (same_executable == true) if (current) |value| switch (value) {
-                        .same => |same_value| if (same_value.settings != null) same_value.running else null,
-                        else => null,
-                    } else null else null;
-                    const kept_done: ?Effect = if (kept_running) |value| .{ .done = .{ .already_ready = value } } else null;
-                    if (target_failed) |step| break :expected kept_done orelse .{ .done = .{ .target_unusable = step } };
+                    if (target_failed) |step| break :expected .{ .done = .{ .target_unusable = step } };
                     const same = same_executable orelse break :expected .resolve_target;
                     var running_same: ?@FieldType(fixture.Current, "same") = null;
                     if (same) running_same = switch (current orelse break :expected .confirm_current) {
@@ -809,12 +802,12 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                         .changed => break :expected .{ .done = .replacement_observed },
                         .same => |value| if (value.settings == null) break :expected .{ .done = .{ .already_ready = value.running } } else value,
                     };
-                    if (!(sources orelse break :expected .reconstruct_sources)) break :expected kept_done orelse .{ .done = .{ .unsupported = .configuration_unavailable } };
+                    if (!(sources orelse break :expected .reconstruct_sources)) break :expected .{ .done = .{ .unsupported = .configuration_unavailable } };
                     const checked_digest: settings_handoff.Digest = switch (check orelse break :expected .check_target) {
                         .cancelled => break :expected .{ .done = .cancelled },
-                        .unavailable => break :expected kept_done orelse .{ .done = .{ .target_unusable = .checking } },
-                        .refused => break :expected kept_done orelse .{ .done = .{ .refused = .{ .stage = .checking, .failure = fixture.refusal } } },
-                        .untyped, .bad_frame => break :expected kept_done orelse .{ .done = .{ .unsupported = .target_capability } },
+                        .unavailable => break :expected .{ .done = .{ .target_unusable = .checking } },
+                        .refused => break :expected .{ .done = .{ .refused = .{ .stage = .checking, .failure = fixture.refusal } } },
+                        .untyped, .bad_frame => break :expected .{ .done = .{ .unsupported = .target_capability } },
                         .ok => |digest| digest,
                     };
                     if (running_same) |value| if (value.settings) |settings| {
