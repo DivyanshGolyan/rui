@@ -1928,7 +1928,7 @@ pub fn retryOfferSql(comptime session: []const u8) []const u8 {
         "(SELECT latest.turn_id FROM turn latest @index(turn_session_latest) WHERE latest.session_ref=retry_session.session_ref ORDER BY latest.turn_id DESC LIMIT 1) " ++
         "JOIN model_operation failed_op ON failed_op.operation_id=failed.operation_id " ++
         "WHERE retry_session.session_ref=" ++ session ++ " AND @served(retry_session.provider) AND retry_session.archive_seq IS NULL AND retry_session.obligation_since IS NULL " ++
-        "AND failed.outcome_code NOT IN ('completed','cancelled') AND (failed_op.resolution_code=failed.outcome_code OR " ++
+        "AND failed.outcome_code NOT IN ('completed','cancelled','" ++ @import("../../failure_class.zig").ordered_input_limit ++ "') AND (failed_op.resolution_code=failed.outcome_code OR " ++
         "(failed_op.resolution_code='context_overflow' AND failed.outcome_code='ResourceExceeded')) " ++
         "AND EXISTS(SELECT 1 FROM conversation_entry entry WHERE entry.session_ref=failed.session_ref AND entry.entry_kind=1) " ++
         "AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("failed.session_ref", .{}), rules.of("source_stop.admission_cutoff>=failed.first_admission_id", .{}))) ++

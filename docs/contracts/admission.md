@@ -81,7 +81,7 @@ No separate creation, reservation, attachment or must-be-new operation is select
 
 #### Retrying a failed Session
 
-The work read offers retry for the latest Turn when it ended in a model failure, the Conversation contains an applied Message, and the Host serves the Session’s selected provider. The Session must have settled its outstanding work, including background Actions. The failed Turn and its offer appear in the same read. A caller submits the Session reference, that offer and a fresh idempotency key. The Host first resolves replay of the key. In the same transaction that admits fresh work, it checks that the offered failure is still eligible. Only one admission can consume the offer, including across Host restart.
+The work read offers retry for the latest Turn when it ended in a model failure, the Conversation contains an applied Message, and the Host serves the Session’s selected provider. A failure at the [ordered-input limit](model-io.md#ordered-message-and-tool-result-input) makes that Conversation ineligible. The Session must have settled its outstanding work, including background Actions. The failed Turn and its offer appear in the same read. A caller submits the Session reference, that offer and a fresh idempotency key. The Host first resolves replay of the key. In the same transaction that admits fresh work, it checks that the offered failure is still eligible. Only one admission can consume the offer, including across Host restart.
 
 A Stop, Archive, newer Turn or already queued input can invalidate the offer. A configuration edit alone can leave it usable. A refusal is a saved command answer. The caller reads fresh work to find the current offer.
 

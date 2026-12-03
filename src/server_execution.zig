@@ -5511,6 +5511,10 @@ test "an encode failure settles unanswered and releases request scratch" {
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+        var page: @import("activity_facts.zig").Page = undefined;
+        try storage.activityPage(&.{ .session = configured.accepted.session, .kinds = .initOne(.turn_ended) }, &page);
+        const expected_offer: ?u64 = if (ordered_limit) null else binding.turn_id;
+        try std.testing.expectEqual(expected_offer, page.work.work.actions.retry_offer);
         var observed: store_module.Observed = undefined;
         if (ordered_limit) {
             try counted.pump();
@@ -5525,7 +5529,6 @@ test "an encode failure settles unanswered and releases request scratch" {
                 "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2 AND attempt_ordinal=?3 AND turn_id=?4 AND resolution_code=?5 AND resolved_at IS NOT NULL AND retry_due_at_ms IS NULL AND attempt_at IS NULL AND request_id IS NULL",
                 .{ binding.operation_id, configured.accepted.session.slice(), binding.attempt_ordinal, binding.turn_id, "local_ordered_input_limit" },
             ));
-            try std.testing.expect(@import("marks.zig").cause("local_ordered_input_limit", null).retry == false);
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
             try std.testing.expect(!storage.isFenced());
             continue;
