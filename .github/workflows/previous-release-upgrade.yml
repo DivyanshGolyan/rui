@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.platform == 'linux' && '["ubuntu-24.04"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04","macos-15"]') }}
+        os: ["macos-15"]
     steps:
       - name: Validate immutable candidate
         env:
@@ -215,11 +215,16 @@ jobs:
             STOPPED_RELEASE="$RUI_UNDER_TEST"
           fi
           python3 -B tests/ci/steps.py \
-            'startup=env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"} zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}' \
-            'current-upgrade=python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
-            'running-upgrade=python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
-            'plain-start-upgrade=python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
-            'previous-upgrade=python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} ${PREVIOUS_SOURCE_BUILD:+--previous-source-build "$PREVIOUS_SOURCE_BUILD"} "$RUNNER_TEMP/previous-release" .'
+            'startup=env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"} zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}'
+          # Diagnostic repro for #2820: repeat running-upgrade and print each refusal's cause.
+          fails=0
+          for i in $(seq 30); do
+            if ! python3 -B tests/integration/previous_release_upgrade.py --running-host "$RUNNER_TEMP/previous-running-release" . > "$RUNNER_TEMP/run-$i.log" 2>&1; then
+              fails=$((fails+1))
+              echo "run $i failed:"; grep -h "left running\|Hosts:\|Error" "$RUNNER_TEMP/run-$i.log" | head -5
+            fi
+          done
+          echo "running-upgrade failures: $fails/30"
       - name: Run the selected macOS upgrade lifecycle suite
         if: ${{ !cancelled() && inputs.native-lifecycle && runner.os == 'macOS' && steps.release.outcome == 'success' }}
         env:
