@@ -5799,7 +5799,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
         try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
-    try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\"}");
+    try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\",\"cause\":\"none\"}");
     try std.testing.expect(body.written().len > protocol.model_list_reply.max_bytes);
     const response = try std.fmt.allocPrint(
         allocator,
@@ -7720,7 +7720,7 @@ test "MCP tool list landing: empty, pending, landed, missing, never and restarte
 }
 
 test "model refresh replies bind observations to the requested generation and Host" {
-    const raw = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"pending\"}";
+    const raw = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"pending\",\"cause\":\"none\"}";
     const body = try std.testing.allocator.dupe(u8, raw);
     defer std.testing.allocator.free(body);
     const matching: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };

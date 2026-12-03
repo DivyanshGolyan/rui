@@ -295,6 +295,7 @@ pub const ModelRefreshTicket = struct { instance: protocol.InstanceId, generatio
 pub const ModelRefreshReply = struct {
     ticket: ModelRefreshTicket,
     status: protocol.ModelRefreshStatus,
+    cause: protocol.ModelRefreshCause,
     menu: model_picker.Menu,
 };
 
@@ -305,20 +306,22 @@ pub fn modelRefresh(gpa: std.mem.Allocator, body: []const u8, expected: ?ModelRe
     if (end < head.len) return error.InvalidResponse;
     var tail: [512]u8 = undefined;
     const encoded = std.fmt.bufPrint(&tail, "{{{s}", .{body[end + 1 ..]}) catch return error.InvalidResponse;
-    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8 };
+    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8, cause: []const u8 };
     var scratch: [2048]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&scratch);
     const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), encoded, .{}) catch return error.InvalidResponse;
     const ticket: ModelRefreshTicket = .{ .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse, .generation = std.fmt.parseInt(u64, wire.generation, 10) catch return error.InvalidResponse };
     if (ticket.generation == 0) return error.InvalidResponse;
     const status = std.meta.stringToEnum(protocol.ModelRefreshStatus, wire.status) orelse return error.InvalidResponse;
+    const cause = std.meta.stringToEnum(protocol.ModelRefreshCause, wire.cause) orelse return error.InvalidResponse;
+    if ((status == .failed) == (cause == .none)) return error.InvalidResponse;
     if (expected) |want| {
         if (ticket.generation != want.generation) return error.InvalidResponse;
         if (!std.mem.eql(u8, &ticket.instance, &want.instance) and status != .stale_instance) return error.InvalidResponse;
         if (status == .accepted) return error.InvalidResponse;
     } else if (status != .accepted) return error.InvalidResponse;
     const menu = try model_picker.read(gpa, body[head.len..end]);
-    return .{ .ticket = ticket, .status = status, .menu = menu };
+    return .{ .ticket = ticket, .status = status, .cause = cause, .menu = menu };
 }
 
 pub fn modelListProviders(body: []const u8) error{InvalidModelList}![]const u8 {
@@ -4951,13 +4954,17 @@ test "model refresh validates ticket status and model data as one reply" {
     const allocator = std.testing.allocator;
     const ticket: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
     for ([_]protocol.ModelRefreshStatus{ .pending, .succeeded, .failed, .superseded, .unknown, .stale_instance }) |status| {
-        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status) });
+        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "no_answer" else "none" });
         defer allocator.free(body);
         var reply = try modelRefresh(allocator, body, ticket);
         defer reply.menu.deinit(allocator);
         try std.testing.expectEqual(status, reply.status);
+        try std.testing.expectEqual(if (status == .failed) protocol.ModelRefreshCause.no_answer else .none, reply.cause);
+        const swapped = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "none" else "refused" });
+        defer allocator.free(swapped);
+        try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, swapped, ticket));
     }
-    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\"}";
+    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\",\"cause\":\"none\"}";
     try std.testing.expectError(error.InvalidModelList, modelRefresh(allocator, invalid, ticket));
     try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, invalid[0 .. invalid.len - 1], ticket));
 }

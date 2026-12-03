@@ -5362,9 +5362,9 @@ test "model refresh worker installs a successful reply" {
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
             if (job != .refresh) return error.TestUnexpectedResult;
             const ticket: client.ModelRefreshTicket = .{ .instance = @splat(1), .generation = 4 };
-            if (job.refresh == .begin) return .{ .refresh = .{ .ticket = ticket, .status = .pending, .menu = .{} } };
+            if (job.refresh == .begin) return .{ .refresh = .{ .ticket = ticket, .status = .pending, .cause = .none, .menu = .{} } };
             if (!std.mem.eql(u8, &job.refresh.observe.ticket.instance, &ticket.instance) or job.refresh.observe.ticket.generation != ticket.generation) return error.TestUnexpectedResult;
-            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
+            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
         }
     };
     var ops = fake_operations;
