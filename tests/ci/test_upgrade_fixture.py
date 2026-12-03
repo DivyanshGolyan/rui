@@ -56,10 +56,15 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         return self.screen.empty_chat(self.case, self.session)
 
     def test_sigint_drains_restoration_after_process_exit(self):
+        screen = self.fixture.TerminalScreen.__new__(self.fixture.TerminalScreen)
+        screen.master = 42
+        screen.recorded = bytearray()
+        screen.capture = SimpleNamespace(feed=Mock())
+        screen.tail = bytearray()
+        screen.transition_tail = b""
+        screen.entries = screen.restorations = 0
         status = [None]
         process = SimpleNamespace(send_signal=Mock(), poll=Mock(side_effect=lambda: status[0]))
-        with patch.object(self.fixture, "ScreenCapture"), patch.object(self.fixture.os, "set_blocking"):
-            screen = self.fixture.TerminalScreen(42, process, record=True)
         chunks = iter([BlockingIOError(), b"receipt \x1b[?104", b"9l\x1b[?25h done", b""])
 
         def read_chunk(*args):
@@ -81,9 +86,15 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
+        os.set_blocking(master, False)
+        screen = self.fixture.TerminalScreen.__new__(self.fixture.TerminalScreen)
+        screen.master = master
+        screen.recorded = None
+        screen.capture = SimpleNamespace(feed=Mock())
+        screen.tail = bytearray()
+        screen.transition_tail = b""
+        screen.entries = screen.restorations = 0
         process = SimpleNamespace(send_signal=Mock(), poll=Mock(return_value=0))
-        with patch.object(self.fixture, "ScreenCapture"):
-            screen = self.fixture.TerminalScreen(master, process)
         os.write(slave, b"receipt \x1b[?1049l\x1b[?25h done")
         self.wait.stop()
         receipt = self.fixture.exit_on_sigint(screen, process, "exit with open slave")
