@@ -142,7 +142,7 @@ pub const Batch = struct {
 
     pub fn hasGuidance(self: *const Batch) bool {
         self.assertSettled();
-        return self.summary(null).guidance;
+        return self.summary(null).guidance != .none;
     }
 
     pub fn totals(self: *const Batch) Totals {
@@ -153,10 +153,15 @@ pub const Batch = struct {
     pub fn summary(self: *const Batch, store: ?[]const u8) activation.Summary {
         var tally: activation.Tally = .{};
         for (self.entries) |entry| tally.add(.{
-            .place = if (entry.directory orelse entry.store) |path|
-                (if (store != null and std.mem.eql(u8, path, store.?)) .own else .other)
-            else
-                .unlocated,
+            .place = place: {
+                const path = entry.directory orelse entry.store orelse break :place .unlocated;
+                if (store) |selected_store| {
+                    if (std.mem.eql(u8, path, selected_store)) break :place .own;
+                }
+                // Process discovery fills in the socket only after resolving its Store path.
+                if (entry.state == .failed and entry.state.failed.stage == .discovery and entry.socket == null and entry.store == null) break :place .unverified_store;
+                break :place .other;
+            },
             .state = switch (entry.state) {
                 .outcome => |outcome| .{ .outcome = outcome },
                 .failed => |failure| .{ .failed = failure },
