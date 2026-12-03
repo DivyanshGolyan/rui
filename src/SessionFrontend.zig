@@ -9785,7 +9785,7 @@ const CancelledRead = struct {
 
 fn paginatedReplayCount() !void {
     const Host = struct {
-        fn respond(listener: *std.Io.net.Server, bytes: []const u8, content: bool) !void {
+        fn respond(listener: *std.Io.net.Server, bytes: []const u8) !void {
             const io = std.testing.io;
             var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
             if (try std.posix.poll(&fds, 2000) == 0) return error.TestUnexpectedResult;
@@ -9803,10 +9803,10 @@ fn paginatedReplayCount() !void {
                     if (used == end + 4 + try std.fmt.parseInt(usize, request[start..finish], 10)) break;
                 }
             }
-            try std.testing.expectStringStartsWith(request[0..used], if (content) "POST /v1/activity-content HTTP/1.1\r\n" else "POST /v1/activity-page HTTP/1.1\r\n");
+            try std.testing.expectStringStartsWith(request[0..used], "POST /v1/activity-page HTTP/1.1\r\n");
             var header: [256]u8 = undefined;
             var writer = peer.writer(io, &.{});
-            try writer.interface.writeAll(try std.fmt.bufPrint(&header, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{ if (content) "application/octet-stream" else "application/json", bytes.len, if (content) "X-Rui-Content-Bytes: 0\r\nX-Rui-Next-Offset: 0\r\n" else "" }));
+            try writer.interface.writeAll(try std.fmt.bufPrint(&header, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{bytes.len}));
             try writer.interface.writeAll(bytes);
         }
         fn page(frontend: *Self, listener: *std.Io.net.Server, read: feed_reads.Read, first: u64, last: u64, end: u64) !void {
@@ -9830,13 +9830,7 @@ fn paginatedReplayCount() !void {
             var buffer: [16384]u8 = undefined;
             var out = std.Io.Writer.fixed(&buffer);
             try activity_reply.writePage(&out, &facts);
-            try respond(listener, out.buffered(), false);
-            if (read == .opening and facts.more) {
-                const endings: protocol.ActivityFacts = .{ .end = end, .direction = .backward, .work = facts.work };
-                var ending_out = std.Io.Writer.fixed(&buffer);
-                try activity_reply.writePage(&ending_out, &endings);
-                try respond(listener, ending_out.buffered(), false);
-            }
+            try respond(listener, out.buffered());
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), frontend, struct {
                 fn complete(self: *Self) bool {
                     return self.reader.completed();
