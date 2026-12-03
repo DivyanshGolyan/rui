@@ -104,7 +104,12 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
         if (self.reference_open and (name == .page_up or name == .page_down)) return true;
         if (@import("app_input.zig").keys.get(name) != null) return true;
     }
-    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key);
+    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.isCheckKey(key);
+}
+
+/// `c` asks a check only while the Connections reference is open; the router must hand it to the page.
+fn isCheckKey(self: *const Self, key: vaxis.Key) bool {
+    return self.reference_open and self.reference == .connections and key.matches('c', .{});
 }
 
 pub fn takesPaste(self: *const Self) bool {
@@ -424,7 +429,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (self.reference_open) {
-        if (self.reference == .connections and input == .key_press and input.key_press.matches('c', .{})) {
+        if (input == .key_press and self.isCheckKey(input.key_press)) {
             self.askCheck();
             return ctx.consumeAndRedraw();
         }
@@ -1325,6 +1330,7 @@ test "SUI-251 c checks the selected connection of the open Connections reference
     page.bind();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     // On the Settings page itself, c is not a Connections key.
+    try std.testing.expect(!page.takesKey(.{ .codepoint = 'c' }));
     try press(&page, &ctx, 'c');
     try std.testing.expectEqual(@as(usize, 0), fixture.checked_count);
     page.select(.connections);
@@ -1333,6 +1339,8 @@ test "SUI-251 c checks the selected connection of the open Connections reference
     try std.testing.expectEqualStrings("c check access · esc", page.edgeLabels().leave);
     // A draw places the blocks the selection moves over.
     _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
+    // The router asks takesKey first; without it the key never reaches the page.
+    try std.testing.expect(page.takesKey(.{ .codepoint = 'c' }));
     try press(&page, &ctx, 'c');
     try std.testing.expectEqual(@as(usize, 1), fixture.checked_count);
     try std.testing.expect(fixture.checked[0].?.eql(connection.Name.parse("work").?));
