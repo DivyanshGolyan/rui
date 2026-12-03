@@ -2254,19 +2254,19 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
-    var lifetime: server.StartupLifetime = undefined;
-    try lifetime.start(host_start.shutdownPolicy(settings));
-    defer lifetime.deinit();
+    var startup: server.StartupLifetime = undefined;
+    try startup.start(host_start.shutdownPolicy(settings));
+    defer startup.deinit();
     var connected: providers.Connected = .{};
     defer connected.wipe();
     var failure: ?start_report.Failure = null;
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
-    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{ .serving = .{ .deadline = deadline, .cancel = lifetime.cancellation() } }) catch |err| {
+    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{ .serving = .{ .deadline = deadline, .cancel = startup.cancellation() } }) catch |err| {
         if (err == error.Cancelled) return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, error.EffectAwareShutdown);
         failure = preparation_failure;
         return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, err);
     };
-    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure, &lifetime));
+    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure, &startup));
 }
 
 const HostAdmissionSource = union(enum) { layered: *const cli_args.Parsed, frozen: []const u8 };

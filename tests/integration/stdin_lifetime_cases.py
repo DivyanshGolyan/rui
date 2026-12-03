@@ -9,7 +9,6 @@ import pathlib
 import selectors
 import shlex
 import subprocess
-import sys
 import tempfile
 import termios
 import threading
@@ -135,7 +134,3 @@ def run(rui):
                     mcp.server_close()
                     thread.join()
     print("stdin lifetime: bytes and EOF before, during capture, during MCP, and after readiness")
-
-
-if __name__ == "__main__":
-    run(sys.argv[1])
