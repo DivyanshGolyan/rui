@@ -735,9 +735,85 @@ def openai_journey():
             raise errors[0]
 
 
+class UsageHandler(ManagedHandler):
+    def do_GET(self):
+        with self.server.lock:
+            self.server.usage_reads.append((self.path, self.headers.get("Authorization"), self.headers.get("ChatGPT-Account-ID")))
+            body = json.dumps(self.server.usage_body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def usage_journey():
+    """A device-code connection's usage comes from ChatGPT's usage endpoint when the Host's usage is read, with no model call."""
+    state = pathlib.Path(tempfile.mkdtemp(prefix="rui-codex-usage.")).resolve()
+    private = state / "private"
+    private.mkdir(mode=0o700)
+    credential_file = private / "codex.json"
+    os.environ["RUI_CODEX_CREDENTIAL_FILE"] = str(credential_file)
+    credentials(credential_file)
+    endpoint = fixture.SuccessEndpoint([], {})
+    endpoint.RequestHandlerClass = UsageHandler
+    endpoint.header_observations = []
+    endpoint.user_agents = []
+    endpoint.usage_reads = []
+    endpoint.usage_body = {"plan_type": "plus", "rate_limit": {
+        "allowed": True, "limit_reached": False,
+        "primary_window": {"used_percent": 2, "limit_window_seconds": 18000, "reset_after_seconds": 17820, "reset_at": 4102444800},
+        "secondary_window": {"used_percent": 0, "limit_window_seconds": 604800, "reset_after_seconds": 604000, "reset_at": 4102444900},
+    }}
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{endpoint.server_port}/backend-api/codex/responses"
+    store = state / "store"
+    host = None
+    complete = False
+
+    def host_usage():
+        head, body = raw_request(host.rui_ready_fields["socket"], "/v1/host-info", json.dumps({
+            "version": host_process.WIRE_VERSION, "kind": "host_info", "store": str(store),
+        }).encode())
+        assert b" 200 " in head, head
+        return json.loads(body)["capabilities"]["connections"][0]["usage"]
+
+    try:
+        host = start(store, url)
+        usage = fixture.wait_for(host_usage, "usage read from the usage endpoint")
+        windows = [(float(window["used_percent"]), window["minutes"], window["reset_at"]) for window in (usage["primary"], usage["secondary"])]
+        assert windows == [(2.0, "300", "4102444800"), (0.0, "10080", "4102444900")], usage
+        assert endpoint.requests == [], "reading usage made a model call"
+        assert endpoint.usage_reads == [("/backend-api/wham/usage", "Bearer " + ACCESS, ACCOUNT)], endpoint.usage_reads
+        for _ in range(5):
+            host_usage()
+        assert len(endpoint.usage_reads) == 1, "usage was read again within a minute"
+        fixture.stop_host(host)
+        host = None
+        print("usage read passed: a device-code connection's usage comes from the usage endpoint on a Host read, once a minute at most")
+        complete = True
+    finally:
+        incoming_error = sys.exc_info()[1]
+        errors = []
+        for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
+                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+            try:
+                dispose()
+            except BaseException as error:
+                errors.append(error)
+        if complete and incoming_error is None and not errors:
+            shutil.rmtree(state)
+        else:
+            retain_failure_state("usage read failure state", state)
+        if errors and incoming_error is None:
+            raise errors[0]
+
+
 if __name__ == "__main__":
     host_process.enter()
     run()
     turn_state_journey()
     forced_refresh_journey()
     openai_journey()
+    usage_journey()

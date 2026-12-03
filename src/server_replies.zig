@@ -16,6 +16,7 @@ const SessionEnvironments = @import("SessionEnvironments.zig");
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const UsageAsks = @import("UsageAsks.zig");
 const server_host = @import("server_host.zig");
 const execution_owner = @import("execution_owner.zig");
 const server_reply = @import("server_reply.zig");
@@ -64,6 +65,7 @@ pub const Shared = struct {
     retention: *output_retention.Queue,
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
+    usage_asks: *UsageAsks,
     scratch_used: *const std.atomic.Value(u64),
     environments: ?*SessionEnvironments,
 };
@@ -89,6 +91,7 @@ pub const Replies = struct {
     allocator: std.mem.Allocator,
     lists: *ModelLists,
     usage: *ConnectionUsage,
+    usage_asks: *UsageAsks,
     lease: *const platform.StoreLease,
     store: *store_module.Store,
     lifecycle: *Lifecycle,
@@ -116,6 +119,7 @@ pub const Replies = struct {
             .allocator = shared.allocator,
             .lists = shared.model_lists,
             .usage = shared.usage,
+            .usage_asks = shared.usage_asks,
             .lease = shared.lease,
             .store = shared.store,
             .lifecycle = shared.lifecycle,
@@ -327,6 +331,8 @@ pub const Replies = struct {
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
         const entries = self.served.items();
+        // Reading the Host's usage asks for fresher readings; the execution thread reads each stale device-code connection.
+        if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
         var readings: [connection.max_served]?protocol.UsageReading = undefined;
         const usage = readingsOf(self.usage, entries, &readings);
         try replyJson(fd, 200, protocol.max_host_info_response_bytes, host_reply.renderHostInfo, .{host_reply.HostInfo{
@@ -805,6 +811,7 @@ pub const testing_parts = if (builtin.is_test) struct {
             .retention = host.retention,
             .model_lists = &host.model_lists,
             .usage = &host.usage,
+            .usage_asks = &host.usage_asks,
             .scratch_used = &host.scratch_used,
             .environments = host.environments,
         };
