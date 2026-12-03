@@ -1360,7 +1360,7 @@ test "explicit compaction requires one private anchor and rejects Actions" {
     try std.testing.expectEqualStrings("unsupported_provider_output", failureCode(error.UnsupportedProviderOutput));
 }
 
-test "compaction validates opaque windows added identity and complete terminal agreement" {
+test "compaction accepts large opaque anchors after an incomplete added item" {
     const encrypted_bytes = &@as([8193]u8, @splat('x'));
     const anchor = try std.testing.allocator.print("{{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"{s}\",\"future\":{{\"nested\":[true,null]}}}}", .{encrypted_bytes});
     defer std.testing.allocator.free(anchor);
@@ -1369,8 +1369,8 @@ test "compaction validates opaque windows added identity and complete terminal a
         "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"\"}}}}\n\n" ++
             "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{s}}}\n\n" ++
             "data: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{s}}}\n\n" ++
-            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[{s},{s}]}}}}\n\n",
-        .{ anchor, tail, anchor, tail },
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}}}\n\n",
+        .{ anchor, tail },
     );
     defer std.testing.allocator.free(sse);
     var tmp = std.testing.tmpDir(.{});
@@ -1397,12 +1397,6 @@ test "compaction rejects missing double malformed unknown and Action candidates"
         defer std.testing.allocator.free(sse);
         try std.testing.expectError(case[1], validateTestingOperation(&tmp, sse, 4096, .compaction));
     }
-    const anchor = "{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"x\"}";
-    const reencrypted = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ anchor ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"different\"}]}}\n\n";
-    const kept = try validateTestingOperation(&tmp, reencrypted, 4096, .compaction);
-    try std.testing.expectEqual(protocol.contentDigest(anchor), kept.first_item.content_digest);
-    const renamed = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ anchor ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"compaction\",\"id\":\"other\",\"encrypted_content\":\"x\"}]}}\n\n";
-    try std.testing.expectError(error.ContradictoryProviderOutput, validateTestingOperation(&tmp, renamed, 4096, .compaction));
 }
 
 test "a later compaction item supersedes everything before it, and a first one nothing" {
@@ -1413,18 +1407,15 @@ test "a later compaction item supersedes everything before it, and a first one n
     const reasoning = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"thought\",\"summary\":[]}";
     const call = "{\"type\":\"function_call\",\"id\":\"f\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{}\"}";
     const Kept = struct { first: []const u8, items: u64, answer: u64 };
-    const cases = [_]struct { items: []const []const u8, terminal: bool = false, kept: anyerror!Kept }{
+    const cases = [_]struct { items: []const []const u8, kept: anyerror!Kept }{
         .{ .items = &.{last}, .kept = .{ .first = last, .items = 1, .answer = 0 } },
         .{ .items = &.{ reasoning, first }, .kept = .{ .first = reasoning, .items = 2, .answer = 0 } },
-        .{ .items = &.{ reasoning, first }, .terminal = true, .kept = .{ .first = reasoning, .items = 2, .answer = 0 } },
         .{ .items = &.{ first, between }, .kept = .{ .first = first, .items = 2, .answer = "unasked".len } },
         .{ .items = &.{ reasoning, first, between }, .kept = .{ .first = reasoning, .items = 3, .answer = "unasked".len } },
         .{ .items = &.{ first, between, last }, .kept = .{ .first = last, .items = 1, .answer = 0 } },
-        .{ .items = &.{ first, between, last }, .terminal = true, .kept = .{ .first = last, .items = 1, .answer = 0 } },
         .{ .items = &.{ reasoning, first, between, last }, .kept = .{ .first = last, .items = 1, .answer = 0 } },
         .{ .items = &.{ first, last }, .kept = .{ .first = last, .items = 1, .answer = 0 } },
         .{ .items = &.{ first, between, last, after }, .kept = .{ .first = last, .items = 2, .answer = "after".len } },
-        .{ .items = &.{ first, between, last, after }, .terminal = true, .kept = .{ .first = last, .items = 2, .answer = "after".len } },
         .{ .items = &.{between}, .kept = error.MissingCompactionItem },
         .{ .items = &.{ reasoning, between }, .kept = error.MissingCompactionItem },
         .{ .items = &.{ call, first, between, last }, .kept = error.UnsupportedProviderOutput },
@@ -1438,9 +1429,7 @@ test "a later compaction item supersedes everything before it, and a first one n
         var sse: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sse.deinit();
         for (case.items, 0..) |item, index| try sse.writer.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{s}}}\n\n", .{ index, item });
-        try sse.writer.writeAll("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[");
-        if (case.terminal) for (case.items, 0..) |item, index| try sse.writer.print("{s}{s}", .{ if (index == 0) "" else ",", item });
-        try sse.writer.writeAll("]}}\n\n");
+        try sse.writer.writeAll("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n");
         const expected = case.kept catch |err| {
             try std.testing.expectError(err, validateTestingOperation(&tmp, sse.written(), 4096, .compaction));
             continue;
@@ -1458,36 +1447,118 @@ test "a later compaction item supersedes everything before it, and a first one n
     }
 }
 
-test "a terminal compaction transcript agrees with discarded items in stream order" {
-    const first = "{\"type\":\"compaction\",\"id\":\"a\",\"encrypted_content\":\"first\"}";
-    const last = "{\"type\":\"compaction\",\"id\":\"b\",\"encrypted_content\":\"last\"}";
-    const message = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"superseded\"}]}";
-    const events = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ first ++ "}\n\n" ++
-        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ message ++ "}\n\n" ++
-        "data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":" ++ last ++ "}\n\n";
-    const cases = [_]struct { items: []const u8, agrees: bool = false }{
-        .{ .items = "", .agrees = true },
-        .{ .items = first ++ "," ++ message ++ "," ++ last, .agrees = true },
-        .{ .items = "{\"type\":\"compaction\",\"id\":\"\\u0061\",\"encrypted_content\":\"new\"}," ++ message ++ "," ++ last, .agrees = true },
-        .{ .items = message ++ "," ++ first ++ "," ++ last },
-        .{ .items = "{\"type\":\"reasoning\",\"id\":\"a\",\"encrypted_content\":\"first\",\"summary\":[]}," ++ message ++ "," ++ last },
-        .{ .items = "{\"type\":\"compaction\",\"id\":\"other\",\"encrypted_content\":\"first\"}," ++ message ++ "," ++ last },
-        .{ .items = first ++ ",{ " ++ message[1..] ++ "," ++ last },
-        .{ .items = last },
+test "terminal output agrees with the complete streamed transcript and keeps the streamed bytes" {
+    const reasoning = "{\"type\":\"reasoning\",\"id\":\"r\",\"status\":\"completed\",\"encrypted_content\":\"opaque\",\"future\":\"one\"}";
+    const search = "{\"type\":\"web_search_call\",\"id\":\"s\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"q\"}}";
+    const first_call = "{\"type\":\"function_call\",\"id\":\"f\",\"name\":\"bash\",\"call_id\":\"first\",\"arguments\":\"{}\"}";
+    const second_call = "{\"type\":\"function_call\",\"id\":\"g\",\"name\":\"bash\",\"call_id\":\"second\",\"arguments\":\"{\\\"cmd\\\":\\\"two\\\"}\"}";
+    const changed_call = "{\"type\":\"function_call\",\"id\":\"g\",\"name\":\"bash\",\"call_id\":\"second\",\"arguments\":\"{\\\"cmd\\\":\\\"three\\\"}\"}";
+    const answer = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}";
+    const first_anchor = "{\"type\":\"compaction\",\"id\":\"a\",\"encrypted_content\":\"first\"}";
+    const last_anchor = "{\"type\":\"compaction\",\"id\":\"b\",\"encrypted_content\":\"last\"}";
+    const tail = "{\"type\":\"message\",\"id\":\"n\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after anchor\"}]}";
+
+    const reencrypted_reasoning = "{\"type\":\"reasoning\",\"id\":\"\\u0072\",\"status\":\"completed\",\"encrypted_content\":\"different\",\"future\":\"one\"}";
+    const escaped_reasoning_ciphertext = "{\"type\":\"reasoning\",\"id\":\"r\",\"status\":\"completed\",\"encrypted_content\":\"o\\u0070aque\",\"future\":\"one\"}";
+    const changed_reasoning_field = "{\"type\":\"reasoning\",\"id\":\"r\",\"status\":\"completed\",\"encrypted_content\":\"opaque\",\"future\":\"two\"}";
+    const renamed_reasoning = "{\"type\":\"reasoning\",\"id\":\"other\",\"status\":\"completed\",\"encrypted_content\":\"opaque\",\"future\":\"one\"}";
+    const message_with_reasoning_id = "{\"type\":\"message\",\"id\":\"r\",\"role\":\"assistant\",\"content\":[]}";
+
+    const reencrypted_first_anchor = "{\"type\":\"compaction\",\"id\":\"\\u0061\",\"encrypted_content\":\"new\"}";
+    const reencrypted_last_anchor = "{\"type\":\"compaction\",\"id\":\"b\",\"encrypted_content\":\"new\"}";
+    const reasoning_with_anchor_id = "{\"type\":\"reasoning\",\"id\":\"a\",\"encrypted_content\":\"first\",\"summary\":[]}";
+    const renamed_first_anchor = "{\"type\":\"compaction\",\"id\":\"other\",\"encrypted_content\":\"first\"}";
+    const renamed_last_anchor = "{\"type\":\"compaction\",\"id\":\"other\",\"encrypted_content\":\"last\"}";
+
+    const assistant_stream = &.{ reasoning, search, first_call, second_call, answer };
+    const compaction_stream = &.{ first_anchor, answer, reasoning, last_anchor, tail };
+
+    const Terminal = struct { name: []const u8, items: []const []const u8, agrees: bool = false };
+    const scenarios = [_]struct {
+        operation: output_format.ModelOperationKind,
+        streamed: []const []const u8,
+        terminals: []const Terminal,
+        kept: []const u8,
+        item_count: u64,
+        call_count: u64,
+    }{
+        .{
+            .operation = .assistant_response,
+            .streamed = assistant_stream,
+            .terminals = &.{
+                .{ .name = "empty", .items = &.{}, .agrees = true },
+                .{ .name = "exact", .items = assistant_stream, .agrees = true },
+                .{ .name = "escaped reasoning identity and re-encryption", .items = &.{ reencrypted_reasoning, search, first_call, second_call, answer }, .agrees = true },
+                .{ .name = "escaped reasoning ciphertext", .items = &.{ escaped_reasoning_ciphertext, search, first_call, second_call, answer }, .agrees = true },
+                .{ .name = "changed reasoning open field", .items = &.{ changed_reasoning_field, search, first_call, second_call, answer }, .agrees = true },
+                .{ .name = "missing answer", .items = &.{ reasoning, search, first_call, second_call } },
+                .{ .name = "extra item", .items = &.{ reasoning, search, first_call, second_call, answer, tail } },
+                .{ .name = "reordered calls", .items = &.{ reasoning, search, second_call, first_call, answer } },
+                .{ .name = "changed reasoning ID", .items = &.{ renamed_reasoning, search, first_call, second_call, answer } },
+                .{ .name = "different kind at the same ID", .items = &.{ message_with_reasoning_id, search, first_call, second_call, answer } },
+                .{ .name = "changed search bytes", .items = &.{ reasoning, "{ " ++ search[1..], first_call, second_call, answer } },
+                .{ .name = "changed call arguments", .items = &.{ reasoning, search, first_call, changed_call, answer } },
+                .{ .name = "changed call bytes", .items = &.{ reasoning, search, first_call, "{ " ++ second_call[1..], answer } },
+                .{ .name = "changed answer bytes", .items = &.{ reasoning, search, first_call, second_call, "{ " ++ answer[1..] } },
+            },
+            .kept = "item reasoning " ++ reasoning ++ "\n" ++
+                "item web_search_call " ++ search ++ "\n" ++
+                "item function_call " ++ first_call ++ "\n" ++
+                "item function_call " ++ second_call ++ "\n" ++
+                "item message " ++ answer ++ "\n",
+            .item_count = 5,
+            .call_count = 2,
+        },
+        .{
+            .operation = .compaction,
+            .streamed = compaction_stream,
+            .terminals = &.{
+                .{ .name = "empty", .items = &.{}, .agrees = true },
+                .{ .name = "exact", .items = compaction_stream, .agrees = true },
+                .{ .name = "escaped discarded anchor ID and re-encryption", .items = &.{ reencrypted_first_anchor, answer, reasoning, last_anchor, tail }, .agrees = true },
+                .{ .name = "retained anchor re-encryption", .items = &.{ first_anchor, answer, reasoning, reencrypted_last_anchor, tail }, .agrees = true },
+                .{ .name = "discarded reasoning re-encryption", .items = &.{ first_anchor, answer, reencrypted_reasoning, last_anchor, tail }, .agrees = true },
+                .{ .name = "reordered discarded items", .items = &.{ answer, first_anchor, reasoning, last_anchor, tail } },
+                .{ .name = "different discarded kind at the same ID", .items = &.{ reasoning_with_anchor_id, answer, reasoning, last_anchor, tail } },
+                .{ .name = "changed discarded anchor ID", .items = &.{ renamed_first_anchor, answer, reasoning, last_anchor, tail } },
+                .{ .name = "changed discarded reasoning ID", .items = &.{ first_anchor, answer, renamed_reasoning, last_anchor, tail } },
+                .{ .name = "changed discarded message bytes", .items = &.{ first_anchor, "{ " ++ answer[1..], reasoning, last_anchor, tail } },
+                .{ .name = "only retained items", .items = &.{ last_anchor, tail } },
+                .{ .name = "changed retained anchor ID", .items = &.{ first_anchor, answer, reasoning, renamed_last_anchor, tail } },
+                .{ .name = "changed retained message bytes", .items = &.{ first_anchor, answer, reasoning, last_anchor, "{ " ++ tail[1..] } },
+                .{ .name = "reordered retained items", .items = &.{ first_anchor, answer, reasoning, tail, last_anchor } },
+                .{ .name = "missing retained message", .items = &.{ first_anchor, answer, reasoning, last_anchor } },
+            },
+            .kept = "item compaction " ++ last_anchor ++ "\n" ++ "item message " ++ tail ++ "\n",
+            .item_count = 2,
+            .call_count = 0,
+        },
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for (cases) |case| {
-        const sse = try std.testing.allocator.print("{s}data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[{s}]}}}}\n\n", .{ events, case.items });
-        defer std.testing.allocator.free(sse);
-        const result = validateTestingOperation(&tmp, sse, 4096, .compaction);
-        if (case.agrees) {
-            const kept = try result;
-            try std.testing.expectEqual(@as(u64, 1), kept.output.item_count);
-            try std.testing.expectEqual(protocol.contentDigest(last), kept.first_item.content_digest);
-        } else {
-            const failure = if (result) |_| return error.TestUnexpectedResult else |err| err;
-            try std.testing.expectEqual(error.ContradictoryProviderOutput, failure);
+    for (scenarios) |scenario| {
+        for (scenario.terminals) |terminal| {
+            errdefer std.debug.print("terminal output for {s}: {s}\n", .{ @tagName(scenario.operation), terminal.name });
+            var sse: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer sse.deinit();
+            for (scenario.streamed, 0..) |item, index| {
+                try sse.writer.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{s}}}\n\n", .{ index, item });
+            }
+            try sse.writer.writeAll("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[");
+            for (terminal.items, 0..) |item, index| {
+                try sse.writer.print("{s}{s}", .{ if (index == 0) "" else ",", item });
+            }
+            try sse.writer.writeAll("]}}\n\n");
+            const result = validateTestingOperation(&tmp, sse.written(), 64 * 1024, scenario.operation);
+            if (terminal.agrees) {
+                const kept = try result;
+                try std.testing.expectEqual(scenario.item_count, kept.output.item_count);
+                try std.testing.expectEqual(scenario.call_count, kept.output.call_count);
+                try std.testing.expectEqualStrings(scenario.kept, kept.items());
+            } else {
+                const failure: ?anyerror = if (result) |_| null else |err| err;
+                try std.testing.expectEqual(@as(?anyerror, error.ContradictoryProviderOutput), failure);
+            }
         }
     }
 }
@@ -2242,13 +2313,13 @@ test "a stream that ends or fails inside an open event names its outcome on each
     }
 }
 
-fn testingReasoningSse(reasoning: []const u8, terminal_reasoning: []const u8) ![]u8 {
+fn testingReasoningSse(reasoning: []const u8) ![]u8 {
     const answer = "{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}";
     return std.testing.allocator.print(
         "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{s}}}\n\n" ++
             "data: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{s}}}\n\n" ++
-            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"response\",\"status\":\"completed\",\"output\":[{s},{s}]}}}}\n\n",
-        .{ reasoning, answer, terminal_reasoning, answer },
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"response\",\"status\":\"completed\",\"output\":[]}}}}\n\n",
+        .{ reasoning, answer },
     );
 }
 
@@ -2275,7 +2346,7 @@ test "provider reasoning strings preserve raw items" {
             .{ value, value, value },
         );
         defer std.testing.allocator.free(reasoning);
-        const sse = try testingReasoningSse(reasoning, reasoning);
+        const sse = try testingReasoningSse(reasoning);
         defer std.testing.allocator.free(sse);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2338,7 +2409,7 @@ test "provider reasoning validation rejects wrong types duplicates and malformed
     inline for (cases) |case| {
         const reasoning = try std.testing.allocator.print("{{\"type\":\"reasoning\",\"id\":\"r1\",{s}}}", .{case[0]});
         defer std.testing.allocator.free(reasoning);
-        const sse = try testingReasoningSse(reasoning, reasoning);
+        const sse = try testingReasoningSse(reasoning);
         defer std.testing.allocator.free(sse);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2346,21 +2417,21 @@ test "provider reasoning validation rejects wrong types duplicates and malformed
     }
 
     const valid = "{\"type\":\"reasoning\",\"id\":\"r1\",\"encr\\u0079pted_content\":\"\\u0000\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"\"}],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"\"}]}";
-    const sse = try testingReasoningSse(valid, valid);
+    const sse = try testingReasoningSse(valid);
     defer std.testing.allocator.free(sse);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try std.testing.expectEqual(@as(u64, 2), (try validateTestingSse(&tmp, sse, 64 * 1024)).output.item_count);
 }
 
-test "provider added identity permits incomplete content and terminal agreement keeps the streamed bytes" {
+test "provider added identity permits incomplete content and must match the completed item" {
     const done = "{\"type\":\"reasoning\",\"id\":\"r1\",\"status\":\"completed\",\"encrypted_content\":\"opaque\",\"future\":\"one\"}";
     const added_items = .{
         .{ "{\"type\":\"reasoning\",\"id\":\"r1\",\"status\":\"in_progress\",\"encrypted_content\":\"\"}", false },
         .{ "{\"type\":\"reasoning\",\"id\":\"other\"}", true },
         .{ "{\"type\":\"message\",\"id\":\"r1\"}", true },
     };
-    const tail = try testingReasoningSse(done, done);
+    const tail = try testingReasoningSse(done);
     defer std.testing.allocator.free(tail);
     inline for (added_items) |case| {
         const sse = try std.testing.allocator.print(
@@ -2378,31 +2449,6 @@ test "provider added identity permits incomplete content and terminal agreement 
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(done), &accepted.first_item.content_digest);
         }
     }
-
-    const changed_terminal = .{
-        "{\"type\":\"reasoning\",\"id\":\"r1\",\"status\":\"completed\",\"encrypted_content\":\"different\",\"future\":\"one\"}",
-        "{\"type\":\"reasoning\",\"id\":\"r1\",\"status\":\"completed\",\"encrypted_content\":\"o\\u0070aque\",\"future\":\"one\"}",
-        "{\"type\":\"reasoning\",\"id\":\"r1\",\"status\":\"completed\",\"encrypted_content\":\"opaque\",\"future\":\"two\"}",
-    };
-    inline for (changed_terminal) |terminal| {
-        const sse = try testingReasoningSse(done, terminal);
-        defer std.testing.allocator.free(sse);
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const accepted = try validateTestingSse(&tmp, sse, 64 * 1024);
-        try std.testing.expectEqualSlices(u8, &protocol.contentDigest(done), &accepted.first_item.content_digest);
-    }
-    const other_identity = .{
-        "{\"type\":\"reasoning\",\"id\":\"r2\",\"status\":\"completed\",\"encrypted_content\":\"opaque\",\"future\":\"one\"}",
-        "{\"type\":\"message\",\"id\":\"r1\",\"role\":\"assistant\",\"content\":[]}",
-    };
-    inline for (other_identity) |terminal| {
-        const sse = try testingReasoningSse(done, terminal);
-        defer std.testing.allocator.free(sse);
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        try std.testing.expectError(error.ContradictoryProviderOutput, validateTestingSse(&tmp, sse, 64 * 1024));
-    }
 }
 
 test "provider preserves ordered trustworthy function call envelopes" {
@@ -2410,7 +2456,7 @@ test "provider preserves ordered trustworthy function call envelopes" {
     const second = "{\"type\":\"function_call\",\"id\":\"item-2\",\"status\":\"completed\",\"name\":\"bash\",\"call_id\":\"call-B\",\"arguments\":\"{\\\"cmd\\\":\\\"two\\\"}\"}";
     const valid = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ first ++ "}\n\n" ++
         "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ second ++ "}\n\n" ++
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-1\",\"status\":\"completed\",\"output\":[" ++ first ++ "," ++ second ++ "]}}\n\n";
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-1\",\"status\":\"completed\",\"output\":[]}}\n\n";
     var valid_tmp = std.testing.tmpDir(.{});
     defer valid_tmp.cleanup();
     const accepted = try validateTestingSse(&valid_tmp, valid, 64 * 1024);
@@ -2422,19 +2468,11 @@ test "provider preserves ordered trustworthy function call envelopes" {
     const invalid_second = "{\"type\":\"function_call\",\"id\":\"item-2\",\"status\":\"completed\",\"name\":\"edit\",\"call_id\":\"call-B\",\"arguments\":\"{}\"}";
     const late_invalid = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ first ++ "}\n\n" ++
         "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ invalid_second ++ "}\n\n" ++
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-2\",\"status\":\"completed\",\"output\":[" ++ first ++ "," ++ invalid_second ++ "]}}\n\n";
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-2\",\"status\":\"completed\",\"output\":[]}}\n\n";
     var invalid_tmp = std.testing.tmpDir(.{});
     defer invalid_tmp.cleanup();
     const mixed = try validateTestingSse(&invalid_tmp, late_invalid, 64 * 1024);
     try std.testing.expectEqual(@as(u64, 2), mixed.output.call_count);
-
-    const changed_arguments = "{\"type\":\"function_call\",\"id\":\"item-2\",\"status\":\"completed\",\"name\":\"bash\",\"call_id\":\"call-B\",\"arguments\":\"{\\\"cmd\\\":\\\"three\\\"}\"}";
-    const contradicted = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ first ++ "}\n\n" ++
-        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ second ++ "}\n\n" ++
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-3\",\"status\":\"completed\",\"output\":[" ++ first ++ "," ++ changed_arguments ++ "]}}\n\n";
-    var contradicted_tmp = std.testing.tmpDir(.{});
-    defer contradicted_tmp.cleanup();
-    try std.testing.expectError(error.ContradictoryProviderOutput, validateTestingSse(&contradicted_tmp, contradicted, 64 * 1024));
 
     const message = "{\"type\":\"message\",\"id\":\"message-1\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"late\",\"annotations\":[]}]}";
     const late_message = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ first ++ "}\n\n" ++
@@ -2444,27 +2482,6 @@ test "provider preserves ordered trustworthy function call envelopes" {
     defer order_tmp.cleanup();
     const late = try validateTestingSse(&order_tmp, late_message, 64 * 1024);
     try std.testing.expectEqual(protocol.contentDigest("late"), late.output.answer_digest);
-}
-
-test "empty terminal output uses complete streamed items but partial terminal output contradicts them" {
-    const first = "{\"type\":\"function_call\",\"id\":\"item-1\",\"name\":\"bash\",\"call_id\":\"call-1\",\"arguments\":\"{}\"}";
-    const second = "{\"type\":\"function_call\",\"id\":\"item-2\",\"name\":\"bash\",\"call_id\":\"call-2\",\"arguments\":\"{}\"}";
-    const items = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ first ++ "}\n\n" ++
-        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ second ++ "}\n\n";
-    const terminal = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response-1\",\"status\":\"completed\",\"output\":";
-    var empty_tmp = std.testing.tmpDir(.{});
-    defer empty_tmp.cleanup();
-    const accepted = try validateTestingSse(&empty_tmp, items ++ terminal ++ "[]}}\n\n", 64 * 1024);
-    try std.testing.expectEqual(@as(u64, 2), accepted.output.item_count);
-    try std.testing.expectEqual(@as(u64, 2), accepted.output.call_count);
-
-    var partial_tmp = std.testing.tmpDir(.{});
-    defer partial_tmp.cleanup();
-    try std.testing.expectError(error.ContradictoryProviderOutput, validateTestingSse(&partial_tmp, items ++ terminal ++ "[" ++ first ++ "]}}\n\n", 64 * 1024));
-
-    var missing_tmp = std.testing.tmpDir(.{});
-    defer missing_tmp.cleanup();
-    try std.testing.expectError(error.MissingProviderOutputItems, validateTestingSse(&missing_tmp, terminal ++ "[]}}\n\n", 64 * 1024));
 }
 
 test "function call argument stream events are scratch and completed items remain authority" {
@@ -2634,7 +2651,7 @@ test "provider authority metadata rejects every supported item" {
         inline for (.{ "cell_id", "cell_\\u0069d", "executed_tool_calls", "executed_tool_\\u0063alls", "tool_calls_complete", "tool_calls_\\u0063omplete", "future" }) |key| {
             const item = try std.testing.allocator.print("{s},\"internal_chat_message_metadata_passthrough\":{{\"{s}\":null}}}}", .{ prefix, key });
             defer std.testing.allocator.free(item);
-            const sse = if (index == 2) try testingReasoningSse(item, item) else try std.testing.allocator.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{s}}}\n\n" ++
+            const sse = if (index == 2) try testingReasoningSse(item) else try std.testing.allocator.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{s}}}\n\n" ++
                 "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"response\",\"status\":\"completed\",\"output\":[{s}]}}}}\n\n", .{ item, item });
             defer std.testing.allocator.free(sse);
             var tmp = std.testing.tmpDir(.{});
