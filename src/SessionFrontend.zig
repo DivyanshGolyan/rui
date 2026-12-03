@@ -1973,6 +1973,47 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .text = "v" }));
 }
 
+test "Root paste delivery keeps a pending recall from replacing the pasted draft" {
+    const Route = enum { composer, approval, clipboard };
+    const found: Input.Found = .{ .at = .{ .position = 7, .end = 9 }, .length = 6, .slash = false };
+    for (std.enums.values(Route)) |route| {
+        errdefer std.debug.print("paste route={s}\n", .{@tagName(route)});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        try held.settle();
+        const action_file = if (route == .approval) try held.adopt(3) else null;
+        defer if (action_file) |file| file.close(std.testing.io);
+        const input = &held.self.input;
+        input.restore(.{ .bytes = "original", .cursor = 4, .anchor = found.at });
+        try std.testing.expectEqual(.queued, input.press(true));
+        const loading = input.nextStep().?;
+        switch (route) {
+            .composer, .approval => {
+                try held.keys("\x1b[200~");
+                try std.testing.expectEqual(Input.Landing.stale, input.land(loading, found));
+                try held.keys("pásted\x1b[201~");
+            },
+            .clipboard => {
+                var ctx = held.context();
+                const root = held.root.widget();
+                try root.handleEvent(&ctx, .{ .clipboard_protocol = true });
+                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=OK:pw=dG9rZW4=" });
+                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==" });
+                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE" });
+                try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1] == .clipboard_output);
+                try std.testing.expectEqualStrings("original", input.composition().bytes);
+                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=OK" });
+                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;cMOhc3RlZA==" });
+                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE" });
+                try std.testing.expectEqual(Input.Landing.stale, input.land(loading, found));
+            },
+        }
+        try std.testing.expectEqualStrings("origpástedinal", input.composition().bytes);
+        try std.testing.expectEqual(@as(usize, 11), input.composition().cursor);
+        try std.testing.expect(held.self.submission.intent == null);
+    }
+}
+
 test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at the caret" {
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
     for ([_][]const u8{ "\x04", "\x1b[100;5u", "\x1b[100;5;100u", "\x1b[27;5;100~" }) |key| {
