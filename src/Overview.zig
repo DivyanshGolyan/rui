@@ -5421,14 +5421,16 @@ test "Settings' check of a connection runs the model refresh and reads back why 
     backend.check_connection.?(backend.context, checked);
     try std.testing.expectEqual(Refresh.Check.checking, backend.check_of.?(backend.context, checked));
     try std.testing.expectEqual(Refresh.Check.idle, backend.check_of.?(backend.context, other));
-    try rig.answered();
-    _ = try overview.complete();
     const Observation = struct {
         fn started(current: *Self) !bool {
             try current.dispatch(.all);
             return current.worker.thread != null;
         }
     };
+    // The tick's dispatcher, not the callback, starts the refresh.
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Observation.started);
+    try rig.answered();
+    _ = try overview.complete();
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Observation.started);
     try rig.answered();
     _ = try overview.complete();
