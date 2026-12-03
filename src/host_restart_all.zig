@@ -1,4 +1,5 @@
 const std = @import("std");
+const protocol = @import("protocol.zig");
 const client = @import("client.zig");
 const HostLifecycle = @import("HostLifecycle.zig");
 const activation = @import("host_activation.zig");
@@ -142,6 +143,34 @@ pub const Options = struct {
     cancellation: ?*const client.Cancellation = null,
     progress: ?HostLifecycle.Progress = null,
 };
+
+/// What restarting one Store's Host came to, in the words the upgrade report uses for the same outcome.
+pub const StoreRestart = struct {
+    words: protocol.Bounded(64) = .{},
+    category: activation.Category = .failed,
+    /// Set when the restart left the Host's state unconfirmed or failed, so a caller that has left can say so.
+    failure: ?anyerror = null,
+};
+
+/// Restarts this Store's Host so it reads its saved settings. A Host already serving them reads as "no saved change to apply".
+pub fn restartSelected(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, store: []const u8, cancellation: ?*const client.Cancellation) !StoreRestart {
+    var batch = try restart(init, allocator, .{ .home = home, .scope = .{ .store = store }, .cancellation = cancellation });
+    defer batch.deinit(allocator);
+    const selected = batch.selected(store);
+    var out: StoreRestart = .{ .category = switch (selected) {
+        .outcome => |outcome| activation.category(outcome),
+        .failed => .failed,
+    } };
+    const words = switch (selected) {
+        .outcome => |outcome| if (outcome == .already_ready) "no saved change to apply" else activation.words(outcome),
+        .failed => activation.selectedWords(selected),
+    };
+    out.words.set(words) catch unreachable;
+    batch.result() catch |err| {
+        out.failure = err;
+    };
+    return out;
+}
 
 pub fn restart(init: std.process.Init, allocator: std.mem.Allocator, options: Options) !Batch {
     switch (options.scope) {
