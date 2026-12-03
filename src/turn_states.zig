@@ -24,7 +24,7 @@ pub const PerConnection = struct {
     }
 
     pub fn sink(self: *PerConnection) provider.TurnStateSink {
-        return .{ .context = self, .capture = observe, .replay = replayFor };
+        return .{ .context = self, .capture = observe, .replay = replayFor, .bind = bindFor };
     }
 
     fn observe(context: *anyopaque, key: provider.TurnStateKey, value: []const u8) void {
@@ -39,8 +39,10 @@ pub const PerConnection = struct {
         return .{ .epoch = replayed.epoch, .value = replayed.value };
     }
 
-    /// The epoch a request outside a Turn (a usage read) runs under: the same owner rule a Turn's replay applies.
-    pub fn bind(self: *PerConnection, served: connection.Name, owner: TurnStates.Owner) u64 {
+    /// The epoch a request outside a Turn (a usage read) runs under: the same owner rule a Turn's replay applies. Called
+    /// through the sink, under the reactor's lock.
+    fn bindFor(context: *anyopaque, served: connection.Name, owner: TurnStates.Owner) u64 {
+        const self: *PerConnection = @ptrCast(@alignCast(context));
         const epoch = self.get(served).bind(owner);
         if (self.usage) |usage| usage.begin(served, epoch);
         return epoch;
@@ -280,11 +282,12 @@ test "USG-5 a usage read binds the owner the way a Turn does: the same owner kee
     const b: TurnStates.Owner = @splat(2);
     const turn = states.get(work).replay(1, a);
     states.get(work).capture(1, turn.epoch, "sticky");
-    try std.testing.expectEqual(turn.epoch, states.bind(work, a));
+    const sink = states.sink();
+    try std.testing.expectEqual(turn.epoch, sink.bind(sink.context, work, a));
     try std.testing.expectEqualStrings("sticky", states.get(work).replay(1, a).value);
     usage.record(.{ .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")), .provider = work, .epoch = turn.epoch, .status = 200, .observed_at = 5, .seen = 1, .primary = .{ .used = .{ .value = 1 }, .minutes = .{ .value = 300 } } });
     try std.testing.expect(usage.get(work) != null);
-    const next = states.bind(work, b);
+    const next = sink.bind(sink.context, work, b);
     try std.testing.expect(next != turn.epoch);
     try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
     try std.testing.expectEqualStrings("", states.get(work).replay(1, b).value);

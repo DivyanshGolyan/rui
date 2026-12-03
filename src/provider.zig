@@ -58,6 +58,8 @@ pub const TurnStateSink = struct {
     context: *anyopaque,
     capture: *const fn (context: *anyopaque, key: TurnStateKey, value: []const u8) void,
     replay: *const fn (context: *anyopaque, served: connection.Name, turn_id: u64, owner: RoutingOwner) Replay,
+    /// The epoch a request outside a Turn runs under, by the same owner rule as `replay`.
+    bind: *const fn (context: *anyopaque, served: connection.Name, owner: RoutingOwner) u64,
 
     pub const Replay = struct { epoch: u64, value: []const u8 };
 };
@@ -310,6 +312,15 @@ pub const Reactor = struct {
     stopping: bool = false,
     failure: ?http.DriveError = null,
     wake: ?child_exit_wake.Wake,
+
+    /// Binds a request outside a Turn (a usage read) to its owner's epoch under the lock header capture and replay hold,
+    /// so an owner change never races a response's capture. Zero without a Turn state table.
+    pub fn bindOwner(self: *Reactor, served: connection.Name, owner: RoutingOwner) u64 {
+        const table = self.observation.turn_state orelse return 0;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return table.bind(table.context, served, owner);
+    }
 
     pub fn init(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
         return self.initWithProxy(allocator, io, options, http.proxyFromEnvironment());
@@ -1331,10 +1342,14 @@ const TurnStateRecord = struct {
     captures: usize = 0,
 
     fn sink(self: *TurnStateRecord) TurnStateSink {
-        return .{ .context = self, .capture = capture, .replay = replay };
+        return .{ .context = self, .capture = capture, .replay = replay, .bind = bind };
     }
 
     fn replay(_: *anyopaque, _: connection.Name, _: u64, _: RoutingOwner) TurnStateSink.Replay {
+        unreachable;
+    }
+
+    fn bind(_: *anyopaque, _: connection.Name, _: RoutingOwner) u64 {
         unreachable;
     }
 

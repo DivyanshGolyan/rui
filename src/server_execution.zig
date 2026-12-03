@@ -1494,7 +1494,7 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
         break :fields &.{};
     };
     if (usageRead(run.settings.providers, kind)) |found| {
-        work.usage_epoch = run.turn_states.bind(found.name, found.served.credential.routingOwner(lease));
+        work.usage_epoch = reactor.bindOwner(found.name, found.served.credential.routingOwner(lease));
         work.usage_account = provider.AccountEmail.of(if (lease) |held| held.accountEmail() else "");
     }
     const usage_read = usageRead(run.settings.providers, kind) != null;
