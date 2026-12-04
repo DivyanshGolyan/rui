@@ -377,6 +377,22 @@ Read [`` a]`b `` guide](/tmp/guide).
 
 Fence complete.
 """
+    if "markdown block specimen" in text:
+        return """Retry policy
+| before rollout
+=============
+
+* * *
+
+- Keep the guard:
+  ---
+
+| Case | Result |
+| --- | --- |
+| Late | Reject |
+
+Checks complete.
+"""
     if "compact rich answer" in text:
         return """## What I changed
 

@@ -2,15 +2,17 @@ const std = @import("std");
 const Inline = @import("MarkdownInline.zig");
 const MarkdownLink = @import("markdown_link.zig");
 const TerminalText = @import("TerminalText.zig");
+const Block = @import("MarkdownBlock.zig");
+const Fence = Block.Fence;
 const citation_marker = @import("citation_marker.zig");
 const session_id = @import("session_id.zig");
 const gwidth = @import("terminal_width");
 const display_text = @import("display_text.zig");
 const Renderer = @This();
 
-const prefix_limit = 128;
+const prefix_limit = Block.prefix_limit;
 const span_limit = Inline.limit;
-const fence_limit = 4096;
+const fence_limit = Block.payload_limit;
 const Style = packed struct {
     bold: bool = false,
     italic: bool = false,
@@ -75,6 +77,7 @@ fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
 table_len: usize = 0,
+table_progress: union(enum) { header, separator: u16, confirmed, rejected } = .header,
 table_literal: bool = false,
 table_header: bool = false,
 link: Link = .none,
@@ -89,13 +92,28 @@ fence_closer: Fence.Closer = .{},
 line_style: bool = false,
 active_style: Style = .{},
 line_start: bool = true,
-literal_line: bool = false,
+block: Block = .{},
+line_mode: enum { prose, literal, indentation } = .prose,
 terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
 pub fn feed(self: *Renderer, bytes: []const u8) !void {
     var drawn: Drawn = .{ .renderer = self };
-    for (bytes) |byte| try self.citations.feed(byte, &drawn);
+    if (bytes.len == 1) return self.citations.feed(bytes[0], &drawn);
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        if (!self.line_start and self.block.retainedLength() != 0 and bytes.len - offset > 1) {
+            // Prefix classification is complete. The next newline returns to block parsing.
+            const ordinary = self.citations.unchangedPrefix(bytes[offset..], '\n');
+            if (ordinary.len != 0) {
+                try self.appendParagraph(ordinary);
+                offset += ordinary.len;
+                continue;
+            }
+        }
+        try self.citations.feed(bytes[offset], &drawn);
+        offset += 1;
+    }
 }
 
 const Drawn = struct {
@@ -109,18 +127,10 @@ const Drawn = struct {
 fn drawBytes(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| {
         if (self.table_len != 0) {
-            if (self.held[self.table_len - 1] == '\n' and byte != '|') {
+            const offset = self.block.retainedLength();
+            if (self.held[offset + self.table_len - 1] == '\n' and byte != '|') {
                 try self.flushTable();
-            } else if (self.table_len < self.held.len) {
-                self.held[self.table_len] = byte;
-                self.table_len += 1;
-                continue;
-            } else {
-                if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
-                try self.literalBlock(self.held[0..self.table_len]);
-                self.table_len = 0;
-                self.table_literal = true;
-            }
+            } else if (try self.collectTableByte(byte)) continue;
         }
         if (self.table_literal) {
             if (self.line_start and byte != '|') {
@@ -132,8 +142,9 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
             }
         }
         if (self.line_start and self.prefix_len == 0 and self.fence == null and byte == '|') {
-            self.held[0] = byte;
-            self.table_len = 1;
+            try self.advanceTable(.begin);
+            const collecting = try self.collectTableByte(byte);
+            std.debug.assert(collecting);
             continue;
         }
         try self.markdownByte(byte);
@@ -141,36 +152,80 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
 }
 
 fn markdownByte(self: *Renderer, byte: u8) !void {
-    if (self.fence != null) {
-        try self.fencedByte(byte);
-        return;
-    }
+    if (self.fence != null) return self.fencedByte(byte);
     if (self.line_start) {
-        if (byte != '\n' and self.prefix_len < prefix_limit) {
+        if (byte != '\n') {
             self.prefix[self.prefix_len] = byte;
             self.prefix_len += 1;
-            if (self.prefix_len < 10 or (self.prefix_len < prefix_limit and Fence.candidate(self.prefix[0..self.prefix_len]))) return;
-            try self.flushPrefix(.held);
-            return;
+            if (Block.holdPrefix(self.prefix[0..self.prefix_len])) return;
+            return self.flushPrefix(.held);
         }
         try self.flushPrefix(.line_end);
     }
-    if (byte == '\n') {
-        try self.finishProse();
-        self.resetProseContext();
-        if (self.line_style) try self.transition(.{});
-        self.line_style = false;
+    if (self.block.retainedLength() != 0) {
+        try self.appendParagraph(&.{byte});
+    } else if (byte == '\n') {
+        if (self.line_mode == .indentation) self.block.endIndentation(true);
+        try self.endProseLine();
         if (self.fence != null) {
             self.held[self.fence_len] = byte;
             self.fence_len += 1;
             self.fence_body_start = self.fence_len;
             self.fence_line_start = self.fence_len;
         } else try self.safe(byte);
-        self.literal_line = false;
-        self.line_start = true;
-        return;
+    } else switch (self.line_mode) {
+        .prose => return self.prose(byte),
+        .literal => return self.safe(byte),
+        .indentation => {
+            if (byte == ' ' or byte == '\t') return self.safe(byte);
+            self.block.endIndentation(false);
+            self.line_mode = .prose;
+            return self.prose(byte);
+        },
     }
-    try self.prose(byte);
+    if (byte == '\n') {
+        self.line_mode = .prose;
+        self.line_start = true;
+    }
+}
+
+fn endProseLine(self: *Renderer) !void {
+    try self.finishProse();
+    self.resetProseContext();
+    if (self.line_style) try self.headingStyle(false);
+}
+
+fn headingStyle(self: *Renderer, active: bool) !void {
+    self.line_style = active;
+    try self.transition(self.base());
+}
+
+fn paragraphText(self: *Renderer, bytes: []const u8, heading: bool) !void {
+    var start: usize = 0;
+    while (start < bytes.len) {
+        if (heading) try self.headingStyle(true);
+        const end = std.mem.indexOfScalarPos(u8, bytes, start, '\n') orelse bytes.len;
+        try self.proseSlice(bytes[start..end]);
+        if (end == bytes.len) break;
+        try self.endProseLine();
+        try self.safe('\n');
+        start = end + 1;
+    }
+}
+
+fn appendParagraph(self: *Renderer, bytes: []const u8) !void {
+    const released = self.block.append(&self.held, bytes) orelse return;
+    try self.releaseParagraph(released, false);
+    try self.paragraphText(bytes, false);
+}
+
+fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
+    if (length == 0) return;
+    // Inline links borrow held while the committed text renders.
+    var storage: [fence_limit]u8 = undefined;
+    const end = length - @intFromBool(heading);
+    @memcpy(storage[0..end], self.held[0..end]);
+    try self.paragraphText(storage[0..end], heading);
 }
 
 pub fn finish(self: *Renderer) !void {
@@ -178,132 +233,55 @@ pub fn finish(self: *Renderer) !void {
     try self.citations.finish(&drawn);
     if ((self.table_literal or self.fence_literal) and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
     if (self.table_len != 0) try self.flushTable();
-    if (self.line_start and self.prefix_len != 0) {
-        try self.flushPrefix(.held);
-    }
+    if (self.line_start and self.prefix_len != 0) try self.flushPrefix(.eof);
     if (self.fence != null and !self.fence_literal) {
         if (self.fence_closer.matches(self.fence.?)) {
             try self.renderFenceBody();
         } else try self.literalBlock(self.held[0..self.fence_len]);
     }
-    try self.finishProse();
-    if (self.line_style) try self.transition(.{});
+    try self.releaseParagraph(self.block.release(.boundary), false);
+    try self.endProseLine();
     try self.terminal_text.finish(self.out);
 }
 
-/// `.held`: the prefix is a fence candidate that the input stopped holding back, so it is literal.
-/// `.line_end`: the line ended before the prefix filled, so an opening fence still opens.
-fn flushPrefix(self: *Renderer, cause: enum { held, line_end }) !void {
-    if (!self.line_start) return;
+fn flushPrefix(self: *Renderer, end: Block.End) !void {
     self.line_start = false;
     const prefix = self.prefix[0..self.prefix_len];
     self.prefix_len = 0;
-    if (cause == .held and Fence.candidate(prefix)) self.literal_line = true;
-    if (Fence.candidate(prefix)) {
-        if (!self.literal_line) if (Fence.open(prefix)) |fence| {
+    const kind = self.block.classify(prefix, end);
+    if (kind == .paragraph) return self.appendParagraph(prefix);
+    try self.releaseParagraph(self.block.release(.boundary), kind == .setext);
+    switch (kind) {
+        .paragraph => unreachable,
+        .setext => {},
+        .prose => try self.proseSlice(prefix),
+        .literal, .indentation => {
+            self.line_mode = if (kind == .literal) .literal else .indentation;
+            try self.safeSlice(prefix);
+        },
+        .atx => |start| {
+            try self.headingStyle(true);
+            try self.proseSlice(prefix[start..]);
+        },
+        .thematic_break => try self.safeSlice("───"),
+        .list => |marker| {
+            const bullet = self.destination == .viewport and marker.unordered;
+            try self.safeSlice(prefix[0..marker.start]);
+            if (bullet) try self.out.writeAll(TerminalText.leader_on);
+            try self.transition(.{ .bold = true });
+            try self.safeSlice(prefix[marker.start..marker.end]);
+            if (bullet) try self.out.writeAll(TerminalText.leader_off);
+            try self.transition(.{});
+            try self.safeSlice(prefix[marker.end .. marker.end + 1]);
+            try self.proseSlice(prefix[marker.end + 1 ..]);
+        },
+        .fence => |fence| {
             @memcpy(self.held[0..prefix.len], prefix);
             self.fence_len = prefix.len;
             self.fence = fence;
-            return;
-        };
-        self.literal_line = true;
+        },
     }
-    if (self.literal_line) return self.safeSlice(prefix);
-    var hashes: usize = 0;
-    while (hashes < prefix.len and hashes < 6 and prefix[hashes] == '#') : (hashes += 1) {}
-    if (hashes != 0 and hashes < prefix.len and prefix[hashes] == ' ') {
-        try self.transition(.{ .bold = true });
-        self.line_style = true;
-        try self.proseSlice(prefix[hashes + 1 ..]);
-        return;
-    }
-    var indent: usize = 0;
-    while (indent < prefix.len and indent < 3 and prefix[indent] == ' ') : (indent += 1) {}
-    var end = indent;
-    if (end < prefix.len and std.mem.indexOfScalar(u8, "-*+", prefix[end]) != null) {
-        end += 1;
-    } else {
-        while (end < prefix.len and end - indent < 5 and std.ascii.isDigit(prefix[end])) : (end += 1) {}
-        if (end == indent or end >= prefix.len or prefix[end] != '.') end = indent else end += 1;
-    }
-    if (end > indent and end < prefix.len and prefix[end] == ' ') {
-        const bullet = self.destination == .viewport and end - indent == 1 and std.mem.indexOfScalar(u8, "-*+", prefix[indent]) != null;
-        try self.safeSlice(prefix[0..indent]);
-        if (bullet) try self.out.writeAll(TerminalText.leader_on);
-        try self.transition(.{ .bold = true });
-        try self.safeSlice(prefix[indent..end]);
-        if (bullet) try self.out.writeAll(TerminalText.leader_off);
-        try self.transition(.{});
-        try self.safeSlice(prefix[end .. end + 1]);
-        try self.proseSlice(prefix[end + 1 ..]);
-        return;
-    }
-    try self.proseSlice(prefix);
 }
-
-const Fence = struct {
-    marker: u8,
-    run: u8,
-    indent: u2,
-
-    fn indentLength(line: []const u8) u2 {
-        var indent: u2 = 0;
-        while (indent < line.len and indent < 3 and line[indent] == ' ') : (indent += 1) {}
-        return indent;
-    }
-
-    fn candidate(line: []const u8) bool {
-        const content = line[indentLength(line)..];
-        return std.mem.startsWith(u8, content, "```") or std.mem.startsWith(u8, content, "~~~");
-    }
-
-    fn open(line: []const u8) ?Fence {
-        if (line.len >= prefix_limit or !candidate(line)) return null;
-        const indent = indentLength(line);
-        const content = line[indent..];
-        const marker = content[0];
-        var run: u8 = 3;
-        while (run < content.len and content[run] == marker) : (run += 1) {}
-        const info = content[run..];
-        if (std.mem.indexOfScalar(u8, info, '\r') != null) return null;
-        if (marker == '`' and std.mem.indexOfScalar(u8, info, '`') != null) return null;
-        return .{ .marker = marker, .run = run, .indent = indent };
-    }
-
-    const Closer = struct {
-        phase: enum { indent, run, trailing, invalid } = .indent,
-        indent: u2 = 0,
-        run: u8 = 0,
-
-        fn push(self: *Closer, fence: Fence, byte: u8) void {
-            switch (self.phase) {
-                .indent => if (byte == ' ' and self.indent < 3) {
-                    self.indent += 1;
-                } else if (byte == fence.marker) {
-                    self.phase = .run;
-                    self.run = 1;
-                } else {
-                    self.phase = .invalid;
-                },
-                .run => if (byte == fence.marker) {
-                    self.run = @min(self.run + 1, fence.run);
-                } else if (self.matches(fence) and (byte == ' ' or byte == '\t')) {
-                    self.phase = .trailing;
-                } else {
-                    self.phase = .invalid;
-                },
-                .trailing => if (byte != ' ' and byte != '\t') {
-                    self.phase = .invalid;
-                },
-                .invalid => {},
-            }
-        }
-
-        fn matches(self: Closer, fence: Fence) bool {
-            return self.phase != .invalid and self.run == fence.run;
-        }
-    };
-};
 
 pub const LastCode = struct {
     pub const Range = struct { start: u64, length: u64 };
@@ -382,19 +360,64 @@ fn renderFenceBody(self: *Renderer) !void {
     try self.codeBlock(self.held[self.fence_body_start..self.fence_line_start], self.fence.?.indent);
 }
 
+fn collectTableByte(self: *Renderer, byte: u8) !bool {
+    var offset = self.block.retainedLength();
+    if (offset != 0 and offset + self.table_len == self.held.len) {
+        try self.releaseTablePrefix(.overflow);
+        offset = 0;
+    }
+    if (self.table_len == self.held.len) {
+        _ = self.block.release(.table);
+        if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
+        try self.literalBlock(&self.held);
+        self.table_len = 0;
+        self.table_literal = true;
+        return false;
+    }
+    self.held[offset + self.table_len] = byte;
+    self.table_len += 1;
+    if (byte == '\n') try self.advanceTable(.line_end);
+    return true;
+}
+
+fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !void {
+    const before = self.table_progress;
+    self.table_progress = switch (event) {
+        .begin => .header,
+        .line_end, .boundary => switch (before) {
+            .header => if (event == .line_end) .{ .separator = @intCast(self.table_len) } else .rejected,
+            .separator => |start| confirmed: {
+                const length = self.table_len - @intFromBool(event == .line_end);
+                const bytes = self.held[self.block.retainedLength()..][0..length];
+                break :confirmed if (tableSeparator(bytes[0 .. start - 1], bytes[start..])) .confirmed else .rejected;
+            },
+            .confirmed, .rejected => before,
+        },
+    };
+    if (before != .confirmed and self.table_progress == .confirmed) try self.releaseTablePrefix(.table);
+}
+
+fn releaseTablePrefix(self: *Renderer, reason: Block.Release) !void {
+    const offset = self.block.release(reason);
+    if (offset == 0) return;
+    // Keep the table candidate intact while inline links in the paragraph borrow held.
+    var storage: [fence_limit]u8 = undefined;
+    const end = offset + self.table_len;
+    @memcpy(storage[0..end], self.held[0..end]);
+    try self.paragraphText(storage[0..offset], false);
+    @memcpy(self.held[0..self.table_len], storage[offset..end]);
+}
+
 fn flushTable(self: *Renderer) !void {
+    try self.advanceTable(.boundary);
     var storage: [fence_limit]u8 = undefined;
     const length = self.table_len;
-    @memcpy(storage[0..length], self.held[0..length]);
+    @memcpy(storage[0..length], self.held[self.block.retainedLength()..][0..length]);
     self.table_len = 0;
     const bytes = storage[0..length];
+    if (self.table_progress != .confirmed) return self.replayProse(bytes);
     var lines = std.mem.splitScalar(u8, bytes, '\n');
-    const header = lines.next().?;
-    const separator = lines.next() orelse return self.replayProse(bytes);
-    if (!tableSeparator(header, separator)) return self.replayProse(bytes);
-
     var widths: [fence_limit]u16 = @splat(0);
-    lines.reset();
     var row: usize = 0;
     while (lines.next()) |line| : (row += 1) {
         if (row == 1 or line.len == 0) continue;
@@ -594,7 +617,6 @@ fn prose(self: *Renderer, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!
 }
 
 fn proseWithLinks(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
-    if (self.literal_line) return self.safe(input.byte);
     if (self.link != .none) return self.linkByte(input);
     const byte = input.byte;
     const before = self.link_neighbor;
@@ -1126,27 +1148,24 @@ fn safe(self: *Renderer, byte: u8) !void {
     try self.terminal_text.feed(self.out, &.{byte});
 }
 
-test "ordered markers retain complete bounded prefix across one-byte feeds" {
-    for (0..4) |indent| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        for (0..indent) |_| try renderer.feed(" ");
-        for ("12345. item\n") |byte| try renderer.feed(&.{byte});
-        try renderer.finish();
-        var expected: [64]u8 = undefined;
-        const line = try std.fmt.bufPrint(&expected, "{s}\x1b[1m12345.\x1b[0m item\n", .{("   ")[0..indent]});
-        try std.testing.expectEqualStrings(line, output.written());
+test "bounded ordered list prefixes keep their indentation and marker when rendered" {
+    const digits = "123456";
+    for (0..5) |indent| {
+        for (1..digits.len + 1) |width| {
+            const spaces = "    "[0..indent];
+            var input: [24]u8 = undefined;
+            const line = try std.fmt.bufPrint(&input, "{s}{s}. item\n", .{ spaces, digits[0..width] });
+            var styled: [32]u8 = undefined;
+            const expected = if (indent <= 3 and width <= 5)
+                try std.fmt.bufPrint(&styled, "{s}\x1b[1m{s}.\x1b[0m item\n", .{ spaces, digits[0..width] })
+            else
+                line;
+            try expectSplitRendering(line, expected);
+        }
     }
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("   123456. item\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("   123456. item\n", output.written());
 }
 
-test "bounded complete top-level fences render literal deindented rows at every feed split" {
+test "top-level fence display deindents complete blocks and replays incomplete or overlong input" {
     const code_on = TerminalText.full_width_on ++ "\x1b[40m";
     const code_off = "\x1b[0m" ++ TerminalText.full_width_off;
     const row_break = "\x1b[0m\x1b[40m";
@@ -1161,77 +1180,63 @@ test "bounded complete top-level fences render literal deindented rows at every 
         .{ "~~~\r\nx\r\n~~~\r\n# Next\n", "~~~\\x0d\nx\\x0d\n~~~\\x0d\n\x1b[1mNext\x1b[0m\n" },
         .{ "~~~ pending\n# Literal\n", "~~~ pending\n# Literal\n" },
         .{ "~~~", "~~~" },
+        .{ "", "" },
+        .{ "```\n```\n", TerminalText.full_width_on ++ TerminalText.full_width_off },
     };
     for (cases) |case| try expectRendered(case[0], case[1]);
-}
+    try expectSplitRendering("```\n```\n", "");
 
-test "oversized fence candidate is literal and does not enter code state" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("```zig");
-    for (0..128) |_| try renderer.feed("x");
-    try renderer.feed("\n# heading\n");
-    try renderer.finish();
-    const expected = "```zig" ++ @as([128]u8, @splat('x')) ++ "\n\x1b[1mheading\x1b[0m\n";
-    try std.testing.expectEqualStrings(expected, output.written());
-}
+    const split_cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "```", .expected = "```" },
+        .{ .input = "````x\n", .expected = "````x\n" },
+        .{ .input = "```sh\n  echo hi\n", .expected = "```sh\n  echo hi\n" },
+        .{ .input = "```sh\n\x1b[40mnot a marker\n```\n", .expected = "  \\x1b[40mnot a marker\n" },
+    };
+    for (split_cases) |case| try expectSplitRendering(case.input, case.expected);
 
-test "empty assistant content and empty fence add no text" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.finish();
-    try std.testing.expectEqualStrings("", output.written());
-    var fenced = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer fenced.deinit();
-    var empty_fence: Renderer = .{ .out = &fenced.writer };
-    try empty_fence.feed("```\n```\n");
-    try empty_fence.finish();
-    try std.testing.expectEqualStrings("", fenced.written());
-}
+    const prefix_fill: [125]u8 = @splat('i');
+    const short = "```" ++ prefix_fill[0..124].*;
+    const long = "```" ++ prefix_fill;
+    try expectRendered(short ++ "\nx\n```\n# next\n", code_on ++ "x\n" ++ code_off ++ "\x1b[1mnext\x1b[0m\n");
+    try expectRendered(long ++ "\n# next\n", long ++ "\n\x1b[1mnext\x1b[0m\n");
+    try expectSplitRendering(long ++ "\n", long ++ "\n");
 
-test "oversized fences remain literal and later headings still render" {
-    var overflow = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer overflow.deinit();
-    var second: Renderer = .{ .out = &overflow.writer };
-    try second.feed("```sh\n");
-    for (0..fence_limit) |_| try second.feed("x");
-    try second.feed("\n```\n# next\n");
-    try second.finish();
-    const expected = "```sh\n" ++ @as([fence_limit]u8, @splat('x')) ++ "\n```\n\x1b[1mnext\x1b[0m\n";
-    try std.testing.expectEqualStrings(expected, overflow.written());
-}
-
-test "fence overflow mid-line cannot reinterpret a suffix as the closing line" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("~~~~sh\n");
-    for (0..fence_limit - "~~~~sh\n".len) |_| try renderer.feed("x");
-    try renderer.feed("~~~~\n~~~\n```\n# still code\n~~~~~ \t\n# next\n");
-    try renderer.finish();
-    const expected = "~~~~sh\n" ++ @as([fence_limit - "~~~~sh\n".len]u8, @splat('x')) ++ "~~~~\n~~~\n```\n# still code\n~~~~~ \t\n\x1b[1mnext\x1b[0m\n";
-    try std.testing.expectEqualStrings(expected, output.written());
-}
-
-test "fence overflow immediately after a closing marker resumes markup" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
+    const fill: [4096]u8 = @splat('x');
     const opener = "```sh\n";
-    const body_len = fence_limit - opener.len - "\n```".len;
-    try renderer.feed(opener);
-    for (0..body_len) |_| try renderer.feed("x");
-    try renderer.feed("\n```\n# next\n");
-    try renderer.finish();
+    const close = "\n```";
+    const next = "# next\n";
+    const styled_next = "\x1b[1mnext\x1b[0m\n";
+    for (4095..4098) |size| {
+        for ([_]bool{ false, true }) |at_eof| {
+            const ending: []const u8 = if (at_eof) "" else "\n";
+            const row = fill[0 .. size - opener.len - close.len - ending.len];
+            const after: []const u8 = if (at_eof) "" else next;
+            const after_shown: []const u8 = if (at_eof) "" else styled_next;
+            var input: [4200]u8 = undefined;
+            const raw = try std.fmt.bufPrint(&input, "{s}{s}{s}{s}{s}", .{ opener, row, close, ending, after });
+            var expected: [4200]u8 = undefined;
+            const shown = if (size <= 4096)
+                try std.fmt.bufPrint(&expected, "  {s}\n{s}", .{ row, after_shown })
+            else
+                try std.fmt.bufPrint(&expected, "{s}{s}{s}{s}{s}", .{ opener, row, close, ending, after_shown });
+            try expectBlockAtBoundaries(raw, shown, true);
+        }
+    }
+    const midline = "~~~~sh\n" ++ fill[0 .. fill.len - "~~~~sh\n".len].* ++ "~~~~\n~~~\n````\n# still code\n~~~~~ \t\n";
+    try expectBlockAtBoundaries(midline ++ next, midline ++ styled_next, true);
+}
 
-    const tail = "\n```\n\x1b[1mnext\x1b[0m\n";
-    var expected: [opener.len + body_len + tail.len]u8 = undefined;
-    @memcpy(expected[0..opener.len], opener);
-    @memset(expected[opener.len .. opener.len + body_len], 'x');
-    @memcpy(expected[opener.len + body_len ..], tail);
-    try std.testing.expectEqualStrings(&expected, output.written());
+fn expectBlockAtBoundaries(input: []const u8, expected: []const u8, colour: bool) !void {
+    for (0..input.len + 1) |split| {
+        if (!windowEdge(input, split)) continue;
+        var bytes: [8200]u8 = undefined;
+        var output = std.Io.Writer.fixed(&bytes);
+        var renderer: Renderer = .{ .out = &output, .colour = colour };
+        try renderer.feed(input[0..split]);
+        try renderer.feed(input[split..]);
+        try renderer.finish();
+        try std.testing.expectEqualStrings(expected, output.buffered());
+    }
 }
 
 test "overflow and long lines continue without retaining history" {
@@ -1712,36 +1717,6 @@ test "tables at answer end align CJK and complete graphemes and isolate malforme
     };
 }
 
-test "table overflow replays every byte and stays literal until the first non-pipe line" {
-    const head = "| a | b |\n| --- | --- |\n| ";
-    const tail = " | `literal` |\n| **still literal** | x |\n";
-    for ([_]bool{ false, true }) |colour| for ([_]bool{ false, true }) |line_boundary| {
-        var input = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer input.deinit();
-        try input.writer.writeAll(head);
-        const payload = fence_limit - head.len - (if (line_boundary) @as(usize, 1) else 0);
-        try input.writer.splatByteAll('x', payload);
-        if (line_boundary) try input.writer.writeAll("\n| next ");
-        try input.writer.writeAll(tail);
-        const run = input.written().len;
-        try input.writer.writeAll("# after\n");
-        var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer expected.deinit();
-        try expected.writer.writeAll(input.written()[0..run]);
-        try expected.writer.writeAll("\x1b[1mafter\x1b[0m\n");
-        for (0..input.written().len + 1) |split| {
-            if (!windowEdge(input.written(), split)) continue;
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer, .colour = colour };
-            try renderer.feed(input.written()[0..split]);
-            try renderer.feed(input.written()[split..]);
-            try renderer.finish();
-            try std.testing.expectEqualStrings(expected.written(), output.written());
-        }
-    };
-}
-
 test "code foreground and complete fenced rows distinguish only links by underline without colour too" {
     const input = "`name` **bold** *soft* [link](https://x.dev)\n```zig\nabc defghijklmnop\n\nz\n```\nafter\n";
     for ([_]bool{ false, true }) |colour| for (0..input.len + 1) |split| {
@@ -1759,36 +1734,6 @@ test "code foreground and complete fenced rows distinguish only links by underli
         try std.testing.expectEqual(colour, std.mem.indexOf(u8, output.written(), "\x1b[94m") != null);
         try std.testing.expectEqual(if (colour) @as(usize, 3) else 0, std.mem.count(u8, output.written(), "\x1b[40m"));
         if (colour) try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b[40m\n\x1b[0m") != null);
-    };
-}
-
-test "tables exactly at the held bound format but the next byte falls back without loss" {
-    const head = "| a |\n| --- |\n| ";
-    const tail = " |\n";
-    for ([_]usize{ fence_limit - 1, fence_limit, fence_limit + 1 }) |size| for ([_]bool{ false, true }) |colour| {
-        var input = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer input.deinit();
-        try input.writer.writeAll(head);
-        try input.writer.splatByteAll('x', size - head.len - tail.len);
-        try input.writer.writeAll(tail);
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer, .colour = colour };
-        for (input.written()) |byte| try renderer.feed(&.{byte});
-        try renderer.finish();
-        var shown = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer shown.deinit();
-        try visible(output.written(), &shown.writer);
-        if (size > fence_limit) {
-            try std.testing.expectEqualStrings(input.written(), shown.written());
-        } else {
-            var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer expected.deinit();
-            try expected.writer.writeAll("  a\n  ");
-            try expected.writer.splatByteAll('x', size - head.len - tail.len);
-            try expected.writer.writeByte('\n');
-            try std.testing.expectEqualStrings(expected.written(), shown.written());
-        }
     };
 }
 
@@ -1885,18 +1830,6 @@ test "SUI-214 single-line code spans match complete runs and normalize only surr
         .{ .input = "`C:\\` tail\n", .expected = "\x1b[94mC:\\\x1b[0m tail\n" },
         .{ .input = "`C:\\tmp` then *ok*", .expected = "\x1b[94mC:\\tmp\x1b[0m then \x1b[3mok\x1b[0m" },
         .{ .input = "`C:\\", .expected = "`C:\\" },
-    };
-    for (cases) |case| try expectSplitRendering(case.input, case.expected);
-}
-
-test "only a complete top-level fence hides its marker lines" {
-    const fence_at_limit = "```" ++ @as([125]u8, @splat('x')) ++ "\n";
-    const cases = [_]struct { input: []const u8, expected: []const u8 }{
-        .{ .input = fence_at_limit, .expected = fence_at_limit },
-        .{ .input = "```", .expected = "```" },
-        .{ .input = "````x\n", .expected = "````x\n" },
-        .{ .input = "```sh\n  echo hi\n", .expected = "```sh\n  echo hi\n" },
-        .{ .input = "```sh\n\x1b[40mnot a marker\n```\n", .expected = "  \\x1b[40mnot a marker\n" },
     };
     for (cases) |case| try expectSplitRendering(case.input, case.expected);
 }
@@ -2040,4 +1973,177 @@ test "content_link_render SUI-26 abandoned spans replay eligible link syntax at 
             }
         }
     }
+}
+
+test "Setext headings consume the entire bounded paragraph at every split" {
+    try expectSplitRendering("one\ntwo\n---", "\x1b[1mone\x1b[0m\n\x1b[1mtwo\x1b[0m");
+    try expectSplitRendering("one\n  = \t\nafter", "\x1b[1mone\x1b[0m\nafter");
+    try expectSplitRendering("> Foo\n---\n> Foo\n> ---\n- Foo\n---", "> Foo\n───\n> Foo\n> ---\n\x1b[1m-\x1b[0m Foo\n───");
+    try expectSplitRendering("- Foo\n\n  inside\n  ---\n\noutside\n===", "\x1b[1m-\x1b[0m Foo\n\n  inside\n  ---\n\n\x1b[1moutside\x1b[0m");
+    try expectSplitRendering("> Foo\nlazy\n---", "> Foo\nlazy\n───");
+    try expectSplitRendering("first\n\nsecond\n-\n", "first\n\n\x1b[1msecond\x1b[0m\n");
+}
+
+test "Setext uses the same inclusive paragraph bound for ordinary and rejected pipe lines" {
+    const content: [4096]u8 = @splat('x');
+    const after = "\n\nnext\n===";
+    const after_shown = "\n\n\x1b[1mnext\x1b[0m";
+    for ([_][]const u8{ "", "|ordinary prose\n" }) |candidate| {
+        for (4095..4098) |size| {
+            const first = content[0 .. size - 1 - candidate.len];
+            const fits = size <= 4096;
+            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer output.deinit();
+            var renderer: Renderer = .{ .out = &output.writer };
+            try renderer.feed(first);
+            try renderer.feed("\n");
+            try renderer.feed(candidate);
+            const already_visible = if (fits) 0 else if (candidate.len == 0) size else first.len + 1;
+            try std.testing.expectEqual(already_visible, output.written().len);
+            try renderer.feed("---" ++ after);
+            try renderer.finish();
+            const heading_start = "\x1b[1m";
+            const heading_end = "\x1b[0m";
+            const expected = try std.mem.concat(std.testing.allocator, u8, if (!fits)
+                &.{ first, "\n", candidate, "---", after_shown }
+            else if (candidate.len != 0)
+                &.{ heading_start, first, heading_end, "\n", heading_start, candidate[0 .. candidate.len - 1], heading_end, after_shown }
+            else
+                &.{ heading_start, first, heading_end, after_shown });
+            defer std.testing.allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, output.written());
+        }
+    }
+}
+
+test "Setext eligibility resumes only outside active list and quote continuations" {
+    const continuations = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\n         continuation\nTitle\n===", .expected = "\n         continuation\nTitle\n===" },
+        .{ .input = "\n          continuation\nTitle\n===", .expected = "\n          continuation\nTitle\n===" },
+        .{ .input = "\n\n          continuation\nTitle\n===", .expected = "\n\n          continuation\nTitle\n===" },
+        .{ .input = "\n          \nTitle\n===", .expected = "\n          \n\x1b[1mTitle\x1b[0m" },
+        .{ .input = "\n|ordinary prose\n  ===", .expected = "\n|ordinary prose\n  ===" },
+    };
+    for ([_][]const u8{ "> item", "- item" }, [_][]const u8{ "> item", "\x1b[1m-\x1b[0m item" }) |opener, rendered| {
+        for (continuations) |case| {
+            var input: [80]u8 = undefined;
+            var expected: [80]u8 = undefined;
+            const raw = try std.fmt.bufPrint(&input, "{s}{s}", .{ opener, case.input });
+            const shown = try std.fmt.bufPrint(&expected, "{s}{s}", .{ rendered, case.expected });
+            try expectSplitRendering(raw, shown);
+        }
+    }
+}
+
+test "rejected pipe lines continue a retained paragraph at every split" {
+    try expectSplitRendering("before\n|ordinary prose\n===", "\x1b[1mbefore\x1b[0m\n\x1b[1m|ordinary prose\x1b[0m");
+    try expectSplitRendering("before\n| first |\n| another |\n---", "\x1b[1mbefore\x1b[0m\n\x1b[1m| first |\x1b[0m\n\x1b[1m| another |\x1b[0m");
+    try expectSplitRendering("before\n|ordinary prose\n\nTitle\n===", "before\n|ordinary prose\n\n\x1b[1mTitle\x1b[0m");
+}
+
+test "confirmed table runs keep the full bound and overflow literally until a different block" {
+    const quiet_head = "\x1b[90m  \x1b[0m\x1b[90mh\x1b[0m\n";
+    try expectSplitRendering("before\n| h |\n| --- |", "before\n" ++ quiet_head);
+    try expectSplitRendering("- item\n| h |\n| --- |\nTitle\n===", "\x1b[1m-\x1b[0m item\n" ++ quiet_head ++ "\x1b[1mTitle\x1b[0m");
+    try expectSplitRendering("before\n| h |\n| --- |\n| cell |\nTitle\n===", "before\n" ++ quiet_head ++ "  cell\n\x1b[1mTitle\x1b[0m");
+
+    const head = "| h |\n| --- |\n| ";
+    const tail = " |\n";
+    const fill: [4096]u8 = @splat('x');
+    for ([_][]const u8{ "", "before\n", fill[0..4093].* ++ "\n", fill ++ "\n" }) |paragraph| {
+        for (4095..4098) |size| {
+            const row = fill[0 .. size - head.len - tail.len];
+            for ([_]bool{ false, true }) |colour| {
+                var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+                defer output.deinit();
+                var renderer: Renderer = .{ .out = &output.writer, .colour = colour };
+                try renderer.feed(paragraph);
+                try renderer.feed(head);
+                try std.testing.expectEqual(paragraph.len, output.written().len);
+                try renderer.feed(row);
+                try renderer.feed(tail);
+                try renderer.finish();
+                const expected = try std.mem.concat(std.testing.allocator, u8, if (size <= 4096)
+                    &.{ paragraph, if (colour) quiet_head else "  h\n", "  ", row, "\n" }
+                else
+                    &.{ paragraph, head, row, tail });
+                defer std.testing.allocator.free(expected);
+                try std.testing.expectEqualStrings(expected, output.written());
+                if (paragraph.len == 0) {
+                    output.clearRetainingCapacity();
+                    renderer = .{ .out = &output.writer, .colour = colour };
+                    for ([_][]const u8{ head, row, tail }) |fragment| {
+                        for (fragment) |byte| try renderer.feed(&.{byte});
+                    }
+                    try renderer.finish();
+                    try std.testing.expectEqualStrings(expected, output.written());
+                }
+            }
+        }
+    }
+
+    // Cross the bound both inside a row and at the first byte of a following row.
+    const columns = "| a | b |\n| --- | --- |\n| ";
+    const rest = " | `literal` |\n| **still literal** | x |\n";
+    for ([_]bool{ false, true }) |line_boundary| {
+        const row = fill[0 .. 4096 - columns.len - @intFromBool(line_boundary)];
+        const boundary: []const u8 = if (line_boundary) "\n| next " else "";
+        const literal = try std.mem.concat(std.testing.allocator, u8, &.{ columns, row, boundary, rest });
+        defer std.testing.allocator.free(literal);
+        var input: [4200]u8 = undefined;
+        var expected: [4200]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&input, "{s}# after\n", .{literal});
+        const shown = try std.fmt.bufPrint(&expected, "{s}\x1b[1mafter\x1b[0m\n", .{literal});
+        for ([_]bool{ false, true }) |colour| try expectBlockAtBoundaries(raw, shown, colour);
+    }
+}
+
+test "thematic and Setext marker precedence is bounded at every split" {
+    try expectSplitRendering("  * * *\n_\t_  _\n- - -\n", "───\n───\n───\n");
+    try expectSplitRendering("Title\n---\n   ---\n    ---\n", "\x1b[1mTitle\x1b[0m\n───\n    ---\n");
+    const marks: [128]u8 = @splat('-');
+    try expectSplitRendering("Title\n" ++ marks[0..127].*, "\x1b[1mTitle\x1b[0m");
+    try expectSplitRendering("Title\n" ++ marks ++ " *literal*\n", "Title\n" ++ marks ++ " *literal*\n");
+    try expectSplitRendering("- item\n  - - -\n\n---", "\x1b[1m-\x1b[0m item\n  - - -\n\n───");
+}
+
+test "Setext keeps inline rendering and finishes the last line without adding a newline" {
+    try expectSplitRendering("first *part*\nsecond [guide](https://example.test)\n===", "\x1b[1mfirst \x1b[0m\x1b[1m\x1b[3mpart\x1b[0m\x1b[1m\x1b[0m\n\x1b[1msecond \x1b]8;;https://example.test\x1b\\\x1b[0m\x1b[1m\x1b[4mguide\x1b[0m\x1b[1m\x1b]8;;\x1b\\\x1b[0m");
+}
+
+test "Setext paragraph chunks preserve citation filtering through every split" {
+    try expectSplitRendering(
+        "Retry policy before \u{e200}cite\u{e202}first\u{e201} rollout\n" ++
+            "Verify the source \u{e200}cited but incomplete next\n===",
+        "\x1b[1mRetry policy before  rollout\x1b[0m\n" ++
+            "\x1b[1mVerify the source \u{e200}cited but incomplete next\x1b[0m",
+    );
+}
+
+test "Setext lookahead leaves classified container lines live" {
+    for ([_][]const u8{ "- list entry", "> quoted line" }) |opener| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer };
+        try renderer.feed(opener);
+        try renderer.feed("\nLazy prose already visible");
+        try std.testing.expect(std.mem.endsWith(u8, output.written(), "Lazy prose already visible"));
+        try renderer.feed("\n\nOutside can still become a heading");
+        try std.testing.expect(std.mem.endsWith(u8, output.written(), "Lazy prose already visible\n\n"));
+        try renderer.feed("\n=");
+        try renderer.finish();
+        try std.testing.expect(std.mem.endsWith(u8, output.written(), "\x1b[1mOutside can still become a heading\x1b[0m"));
+    }
+}
+
+test "Setext headings use the same inline link and code rendering as ATX headings" {
+    const text = "[A label with `a]b`](https://example.test \"draft title\") and ``x`y``";
+    var output: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&output);
+    var renderer: Renderer = .{ .out = &writer };
+    try renderer.feed("# " ++ text);
+    try renderer.finish();
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "https://example.test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "draft title") == null);
+    try expectSplitRendering(text ++ "\n===", writer.buffered());
 }
