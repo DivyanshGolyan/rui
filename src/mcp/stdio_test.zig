@@ -308,10 +308,9 @@ test "MCP stdio rejects incompatible or malformed discovery without a legacy han
     }
     const quiet = try begin("IFS= read -r probe; IFS= read -r unexpected\n", null, 10);
     defer quiet.deinit();
-    const due = quiet.wakeAt().?;
-    quiet.step(due - 1);
+    quiet.step(0);
     try testing.expectEqual(Connection.State.probing, quiet.state());
-    quiet.step(due);
+    while (quiet.state() == .probing) quiet.step(quiet.wakeAt().?);
     try testing.expectEqualDeep(Connection.State{ .closed = .probe_timeout }, quiet.state());
 }
 
@@ -353,31 +352,51 @@ test "MCP stdio survives a broken input pipe and classifies the rejected first w
     try expectLoss(connection, ticket, .unsent, .{ .write_error = .PIPE });
 }
 
-test "MCP stdio terminates an inheriting worker after its wrapper exits with stdout open" {
+test "MCP stdio terminates inheriting workers after wrapper exit with quiet or active output" {
+    for ([_][:0]const u8{ "mode=quiet\n", "mode=flood\n" }, 0..) |mode, generation| {
+        try exerciseWrapperExit(mode, generation);
+    }
+}
+
+fn exerciseWrapperExit(mode: []const u8, generation: u64) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(testing.io, &path);
     const cwd = try testing.allocator.dupeSentinel(u8, path[0..len], 0);
     defer testing.allocator.free(cwd);
-    const connection = try begin(probe_script ++
-        \\IFS= read -r list && IFS= read -r marker || exit 13
-        \\(
-        \\  trap 'printf stopped > status.tmp; mv status.tmp status; exit 0' TERM
-        \\  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}' '{"jsonrpc":"2.0","id":3,"result":{"marker":true}}'
-        \\  while :; do :; done
-        \\) &
-        \\IFS= read -r second || exit 14
-        \\exit 0
-    , cwd, 1);
+    const script = try std.fmt.allocPrintSentinel(testing.allocator, "{s}{s}", .{
+        mode,
+        probe_script ++
+            \\IFS= read -r list && IFS= read -r marker || exit 13
+            \\(
+            \\  trap '/usr/bin/printf stopped > status.tmp; mv status.tmp status; exit 0' TERM
+            \\  trap '' PIPE
+            \\  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}' '{"jsonrpc":"2.0","id":3,"result":{"marker":true}}'
+            \\  if [ "$mode" = flood ]; then
+            \\    batch=$(awk 'BEGIN { for (i = 0; i < 4096; i++) print "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"noise\"}}" }')
+            \\    while [ ! -f flood-go ]; do :; done
+            \\    while printf '%s\n' "$batch"; do :; done
+            \\  fi
+            \\  while :; do :; done
+            \\) &
+            \\IFS= read -r buffered && IFS= read -r pending || exit 14
+            \\printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"beforeExit":true}}'
+            \\: > flood-go
+            \\exit 0
+    }, 0);
+    defer testing.allocator.free(script);
+    const connection = try begin(script, cwd, generation);
     defer connection.deinit();
     try ready(connection);
     const list = try connection.queue(.{ .list = null });
     const marker = try connection.queue(.{ .list = null });
     try expectReply(connection, marker, "{\"marker\":true}");
     try testing.expectEqual(Connection.State.ready, connection.state());
+    const buffered = try connection.queue(.{ .list = null });
     const pending = try connection.queue(.{ .list = null });
     var now_ms: u64 = 0;
+    connection.step(now_ms);
     connection.step(now_ms);
     const watchdog = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
     while (connection.state() != .closed) {
@@ -391,6 +410,7 @@ test "MCP stdio terminates an inheriting worker after its wrapper exits with std
     }
     try expectLoss(connection, pending, .possibly_sent, .eof);
     try expectReply(connection, list, "{\"tools\":[]}");
+    try expectReply(connection, buffered, "{\"beforeExit\":true}");
     try testing.expect(!connection.isReaped());
     const term_due = connection.wakeAt().?;
     connection.step(term_due);
