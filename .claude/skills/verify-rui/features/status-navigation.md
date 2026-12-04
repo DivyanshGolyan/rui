@@ -35,6 +35,10 @@ Frame states: `markdown-links`
 
 Run `$V frames FULLSHA --only markdown-links --sizes 140x40,46x30`. Check that the local link shows `retry notes`, the image and linked image show ``Preview `badge status.`` and ``Build `badge details``, and the last link shows ``a]`b guide``. The titles and addresses stay out of the layout.
 
+Frame states: `markdown-blocks`
+
+Run `$V frames FULLSHA --only markdown-blocks --sizes 140x40,46x30`. Check that the heading includes the pipe line, the thematic break draws a rule, and the list keeps its literal `---` continuation. The confirmed table shows its cells without the separator markup.
+
 Frame states: `markdown-fence`
 
 Run `$V frames FULLSHA --only markdown-fence --sizes 140x40,46x30`. Check that the code band contains `echo fence-body` and the three-tilde line. The four-tilde opener and five-tilde closer disappear.

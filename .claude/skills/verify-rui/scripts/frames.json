@@ -3913,6 +3913,32 @@
       ]
     },
     {
+      "name": "markdown-blocks",
+      "note": "Setext with a rejected table candidate, a thematic break, a list continuation, and a confirmed table",
+      "open": "Markdown blocks",
+      "cast": [
+        {
+          "label": "Markdown blocks",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Show the markdown block specimen."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Checks complete."
+        }
+      ],
+      "expect": ["Retry policy", "| before rollout", "───", "Keep the guard:", "---", "Late", "Reject"],
+      "absent": ["=============", "* * *", "| Case | Result |"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "markdown-fence",
       "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
       "open": "Fence specimen",
