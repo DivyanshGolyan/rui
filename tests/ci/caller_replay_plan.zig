@@ -1,4 +1,4 @@
-//! Read the exact run commands and dependencies of the configured caller gate.
+//! Read the exact run commands and dependencies of the configured native gate.
 const std = @import("std");
 const Config = std.Build.Configuration;
 
@@ -29,9 +29,10 @@ fn visit(arena: std.mem.Allocator, configuration: *const Config, index: Config.S
     for (step.deps.slice(configuration)) |dep| try visit(arena, configuration, dep, visited, out);
     if (step.extended.tag(configuration) == .top_level) return;
     const run = step.extended.cast(configuration, Config.Step.Run) orelse return error.UnsupportedCallerStep;
-    if (run.flags.stdio != .infer_from_args or run.flags.environ_map or run.flags.cwd or run.flags.stdin != .none or
+    if ((run.flags.stdio != .infer_from_args and run.flags.stdio != .zig_test) or
+        run.flags.environ_map or run.flags.cwd or run.flags.stdin != .none or
         run.flags.preopens or run.flags.captured_stdout or run.flags.captured_stderr or run.flags2.expect_term)
-        return error.UnsupportedCallerRun;
+        return error.UnsupportedNativeRun;
 
     const argv = try arena.alloc([]const u8, run.args.slice.len);
     for (run.args.slice, argv) |argument, *word| {
@@ -49,6 +50,6 @@ fn visit(arena: std.mem.Allocator, configuration: *const Config, index: Config.S
         };
         word.* = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, value, suffix });
     }
-    try std.json.Stringify.value(argv, .{}, out);
+    try std.json.Stringify.value(.{ .argv = argv, .test_protocol = run.flags.stdio == .zig_test }, .{}, out);
     try out.writeByte('\n');
 }

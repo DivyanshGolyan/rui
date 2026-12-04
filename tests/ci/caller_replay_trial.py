@@ -13,6 +13,7 @@ import time
 sys.path.insert(0, str(Path.cwd() / "tests/ci"))
 import build_artifact as artifacts
 import release_under_test
+import store_shards
 
 RUN = "47364221682"
 SHA = "a777597ccff3835f2ae51c6ede8ac7bf9dc8e0a1"
@@ -100,19 +101,20 @@ def main():
     prepare_status, configure_time = command(["zig", "build", "--fetch=all"])
     if prepare_status:
         raise SystemExit(prepare_status)
-    options = [f"-Dci-artifacts={binary_dir}", f"-Drui-under-test={release}", "-Dcheck-part=callers"]
+    options = [f"-Dci-artifacts={binary_dir}", f"-Drui-under-test={release}", "-Dcheck-part=execution",
+               "-Dfull-execution=processes"]
     graph = subprocess.check_output(["zig", "build", "check-full", *options, "--print-configuration-path"], text=True).strip()
     plan = [json.loads(line) for line in subprocess.check_output(["zig", "run", str(selector), "--", graph], text=True).splitlines()]
-    if len(plan) != 2:
-        raise ValueError("Expected formatting and the caller harness")
+    if len(plan) != 4 or sum(step["test_protocol"] for step in plan) != 1:
+        raise ValueError("Expected formatting, the OS test executable, the renderer allocation check and the process harness")
     expected_paths = set()
-    for argv in plan:
-        for argument in argv:
+    for step in plan:
+        for argument in step["argv"]:
             path = Path(argument.split("=", 1)[-1])
             if path.parent == binary_dir:
                 expected_paths.add(path.name)
-    if release.name not in expected_paths or len(expected_paths) != 11:
-        raise ValueError(f"Unexpected caller input inventory: {sorted(expected_paths)}")
+    if release.name not in expected_paths or len(expected_paths) != 13:
+        raise ValueError(f"Unexpected execution input inventory: {sorted(expected_paths)}")
     debug = release.with_name(release_under_test.LINUX_DEBUG_FILE)
     if debug.is_file():
         expected_paths.add(debug.name)
@@ -133,16 +135,32 @@ def main():
                 tar.add(binary_dir / name, arcname=name, recursive=False)
         print(f"Slim fixture archive (measured locally): {thin_archive.stat().st_size} bytes", flush=True)
         direct_log = scratch / "direct.log"
-        format_status, format_time = command(plan[0])
-        if format_status:
-            raise SystemExit(format_status)
-        direct, direct_time = command(plan[1], log=direct_log)
+        direct_time = 0
+        direct = 0
+        unit_results = []
+        for index, step in enumerate(plan):
+            argv = step["argv"]
+            if step["test_protocol"]:
+                result = store_shards.execute(argv[0], argv[1:], os.environ.copy(), 300,
+                                              "execution OS unit tests", test_timeout=300)
+                store_shards.report(result)
+                unit_results = result.tests
+                direct |= result.status
+                direct_time += result.seconds
+            else:
+                status, elapsed = command(argv, log=direct_log if index == len(plan) - 1 else None)
+                direct |= status
+                direct_time += elapsed
         cases = case_results(original_log)
         same_cases = bool(cases) and cases == case_results(direct_log)
+        counts = re.search(r"(\d+)/(\d+) tests passed", original_log.read_text())
+        same_units = counts is not None and tuple(map(int, counts.groups())) == (
+            sum(state == "OK" for _, _, state in unit_results), len(unit_results))
         print(json.dumps({"setup_config_seconds": configure_time, "original_seconds": original_time,
-                          "direct_seconds": direct_time + format_time, "original_exit": original,
-                          "direct_exit": direct, "same_case_results": same_cases, "cases": cases}), flush=True)
-        if original or direct or not same_cases:
+                          "direct_seconds": direct_time, "original_exit": original,
+                          "direct_exit": direct, "same_case_results": same_cases, "cases": cases,
+                          "same_unit_results": same_units, "unit_results": unit_results}), flush=True)
+        if original or direct or not same_cases or not same_units:
             raise SystemExit(1)
     finally:
         shutil.rmtree(binary_dir)

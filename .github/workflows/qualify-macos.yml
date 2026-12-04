@@ -1,4 +1,4 @@
-name: Compare the verified Linux caller handoff
+name: Compare the verified Linux execution-process handoff
 'on': workflow_dispatch
 permissions:
   contents: read
@@ -6,7 +6,7 @@ permissions:
 cache-mode: read
 jobs:
   compare:
-    if: ${{ github.ref == 'refs/heads/codex/ci-verified-caller-replay-20261204' }}
+    if: ${{ github.ref == 'refs/heads/codex/ci-verified-execution-replay-20261204' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -27,7 +27,7 @@ jobs:
           compiled: 'true'
           publish-caches: 'false'
       - uses: ./.github/actions/darwin-tmpdir
-      - name: Compare the original and execution-only caller partitions
+      - name: Compare the original and execution-only process partitions
         env:
           GH_TOKEN: ${{ github.token }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/caller-failures
