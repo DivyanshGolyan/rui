@@ -10,7 +10,7 @@ import check  # noqa: E402
 
 class FormalModelsTest(unittest.TestCase):
     def test_models_hold_findings_stand_and_mutations_fail(self):
-        self.assertEqual([], check.failures())
+        self.assertEqual([], check.failures(workers=2))
 
 
 if __name__ == "__main__":
