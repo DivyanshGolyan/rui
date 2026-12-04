@@ -124,6 +124,21 @@ rui action allow --store "$STORE" --session "$SESSION" --action ACTION_ID
 
 To reject it, run `rui action deny` with the same options.
 
+## Read an Action
+
+Use the Action ID from the receipt to inspect its state, published values, and saved final result.
+Set `ACTION` to that ID and use the owning Session and Store.
+
+```sh
+rui action read --store "$STORE" --session "$SESSION" --action "$ACTION"
+```
+
+When `final.window.more` is true, repeat the command with `--offset` set to `final.window.next` to read the next window of saved text.
+When `values.more` is true, use `--after` with `values.next` to read the next page of values.
+These cursors are independent.
+The command returns the data available at the time of the read and leaves it available for later reads.
+Rui delivers background results to the Session automatically, so the agent can wait for new input without polling.
+
 ## Recover from a lost reply
 
 If a command loses its reply or exits nonzero, Rui may still have accepted the work.
@@ -152,6 +167,21 @@ The other Session replies with `message_agent`.
 An agent can label its own Session: `rui session configure --store "$RUI_STORE" --session "$RUI_ADDRESS" --label "Fix the flaky resize test"`.
 `--label ""` clears it.
 A Label is display text: it never addresses a Session or reaches the model.
+
+### Publish progress from Bash
+
+A script running inside the Bash tool can send progress to its Session by piping UTF-8 text into `rui action publish`.
+The command takes up to 16 KiB of text per value and uses the Action's sender credentials from the Bash environment.
+
+```sh
+printf '%s' 'Waiting for a build slot' | rui action publish --key waiting
+```
+
+Give each new update a distinct key, such as `running` after the script acquires the slot.
+Retry a publication with the same key and text to avoid sending it twice.
+For a background Action, Rui delivers these values to the agent as new input.
+Use `rui action read` to inspect the saved values.
+Ordinary Bash stdout and stderr are captured for the final result.
 
 ## Watch Sessions
 
