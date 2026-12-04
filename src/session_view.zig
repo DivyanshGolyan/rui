@@ -1550,13 +1550,69 @@ test "an ending's place is quiet and joined after its words" {
 
 pub const Fold = union(enum) { none, closed, open: *tool_fold.Output };
 
+const FeedActivity = struct {
+    presentation: union(enum) {
+        tool: *const protocol.ToolPresentation,
+        received: *const protocol.ActivityItem.Message,
+    },
+    content: ?*const content_value.Value = null,
+
+    fn from(value: *const protocol.ActivityItem.Value) ?FeedActivity {
+        return switch (value.*) {
+            .tool_result => |*result| .{ .presentation = .{ .tool = &result.presentation }, .content = &result.content },
+            .hosted_call => |*hosted| .{ .presentation = .{ .tool = &hosted.presentation } },
+            .received => |*message_| switch (message_.origin) {
+                .peer => .{ .presentation = .{ .received = message_ } },
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    fn joinsGroup(self: FeedActivity) bool {
+        return switch (self.presentation) {
+            .received => true,
+            .tool => |presentation| switch (presentation.sign) {
+                .finished, .sent, .failed, .stopped => true,
+                .needs_you, .active => false,
+            },
+        };
+    }
+
+    fn tight(self: FeedActivity) bool {
+        return switch (self.presentation) {
+            .tool => |presentation| presentation.code.packs(),
+            .received => true,
+        };
+    }
+};
+
+pub const Rendered = struct {
+    tight: bool,
+    joins_group: bool,
+};
+
+const Projection = struct {
+    activity: ?FeedActivity,
+    row: Rendered,
+
+    fn from(value: *const protocol.ActivityItem.Value) Projection {
+        const activity = FeedActivity.from(value);
+        return .{
+            .activity = activity,
+            .row = .{
+                .tight = if (activity) |a| a.tight() else switch (value.*) {
+                    .admission, .received, .user => |message_| message_.origin == .peer,
+                    else => false,
+                },
+                .joins_group = if (activity) |a| a.joinsGroup() else false,
+            },
+        };
+    }
+};
+
 pub fn tight(value: protocol.ActivityItem.Value) bool {
-    return switch (value) {
-        .tool_result => |result| result.presentation.code.packs(),
-        .hosted_call => |hosted| hosted.presentation.code.packs(),
-        .admission, .received, .user => |message_| message_.origin == .peer,
-        .assistant, .call, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call, .instruction, .skill, .agents_md => false,
-    };
+    return Projection.from(&value).row.tight;
 }
 
 pub fn gap(above: bool, below: bool, tool_pair: bool) bool {
@@ -1568,23 +1624,53 @@ pub fn visibleMessage(value: protocol.ActivityItem.Message) bool {
 }
 
 pub fn render(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !bool {
-    return renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold);
+    _ = try renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold);
+    return false;
 }
 
-pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !bool {
+pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !Rendered {
+    const projection = Projection.from(&item.value);
+    const row = projection.row;
     switch (item.value) {
-        .admission, .received, .user => |value| if (!visibleMessage(value)) return false,
+        .admission, .received, .user => |value| if (!visibleMessage(value)) return .{ .tight = false, .joins_group = false },
         else => {},
+    }
+    if (projection.activity) |projected| {
+        if (projected.content) |body| switch (fold) {
+            .closed => {},
+            .open => |output| {
+                output.* = .{};
+                try content(reads, scratch, item, body.*, output);
+            },
+            .none => {
+                const Discard = struct {
+                    pub fn feed(_: *@This(), _: []const u8) !void {}
+                };
+                var discard: Discard = .{};
+                try content(reads, scratch, item, body.*, &discard);
+            },
+        };
+        switch (projected.presentation) {
+            .tool => |presentation| {
+                if (projected.content == null) try sink.feed(tool_fold.row_marker);
+                try toolHeadingWith(presentation.*, sink, colour, projected.content != null and fold != .none);
+                if (projected.content != null and fold == .open) try fold.open.finish(sink);
+            },
+            .received => |received| {
+                try peerLine(sink, received.origin.peer, received.admitted_at);
+            },
+        }
+        return row;
     }
     switch (item.value) {
         .admission => |value| {
             _ = value;
             _ = held;
-            return false;
+            return row;
         },
         .received => |value| try messageWith(reads, scratch, item, value, .none, sink, colour),
         .user => |value| {
-            if (value.origin != .person) return false;
+            if (value.origin != .person) return row;
             try messageWith(reads, scratch, item, value, .none, sink, colour);
         },
         .assistant => |assistant| {
@@ -1594,30 +1680,9 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             try answer.finish();
             if (assistant.content.length != 0) try Text.writeBody(sink, "\n");
         },
-        .tool_result => |result| {
-            switch (fold) {
-                .closed => {},
-                .open => |output| {
-                    output.* = .{};
-                    try content(reads, scratch, item, result.content, output);
-                },
-                .none => {
-                    const Discard = struct {
-                        pub fn feed(_: *@This(), _: []const u8) !void {}
-                    };
-                    var discard: Discard = .{};
-                    try content(reads, scratch, item, result.content, &discard);
-                },
-            }
-            try toolHeadingWith(result.presentation, sink, colour, fold != .none);
-            if (fold == .open) try fold.open.finish(sink);
-        },
-        .hosted_call => |hosted| {
-            try sink.feed(tool_fold.row_marker);
-            try toolResult(hosted.presentation, sink, colour);
-        },
+        .tool_result, .hosted_call => unreachable,
         .turn_ended => |ended| {
-            if (ended.ending.sign() == .finished) return false;
+            if (ended.ending.sign() == .finished) return row;
             if (!std.mem.eql(u8, ended.session.slice(), reads.sessionId())) {
                 try agentEnded(sink, ended.session.slice(), ended.ending, ended.code.slice(), colour);
             } else try workEnded(sink, ended.ending, ended.code.slice(), provider, &ended.report, colour);
@@ -1632,7 +1697,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
         .session_changed => |change| try switched(sink, change, colour),
         inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
     }
-    return false;
+    return row;
 }
 
 fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protocol.ActivityItem, sink: anytype, colour: bool) !bool {

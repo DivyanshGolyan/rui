@@ -466,6 +466,8 @@ def fixture_summary(text, n, tool_count, answers="echo"):
         return ""
     if answers == "realistic" and re.search(r"relay to [0-9a-z]{6}", text):
         return "Peer message delivered."
+    if "peer exchange specimen" in text:
+        return "Sent the fixture reply."
     if answers == "realistic" and "long tool output" in text:
         return "Printed thirty-two numbered lines."
     if answers == "realistic":
@@ -611,6 +613,13 @@ def fixture_main(args):
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}",
                     "printf 'CLIENT_MARK=%s\\n' \"${CLIENT_MARK-unset}\"; printf 'HOST_SECRET=%s\\n' \"${HOST_SECRET-unset}\"; command -v brew || echo 'brew: not found'; "
                     "printf 'PATH=%s\\n' \"$PATH\"", "Show the environment")])
+            elif user_text and "peer exchange specimen" in user_text:
+                from peer_integration import sender_of
+                sender = sender_of(request)
+                kind = "peer-exchange"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    ("message_agent", f"c{n}", json.dumps({"id": sender, "text": "Fixture reply."})),
+                ])
             elif user_text and (relay := re.search(r"relay to ([0-9a-z]{6})", user_text)):
                 kind = "relay"
                 payload = fixture.sse_tool_calls(f"r{n}", [("message_agent", f"c{n}", json.dumps(

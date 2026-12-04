@@ -26,6 +26,32 @@
       "expect_regex": ["(?m)^.* {4}✓ Open example\\.com/fixture"]
     },
     {
+      "name": "fold-peer-exchange",
+      "note": "Incoming and outgoing peer messages appear in one activity group",
+      "open": "Peer exchange witness",
+      "cast": [
+        {
+          "label": "Fixture sender",
+          "workspace": "code/peer",
+          "mode": "bypass",
+          "messages": ["Ready."]
+        },
+        {
+          "label": "Peer exchange witness",
+          "workspace": "code/peer",
+          "mode": "bypass",
+          "sender": "Fixture sender",
+          "messages": ["Run the peer exchange specimen."]
+        }
+      ],
+      "steps": [
+        {"wait": "2 steps"},
+        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"wait": "Messaged Fixture sender"}
+      ],
+      "expect": ["▾ 2 steps", "← Received message from Fixture sender", "› → Messaged Fixture sender"]
+    },
+    {
       "name": "empty-answer-after-tools",
       "note": "A completed zero-byte answer takes no row after the closed tool group",
       "open": "Check empty answer spacing",
