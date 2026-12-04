@@ -4500,6 +4500,50 @@
       ]
     },
     {
+      "name": "timer-approval",
+      "note": "The built-in timer asks for normal Action approval with its exact interval and reminder",
+      "open": "Review the hourly timer",
+      "cast": [
+        {
+          "label": "Review the hourly timer",
+          "workspace": "code/rui",
+          "mode": "ask",
+          "messages": [
+            "Request an hourly reminder with a timer consent check."
+          ],
+          "settle": "pending"
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Tool: timer"
+        },
+        {
+          "wait": "Check local CI."
+        },
+        {
+          "wait": "Allow once"
+        },
+        {
+          "wait": "Deny"
+        }
+      ],
+      "expect": [
+        "Tool: timer",
+        "\"interval_minutes\": 60",
+        "Check local CI.",
+        "Allow once",
+        "Deny"
+      ],
+      "absent": [
+        "Server:",
+        "enter sends"
+      ],
+      "absent_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[smhd]) *(?:{divider}.*)?$"
+      ]
+    },
+    {
       "name": "read-image-approval",
       "note": "Built-in image read awaiting approval; exact local path and no MCP server label",
       "open": "Review checkout image",

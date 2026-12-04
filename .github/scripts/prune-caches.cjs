@@ -16,9 +16,10 @@ module.exports = async function pruneCaches({github, context, core}) {
   candidates.sort((a, b) => b.created - a.created || b.cache.id - a.cache.id);
   const retained = new Set();
   const obsolete = [];
-  const compactedUnitTools = new Set(candidates
-    .filter(({cache, group}) => group === 'build/Linux-X64/compiled-unit' && cache.key.startsWith('rui-build-v5-'))
-    .map(({cache}) => toolIdentity(cache.key)));
+  const replacements = new Set(candidates
+    .filter(({cache, group}) => (group === 'build/Linux-X64/compiled-unit' && cache.key.startsWith('rui-build-v5-'))
+      || (group?.startsWith('runner/') && cache.key.startsWith('rui-runner-v3-')))
+    .map(({cache, group}) => `${group}@${toolIdentity(cache.key)}`));
   for (const {cache, pull, group} of candidates) {
     if (pull) {
       obsolete.push(cache);
@@ -29,8 +30,10 @@ module.exports = async function pruneCaches({github, context, core}) {
     // rolls out a runner image, jobs on either image restore only their own
     // identity.
     const tools = toolIdentity(cache.key);
-    if ((group === 'build/Linux-X64/compiled-unit' || group === 'partial/build/Linux-X64/compiled-unit')
-        && cache.key.startsWith('rui-build-v2-') && compactedUnitTools.has(tools)) {
+    const completeGroup = group.replace(/^partial\//, '');
+    const legacy = (completeGroup === 'build/Linux-X64/compiled-unit' && cache.key.startsWith('rui-build-v2-'))
+      || (completeGroup.startsWith('runner/') && cache.key.startsWith('rui-runner-v2-'));
+    if (legacy && replacements.has(`${completeGroup}@${tools}`)) {
       obsolete.push(cache);
       continue;
     }
@@ -59,7 +62,7 @@ module.exports = async function pruneCaches({github, context, core}) {
 // The native tool identity that build and build-runner keys carry after the
 // compiler version (.github/actions/setup/caches/action.yml).
 function toolIdentity(key) {
-  const match = /^rui-(?:build-v[2345]|runner-v2)-(?:Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-([a-f0-9]{64})-/.exec(key);
+  const match = /^rui-(?:build-v[2345]|runner-v[23])-(?:Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-([a-f0-9]{64})-/.exec(key);
   return match ? match[1] : null;
 }
 
@@ -82,7 +85,7 @@ function mainGroup(key) {
   }
   const reordered = /^rui-build-v2-(Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-[a-f0-9]{64}-([a-z][a-z0-9-]*)\.[a-f0-9]{64}-[a-f0-9]{64}$/.exec(key);
   if (reordered) return `build/${reordered[1]}/${reordered[2]}`;
-  const runner = /^rui-runner-v2-(Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-[a-f0-9]{64}-([a-f0-9]{16})-[a-f0-9]{64}$/.exec(key);
+  const runner = /^rui-runner-v[23]-(Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-[a-f0-9]{64}-([a-f0-9]{16})-[a-f0-9]{64}$/.exec(key);
   if (runner) return `runner/${runner[1]}/${runner[2]}`;
   const compiler = /^rui-compiler-(Linux-X64|macOS-ARM64)-0\.17\.[0-9]+$/.exec(key);
   if (compiler) return `compiler/${compiler[1]}`;
