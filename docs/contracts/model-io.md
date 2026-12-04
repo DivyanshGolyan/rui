@@ -1,8 +1,5 @@
 # Model requests and provider context
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Model requests, continuation and compaction
@@ -366,7 +363,6 @@ Replay rebuilds each item from its neutral form and bags, keeping absence versus
   An empty `summary` does not justify dropping the item; absent or empty `encrypted_content` fails `continuation_unavailable` for this binding.
 - Assistant `message`: `commentary`, `partial_answer` or `final_answer` phase is kept when present and never fabricated.
 - `compaction`: exact nonempty `encrypted_content`, private.
-
 
 Legacy reasoning `text` and `compaction_summary` variants are rejected pending replay evidence rather than normalized or dropped.
 Consequential variants close before acceptance: item/content type, role, phase, status, annotation variant, Action control.

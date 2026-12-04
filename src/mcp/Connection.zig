@@ -1,0 +1,593 @@
+const std = @import("std");
+const document = @import("../codecs/json_document.zig");
+const message = @import("message.zig");
+const reply = @import("reply.zig");
+const process = @import("stdio_process.zig");
+const Allocator = std.mem.Allocator;
+const Connection = @This();
+
+pub const Options = struct {
+    generation: u64,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    cwd: ?[*:0]const u8 = null,
+    client: message.Client,
+};
+
+pub const Ticket = struct { generation: u64, id: u64 };
+pub const Call = struct { name: []const u8, arguments: []const u8, caller: message.Caller };
+pub const Request = union(enum) { list: ?[]const u8, subscribe_tools, call: Call };
+pub const WriteProgress = enum { blocked, pending, sent, ended };
+pub const Notice = union(enum) { acknowledged: bool, tools_changed };
+pub const Failure = union(enum) {
+    eof,
+    read_error: std.posix.E,
+    write_error: std.posix.E,
+    invalid_frame,
+    frame_too_large,
+    buffer_full,
+    probe_timeout,
+    probe_rejected: i64,
+    probe_malformed,
+    unsupported_version,
+    cancelled,
+    server_cancelled,
+    partial_cancel,
+    shutdown,
+};
+pub const State = union(enum) { probing, ready, closed: Failure };
+pub const Delivery = enum { unsent, possibly_sent };
+pub const Loss = struct { delivery: Delivery, reason: Failure };
+pub const Completion = union(enum) { reply: OwnedReply, lost: Loss };
+
+pub const OwnedReply = struct {
+    allocator: Allocator,
+    id: u64,
+    bytes: []u8,
+    extent: reply.Extent,
+
+    pub fn answer(self: *const OwnedReply) reply.Answer {
+        return .{ .bytes = self.bytes, .id = self.id, .extent = self.extent };
+    }
+
+    pub fn deinit(self: *OwnedReply) void {
+        self.allocator.free(self.bytes);
+        self.* = undefined;
+    }
+};
+
+pub const max_frame_bytes = @import("result_text.zig").max_answer_bytes;
+const max_requests = 32;
+const max_request_id = (1 << 53) - 1;
+const max_owned_bytes = 2 * max_frame_bytes;
+const io_chunk = 4096;
+const io_budget = 16;
+const probe_timeout_ms = 10_000;
+const shutdown_grace_ms = 250;
+const reap_poll_ms = 50;
+
+const Kind = enum { discover, list, subscribe_tools, call };
+const Frame = struct {
+    allocation: []u8,
+    len: usize,
+    offset: usize = 0,
+};
+const Exchange = struct {
+    id: u64,
+    kind: Kind,
+    wait: union(enum) { outgoing: Frame, awaiting, completed: Completion },
+    subscription: enum { awaiting, refused, active } = .awaiting,
+    notice: ?Notice = null,
+    tools_changed: bool = false,
+};
+const Cancels = struct {
+    ids: [max_requests]u64 = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    offset: usize = 0,
+
+    fn push(self: *Cancels, id: u64) bool {
+        if (self.count == self.ids.len) return false;
+        self.ids[(self.head + self.count) % self.ids.len] = id;
+        self.count += 1;
+        return true;
+    }
+
+    fn pop(self: *Cancels) void {
+        self.head = (self.head + 1) % self.ids.len;
+        self.count -= 1;
+        self.offset = 0;
+    }
+};
+const Retirement = struct {
+    phase: enum { eof, term, kill } = .eof,
+    due_ms: u64,
+};
+
+gpa: Allocator,
+child: process.Child,
+generation: u64,
+client: message.Client,
+probe_due_ms: u64,
+status: State,
+retirement: ?Retirement,
+next_id: u64,
+exchanges: [max_requests]?Exchange,
+cancels: Cancels,
+owned_bytes: usize,
+inbound: std.ArrayList(u8),
+// stderr is diagnostic data. Keep a prefix and keep draining after it is full.
+diagnostic: [4096]u8 = undefined,
+diagnostic_len: usize,
+
+pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
+    const self = try gpa.create(Connection);
+    errdefer gpa.destroy(self);
+    const name = try gpa.dupe(u8, options.client.name);
+    errdefer gpa.free(name);
+    const version = try gpa.dupe(u8, options.client.version);
+    errdefer gpa.free(version);
+    self.gpa = gpa;
+    self.generation = options.generation;
+    self.client = .{ .name = name, .version = version };
+    self.probe_due_ms = now_ms +| probe_timeout_ms;
+    self.status = .probing;
+    self.retirement = null;
+    self.next_id = 1;
+    @memset(&self.exchanges, null);
+    self.cancels = .{};
+    self.owned_bytes = 0;
+    self.inbound = .empty;
+    self.diagnostic_len = 0;
+    const probe: message.Discover = .{ .client = self.client, .id = self.next_id };
+    const frame = try self.encode(probe);
+    errdefer self.release(frame.allocation);
+    self.child = try .start(.{ .argv = options.argv, .envp = options.envp, .cwd = options.cwd });
+    _ = self.insert(&self.exchanges[0], .discover, frame);
+    return self;
+}
+
+pub fn deinit(self: *Connection) void {
+    self.child.deinit();
+    for (&self.exchanges) |*slot| {
+        if (slot.*) |*exchange| switch (exchange.wait) {
+            .outgoing => |frame| self.release(frame.allocation),
+            .completed => |*completion| switch (completion.*) {
+                .reply => |*owned| owned.deinit(),
+                .lost => {},
+            },
+            .awaiting => {},
+        };
+    }
+    self.inbound.deinit(self.gpa);
+    self.gpa.free(self.client.name);
+    self.gpa.free(self.client.version);
+    self.gpa.destroy(self);
+}
+
+pub fn state(self: *const Connection) State {
+    return self.status;
+}
+
+pub fn stderr(self: *const Connection) []const u8 {
+    return self.diagnostic[0..self.diagnostic_len];
+}
+
+pub fn isReaped(self: *const Connection) bool {
+    return self.retirement == null and self.status == .closed;
+}
+
+pub fn hasTickets(self: *const Connection) bool {
+    for (self.exchanges) |slot| if (slot) |exchange| {
+        if (exchange.kind != .discover) return true;
+    };
+    return false;
+}
+
+pub fn wakeAt(self: *const Connection) ?u64 {
+    if (self.retirement) |retirement| return retirement.due_ms;
+    return if (self.status == .probing) self.probe_due_ms else null;
+}
+
+/// Snapshot for the event loop. A disabled slot has fd -1. Rebuild after each step.
+pub fn pollfds(self: *const Connection) [3]std.posix.pollfd {
+    return .{
+        self.child.pollfd(.input, self.nextWrite() != null),
+        self.child.pollfd(.output, self.status != .closed),
+        self.child.pollfd(.diagnostic, self.status != .closed),
+    };
+}
+
+/// Queueing copies the wire bytes. Call arguments are the validated, split MCP tool arguments.
+pub fn queue(self: *Connection, request: Request) !Ticket {
+    if (self.status != .ready) return error.ConnectionNotReady;
+    if (self.next_id > max_request_id) return error.RequestIdsExhausted;
+    const slot = for (&self.exchanges) |*entry| {
+        if (entry.* == null) break entry;
+    } else return error.QueueFull;
+    const id = self.next_id;
+    return switch (request) {
+        .list => |cursor| self.insert(slot, .list, try self.encode(message.List{ .client = self.client, .id = id, .cursor = cursor })),
+        .subscribe_tools => self.insert(slot, .subscribe_tools, try self.encode(message.Listen{ .client = self.client, .id = id })),
+        .call => |call| call: {
+            if (call.arguments.len > max_frame_bytes) return error.FrameTooLarge;
+            const args = std.mem.trim(u8, call.arguments, " \t\r\n");
+            try document.check(args);
+            if (document.kind(args) != .object) return error.InvalidArguments;
+            break :call self.insert(slot, .call, try self.encode(message.Call{
+                .client = self.client,
+                .id = id,
+                .name = call.name,
+                .arguments = args,
+                .caller = call.caller,
+            }));
+        },
+    };
+}
+
+fn encode(self: *Connection, body: anytype) !Frame {
+    const len = body.length();
+    if (len > max_frame_bytes) return error.FrameTooLarge;
+    const allocated = try self.reserve(len + 1);
+    errdefer self.release(allocated);
+    var writer: std.Io.Writer = .fixed(allocated);
+    try body.write(&writer);
+    const count = compactLine(allocated[0..len]);
+    // Shared encoders keep the original HTTP JSON spelling. Only stdio drops
+    // line breaks outside strings, before appending its frame delimiter.
+    if (std.mem.indexOfAny(u8, allocated[0..count], "\r\n") != null) return error.InvalidFrame;
+    allocated[count] = '\n';
+    return .{ .allocation = allocated, .len = count + 1 };
+}
+
+fn compactLine(bytes: []u8) usize {
+    if (std.mem.indexOfAny(u8, bytes, "\r\n") == null) return bytes.len;
+    var in_string = false;
+    var escaped = false;
+    var out: usize = 0;
+    for (bytes) |byte| {
+        if (!in_string and (byte == '\r' or byte == '\n')) continue;
+        bytes[out] = byte;
+        out += 1;
+        if (escaped) {
+            escaped = false;
+        } else switch (byte) {
+            '"' => in_string = !in_string,
+            '\\' => escaped = in_string,
+            else => {},
+        }
+    }
+    return out;
+}
+
+fn insert(self: *Connection, slot: *?Exchange, kind: Kind, frame: Frame) Ticket {
+    const id = self.next_id;
+    self.next_id += 1;
+    slot.* = .{ .id = id, .kind = kind, .wait = .{ .outgoing = frame } };
+    return .{ .generation = self.generation, .id = id };
+}
+
+fn reserve(self: *Connection, count: usize) ![]u8 {
+    if (count > max_owned_bytes - self.owned_bytes) return error.QueueFull;
+    const bytes = try self.gpa.alloc(u8, count);
+    self.owned_bytes += count;
+    return bytes;
+}
+
+fn release(self: *Connection, bytes: []u8) void {
+    self.owned_bytes -= bytes.len;
+    self.gpa.free(bytes);
+}
+
+fn slotFor(self: *Connection, id: u64) ?*?Exchange {
+    for (&self.exchanges) |*slot| if (slot.*) |exchange| {
+        if (exchange.id == id) return slot;
+    };
+    return null;
+}
+
+fn fromTicket(self: *Connection, ticket: Ticket) ?*?Exchange {
+    return if (ticket.generation == self.generation) self.slotFor(ticket.id) else null;
+}
+
+const Output = union(enum) { cancel, exchange: usize };
+
+/// A partly written frame cannot be overtaken. A cancellation can pass frames
+/// that have never reached stdin, including an Action awaiting authorization.
+fn nextWrite(self: *const Connection) ?Output {
+    if (self.status == .closed) return null;
+    var oldest: ?usize = null;
+    for (&self.exchanges, 0..) |*slot, index| if (slot.*) |*exchange| {
+        if (exchange.wait != .outgoing) continue;
+        if (exchange.wait.outgoing.offset > 0) return .{ .exchange = index };
+        if (oldest == null or exchange.id < self.exchanges[oldest.?].?.id) oldest = index;
+    };
+    if (self.cancels.count != 0) return .cancel;
+    return .{ .exchange = oldest orelse return null };
+}
+
+pub fn mayAdvanceCall(self: *const Connection, ticket: Ticket) bool {
+    if (ticket.generation != self.generation) return false;
+    return switch (self.nextWrite() orelse return false) {
+        .cancel => false,
+        .exchange => |index| self.exchanges[index].?.kind == .call and self.exchanges[index].?.id == ticket.id,
+    };
+}
+
+/// The caller holds the Action dispatch handoff for each invocation. Queueing,
+/// polling, and stepping the connection cannot write any part of a call.
+pub fn advanceCall(self: *Connection, ticket: Ticket, now_ms: u64) WriteProgress {
+    const slot = self.fromTicket(ticket) orelse return .ended;
+    const exchange = &slot.*.?;
+    if (exchange.kind != .call) return .ended;
+    switch (exchange.wait) {
+        .awaiting => return .sent,
+        .completed => return .ended,
+        .outgoing => {},
+    }
+    if (!self.mayAdvanceCall(ticket)) return .blocked;
+    return self.writeExchange(exchange, now_ms);
+}
+
+fn writeExchange(self: *Connection, exchange: *Exchange, now_ms: u64) WriteProgress {
+    const frame = &exchange.wait.outgoing;
+    const remaining = frame.allocation[frame.offset..frame.len];
+    switch (self.child.write(remaining[0..@min(io_chunk, remaining.len)])) {
+        .bytes => |count| frame.offset += count,
+        .idle => return .blocked,
+        .failed => |code| {
+            self.retire(.{ .write_error = code }, now_ms);
+            return .ended;
+        },
+    }
+    if (frame.offset != frame.len) return .pending;
+    self.release(frame.allocation);
+    exchange.wait = .awaiting;
+    return .sent;
+}
+
+fn writeCancel(self: *Connection, now_ms: u64) void {
+    var bytes: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&bytes);
+    message.writeCancellation(&writer, self.cancels.ids[self.cancels.head]) catch unreachable;
+    writer.writeByte('\n') catch unreachable;
+    switch (self.child.write(writer.buffered()[self.cancels.offset..])) {
+        .bytes => |count| self.cancels.offset += count,
+        .idle => return,
+        .failed => |code| return self.retire(.{ .write_error = code }, now_ms),
+    }
+    if (self.cancels.offset == writer.buffered().len) self.cancels.pop();
+}
+
+/// Transfers a terminal reply (whose caller must deinit it) or the status of a
+/// request that ended before a complete response. A foreign ticket is inert.
+pub fn take(self: *Connection, ticket: Ticket) ?Completion {
+    const slot = self.fromTicket(ticket) orelse return null;
+    const exchange = &slot.*.?;
+    if (exchange.wait != .completed) return null;
+    const completion = exchange.wait.completed;
+    if (completion == .reply) self.owned_bytes -= completion.reply.bytes.len;
+    slot.* = null;
+    return completion;
+}
+
+pub fn takeNotice(self: *Connection, ticket: Ticket) ?Notice {
+    const slot = self.fromTicket(ticket) orelse return null;
+    const exchange = &slot.*.?;
+    if (exchange.notice) |notice| {
+        exchange.notice = null;
+        return notice;
+    }
+    if (!exchange.tools_changed) return null;
+    exchange.tools_changed = false;
+    return .tools_changed;
+}
+
+pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
+    const slot = self.fromTicket(ticket) orelse return;
+    const exchange = &slot.*.?;
+    switch (exchange.wait) {
+        .completed => {},
+        .outgoing => |frame| {
+            if (frame.offset == 0) self.lose(exchange, .cancelled) else self.retire(.partial_cancel, now_ms);
+        },
+        .awaiting => {
+            self.lose(exchange, .cancelled);
+            if (!self.cancels.push(ticket.id)) self.retire(.buffer_full, now_ms);
+        },
+    }
+}
+
+fn lose(self: *Connection, exchange: *Exchange, why: Failure) void {
+    const delivery: Delivery = switch (exchange.wait) {
+        .completed => return,
+        .awaiting => .possibly_sent,
+        .outgoing => |frame| outgoing: {
+            self.release(frame.allocation);
+            break :outgoing if (frame.offset == 0) .unsent else .possibly_sent;
+        },
+    };
+    exchange.wait = .{ .completed = .{ .lost = .{ .delivery = delivery, .reason = why } } };
+}
+
+pub fn shutdown(self: *Connection, now_ms: u64) void {
+    self.retire(.shutdown, now_ms);
+}
+
+fn retire(self: *Connection, why: Failure, now_ms: u64) void {
+    if (self.status == .closed) return;
+    self.status = .{ .closed = why };
+    self.child.close(.input);
+    self.child.close(.output);
+    self.child.close(.diagnostic);
+    self.cancels = .{};
+    self.inbound.clearAndFree(self.gpa);
+    for (&self.exchanges) |*slot| if (slot.*) |*exchange| {
+        self.lose(exchange, why);
+        if (exchange.kind == .discover) slot.* = null;
+    };
+    self.retirement = if (self.child.reap()) null else .{ .due_ms = now_ms +| shutdown_grace_ms };
+}
+
+fn reap(self: *Connection, now_ms: u64) void {
+    const closing = if (self.retirement) |*closing| closing else return;
+    if (self.child.reap()) {
+        self.retirement = null;
+        return;
+    }
+    if (now_ms < closing.due_ms) return;
+    closing.* = switch (closing.phase) {
+        .eof => term: {
+            self.child.signal(.TERM);
+            break :term .{ .phase = .term, .due_ms = now_ms +| shutdown_grace_ms };
+        },
+        .term => kill: {
+            self.child.signal(.KILL);
+            break :kill .{ .phase = .kill, .due_ms = now_ms +| reap_poll_ms };
+        },
+        .kill => .{ .phase = .kill, .due_ms = now_ms +| reap_poll_ms },
+    };
+}
+
+/// Advance bounded read work, one eligible control write, and child timers.
+/// The event loop supplies time and serializes all access to a generation.
+pub fn step(self: *Connection, now_ms: u64) void {
+    if (self.status == .closed) return self.reap(now_ms);
+    self.readDiagnostics();
+    self.readOutput(now_ms);
+    if (self.status == .closed) return;
+    if (self.status == .probing and now_ms >= self.probe_due_ms) return self.retire(.probe_timeout, now_ms);
+    switch (self.nextWrite() orelse return) {
+        .cancel => self.writeCancel(now_ms),
+        .exchange => |index| {
+            const exchange = &self.exchanges[index].?;
+            if (exchange.kind != .call) _ = self.writeExchange(exchange, now_ms);
+        },
+    }
+}
+
+fn readDiagnostics(self: *Connection) void {
+    var scratch: [io_chunk]u8 = undefined;
+    for (0..io_budget) |_| switch (self.child.read(.diagnostic, &scratch)) {
+        .bytes => |bytes| {
+            const copy = bytes[0..@min(bytes.len, self.diagnostic.len - self.diagnostic_len)];
+            @memcpy(self.diagnostic[self.diagnostic_len..][0..copy.len], copy);
+            self.diagnostic_len += copy.len;
+        },
+        .idle => return,
+        .eof, .failed => return self.child.close(.diagnostic),
+    };
+}
+
+fn readOutput(self: *Connection, now_ms: u64) void {
+    const exited = self.child.reap();
+    var scratch: [io_chunk]u8 = undefined;
+    for (0..io_budget) |_| switch (self.child.read(.output, &scratch)) {
+        .bytes => |bytes| if (!self.readLines(bytes, now_ms)) return,
+        .idle => {
+            if (exited) self.endRead(.eof, now_ms);
+            return;
+        },
+        .eof => return self.endRead(.eof, now_ms),
+        .failed => |code| return self.endRead(.{ .read_error = code }, now_ms),
+    };
+}
+
+fn readLines(self: *Connection, bytes: []const u8, now_ms: u64) bool {
+    var remaining = bytes;
+    while (remaining.len > 0) {
+        const lf = std.mem.indexOfScalar(u8, remaining, '\n');
+        const part = remaining[0 .. lf orelse remaining.len];
+        const kept = part[0..@min(part.len, max_frame_bytes - self.inbound.items.len)];
+        const needed = self.inbound.items.len + kept.len;
+        if (needed > self.inbound.capacity) {
+            const capacity = @min(max_frame_bytes, @max(needed, 2 * self.inbound.capacity));
+            self.inbound.ensureTotalCapacityPrecise(self.gpa, capacity) catch {
+                self.retire(.buffer_full, now_ms);
+                return false;
+            };
+        }
+        self.inbound.appendSliceAssumeCapacity(kept);
+        if (part.len != kept.len) {
+            self.endRead(.frame_too_large, now_ms);
+            return false;
+        }
+        const newline = lf orelse return true;
+        self.route(self.inbound.items, now_ms);
+        if (self.status == .closed) return false;
+        self.inbound.clearRetainingCapacity();
+        remaining = remaining[newline + 1 ..];
+    }
+    return true;
+}
+
+fn endRead(self: *Connection, why: Failure, now_ms: u64) void {
+    const bytes = self.inbound.items;
+    if (reply.stdioPrefixId(bytes)) |id| if (self.slotFor(id)) |slot| {
+        const exchange = &slot.*.?;
+        if (exchange.kind == .call and exchange.wait == .awaiting) _ = self.keepReply(exchange, bytes, .cut);
+    };
+    self.retire(why, now_ms);
+}
+
+fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
+    const frame = reply.readStdio(bytes) catch return self.retire(.invalid_frame, now_ms);
+    switch (frame) {
+        .ignored => {},
+        .response => |response| {
+            const slot = self.slotFor(response.id) orelse return;
+            const exchange = &slot.*.?;
+            if (exchange.wait != .awaiting) return;
+            if (exchange.kind == .discover) {
+                const content = switch (response.content) {
+                    .result => |result| result,
+                    .rpc_error => |failure| return self.retire(if (failure.code == -32022) .unsupported_version else .{ .probe_rejected = failure.code }, now_ms),
+                    .notification => unreachable,
+                };
+                switch (reply.discovery(content, message.protocol_version) catch return self.retire(.probe_malformed, now_ms)) {
+                    .supported => self.status = .ready,
+                    .unsupported => return self.retire(.unsupported_version, now_ms),
+                }
+                slot.* = null;
+                return;
+            }
+            if (exchange.kind == .subscribe_tools and response.content == .result and !reply.subscriptionEnded(response.content.result, response.id)) {
+                self.lose(exchange, .invalid_frame);
+                return;
+            }
+            if (!self.keepReply(exchange, bytes, .complete)) self.retire(.buffer_full, now_ms);
+        },
+        .acknowledged => |ack| {
+            const exchange = self.subscriber(ack.id) orelse return;
+            if (exchange.subscription != .awaiting) return;
+            exchange.subscription = if (ack.tools) .active else .refused;
+            exchange.notice = .{ .acknowledged = ack.tools };
+        },
+        .tools_changed => |id| {
+            const exchange = self.subscriber(id) orelse return;
+            if (exchange.subscription == .active) exchange.tools_changed = true;
+        },
+        .cancelled => |id| {
+            const exchange = self.subscriber(id) orelse return;
+            self.lose(exchange, .server_cancelled);
+        },
+    }
+}
+
+fn subscriber(self: *Connection, id: u64) ?*Exchange {
+    const slot = self.slotFor(id) orelse return null;
+    const exchange = &slot.*.?;
+    return if (exchange.kind == .subscribe_tools and exchange.wait == .awaiting) exchange else null;
+}
+
+fn keepReply(self: *Connection, exchange: *Exchange, bytes: []const u8, extent: reply.Extent) bool {
+    const copy = self.reserve(bytes.len) catch return false;
+    @memcpy(copy, bytes);
+    exchange.wait = .{ .completed = .{ .reply = .{
+        .allocator = self.gpa,
+        .id = exchange.id,
+        .bytes = copy,
+        .extent = extent,
+    } } };
+    return true;
+}

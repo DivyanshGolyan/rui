@@ -1,8 +1,5 @@
 # Tools, execution, and recovery
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Model output, tools and permission
@@ -380,9 +377,7 @@ Timeout and retry values live in the [resource table](resources.md#resources-sto
 A crash after Attempt commit but before the result commits leaves an admitted Attempt without a saved result; committed facts cannot tell launch, run or exit apart, so Bash receives an indeterminate result and is never automatically replayed.
 After the result commits, it is authoritative even if cleanup is unfinished.
 
-
 ## Required evidence
-
 
 ### Execution, retries and permission
 
@@ -417,7 +412,6 @@ After the result commits, it is authoritative even if cleanup is unfinished.
 | [Bash environment](#bash-environment): first Bash sees the sending terminal's environment led by this `rui`, without Host variables or `RUI_` names; a later terminal switches it; peer deliveries never displace it; every order of offers keeps the highest rank; oversize or malformed environments are refused | `bash_environment_integration.py`, Store and register unit tests | Linux; the macOS system `PATH`, live terminals and the fallback after a Host restart are lane or unit evidence only |
 | Evidence layers | `test-logic`, `bash-owner-integration`, `bash-lifecycle-integration` | No reruns to pass |
 | [Frozen catalog and permission mode](#authorizing-exact-actions); exact `bash`/`none` CLI and `["bash"]`/`[]` wire arrays; removed Edit and duplicate spellings reject | `human_cli_integration.py`, `dispatch_integration.py` | Public arrays and private SQLite masks remain distinct representations |
-
 
 ### Exact Edit
 

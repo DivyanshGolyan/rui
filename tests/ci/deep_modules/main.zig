@@ -147,12 +147,15 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
     const stale: []const Allow.Entry = if (scope == null) verdict.stale else &.{};
 
     var printed: usize = 0;
+    var new_lints: std.EnumSet(Diagnostic.Lint) = .empty;
     for (diagnostics) |d| {
         if (!options.all and !isListed(verdict.new, d)) continue;
         if (printed > 0) try out.writeAll("\n");
         try Report.render(out, d);
         printed += 1;
+        if (isListed(verdict.new, d)) new_lints.insert(d.lint);
     }
+    try Report.advice(out, new_lints);
     if (printed > 0 and stale.len > 0) try out.writeAll("\n");
     for (stale) |entry| try out.print("remove stale allowance: {s} {s}\n", .{ entry.lint.name(), entry.key });
     try Report.summary(out, verdict.new.len, diagnostics.len - verdict.new.len, stale.len);

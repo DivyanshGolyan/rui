@@ -65,7 +65,7 @@ def file_access_tracer():
 
 # sun_path holds 104 bytes on Darwin and 108 on Linux, the NUL included. Every fixture
 # refuses a path of UNIX_PATH_LIMIT bytes or more on every platform, so a Linux run
-# fails where Darwin would refuse the bind or connect (#1948). See docs/verification/testing.md.
+# fails where Darwin would refuse the bind or connect (#1948).
 UNIX_PATH_LIMIT = 104
 
 
