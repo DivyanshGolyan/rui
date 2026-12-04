@@ -141,6 +141,8 @@ def store_boundary(root):
                 raise ValueError(f"{source} imports {target}; import {STORE_FACADE} instead")
             if target == STORE_FACADE and source.startswith(STORE_DIRECTORY):
                 raise ValueError(f"{source} imports {STORE_FACADE}; Store files import each other directly")
+            if source.startswith(STORE_DIRECTORY) and target.startswith("src/http/"):
+                raise ValueError(f"{source} imports {target}; the Store does not depend on HTTP")
 
 
 def store_access_sources(root):

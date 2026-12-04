@@ -794,6 +794,34 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     }
 }
 
+test "a model-list render neither records nor clears a refusal, however often it is read" {
+    const io = std.testing.io;
+    const providers_module = @import("providers.zig");
+    const catalog = @import("model_catalog.zig");
+    const work = connection.Name.parse("work").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
+    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    defer lists.deinit();
+    var usage: ConnectionUsage = .init(io);
+    const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
+    const marked = "\"refused\":[\"work\"]";
+    var bytes: [8192]u8 = undefined;
+
+    usage.begin(work, 1);
+    for (0..2) |_| {
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), marked) == null);
+    }
+    usage.refuseModel(work, "gpt-6-sol", 1);
+    for (0..2) |_| {
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), marked) != null);
+    }
+}
+
 test "a refresh observation names why a connection's model list could not be read, and only then" {
     const io = std.testing.io;
     const providers_module = @import("providers.zig");
