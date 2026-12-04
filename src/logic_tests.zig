@@ -123,6 +123,7 @@ const cores = .{
     .{ "mcp/listen.zig", @import("mcp/listen.zig") },
     .{ "mcp/message.zig", @import("mcp/message.zig") },
     .{ "mcp/post.zig", @import("mcp/post.zig") },
+    .{ "mcp/reconnect.zig", @import("mcp/reconnect.zig") },
     .{ "mcp/relist.zig", @import("mcp/relist.zig") },
     .{ "mcp/reply.zig", @import("mcp/reply.zig") },
     .{ "mcp/result_parts.zig", @import("mcp/result_parts.zig") },
@@ -230,6 +231,8 @@ const cores = .{
     .{ "testing/say_text.zig", @import("testing/say_text.zig") },
     .{ "theme.zig", @import("theme.zig") },
     .{ "ticket_ledger.zig", @import("ticket_ledger.zig") },
+    .{ "timer_arguments.zig", @import("timer_arguments.zig") },
+    .{ "timer_interval.zig", @import("timer_interval.zig") },
     .{ "tool_digests_generated.zig", @import("tool_digests_generated.zig") },
     .{ "tool_fold.zig", @import("tool_fold.zig") },
     .{ "tool_line.zig", @import("tool_line.zig") },
@@ -327,7 +330,8 @@ test "functional cores stay within the core boundary" {
 }
 
 fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
-    @setEvalBranchQuota(cores.len * 1_000);
+    // The boundary test builds a list of all registered paths for each core.
+    @setEvalBranchQuota(4 * cores.len * cores.len);
     const directory = importer[0..if (std.mem.lastIndexOfScalar(u8, importer, '/')) |slash| slash + 1 else 0];
     var up: []const u8 = "";
     for (0..std.mem.count(u8, directory, "/")) |_| up = up ++ "../";

@@ -12,7 +12,6 @@ Capture releases each owner's DB resources before delivery, so a slow client hol
 Completeness covers the public profile, not every internal fact or one globally consistent instant.
 No report collection cap, pagination or cursor, hard capture deadline, section selector or successful partial report is permitted; scratch size is not a field limit.
 Slow delivery keeps its ordinary client capacity and scratch: no detached report queue, worker, payload copy or execution credit.
-Restart discards captures.
 Each reply window's socket-inactivity budget is 60 seconds.
 
 ### Public conversation content
@@ -43,13 +42,12 @@ Admission, stop and every terminal outcome claim the existing Session sequence i
 A Turn outcome's provenance is its terminal Turn's causing model Operation.
 Full, Current and exact Action inspection keep independent authorities.
 A frontend draws `sign` and `line` and never learns which tool wrote the row; a UI that cannot draw a link shows the peer's label or ID.
-A description's `"` shows as written, except in an exact command or field, where it is escaped.
+A description's `"` shows as written, as it does in a multiline exact command, and a one-line exact field escapes it.
 Later corruption confined to undisplayed payload bytes need not be detected by polling.
 Descriptions grant neither execution nor permission authority.
 The frontend commits the snapshot and its cursor together only after successful joined presentation.
 D219: a resolved `model_call` appears at its original admission position even within an earlier captured end, and a forward follower already past it must reread that range.
 Host wall-clock times order nothing and can repeat or step back.
-A `call` or `approval_requested` row's `description` is null for an unknown tool, for arguments no tool accepted, or for an app call.
 Core built-in tools never request permission.
 Forwarding never alters the child's row or backfills a captured ancestor feed prefix.
 `out_of_quota`'s `resets_at` is the provider's estimate, not a lock.
@@ -63,9 +61,7 @@ Search adds no Store format, index or SQL text matching.
 
 ### Tool and model lists
 
-An unlisted model runs with default limits.
 `known` describes catalog facts and does not establish credential access.
-Catalog and live lists never record or clear a model refusal.
 The refusal epoch advances lazily at that connection's next turn, so a sign-in change ends a refusal only then (an eager bump is deferred to the credential-change work).
 Each list fetch has its own stream beyond Active Capacity and reserves no model slot.
 A plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it; it never waits for a refresh or forces one on a 401, and without a usable sign-in the lease fails.
@@ -83,12 +79,11 @@ Each hit carries the Session reference, exact decimal-string `position` and `ord
 Open the hit through the existing public Activity reader for its Session. A tool call's exact content is its original arguments. The Activity row has its description.
 
 The Host returns the newest matching publications first. A continuation resumes below the last examined publication and excludes newer publications. A bounded search page can carry a continuation even when it has no hits.
+A call that names a linked Session uses that Session’s current label, or its reference if it has no label. The index marks such calls and each candidate uses one exact Activity read at its existing publication address. A call-inclusive page can examine up to 128 candidates, including linked calls whose current description does not match. Label changes affect calls reached on later pages without moving the cursor’s publication ceiling.
 `building` means the Host is indexing the initial history. `catching_up` on a ready page means newer Activity is still being indexed. `restart` asks the caller to start the query again after an index generation change. `unsupported` is the result on a MySQL Store.
 
 ### Work state and wait conditions
 
-`binding` says nothing by itself about completion and survives a terminal result.
-Only nonterminal accepted Messages carry `work`.
 An indexed `EXISTS` gates the `recovery` read, so a Message without recovery pays nothing and history never grows it.
 The Host serves the work state and the actions, nothing else about the work.
 A reader outside Zig derives what the state asks of the person from `actions.decide`, `state.kind` and, for `bash`, `approvals`.
@@ -135,13 +130,12 @@ Intake's ownership scales with simultaneous live exchanges, not dormant Sessions
 The former connection quotas and thread-per-connection model are not constraints; any cap, buffering or isolation machinery needs demonstrated resource and progress justification.
 Demand scaling promises neither unlimited memory nor throughput; genuine resource failures preserve exact uncertainty recovery.
 One local-work stack serves ordinary capture, reply production and cleanup; the other is reserved for stateful control service, and ordinary work cannot borrow it.
-Once `kind` is known, content the kind cannot carry fails before capture; before `kind`, at most three scalar content strings are captured.
+Once `kind` is known, content the kind cannot carry fails before capture; before `kind`, at most four content fields are captured, a Message's `text` or an Action's `value` with the `instructions`, `outputSchema` and `appTools` documents.
 Control service permits admission and durable acknowledgment, not a connection held until stop or cancellation completes.
 If admission is unavailable or the reply is lost, recover core controls with the original idempotency key and inputs.
 
 ### Live line
 
-A `X-Rui-Host-Instance` naming another instance is refused `host_instance_changed`.
 An idle line hears `failed` within a second.
 
 ### Live-control notification

@@ -1668,6 +1668,29 @@ test "CM-51 allowance numeric fields reject invalid and conflicting values witho
     try std.testing.expect(observed.secondary.minutes == .missing);
 }
 
+test "allowance field repeated with two different valid values stays invalid" {
+    var reactor: Reactor = undefined;
+    reactor.io = std.testing.io;
+    reactor.observation = .{};
+    reactor.listings = .initFill(null);
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    reactor.credentials = &credentials;
+    var transfer: Transfer = undefined;
+    transfer.reactor = &reactor;
+    transfer.timing = null;
+    transfer.headers = .{};
+    transfer.credential = null;
+    transfer.observe = &codecs.manifest(.@"openai-responses/2").observe;
+    transfer.allowance = null;
+    transfer.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
+    const fields = [_]http.Field{
+        .{ .name = "x-codex-primary-used-percent", .value = "4" },
+        .{ .name = "x-codex-primary-used-percent", .value = "5" },
+    };
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
+    try std.testing.expect(transfer.allowance.?.primary.used == .invalid);
+}
+
 test "CM-52 allowance Transfer start freezes native attempt and defaults off" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -302,8 +302,13 @@ def chat_info_open(master, timeout=15):
 
 def chat_info_frame(master, timeout=15):
     screen = chat_info_open(master, timeout)
-    panel_frame(master, lambda frame: "Copy last answer" not in frame, b"\x1b", timeout)
+    chat_info_close(master, timeout=timeout)
     return screen
+
+
+def chat_info_close(master, accept=lambda frame: True, timeout=15):
+    """Esc out of Chat info. Its action row reads "Copied" after a copy, so only a field row proves it closed."""
+    return panel_frame(master, lambda frame: "Allowed tools" not in frame and accept(frame), b"\x1b", timeout)
 
 
 def app_settings_open(master):

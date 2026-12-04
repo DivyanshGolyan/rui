@@ -2,7 +2,8 @@
 //! always asks for the alternate stack, so a stack overflow can still print a
 //! trace. A signal stack's pages become resident only if a signal uses them.
 //! Zig's own `signal_stack_size` would keep one in static TLS, which glibc
-//! zeroes for every thread, so `cli.zig` disables that and threads use these.
+//! zeroes for every thread, so both product roots disable it through
+//! `runtime_options.zig` and threads use these stacks.
 const std = @import("std");
 
 const size: usize = if (std.options.enable_segfault_handler) 1 << 18 else 0;

@@ -159,7 +159,7 @@ fn listsName(list: []const u8, name: []const u8) bool {
     return false;
 }
 
-const golden_tools = "bash find_tools message_agent read_transcript skill start_agent stop_action watch_github_pr web_search";
+const golden_tools = "bash find_tools message_agent read_transcript skill start_agent stop_action timer watch_github_pr web_search";
 
 fn choice(state: input.FieldState, text: []const u8) Choice {
     var value: Choice = .{ .state = state };
@@ -203,6 +203,11 @@ test "CM-39 default compaction trigger" {
     try std.testing.expectEqual(@as(u64, 900), compactionTrigger(&narrow, testName("codex"), "gpt-6.1-sol"));
 }
 
+test "default compaction trigger is the provider trigger when the window and price step allow more" {
+    const wide = [_]catalog.Entry{.{ .id = "unpriced-model", .context_window = 1000000, .efforts = .empty, .openai_listed = true }};
+    try std.testing.expectEqual(@as(u64, 244800), compactionTrigger(&wide, testName("codex"), "unpriced-model"));
+}
+
 fn creationFieldCases() !void {
     const models = [_]struct { id: []const u8, effort: ?[]const u8, compact: [3][]const u8 }{
         .{ .id = "gpt-6.1-sol", .effort = "low", .compact = .{ "244800", "244800", "244800" } },
@@ -223,7 +228,7 @@ fn creationFieldCases() !void {
             const compact = tokenField(compact_state, "00042");
             const resolved = resolve(catalog.shipped, .{
                 .creating = true,
-                .parent = if (has_parent) .{ .tools = "bash,find_tools,lookup,message_agent,read_transcript,skill,start_agent,stop_action,watch_github_pr,web_search", .permission_mode = .ask } else null,
+                .parent = if (has_parent) .{ .tools = "bash,find_tools,lookup,message_agent,read_transcript,skill,start_agent,stop_action,timer,watch_github_pr,web_search", .permission_mode = .ask } else null,
                 .provider = provider,
                 .model = model.id,
                 .can_read_images = false,
@@ -428,7 +433,7 @@ test "parent creation uses inherited provider for omitted compaction regardless 
         try std.testing.expectEqual(binding.saved_compact_at, compactionTrigger(catalog.shipped, binding.saved_provider, "gpt-6.2-astra"));
         const resolved = resolve(catalog.shipped, .{
             .creating = true,
-            .parent = .{ .tools = "bash,find_tools,message_agent,read_transcript,skill,start_agent,stop_action,watch_github_pr,web_search", .permission_mode = .bypass },
+            .parent = .{ .tools = "bash,find_tools,message_agent,read_transcript,skill,start_agent,stop_action,timer,watch_github_pr,web_search", .permission_mode = .bypass },
             .provider = testName("codex"),
             .model = "gpt-6.2-astra",
             .can_read_images = false,
@@ -527,10 +532,10 @@ fn toolProfileCases() !void {
         .{ .model = "unlisted-model", .accepts_images = true },
         .{ .model = "gpt-3.5-turbo-next", .accepts_images = true },
     };
-    const text_allowed = "bash find_tools message_agent read_transcript skill start_agent stop_action watch_github_pr web_search";
-    const image_allowed = "bash find_tools message_agent read_image read_transcript skill start_agent stop_action watch_github_pr web_search";
-    const parent_text = "bash,find_tools,message_agent,read_transcript,skill,start_agent,stop_action,watch_github_pr,web_search";
-    const parent_image = "bash,find_tools,message_agent,read_image,read_transcript,skill,start_agent,stop_action,watch_github_pr,web_search";
+    const text_allowed = "bash find_tools message_agent read_transcript skill start_agent stop_action timer watch_github_pr web_search";
+    const image_allowed = "bash find_tools message_agent read_image read_transcript skill start_agent stop_action timer watch_github_pr web_search";
+    const parent_text = "bash,find_tools,message_agent,read_transcript,skill,start_agent,stop_action,timer,watch_github_pr,web_search";
+    const parent_image = "bash,find_tools,message_agent,read_image,read_transcript,skill,start_agent,stop_action,timer,watch_github_pr,web_search";
     const mode = choice(.value, "ask");
     const effort = choice(.omitted, "");
     const compact = tokenField(.omitted, "");

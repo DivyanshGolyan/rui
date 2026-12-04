@@ -103,6 +103,13 @@ def generate_filtered(source):
     needle = "builtin.test_functions"
     if needle not in source:
         raise ValueError("Zig's test runner changed: review filtered test runs")
+    server_failure = """                    error.SkipZigTest => .skip,
+                    else => s: {
+"""
+    if source.count(server_failure) != 1:
+        raise ValueError("Zig's test runner changed: review filtered server failure diagnostics")
+    source = source.replace(server_failure, server_failure +
+                            '                        std.debug.print("FAIL ({t})\\n", .{err});\n')
     return source.replace(needle, "filteredTests()").rstrip() + r'''
 
 fn filteredTests() []const std.builtin.TestFn {

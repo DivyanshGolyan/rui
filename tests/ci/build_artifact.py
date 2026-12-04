@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import re
 import shutil
 import signal
 import stat
@@ -30,6 +31,10 @@ class Mismatch(ValueError):
 def digest(path):
     with open(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def executable_identity(path):
+    return [digest(path), stat.S_IMODE(path.stat().st_mode)]
 
 
 def git(*args):
@@ -220,17 +225,28 @@ def package(targets, destination, binaries=None, part="all", *, external_release
           f"{len(executables)} executable files")
 
 
-def unpack(archive, receipt, targets, *, external_release=False):
+def verify_compiled_origin(receipt, attempts):
     if ((receipt["run_id"], receipt["source_sha"]) != (int(os.environ["GITHUB_RUN_ID"]), git("rev-parse", "HEAD"))
-            or not 1 <= receipt["run_attempt"] <= int(os.environ["GITHUB_RUN_ATTEMPT"])):
+            or receipt["run_attempt"] not in attempts):
         raise Mismatch("Compiled origin differs: run, attempt or source SHA")
-    inputs = identity(targets, receipt["inputs"].get("part"), external_release)
-    if receipt["inputs"] != inputs:
-        changed = sorted(key for key in receipt["inputs"].keys() | inputs.keys()
-                         if receipt["inputs"].get(key) != inputs.get(key))
+
+
+def verify_compiled_identity(receipt, inputs, *, partial=False):
+    recorded = receipt["inputs"]
+    keys = inputs.keys() if partial else recorded.keys() | inputs.keys()
+    if changed := sorted(key for key in keys if key not in recorded or key not in inputs or recorded[key] != inputs[key]):
         raise Mismatch("Compiled identity differs: " + ", ".join(changed))
+
+
+def verify_compiled_digest(archive, receipt):
     if digest(archive) != receipt["archive"]:
         raise ValueError("Compiled archive digest mismatch")
+
+
+def unpack(archive, receipt, targets, *, external_release=False):
+    verify_compiled_origin(receipt, range(1, int(os.environ["GITHUB_RUN_ATTEMPT"]) + 1))
+    verify_compiled_identity(receipt, identity(targets, receipt["inputs"].get("part"), external_release))
+    verify_compiled_digest(archive, receipt)
     destinations = roots()
     if receipt["inputs"]["part"] == "unit":
         del destinations["packages"]
@@ -297,8 +313,7 @@ def verify(receipts, *, unit_only=False):
             for name in files:
                 path = Path(directory) / name
                 if not path.is_symlink() and path.stat().st_mode & 0o111:
-                    actual[str(PurePosixPath(label, path.relative_to(root)))] = [
-                        digest(path), stat.S_IMODE(path.stat().st_mode)]
+                    actual[str(PurePosixPath(label, path.relative_to(root)))] = executable_identity(path)
     if not actual or actual != expected:
         raise ValueError("Compiled executable identity mismatch")
 
@@ -342,8 +357,9 @@ def verified_zip(artifact_id, *, name=None):
             yield zipped, Path(directory)
 
 
-def fetch(artifact_id, targets, *, external_release=False):
-    with verified_zip(artifact_id) as (zipped, directory):
+@contextmanager
+def compiled_archive(artifact_id, *, name=None):
+    with verified_zip(artifact_id, name=name) as (zipped, directory):
         if sorted(zipped.namelist()) != ["compiled.json", "compiled.tar.gz"]:
             raise ValueError("Unexpected compiled artifact inventory")
         if zipped.getinfo("compiled.json").file_size > 1024 * 1024:
@@ -353,19 +369,51 @@ def fetch(artifact_id, targets, *, external_release=False):
         archive = directory / "compiled.tar.gz"
         with zipped.open("compiled.tar.gz") as incoming, archive.open("wb") as outgoing:
             shutil.copyfileobj(incoming, outgoing)
+        yield archive, receipt
+
+
+def fetch(artifact_id, targets, *, external_release=False):
+    with compiled_archive(artifact_id) as (archive, receipt):
         unpack(archive, receipt, targets, external_release=external_release)
     return receipt
+
+
+def restore_compiled_executable(artifact_id, name, attempt, member, destination):
+    """Restore one named executable on the same platform without the other build inputs."""
+    with compiled_archive(artifact_id, name=name) as (archive, receipt):
+        verify_compiled_origin(receipt, (attempt,))
+        verify_compiled_identity(receipt, dict(tree=git("rev-parse", "HEAD^{tree}"), system=platform.system(),
+                                               machine=platform.machine()), partial=True)
+        verify_compiled_digest(archive, receipt)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
+            staged = Path(temporary) / destination.name
+            with tarfile.open(archive, "r:gz") as bundle:
+                entry, = [entry for entry in bundle if entry.name == member]
+                if not entry.isfile():
+                    raise ValueError("Unsafe compiled file")
+                with bundle.extractfile(entry) as original, staged.open("xb") as output:
+                    shutil.copyfileobj(original, output)
+                staged.chmod(entry.mode & 0o777)
+            if executable_identity(staged) != receipt["executables"][member]:
+                raise ValueError("Compiled executable identity mismatch")
+            staged.replace(destination)
 
 
 def fetch_native_release(artifact_id, target, version, destination):
     if not artifact_id.isascii() or not artifact_id.isdecimal():
         raise ValueError("Invalid native release artifact ID")
-    name = f"rui-{version}-{target}"
     linux = target == "linux-x86_64"
-    archives = [f"{name}.tar.gz"]
-    if linux:
-        archives.insert(0, f"{name}-debug.tar.gz")
     with verified_zip(artifact_id, name=f"rui-{target}") as (zipped, _):
+        if version is None:
+            matches = [match[1] for entry in zipped.namelist()
+                       if (match := re.fullmatch(r"rui-(0\.\d+\.\d+)-" + re.escape(target) + r"\.tar\.gz", entry))]
+            if len(matches) != 1:
+                raise ValueError(f"Expected one release archive for {target}")
+            version = matches[0]
+        name = f"rui-{version}-{target}"
+        archives = [f"{name}.tar.gz"]
+        if linux:
+            archives.insert(0, f"{name}-debug.tar.gz")
         if sorted(zipped.namelist()) != archives:
             raise ValueError(f"Unexpected {target} release archive inventory")
         for archive in archives:

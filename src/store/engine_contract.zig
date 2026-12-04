@@ -1618,6 +1618,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try compactedTurn(&storage, &tmp, &meter, &replies);
     try coreTurn(&storage, &tmp, &meter, &replies);
     try mcpTurn(case, &meter, &replies);
+    try localRunnerTurn(case, &meter, &replies, .timer);
     try localRunnerTurn(case, &meter, &replies, .read_image);
     try localRunnerTurn(case, &meter, &replies, .github_pr_watch);
     try findTurn(&storage, &tmp, &meter, &replies);
@@ -1864,17 +1865,17 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
 }
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
-    const tool = if (runner == .read_image) "read_image" else "watch_github_pr";
-    const decoded = if (runner == .read_image) "{\"path\":\"image.png\"}" else "{\"url\":\"https://github.com/org/repo/pull/42\"}";
-    const encoded = if (runner == .read_image) "{\\\"path\\\":\\\"image.png\\\"}" else "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}";
+    const tool, const decoded, const encoded = switch (runner) {
+        .read_image => .{ "read_image", "{\"path\":\"image.png\"}", "{\\\"path\\\":\\\"image.png\\\"}" },
+        .github_pr_watch => .{ "watch_github_pr", "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
+        .timer => .{ "timer", "{\"interval_minutes\":1,\"message\":\"Reminder\"}", "{\\\"interval_minutes\\\":1,\\\"message\\\":\\\"Reminder\\\"}" },
+        else => unreachable,
+    };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const previous = meter.storage;
-    meter.storage = &storage;
-    defer meter.storage = previous;
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try completeConfiguration("budget-" ++ tool, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
     configure.configuration.tools = try .of(&.{tool});
@@ -1889,9 +1890,16 @@ fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *stor
     const selected = (try replies.keep(storage.nextAction(runner, .fromFree(1, false)))).?;
     const binding = (try replies.keep(storage.admitActionAttempt(selected, 1234, .{}))).?.permit.binding;
     var input: ActionExecutionInput = undefined;
-    meter.start();
+    var sample: RoundMeter = .{ .storage = &storage, .checked = meter.checked };
+    sample.start();
     try storage.readActionExecutionInput(runner, binding, &input);
-    try meter.stop(if (runner == .read_image) .readImageExecutionInput else .readGithubPrWatchExecutionInput);
+    try sample.stop(.readLocalExecutionInput);
+    const measured = sample.measured.get(.readLocalExecutionInput).?;
+    if (runner == .timer) {
+        meter.measured.set(.readLocalExecutionInput, measured);
+    } else if (meter.checked) {
+        try std.testing.expectEqual(meter.measured.get(.readLocalExecutionInput).?, measured);
+    }
     _ = replies.keep(&input);
 }
 

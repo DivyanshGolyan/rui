@@ -31,8 +31,7 @@ The [inspection contract](inspection.md#search-session-history) defines search s
 #### Configuration and input
 
 Addressed configuration does not probe existence, inherit the configuring agent's settings or apply creation defaults to an existing peer.
-`session send` requires an already configured Session; a later send failure does not undo accepted configuration.
-With no operands the legacy stdin-only capture stays byte-identical.
+A later send failure does not undo accepted configuration.
 Domain validation and saved rejection stay with the existing owners.
 
 #### Help and prerequisites
@@ -50,7 +49,6 @@ The static saved-code facts are replay-affecting and must not be silently reinte
 
 Nothing is cached or persisted as a Session phase, and there is no mutable last-activity order or second Session registry.
 `not_modified` is answered before any Store entry, lock or scratch and never while the Store is fenced.
-A filter change discards old rows, token and continuation before a fresh full traversal.
 Sessions are never deleted, so `created_seq` keeps creation order.
 Selective archive filters may scan the whole scope before finding eligible rows.
 Like the [history memo](model-io.md#history-memo), the change hint is derived, never durable and never read by recovery.
@@ -81,7 +79,7 @@ No automatic retry or fresh-key replacement follows from a failed process exit.
 The 100 ms cancellation quantum is not an end-to-end return bound.
 The Zig and TypeScript clients share one 60-second inactivity rule.
 Source-file and synchronous sink work are not preemptible.
-The selected terminal outcome outranks Session work, and terminal observations omit `work` rather than fabricate runnable work.
+The selected terminal outcome outranks Session work.
 The exact Action ID is the attention target, without periodic reminders.
 Current inspection and keyed observations are separate snapshots, and no reader substitutes a successor's result for the originally selected Message.
 Semantic JSON trades roughly five input traversals for fixed storage and independence from JSON field order.

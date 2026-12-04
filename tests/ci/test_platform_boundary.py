@@ -10,8 +10,9 @@ import unittest
 sys.path.insert(0, str(Path(__file__).parent))
 from platform_boundary import (bind_sites, build_violations,  # noqa: E402
                                flag_violations, host_socket_unlink_violations, mac_path, pty_close_violations, python_sites,
-                               quic_violations, self_executable_violations, shell_sites, sites, typescript_sites,
-                               unlistened_binds, violations, zig_sites)
+                               quic_violations, scratch_sync_violations, self_executable_violations, shell_sites, sites,
+                               system_proxy_violations, terminal_environment_violations, typescript_sites, unlistened_binds,
+                               violations, zig_sites)
 import build_files  # noqa: E402
 from select_tests import select  # noqa: E402
 
@@ -112,7 +113,7 @@ class PlatformBoundaryTest(unittest.TestCase):
     def test_process_observation_and_retirement_are_mac_sites(self):
         for source in ('const ps = "/bin/ps";', '_ = std.posix.system.flock(fd, 0);',
                        'platform.StoreLease.observe(io, store);',
-                       'client.upgradeGenerationRetired(a, b, c, d, e);',
+                       'rui_process_retired(pid, started, &retired);',
                        'const HostLifecycle = @import("HostLifecycle.zig"); HostLifecycle.activate(init);', 'rui_launch_detached_reported(a);',
                        'rui_process_generation(pid, &started);'):
             self.assertEqual(zig_sites(source), 1, source)
@@ -127,7 +128,7 @@ class PlatformBoundaryTest(unittest.TestCase):
                     ("HostLifecycle.zig", ("observe", "activate", "awaitRetirement")),
                     ("host_coordinator.zig", ("restart", "restartAll", "run")),
                     ("host_restart_all.zig", ("discover", "restart", "run")),
-                    ("host_identity.zig", ("generation", "peer", "snapshot")),
+                    ("host_identity.zig", ("generation", "peer", "retired", "snapshot")),
                     ("host_start.zig", ("spawn",))):
                 for method in methods:
                     for directory, prefix in (("src", ""), ("src/nested", "../")):
@@ -292,6 +293,24 @@ class PlatformBoundaryTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertTrue(found[0].startswith("src/os/spawn.zig: "), found)
 
+    def test_only_terminal_zig_reads_the_terminal_environment(self):
+        self.assertEqual(terminal_environment_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "terminal.zig").write_text('const c = variables.get("COLORTERM");\n')
+            (root / "src" / "Overview.zig").write_text(
+                'const s = env.get("WT_SESSION");\n'
+                '// variables.get("NO_COLOR")\n'
+                'test "x" {\n    _ = env.get("TERM");\n}\n'
+                'const d = "TERM_PROGRAM is read by terminal.zig";\n')
+            (root / "src" / "os").mkdir()
+            (root / "src" / "os" / "spawn.zig").write_text('const l = environ.get("LANG");\n')
+            found = terminal_environment_violations(root)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(found[0].startswith("src/Overview.zig:1: reads WT_SESSION "), found)
+        self.assertTrue(found[1].startswith("src/os/spawn.zig:1: reads LANG "), found)
+
     def test_only_the_endpoint_owner_unlinks_host_sockets(self):
         self.assertEqual(host_socket_unlink_violations(), [])
         with tempfile.TemporaryDirectory() as tmp:
@@ -313,6 +332,21 @@ class PlatformBoundaryTest(unittest.TestCase):
                          ["src/client.zig", "src/client.zig", "src/client.zig", "src/server.zig", "tests/integration/fixture.zig"])
         self.assertTrue(all("only src/host_endpoint.zig may unlink" in line for line in found), found)
 
+    def test_no_scratch_file_is_synced(self):
+        self.assertEqual(scratch_sync_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "named_scratch.zig").write_text("try file.sync(io);\n")
+            (root / "src" / "output_retention.zig").write_text(
+                '// fsync is not used here\nconst s = "F_FULLFSYNC";\n')
+            (root / "src" / "bash.zig").write_text("_ = std.c.fcntl(fd, F_FULLFSYNC);\n")
+            for name in ("wire_request.zig", "server_input_scratch.zig", "history_memo.zig"):
+                (root / "src" / name).write_text("const capture = io.async(read);\n")
+            (root / "src" / "provider.zig").write_text("try response.file.syncAll(io);\n")
+            found = scratch_sync_violations(root)
+        self.assertEqual([line.split(":")[0] for line in found], ["src/named_scratch.zig", "src/bash.zig", "src/provider.zig"])
+
     def test_build_inputs_name_no_http3_or_quic_dependency(self):
         self.assertEqual(quic_violations(), [])
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,6 +360,20 @@ class PlatformBoundaryTest(unittest.TestCase):
             (root / "build" / "unit.zig").write_text("// MsQuic\n")
             found = quic_violations(root)
         self.assertEqual([line.split(":")[0] for line in found], ["build.zig.zon", "build/unit.zig"], found)
+
+    def test_host_reads_no_system_proxy_configuration(self):
+        self.assertEqual(system_proxy_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "http.zig").write_text(
+                'const env = "https_proxy"; // SCDynamicStoreCopyProxies is not read here\n')
+            self.assertEqual(system_proxy_violations(root), [])
+            (root / "src" / "http.zig").write_text("const p = SCDynamicStoreCopyProxies(store);\n")
+            (root / "src" / "proxy.zig").write_text('const url = "http://x/wpad.dat";\nconst c = WinHttpGetIEProxyConfigForCurrentUser;\n')
+            found = system_proxy_violations(root)
+        self.assertEqual([line.split(":")[0] for line in found],
+                         ["src/http.zig", "src/proxy.zig", "src/proxy.zig"], found)
 
     def test_sites_outside_mac_paths_are_violations(self):
         self.assertEqual(violations({}), [])

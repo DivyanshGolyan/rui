@@ -12,6 +12,7 @@ on:
       - '.github/actions/setup/**'
       - '.github/workflows/cache-maintenance.yml'
       - 'tests/ci/historical_upgrade_artifact.py'
+      - 'tests/ci/native_transport_bundle.py'
       - '.github/scripts/prune-caches.cjs'
       - '.github/scripts/install-actionlint.sh'
   workflow_dispatch:
@@ -80,6 +81,9 @@ jobs:
         id: setup
         with:
           check-part: baseline
+      - uses: ./.github/actions/setup/transport-cache
+        id: transport
+        if: ${{ matrix.arch == 'x86_64' && runner.environment == 'github-hosted' }}
       - name: Warm pinned native dependencies for the CI baseline CPU
         id: compile
         # Cache timing: green 568 s, run 43433947643; minimum margin 120 s.
@@ -91,6 +95,17 @@ jobs:
           test "$(uname -m)" = "$EXPECTED_ARCH"
           zig build ci-dependency-seed -Dcpu=baseline --summary all
           echo "Native dependency cache baseline for $(git rev-parse HEAD) on $(uname -s)/$EXPECTED_ARCH." >> "$GITHUB_STEP_SUMMARY"
+      - name: Export only the pinned Linux transport inputs from the warm build
+        id: transport-export
+        if: ${{ steps.transport.outputs.key != '' && steps.transport.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: zig build ci-export-linux-transport -Dcpu=baseline "-Dci-export-linux-transport=$RUNNER_TEMP/rui-linux-transport" --summary failures
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ steps.transport-export.outcome == 'success' }}
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/rui-linux-transport
+          key: ${{ steps.transport.outputs.key }}
       - name: Save reusable caches even after failure
         if: ${{ always() }}
         uses: ./.github/actions/setup/caches

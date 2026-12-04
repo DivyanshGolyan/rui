@@ -447,6 +447,13 @@ pub const watch_github_pr_record: Record = .{
     .input_schema = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"maxLength\":256},\"account\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":39}},\"required\":[\"url\"],\"additionalProperties\":false}",
 };
 
+pub const timer_record: Record = .{
+    .name = "timer",
+    .owner = .rui,
+    .description = "Set a recurring reminder on this Host for up to 24 hours. The first reminder is due after interval_minutes. Each tick publishes message as an Action value. In the background the values arrive as new Session input. Use the usual Action background and stop controls. Late ticks may be skipped. The timer ends if the Host stops.",
+    .input_schema = @import("timer_arguments.zig").input_schema,
+};
+
 pub const read_image_record: Record = .{
     .name = "read_image",
     .owner = .rui,
@@ -467,13 +474,14 @@ pub const Runner = enum {
     mcp,
     provider,
     app,
+    timer,
 
     /// The offer comes from the frozen tool set of the model operation.
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
         return switch (self) {
             .bash => .{ .excerpt_bytes = max_result_excerpt_bytes, .retain = true },
             .mcp => .{ .excerpt_bytes = 10_000, .retain = bash_offered },
-            .read_image => .{ .excerpt_bytes = 0, .retain = false },
+            .read_image, .timer => .{ .excerpt_bytes = 0, .retain = false },
             .github_pr_watch => .{ .excerpt_bytes = 10_000, .retain = true },
             .core => .{ .excerpt_bytes = 0, .retain = false }, // Core pagers own their already-shaped windows.
             // An app result is model-facing text from the app, shaped like an MCP result.
@@ -485,7 +493,7 @@ pub const Runner = enum {
     pub fn beforeAdmissionStopText(self: Runner) []const u8 {
         return switch (self) {
             .bash => @import("bash_action_text.zig").stopped_before_admission,
-            .read_image, .github_pr_watch => @import("action_text.zig").stopped_before_admission,
+            .read_image, .github_pr_watch, .timer => @import("action_text.zig").stopped_before_admission,
             .mcp => @import("mcp_action_text.zig").stopped_before_admission,
             .app => @import("action_text.zig").stopped_before_admission,
             .core => @import("action_text.zig").stopped_before_admission,
@@ -498,6 +506,7 @@ pub const Runner = enum {
             .bash => @import("bash_action_text.zig").stopped_before_admission,
             .read_image => "Stopped before this image read completed.",
             .github_pr_watch => "Stopped before this pull request watch completed.",
+            .timer => "Stopped the recurring timer.",
             .mcp => result,
             .app => "Stopped before the app returned a result.",
             .core, .provider => unreachable,
@@ -509,6 +518,7 @@ pub const Runner = enum {
             .bash => @import("bash_action_text.zig").indeterminate,
             .read_image => "The Host stopped before saving this image read result. The read may have completed; it was not automatically repeated.",
             .github_pr_watch => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
+            .timer => "The Host stopped while this timer was running. The timer was not automatically restarted.",
             .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
             .core, .provider => unreachable,
@@ -663,6 +673,7 @@ pub const built_in_rows = std.enums.EnumArray(Tool, BuiltInRow).init(.{
     .stop_action = .{ .record = &stop_action_record, .runner = .core },
     .watch_github_pr = .{ .record = &watch_github_pr_record, .runner = .github_pr_watch },
     .web_search = .{ .record = &web_search_record, .runner = .provider },
+    .timer = .{ .record = &timer_record, .runner = .timer },
 });
 
 pub const CoreTool = blk: {
@@ -950,7 +961,7 @@ test "all result profiles fit the shared excerpt maximum" {
     inline for (std.meta.tags(Runner)) |runner| {
         switch (runner) {
             .provider => {}, // Provider calls do not use the Result route.
-            .bash, .mcp, .app, .read_image, .github_pr_watch, .core => {
+            .bash, .mcp, .app, .read_image, .github_pr_watch, .timer, .core => {
                 for ([_]bool{ false, true }) |offer| {
                     try std.testing.expect(runner.resultProfile(offer).excerpt_bytes <= max_result_excerpt_bytes);
                 }

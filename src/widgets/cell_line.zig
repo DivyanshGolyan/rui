@@ -46,17 +46,13 @@ pub fn paint(ctx: vxfw.DrawContext, surface: vxfw.Surface, text: []const u8, sta
 const Target = struct { surface: vxfw.Surface, row: u16, col: u16, style: vaxis.Style };
 
 fn walk(ctx: vxfw.DrawContext, text: []const u8, limit: u16, target: ?Target) Fit {
-    var iter = ctx.graphemeIterator(text);
+    var iter = ctx.fittingIterator(text, limit);
     var width: u16 = 0;
     var end: usize = 0;
     while (iter.next()) |part| {
-        const grapheme = part.bytes(text);
-        if (std.mem.indexOfAny(u8, grapheme, "\r\n") != null) break;
-        const cells = ctx.stringWidth(grapheme);
-        if (cells > limit - width) break;
-        if (target) |into| if (cells != 0) into.surface.writeCell(into.col + width, into.row, .{ .char = .{ .grapheme = grapheme, .width = @intCast(cells) }, .style = into.style });
-        width += @intCast(cells);
-        end += grapheme.len;
+        if (target) |into| if (part.width != 0) into.surface.writeCell(into.col + width, into.row, .{ .char = .{ .grapheme = part.text, .width = @intCast(part.width) }, .style = into.style });
+        width += @intCast(part.width);
+        end += part.text.len;
     }
     return .{ .text = text[0..end], .width = width };
 }
@@ -78,6 +74,23 @@ test "a cell line stops at a line end and before the first grapheme that does no
     try std.testing.expectEqualStrings("b", surface.readCell(4, 0).char.grapheme);
     try std.testing.expectEqualStrings(" ", surface.readCell(5, 0).char.grapheme);
     try std.testing.expectEqual(@as(u16, 5), paint(ctx, surface, "x", 7, 0, .{}, 5));
+    defer vxfw.DrawContext.init(.unicode);
+    for ([_]struct { method: vaxis.gwidth.Method, emoji_width: u16 }{
+        .{ .method = .unicode, .emoji_width = 2 },
+        .{ .method = .wcwidth, .emoji_width = 4 },
+        .{ .method = .no_zwj, .emoji_width = 4 },
+    }) |case| {
+        vxfw.DrawContext.init(case.method);
+        const text = "a👩‍🚀b\nignored";
+        const limit = 1 + case.emoji_width;
+        const fitted = fit(ctx, text, limit);
+        try std.testing.expectEqualStrings("a👩‍🚀", fitted.text);
+        try std.testing.expectEqual(limit, fitted.width);
+        @memset(surface.buffer, .{});
+        try std.testing.expectEqual(limit, paint(ctx, surface, text, 0, 0, .{}, limit));
+        try std.testing.expectEqualStrings("a", surface.readCell(0, 0).char.grapheme);
+        try std.testing.expectEqualStrings("👩‍🚀", surface.readCell(1, 0).char.grapheme);
+    }
 }
 
 test "an editor viewport leaves a caret cell and preserves the suffix at every clip boundary" {

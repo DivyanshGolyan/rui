@@ -115,8 +115,9 @@ FIXTURES = {
                                   I + "settings_fixture.py", I + "typescript_configure_fixture.py",
                                   I + "store_rounds_cases.py", I + "attached_creation_cases.py"),
                                  (I + "mysql_launch_admin.zig",),
-                                 ("src/host_settings.zig", "src/host_start.zig", "src/server_mcp_settings.zig", "src/mysql_url.zig", "src/mcp/Running.zig", "src/mcp/servers.zig")),
-    "ts-client": ((I + "host_process.py", "clients/ts/test/settings-host.test.ts"), (), ("src/host_settings.zig",)),
+                                 ("src/host_settings.zig", "src/host_start.zig", "src/server_mcp_settings.zig", "src/mysql_url.zig", "src/mcp/Running.zig")),
+    "ts-client": ((I + "host_process.py", "clients/ts/test/settings-host.test.ts",
+                   "clients/ts/test/mcp-stdio-host.test.ts"), (), ("src/host_settings.zig",)),
     "pause-socket-test": ((I + "pause_socket_test.py", I + "pause_client.py"), ("src/pause_socket_fixture.zig",),
                           ("src/testing/pause.zig", "src/testing/pause_socket.zig")),
     "request-wait-integration": ((I + "request_wait_integration.py", I + "attached_creation_cases.py"), (),
@@ -490,6 +491,8 @@ RULES = (
      "Three-client creation parity uses the TypeScript helper against both Store engines"),
     (("tests/integration/mcp_sdk/*",), ("settings-integration", "ts-client"), ("settings-integration", "ts-client"),
      "The MCP SDK servers a settings document starts"),
+    (("src/mcp/Connection.zig", "src/mcp/stdio_process.zig", "src/server_mcp*.zig"),
+     ("ts-client",), ("ts-client",), "The native Host's configured MCP stdio server and Action lifecycle"),
     (("src/mcp/*", "src/http1/*"), ("settings-integration",), ("settings-integration",),
      "The MCP and HTTP/1.1 clients, value cores included, against the real MCP SDK servers"),
     (("src/environment.zig",), ("bash-integration", "bash-environment-integration"),
@@ -503,6 +506,10 @@ RULES = (
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      "Host launch adapters: every startup refusal boundary and managed transport"),
+    (("src/host_serve_*.zig", "src/runtime_options.zig"),
+     ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
+     ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
+     "Host serving boundary: startup, caller traffic and upgrade"),
     (("src/os/*",), ("codex-credential-integration", "codex-h2-integration", "transport-h2-integration"),
      ("codex-credential-integration", "codex-h2-integration", "transport-h2-integration"),
      "Platform boundary: the managed transport and credential store it serves on each OS"),
@@ -630,6 +637,7 @@ BUILD_MODULES = {
     ".github/actions/setup/caches/action.yml": ("test-logic",),
     ".github/actions/setup/caches/save-keys.cjs": ("test-logic",),
     ".github/actions/setup/screen-cache/action.yml": ("terminal-restoration-integration",),
+    ".github/actions/setup/transport-cache/action.yml": ("codex-h2-integration",),
     ".github/actions/setup/fixtures/action.yml":
         ("dispatch-integration", "measurement-check", "ts-client", "upgrade-integration"),
 }
@@ -1190,6 +1198,8 @@ DIRECT, GRAPH, BROAD = 0, 1, 2
 EXTRA_OWN_FILES = {"deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "host-memory": ("tests/ci/host_memory.py",),
+                   # host_process.py is imported by too many fixtures to select them; its own contract runs here.
+                   "host-process-test": (I + "host_process.py",),
                    "measurement-check": tuple(f"{QUALIFICATION_ROOT}*{suffix}" for suffix in QUALIFICATION_GO)}
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store", "session-list-integration")
 

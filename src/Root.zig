@@ -3,12 +3,11 @@ const Caps = @import("terminal.zig").Caps;
 const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const Split = @import("widgets/Split.zig");
+const SplitView = vxfw.SplitView;
 const AppSettings = @import("app_settings.zig");
 const Dialog = @import("Dialog.zig");
 const TerminalApp = @import("TerminalApp.zig");
 const app_input = @import("app_input.zig");
-const clipboard_paste = @import("clipboard_paste.zig");
 const ticket_ledger = @import("ticket_ledger.zig");
 const Input = @import("SessionInput.zig");
 const Self = @This();
@@ -16,6 +15,8 @@ const FocusRect = struct { row: i32, col: i32, width: i32, height: i32 };
 
 pub const list_width = 40;
 pub const split_at = 100;
+const list_min_width = 24;
+const chat_min_width = 48;
 
 pub const Keys = struct {
     context: *anyopaque,
@@ -36,22 +37,16 @@ pub const FocusOwner = struct {
     candidates: *const fn (*anyopaque, *[std.enums.values(app_input.Target).len]Candidate) Projection,
     clipboard: ?struct {
         target: *const fn (*anyopaque) ?Input.Insertion,
-        paste: *const fn (*anyopaque, *vxfw.EventContext, ClipboardData) anyerror!void,
+        paste: *const fn (*anyopaque, *vxfw.EventContext, *vxfw.clipboard.Result) anyerror!void,
     } = null,
 };
-
-pub const ClipboardData = union(enum) { text: []const u8, image: []u8, local_image, failure: clipboard_paste.Failure };
 
 pub const MainPresentation = struct {
     context: *anyopaque,
     close: *const fn (*anyopaque) void,
 };
-clipboard: clipboard_paste.Transaction = .{},
-clipboard_target: ?Input.Insertion = null,
+clipboard_target: ?ClipboardTarget = null,
 tickets: ticket_ledger.Ledger = .{},
-clipboard_supported: bool = false,
-clipboard_enabled: bool = false,
-clipboard_deadline: ?i96 = null,
 
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
@@ -67,6 +62,13 @@ focus_frame: app_input.Frame = .{},
 drawn_focus: [std.enums.values(app_input.Target).len]Candidate = undefined,
 focus_rects: [std.enums.values(app_input.Target).len]?FocusRect = @splat(null),
 list: vxfw.Widget,
+sidebar: SplitView = .{
+    .lhs = undefined,
+    .rhs = undefined,
+    .width = list_width,
+    .min_width = list_min_width,
+    .min_other_width = chat_min_width,
+},
 bottom: @import("draft_layout.zig").FixedBottom = @import("draft_layout.zig").fixedBottom(0, 0, .overview),
 session: ?vxfw.Widget = null,
 session_keys: ?Keys = null,
@@ -76,76 +78,34 @@ input: app_input.State = .{},
 frames: u64 = 0,
 size: vxfw.Size = .{},
 
-pub fn deinitClipboard(self: *Self) void {
-    self.clipboard.deinit(std.heap.page_allocator);
+const ClipboardTarget = struct {
+    generation: u64,
+    insertion: Input.Insertion,
+};
+
+fn clipboardTarget(self: *const Self) ?ClipboardTarget {
+    if (self.session == null) return null;
+    const generation = self.input.clipboardDestination() orelse return null;
+    const owner = self.session_focus orelse return null;
+    const receiver = owner.clipboard orelse return null;
+    return .{ .generation = generation, .insertion = receiver.target(owner.context) orelse return null };
 }
 
-fn syncClipboard(self: *Self, ctx: *vxfw.EventContext) !void {
-    const target = if (self.clipboard_supported and self.session != null and self.input.layer == .main and self.input.mainFocused() and self.input.field == .input and !self.input.pasting)
-        if (self.session_focus) |owner| if (owner.clipboard) |clipboard| clipboard.target(owner.context) else null else null
-    else
-        null;
+pub fn clipboardGeneration(root: vxfw.Widget) ?u64 {
+    const self: *Self = @ptrCast(@alignCast(root.userdata));
+    const target = self.clipboardTarget();
     if (!std.meta.eql(target, self.clipboard_target)) {
         self.clipboard_target = target;
         self.tickets.supersede(.clipboard_paste);
-        self.clipboard.abort(std.heap.page_allocator);
     }
-    const enabled = target != null;
-    if (enabled != self.clipboard_enabled) {
-        try ctx.addCmd(.{ .clipboard_mode = enabled });
-        self.clipboard_enabled = enabled;
-    }
+    return if (target != null) self.tickets.issue(.clipboard_paste).epoch else null;
 }
 
-fn clipboardFrame(self: *Self, ctx: *vxfw.EventContext, payload: []const u8) !void {
-    try self.syncClipboard(ctx);
-    const allocator = std.heap.page_allocator;
-    const received = self.clipboard.receive(allocator, payload, self.tickets.issue(.clipboard_paste).epoch);
-    self.clipboard_deadline = if (self.clipboard.pending()) std.Io.Clock.awake.now(ctx.io).nanoseconds + 5 * std.time.ns_per_s else null;
-    if (received) |effect| try self.clipboardEffect(ctx, effect);
-}
-
-fn clipboardCurrent(self: *const Self, epoch: u64) bool {
-    return self.clipboard_enabled and self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = epoch }, .read) == .apply;
-}
-
-fn clipboardEffect(self: *Self, ctx: *vxfw.EventContext, effect: clipboard_paste.Effect) !void {
-    const allocator = std.heap.page_allocator;
-    switch (effect) {
-        .read => |request| {
-            if (!self.clipboard_enabled) {
-                self.clipboard.abort(allocator);
-                return;
-            }
-            try ctx.addCmd(.{ .clipboard_output = vxfw.ClipboardOutput.init(request.bytes()) });
-        },
-        .text => |text| {
-            defer allocator.free(text.bytes);
-            if (self.clipboardCurrent(text.epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .{ .text = text.bytes });
-            }
-        },
-        .image => |image| {
-            if (self.clipboardCurrent(image.epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .{ .image = image.bytes });
-            } else allocator.free(image.bytes);
-        },
-        .failure => |failure| {
-            if (self.clipboardCurrent(failure.epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .{ .failure = failure.reason });
-            }
-        },
-        .local_image => |epoch| {
-            if (self.clipboardCurrent(epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .local_image);
-            }
-        },
-    }
-    try self.syncClipboard(ctx);
+fn deliverClipboard(self: *Self, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
+    if (self.clipboard_target == null or !std.meta.eql(self.clipboard_target, self.clipboardTarget()) or
+        self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = result.generation }, .read) != .apply) return;
+    const owner = self.session_focus.?;
+    try owner.clipboard.?.paste(owner.context, ctx, result);
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -176,6 +136,17 @@ pub fn closeMainPresentation(self: *Self) void {
 pub fn closePresentations(self: *Self) void {
     self.closeMainPresentation();
     self.settings_page.cancelChoice();
+}
+
+pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_command: usize) void {
+    if (self.input.layer == .main and self.input.mainFocused()) return;
+    var kept = first_command;
+    for (ctx.cmds.items[first_command..]) |command| {
+        if (command == .request_focus) continue;
+        ctx.cmds.items[kept] = command;
+        kept += 1;
+    }
+    ctx.cmds.items.len = kept;
 }
 
 pub fn tickHiddenSettings(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -211,6 +182,11 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .open_settings);
 }
 
+pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import("connection.zig").Name) !void {
+    try self.openSettings(ctx);
+    self.settings_page.openStartupModel(provider);
+}
+
 pub fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     self.closePresentations();
     try self.navigate(ctx, .open_sign_in);
@@ -228,7 +204,6 @@ fn navigate(self: *Self, ctx: *vxfw.EventContext, request: app_input.Input) !voi
     const effects = app_input.step(&self.input, self.facts(null), request);
     std.debug.assert(effects.route == .pass);
     try self.apply(ctx, effects, null);
-    try self.syncClipboard(ctx);
 }
 
 fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
@@ -327,17 +302,14 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         .key_press => |key| .{ .key = .{ .named = @import("keypress.zig").named(key), .enter = @import("keypress.zig").isEnter(key), .printable = @import("keypress.zig").classify(key) == .text } },
         .paste_start => .paste_start,
         .paste_end => .paste_end,
-        .mouse => |mouse| .{ .mouse = switch (mouse.button) {
-            .wheel_up, .wheel_down, .wheel_left, .wheel_right => .wheel,
-            else => if (mouse.type == .motion) .motion else if (mouse.type != .press or mouse.button != .left or mouse.mods.alt or mouse.row < 0 or mouse.col < 0 or mouse.row >= self.size.height or mouse.col >= self.size.width) .click else if ((self.size.width >= split_at and mouse.col < list_width) or self.chooseLayout().pane == .overview) .list_click else .chat_click,
-        } },
+        .mouse => |mouse| .{ .mouse = self.mouseInput(mouse) },
         .key_release => .key_release,
         .color_report, .color_scheme => .colors,
         else => .other,
     };
     const key = if (routed == .key_press) routed.key_press else null;
     var input_facts = self.facts(key);
-    if (routed == .mouse and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
+    if (routed == .mouse and input.mouse != .divider_press and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
         for (self.focus_frame.slice(), 0..) |target, i| if (self.focus_rects[i]) |rect| {
             if (routed.mouse.row >= rect.row and routed.mouse.row < rect.row + rect.height and routed.mouse.col >= rect.col and routed.mouse.col < rect.col + rect.width) {
                 if (target == .settings_row) {
@@ -348,7 +320,21 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         };
     }
     try self.apply(ctx, app_input.step(&self.input, input_facts, input), routed);
-    try self.syncClipboard(ctx);
+}
+
+fn mouseInput(self: *const Self, mouse: vaxis.Mouse) app_input.Input.Mouse {
+    switch (mouse.button) {
+        .wheel_up, .wheel_down, .wheel_left, .wheel_right => return .wheel,
+        else => {},
+    }
+    if (mouse.type == .motion) return .motion;
+    if (mouse.type != .press or mouse.button != .left or mouse.mods.alt or mouse.row < 0 or mouse.col < 0 or mouse.row >= self.size.height or mouse.col >= self.size.width) return .click;
+    if (self.sidebar.geometry().regionAt(mouse)) |region| return switch (region) {
+        .lhs => .list_click,
+        .divider => .divider_press,
+        .rhs => .chat_click,
+    };
+    return if (self.chooseLayout().pane == .overview) .list_click else .chat_click;
 }
 
 fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !bool {
@@ -358,8 +344,7 @@ fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !b
         .drag, .release => mouse.button == .left or mouse.button == .none,
     };
     if (!route) return false;
-    var captured = mouse;
-    if (self.size.width >= split_at) captured.col -= @intCast(list_width + 1);
+    const captured = self.sidebar.geometry().mouseFor(.rhs, mouse);
     try self.session.?.captureEvent(ctx, .{ .mouse = captured });
     if (!ctx.consume_event) return false;
     if (mouse.type == .release) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
@@ -369,12 +354,7 @@ fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !b
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
-        .clipboard_protocol => |supported| {
-            self.clipboard_supported = supported;
-            try self.syncClipboard(ctx);
-        },
-        .osc_5522 => |payload| try self.clipboardFrame(ctx, payload),
-        .osc_5522_invalid => self.clipboard.invalidFrame(std.heap.page_allocator),
+        .clipboard_read => |result| try self.deliverClipboard(ctx, result),
         .mouse => |mouse| {
             if (try self.captureSelection(ctx, mouse)) return;
             if (mouse.type == .release) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
@@ -396,26 +376,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (ctx.quit) return;
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
-            if (self.input.layer != .main or !self.input.mainFocused()) {
-                var kept = first_command;
-                for (ctx.cmds.items[first_command..]) |command| {
-                    if (command == .request_focus) continue;
-                    ctx.cmds.items[kept] = command;
-                    kept += 1;
-                }
-                ctx.cmds.items.len = kept;
-                if (self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
-            }
+            self.keepBackgroundFocus(ctx, first_command);
+            if (self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
-            if (!ctx.quit) {
-                try self.syncClipboard(ctx);
-                if (self.clipboard_deadline) |deadline| if (std.Io.Clock.awake.now(ctx.io).nanoseconds >= deadline) {
-                    self.clipboard_deadline = null;
-                    if (self.clipboard.expire(std.heap.page_allocator, self.tickets.issue(.clipboard_paste).epoch)) |effect| try self.clipboardEffect(ctx, effect);
-                };
-                try ctx.tick(16, self.widget());
-            }
+            if (!ctx.quit) try ctx.tick(16, self.widget());
         },
         else => {},
     }
@@ -559,6 +524,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;
+    self.sidebar.hide();
     var session_shown = false;
     defer if (!session_shown) {
         if (self.session_focus) |owner| if (owner.hidden_frame) |hidden| hidden(owner.context);
@@ -579,16 +545,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .sign_in, .settings => unreachable,
     };
     const child = if (layout.split) split: {
-        const split = try ctx.arena.create(Split);
-        split.* = .{
-            .left = self.list,
-            .right = pane,
-            .left_width = list_width,
-            .min_width = 0,
-            .narrow = .right,
-            .divider = self.divider(),
-        };
-        break :split try split.widget().draw(ctx);
+        self.sidebar.lhs = self.list;
+        self.sidebar.rhs = pane;
+        self.sidebar.draggable = app_input.sidebarResizeAllowed(self.input, self.facts(null));
+        self.sidebar.divider = if (self.settings_page.backend != null) " " else "│";
+        self.sidebar.style = if (self.settings_page.backend != null) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
+        const surface = try self.sidebar.widget().draw(ctx);
+        if (covering) self.sidebar.hide();
+        break :split surface;
     } else try pane.draw(ctx);
     if (layout.split and !covering) {
         const inactive = switch (self.input.area) {
@@ -621,13 +585,6 @@ fn backgroundWidget(self: *Self) vxfw.Widget {
 
 fn appCaps(self: *const Self) Caps {
     return if (self.settings_page.backend) |backend| backend.caps(backend.context) else .{};
-}
-
-/// The rule between list and main pane in the app's look; the Split default while no settings backend gives the look.
-fn divider(self: *const Self) ?Split.Divider {
-    const backend = self.settings_page.backend orelse return null;
-    // The sidebar is its own card, so the gap between it and the chat is page ground, not a rule.
-    return .{ .grapheme = " ", .style = @import("widget_style.zig").of(backend.caps(backend.context), .{}) };
 }
 
 fn inert(owner: vxfw.Widget) bool {
@@ -1704,8 +1661,47 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     root.input.area = .main;
-    const frame = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = split_at, .height = 26 }, .cell_size = .{} });
-    const gap = frame.children[0].surface.children[1].surface.buffer[0];
+    var draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 26 }, .cell_size = .{} };
+    const frame = try root.widget().draw(draw_ctx);
+    const divider = frame.children[0].surface.children[1];
+    const gap = divider.surface.buffer[0];
+    try std.testing.expectEqual(list_width, divider.origin.col);
     try std.testing.expectEqualStrings(" ", gap.char.grapheme);
     try std.testing.expectEqual(@import("widget_style.zig").of(.{ .unicode = false }, .{}).bg, gap.style.bg);
+    try std.testing.expectEqual(.@"ew-resize", divider.surface.mouse_grab);
+
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
+    root.input.area = .list;
+    const press: vaxis.Mouse = .{ .row = 10, .col = list_width, .button = .left, .type = .press, .mods = .{} };
+    const mouse = @import("testing/app_events.zig").mouse;
+    root.input.pasting = true;
+    try mouse(&ctx, frame, press);
+    try std.testing.expect(ctx.consume_event);
+    root.input.pasting = false;
+    try mouse(&ctx, frame, press);
+    try std.testing.expect(!ctx.consume_event);
+    try std.testing.expect(root.input.listFocused());
+    ctx.mouse_grabbed = true;
+    try divider.surface.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 10, .col = 30, .button = .left, .type = .drag, .mods = .{} } });
+    ctx.mouse_grabbed = false;
+    try std.testing.expect(ctx.redraw);
+    for ([_]struct { columns: u16, divider_col: ?i17 }{
+        .{ .columns = 140, .divider_col = 70 },
+        .{ .columns = 100, .divider_col = 51 },
+        .{ .columns = 99, .divider_col = null },
+        .{ .columns = 140, .divider_col = 70 },
+    }) |step| {
+        draw_ctx.max.width = step.columns;
+        const drawn = try root.widget().draw(draw_ctx);
+        if (step.divider_col) |col| {
+            const split_frame = drawn.children[0].surface;
+            try std.testing.expectEqual(col, split_frame.children[1].origin.col);
+            try std.testing.expectEqual(col + 1, split_frame.children[2].origin.col);
+        } else {
+            try std.testing.expect(drawn.children[0].surface.widget.eql(pane.widget()));
+        }
+    }
+    root.input.pasting = true;
+    const pasting = try root.widget().draw(draw_ctx);
+    try std.testing.expectEqual(null, pasting.children[0].surface.children[1].surface.mouse_grab);
 }

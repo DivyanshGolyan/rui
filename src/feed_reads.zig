@@ -6,12 +6,15 @@ const feed = @import("widgets/Feed.zig");
 pub const scanDue = reading.scanDue;
 pub const scan_interval_ns = reading.scan_interval_ns;
 
+pub const Prefetch = enum { allow_margin, defer_margin };
+
 pub const Read = enum {
     opening,
     scan,
     fill_above,
     fill_below,
     permission,
+    hint,
 };
 
 pub fn Policy(comptime Cursor: type) type {
@@ -21,6 +24,8 @@ pub fn Policy(comptime Cursor: type) type {
             now_ns: i96,
             scan_due_ns: i96,
             need: feed.Feed(Cursor).Need = .none,
+            geometry_ready: bool = true,
+            hint_due: bool = false,
             at_end: bool,
             low: ?Cursor = null,
             high: ?Cursor = null,
@@ -34,10 +39,13 @@ pub fn Policy(comptime Cursor: type) type {
             fills: Fills = .{},
 
             pub fn demand(self: State) ?Demand {
-                return switch (self.need) {
+                const side = switch (self.need) {
+                    .none => return null,
+                    .viewport, .margin => |side| side,
+                };
+                return switch (side) {
                     .above => .{ .above = self.low },
                     .below => if (!self.at_end) .{ .below = self.high } else null,
-                    .none => null,
                 };
             }
         };
@@ -74,12 +82,19 @@ pub fn Policy(comptime Cursor: type) type {
             }
         };
 
-        pub fn nextRead(state: State) ?Read {
+        pub fn nextRead(state: State, prefetch: Prefetch) ?Read {
             if (state.opening) return .opening;
             if (state.now_ns >= state.scan_due_ns) return .scan;
             if (state.action_named and !state.choice_open and !state.submission) return .permission;
-            if (state.selection_held or !state.fills.allows(state)) return null;
-            return if (state.demand()) |demand| switch (demand) {
+            if (!state.geometry_ready) return null;
+            const demand = if (state.selection_held or !state.fills.allows(state)) null else state.demand();
+            if (state.need == .viewport) if (demand) |side| return switch (side) {
+                .above => .fill_above,
+                .below => .fill_below,
+            };
+            if (state.hint_due) return .hint;
+            if (prefetch == .defer_margin) return null;
+            return if (demand) |side| switch (side) {
                 .above => .fill_above,
                 .below => .fill_below,
             } else null;
@@ -122,7 +137,7 @@ pub fn Policy(comptime Cursor: type) type {
                 .fill_above => .{ .direction = .backward, .kinds = .visible, .started_from = state.low, .from = state.low },
                 .scan => state.scan.page(state.window_provisional),
                 .fill_below => forward(state.high, state.window_provisional, .visible, state.window_continuing),
-                .permission => null,
+                .permission, .hint => null,
             };
         }
 
@@ -146,7 +161,7 @@ pub fn Policy(comptime Cursor: type) type {
             return switch (read) {
                 .fill_above => std.meta.eql(started_from, edge_now),
                 .fill_below => forwardAttaches(started_from, replace_from, edge_now, window_provisional),
-                .opening, .scan, .permission => true,
+                .opening, .scan, .permission, .hint => true,
             };
         }
 
@@ -185,9 +200,9 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     const provisional: Key = .{ .position = 20, .ordinal = 1 };
     var state: P.State = .{ .opening = true, .now_ns = 0, .scan_due_ns = 0, .at_end = true, .action_named = true };
 
-    for (std.enums.values(F.Need)) |need| {
+    for ([_]F.Need{ .none, .{ .viewport = .above }, .{ .viewport = .below }, .{ .margin = .above }, .{ .margin = .below } }) |need| {
         state.need = need;
-        try std.testing.expectEqual(Read.opening, P.nextRead(state).?);
+        try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
     }
     state.low = low;
     state.high = high;
@@ -203,25 +218,25 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     var view: F = .{};
     const entries: []const F.Entry = &.{.{ .key = high, .lines = &.{2} }};
     state.need = view.need(entries, 10, .{ .start = false, .end = true });
-    try std.testing.expectEqual(Read.permission, P.nextRead(state).?);
+    try std.testing.expectEqual(Read.permission, P.nextRead(state, .allow_margin).?);
     state.action_named = false;
-    try std.testing.expectEqual(Read.fill_above, P.nextRead(state).?);
+    try std.testing.expectEqual(Read.fill_above, P.nextRead(state, .allow_margin).?);
     const above = P.request(.fill_above, state).?;
     try std.testing.expect(above.direction == .backward and above.kinds == .visible);
     try std.testing.expect(std.meta.eql(@as(?Key, low), above.from));
     try std.testing.expect(above.replace_from == null);
     state.need = view.need(entries, 10, .{ .start = true, .end = true });
     state.action_named = true;
-    try std.testing.expectEqual(Read.permission, P.nextRead(state).?);
+    try std.testing.expectEqual(Read.permission, P.nextRead(state, .allow_margin).?);
     state.action_named = false;
-    try std.testing.expectEqual(@as(?Read, null), P.nextRead(state));
+    try std.testing.expectEqual(@as(?Read, null), P.nextRead(state, .allow_margin));
 
-    state.need = .above;
+    state.need = .{ .margin = .above };
     var scans: usize = 0;
     for (0..20) |i| {
         state.now_ns = @as(i96, @intCast(i)) * 50_000_000;
         const expected: Read = if (i == 5 or i == 10 or i == 15) .scan else .fill_above;
-        try std.testing.expectEqual(expected, P.nextRead(state).?);
+        try std.testing.expectEqual(expected, P.nextRead(state, .allow_margin).?);
         if (expected == .scan) {
             scans += 1;
             state.scan_due_ns = scanDue(state.now_ns, false);
@@ -229,12 +244,12 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     }
     try std.testing.expectEqual(@as(usize, 3), scans);
     state.now_ns = 0;
-    state.need = .below;
-    try std.testing.expectEqual(@as(?Read, null), P.nextRead(state));
+    state.need = .{ .margin = .below };
+    try std.testing.expectEqual(@as(?Read, null), P.nextRead(state, .allow_margin));
     state.at_end = false;
-    try std.testing.expectEqual(Read.fill_below, P.nextRead(state).?);
+    try std.testing.expectEqual(Read.fill_below, P.nextRead(state, .allow_margin).?);
     state.now_ns = state.scan_due_ns;
-    try std.testing.expectEqual(Read.scan, P.nextRead(state).?);
+    try std.testing.expectEqual(Read.scan, P.nextRead(state, .allow_margin).?);
 
     for ([_]Read{ .fill_above, .fill_below }) |read| {
         try std.testing.expect(P.applies(read, high, null, high, null));
@@ -257,7 +272,7 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     try std.testing.expectEqual(Jump.follow, jumpToEnd(true));
     try std.testing.expectEqual(Jump.opening_keep_frame, jumpToEnd(false));
     state.opening = jumpToEnd(false) == .opening_keep_frame;
-    try std.testing.expectEqual(Read.opening, P.nextRead(state).?);
+    try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
 
     const independent_scan = P.request(.scan, state).?;
     try std.testing.expect(std.meta.eql(state.scan.cursor, independent_scan.started_from));
@@ -289,10 +304,35 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
         state.action_named = named;
         state.choice_open = choice;
         state.submission = submitted;
-        try std.testing.expectEqual(named and !choice and !submitted, P.nextRead(state) == .permission);
+        try std.testing.expectEqual(named and !choice and !submitted, P.nextRead(state, .allow_margin) == .permission);
     };
     try std.testing.expectEqual(@as(i96, 250_000_000), scanDue(0, false));
     try std.testing.expectEqual(@as(i96, 0), scanDue(10, true));
+}
+
+test "feed_reads orders measured viewport and hint before margins without starving live work" {
+    const P = Policy(u64);
+    for ([_]@FieldType(P.State, "need"){ .none, .{ .viewport = .above }, .{ .viewport = .below }, .{ .margin = .above }, .{ .margin = .below } }) |need| {
+        for ([_]bool{ false, true }) |geometry| for ([_]bool{ false, true }) |hint_due| for ([_]bool{ false, true }) |blocked| for ([_]bool{ false, true }) |selection| {
+            var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .low = 10, .high = 20, .need = need, .geometry_ready = geometry, .hint_due = hint_due, .selection_held = selection };
+            if (blocked) state.fills.blocked = state.demand();
+            const fill: ?Read = if (state.demand()) |demand| switch (demand) {
+                .above => .fill_above,
+                .below => .fill_below,
+            } else null;
+            const actionable = geometry and !selection and !blocked and fill != null;
+            const expected: ?Read = if (!geometry) null else if (need == .viewport and actionable) fill else if (hint_due) .hint else if (actionable) fill else null;
+            try std.testing.expectEqual(expected, P.nextRead(state, .allow_margin));
+            const viewport_only: ?Read = if (!geometry) null else if (need == .viewport and actionable) fill else if (hint_due) .hint else null;
+            try std.testing.expectEqual(viewport_only, P.nextRead(state, .defer_margin));
+            state.action_named = true;
+            try std.testing.expectEqual(Read.permission, P.nextRead(state, .allow_margin).?);
+            state.now_ns = 1;
+            try std.testing.expectEqual(Read.scan, P.nextRead(state, .allow_margin).?);
+            state.opening = true;
+            try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
+        };
+    }
 }
 
 test "feed_reads forward attachment domain for scan and fill_below" {
@@ -359,18 +399,21 @@ test "feed_reads continues a paginated provisional replay without restarting or 
 
 test "feed_reads holds fills during selection without holding scans or permission" {
     const P = Policy(u64);
-    for ([_]@FieldType(P.State, "need"){ .above, .below }) |need| {
-        for ([_]bool{ false, true }) |at_end| {
-            for ([_]bool{ false, true }) |held| {
-                var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .need = need, .at_end = at_end, .selection_held = held };
-                const fill: ?Read = if (held or (need == .below and at_end)) null else if (need == .above) .fill_above else .fill_below;
-                try std.testing.expectEqual(fill, P.nextRead(state));
-                state.action_named = true;
-                try std.testing.expectEqual(Read.permission, P.nextRead(state).?);
-                state.now_ns = state.scan_due_ns;
-                try std.testing.expectEqual(Read.scan, P.nextRead(state).?);
-                state.opening = true;
-                try std.testing.expectEqual(Read.opening, P.nextRead(state).?);
+    for (std.enums.values(feed.Feed(u64).Side)) |side| {
+        for ([_]@FieldType(P.State, "need"){ .{ .viewport = side }, .{ .margin = side } }) |need| {
+            for (std.enums.values(Prefetch)) |prefetch| {
+                for ([_]bool{ false, true }) |at_end| for ([_]bool{ false, true }) |held| {
+                    var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .need = need, .at_end = at_end, .selection_held = held };
+                    const admitted = !held and !(side == .below and at_end) and (need == .viewport or prefetch == .allow_margin);
+                    const fill: Read = if (side == .above) .fill_above else .fill_below;
+                    try std.testing.expectEqual(if (admitted) @as(?Read, fill) else null, P.nextRead(state, prefetch));
+                    state.action_named = true;
+                    try std.testing.expectEqual(Read.permission, P.nextRead(state, prefetch).?);
+                    state.now_ns = state.scan_due_ns;
+                    try std.testing.expectEqual(Read.scan, P.nextRead(state, prefetch).?);
+                    state.opening = true;
+                    try std.testing.expectEqual(Read.opening, P.nextRead(state, prefetch).?);
+                };
             }
         }
     }
@@ -412,45 +455,49 @@ test "feed_reads failed fills wait for edge intent without starving live scans o
     const P = Policy(Key);
     for ([_]Read{ .fill_above, .fill_below }) |read| {
         const down = read == .fill_below;
-        var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .need = if (down) .below else .above };
+        var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .need = .{ .viewport = if (down) .below else .above } };
         const page = P.request(read, state).?;
-        try std.testing.expectEqual(read, P.nextRead(state).?);
+        try std.testing.expectEqual(read, P.nextRead(state, .allow_margin).?);
         state.fills = state.fills.failed(read, page).observe(state);
+        state.need = .{ .margin = if (down) .below else .above };
+        state.fills = state.fills.observe(state);
+        try std.testing.expect(P.nextRead(state, .allow_margin) == null);
+        state.need = .{ .viewport = if (down) .below else .above };
         for (0..3) |_| {
             state.fills = state.fills.observe(state);
-            try std.testing.expect(P.nextRead(state) == null);
+            try std.testing.expect(P.nextRead(state, .allow_margin) == null);
         }
         for ([_]bool{ true, true, false }) |held| {
             state.selection_held = held;
-            try std.testing.expect(P.nextRead(state) == null);
+            try std.testing.expect(P.nextRead(state, .allow_margin) == null);
         }
         state.now_ns = 1;
-        try std.testing.expectEqual(Read.scan, P.nextRead(state).?);
+        try std.testing.expectEqual(Read.scan, P.nextRead(state, .allow_margin).?);
         state.now_ns = 0;
         state.action_named = true;
-        try std.testing.expectEqual(Read.permission, P.nextRead(state).?);
+        try std.testing.expectEqual(Read.permission, P.nextRead(state, .allow_margin).?);
         state.fills = state.fills.failed(.scan, page).failed(.permission, page).observe(state);
         state.action_named = false;
-        try std.testing.expect(P.nextRead(state) == null);
+        try std.testing.expect(P.nextRead(state, .allow_margin) == null);
         state.fills = state.fills.scrolled(state, !down);
-        try std.testing.expect(P.nextRead(state) == null);
+        try std.testing.expect(P.nextRead(state, .allow_margin) == null);
         state.fills = state.fills.scrolled(state, down);
-        try std.testing.expectEqual(read, P.nextRead(state).?);
+        try std.testing.expectEqual(read, P.nextRead(state, .allow_margin).?);
         state.action_named = true;
-        try std.testing.expectEqual(Read.permission, P.nextRead(state).?);
+        try std.testing.expectEqual(Read.permission, P.nextRead(state, .allow_margin).?);
         state.action_named = false;
         state.fills = state.fills.failed(read, page);
         state.need = .none;
         state.fills = state.fills.observe(state);
-        state.need = if (down) .below else .above;
-        try std.testing.expectEqual(read, P.nextRead(state).?);
+        state.need = .{ .viewport = if (down) .below else .above };
+        try std.testing.expectEqual(read, P.nextRead(state, .allow_margin).?);
         if (down) state.high.?.ordinal = 1 else state.low.?.ordinal = 1;
         state.fills = state.fills.failed(read, page).observe(state);
-        try std.testing.expectEqual(read, P.nextRead(state).?);
+        try std.testing.expectEqual(read, P.nextRead(state, .allow_margin).?);
         state.fills = state.fills.failed(read, P.request(read, state).?);
         state.opening = true;
         state.fills = state.fills.observe(state);
         try std.testing.expect(state.fills.blocked == null);
-        try std.testing.expectEqual(Read.opening, P.nextRead(state).?);
+        try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
     }
 }

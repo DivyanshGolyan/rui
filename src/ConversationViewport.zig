@@ -497,8 +497,15 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn toolRow(self: *const Self, offset: usize) bool {
-            const marker = self.markerAt(offset) orelse return false;
-            return marker == .heading or marker == .row;
+            return self.activityTextStart(offset) != null;
+        }
+
+        pub fn activityTextStart(self: *const Self, offset: usize) ?usize {
+            const line = self.lineMarker(offset) orelse return null;
+            return switch (line.marker) {
+                .heading, .row => line.end,
+                .output => null,
+            };
         }
 
         fn headingOpen(self: *const Self, offset: usize) bool {
@@ -1058,28 +1065,26 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.seal(source.width_method);
         }
 
-        /// Copies the tool heading at `offset` behind `marker` (spaces, a glyph and a space), then `tail`. The marker's glyph
-        /// joins the heading's own leader, so a heading too wide for one row hangs its wrapped rows under its text. The copy
-        /// keeps the heading's marker and, under an open heading, its output's marker on a second line, so lineKind reads
-        /// it as the same kind of line: an open heading draws its selection band and answers toolIsOpen.
-        /// Returns where the heading's text starts in the copy.
-        pub fn copyHeading(self: *Self, source: anytype, offset: usize, marker: []const u8, tail: []const []const u8) usize {
-            const mark = source.lineMarker(offset).?;
-            std.debug.assert(mark.marker == .heading);
+        /// Keeps the activity marker and an open heading's output marker so the copy retains its selection band.
+        /// Returns the start of the copied text after the gutter.
+        pub fn copyActivity(self: *Self, source: anytype, offset: usize, gutter: []const u8, tail: []const []const u8) usize {
+            const start = source.activityTextStart(offset) orelse offset;
             self.length = 0;
-            self.place(source, offset, mark.end);
-            self.placePlain(&.{marker});
+            self.place(source, offset, start);
+            self.placePlain(&.{gutter});
             const at = self.length;
-            self.place(source, mark.end, source.lineEnd(offset));
+            self.place(source, start, source.lineEnd(offset));
             if (styled) {
-                // The glyph leads; its trailing space joins the lead only when the heading's own leader follows it.
-                const glyph = at - marker.len + (std.mem.indexOfNone(u8, marker, " ") orelse marker.len);
-                const joined = at < self.length and self.styles[at] & leader_bit != 0;
-                for (self.styles[glyph .. at - @intFromBool(!joined)]) |*style| style.* |= leader_bit;
+                if (std.mem.indexOfNone(u8, gutter, " ")) |column| {
+                    // The chevron and status glyph share a hanging indent.
+                    const glyph = at - gutter.len + column;
+                    const joined = at < self.length and self.styles[at] & leader_bit != 0;
+                    for (self.styles[glyph .. at - @intFromBool(!joined)]) |*style| style.* |= leader_bit;
+                }
             }
             self.placePlain(tail);
             self.placePlain(&.{"\n"});
-            if (source.headingOpen(offset)) {
+            if (source.toolIsOpen(offset)) {
                 const next = source.nextLine(offset).?;
                 self.place(source, next, source.lineMarker(next).?.end);
                 self.placePlain(&.{"\n"});
@@ -1244,8 +1249,8 @@ test "SUI-173 only a row's tagged leader hangs and quotes its wrapped lines, wha
     };
 }
 
-test "a copied tool heading's text starts at its copied span, and its wrapped rows hang under that text, with or without a leader, for every marker and width" {
-    inline for (.{ "  › ", "  > ", "  ▾ ", "  v " }) |marker| inline for (.{ false, true }) |leader| {
+test "a copied activity hangs wrapped rows under its text, with or without a chevron or status glyph" {
+    inline for (.{ "  › ", "  > ", "  ▾ ", "  v ", "    " }) |marker| inline for (.{ false, true }) |leader| {
         // The heading's text is the leader's glyph and space (when it has one) then the words.
         const source_heading = if (leader) comptime lead("✓") ++ " alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
         const plain = if (leader) "✓ alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
@@ -1259,10 +1264,11 @@ test "a copied tool heading's text starts at its copied span, and its wrapped ro
         for (cases) |case| {
             errdefer std.debug.print("marker={s} leader={} width={}\n", .{ marker, leader, case.width });
             var source: Sized(256, true) = .{};
-            try source.append(tool_fold.heading_marker ++ source_heading ++ "\n");
+            const source_marker = if (comptime std.mem.eql(u8, marker, "    ")) tool_fold.row_marker else tool_fold.heading_marker;
+            try source.append(source_marker ++ source_heading ++ "\n");
             try source.prepare();
             var copy: Sized(256, true) = .{};
-            const at = copy.copyHeading(&source, 0, marker, &.{});
+            const at = copy.copyActivity(&source, 0, marker, &.{});
             // The copied span starts right after the given marker (behind the source's own marker bytes) and covers exactly the heading's text, then the line's newline.
             try std.testing.expectEqualStrings(marker, copy.text()[at - marker.len .. at]);
             try std.testing.expectEqualStrings(plain ++ "\n", copy.text()[at..]);

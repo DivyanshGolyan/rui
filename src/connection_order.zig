@@ -23,7 +23,7 @@ pub fn move(list: *std.json.Array, name: []const u8, direction: Direction) Outco
     return .moved;
 }
 
-fn indexOf(items: []const std.json.Value, name: []const u8) ?usize {
+pub fn indexOf(items: []const std.json.Value, name: []const u8) ?usize {
     for (items, 0..) |item, at| {
         if (item != .object) continue;
         const found = item.object.get("name") orelse continue;

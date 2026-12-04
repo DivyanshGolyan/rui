@@ -13,12 +13,18 @@ Catalog availability and remote key acceptance of a custom service are not promi
 The API binding applies only to prospective Sessions in this terminal.
 The API save's supersession check protects settings pairing, not external edits to a user-owned key file.
 Old immutable key files and their locks stay for lockless startup readers; each attempt keeps at most one max-key-size file plus its lock, with no eager garbage collection.
-An already-chosen API binding with no explicit model returns to guided sign-in because Host facts name routes, not endpoints, so Rui cannot guess a custom service's model.
+A ready API or named connection uses the invocation's Model ID, then a saved Model ID for that connection.
+When neither supplies a Model ID, Rui starts or attaches the Host and opens the Model picker for the selected connection.
+The Model picker accepts a typed ID even if the Host lists no models.
+Choosing an ID binds new Sessions in this terminal and admits the current empty chat through the existing Configure path.
+No Session is created while the picker waits for a choice.
+A Settings save changes the terminal binding only if the edit changes the connection or Model ID.
 A refused replacement is reported but does not fail an otherwise successful login.
 
 The overview caches no last-seen list.
 Search is not designed yet.
-vxfw sends each mouse event only to the widget under the pointer, so `overview_view.Carry` alone owns the carry gesture.
+`overview_view.Carry` owns archive and restore gestures through ordinary pointer routing.
+The sidebar width preference belongs to the current terminal run and applies across chats.
 Quietness is never stored or on the wire.
 The Host serves the work state and valid actions, never a second copy of the standing; a reader outside Zig derives it from the [Session work](inspection.md#work-state-and-wait-conditions) table.
 The creator tree replaced needs-you groups (#1609).
@@ -31,15 +37,11 @@ Keys are read while output waits for terminal credit, so Ctrl-C still leaves.
 
 The overview paints its own look; the conversation and the shell keep the terminal's.
 The background query sends DA1 after OSC 11, so a terminal without OSC 11 ends the wait.
-Only `terminal.zig` reads the terminal's environment.
 Windows Terminal is recognised by a non-empty `WT_SESSION`, which WSL forwards when it drops `COLORTERM`.
-Frames end in an SGR reset so no exit path has colours to restore.
 Leaving resets the terminal's background with OSC 111.
-`NO_COLOR` leaves the terminal's background alone.
 
 Empty-Session creation captures `require_model` rather than binding to an observed Host instance, because the receiving Host and Store own capability admission and replay.
 Low-level configuration without that capability condition stays available for offline setup.
-Bare `rui` accepts no initial Message operand.
 
 The footer's model choice waits for the model-list answer before it opens.
 A failed default save shows on the Model field and is not retried.
@@ -56,11 +58,11 @@ Codex owns the model identifier syntax; a bad ID fails at the provider's first r
 `rui defaults inspect` never refreshes, contacts a provider, creates a Host or Session, or imports another CLI's credentials.
 Local usability is not proof of remote acceptance, and existing Sessions keep their exact saved binding despite changed preferences, recommendations or credentials.
 Authentication stays an explicit shell operation separate from the conversation.
-Logout leaves the saved default provider and model selected for repair until the next login; `rui auth logout` with any other provider, `codex` included, is invalid.
+Logout leaves the saved default provider and model selected for repair until the next login.
 The device code and a post-install future-default failure (missing HOME or failed save) go to the verified terminal stdout, independent of redirected stderr.
 
 Interactive input uses the single conversation-first frontend under [staged persistent input](#staged-persistent-input).
-Schema input takes a file path rather than terminal stdin, and re-entry uses Host facts, not local saved-request guesses.
+`--output-schema -` reads terminal stdin, except beside `--instructions -` or in a live Session, and re-entry uses Host facts, not local saved-request guesses.
 Exit, interruption or a disconnected caller never cancels Host work.
 
 Ctrl-D exits only when the draft has neither text nor an image.
@@ -77,7 +79,6 @@ Ghostty's legacy table sends modified Enter as an xterm modifyOtherKeys key unas
 
 Divyansh decided on 2026-11-10 that Rui tells the terminal about its Sessions only through Mitchell Hashimoto's program status protocol, OSC 7501 (https://www.superlogical.com/rex/docs/build/program-status), and the terminal chooses how and how often to tell the person.
 A terminal that does not take the records ignores them.
-Listing reads apply in order, so a slower read never sets a record back.
 The clear `state=clear:id=rui` removes Rui's records and no other program's.
 Leaving clears Rui's records although the spec lets `done` and `error` outlive the program, because a record of a Session no Rui watches would not change again.
 
@@ -209,7 +210,7 @@ Conversation text starts at the top of the screen, with tool rows and the live l
 CLI reads keep ANSI foreground codes matching the theme roles.
 Content cannot select a style; escaping, exact permission text and terminal cleanup guarantees are unchanged.
 The transcript is authoritative and the UI a projection of it (Divyansh, 2026-11-25).
-Normal tool presentation shows only the canonical outcome heading, yet the full Tool Result stream still drains and authenticates first.
+A collapsed TUI tool row takes its canonical outcome heading from Activity metadata. The saved output is first authenticated on expansion, so a failed read leaves the heading closed. Plain rendering authenticates the Tool Result before emitting its heading.
 Label-only observation uses admission-certified metadata under the public Session activity contract.
 Opening tool output reads only that row again, without moving the feed anchor or live scan cursor; older headings stay reachable by scrolling.
 A late content, integrity or rendering failure after visible output is fatal after terminal restoration, with no retry or rollback.

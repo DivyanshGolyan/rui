@@ -7,7 +7,6 @@ Code and tests own tools, execution and recovery; this file keeps only decisions
 #### Accepting an answer or tool calls
 
 The `partial_answer` item shape follows a [pinned first-party Codex SSE fixture](https://github.com/openai/codex/blob/970111f6cb62cc02fe36a82ea7d71b37a2889c97/codex-rs/codex-api/src/sse/responses.rs#L759-L798), a synthetic fixture and not a live capture.
-Its `end_turn:false` does not relax the requirement for a final answer or Tool Calls.
 An empty answer without Tool Calls completes the Turn only when no queued input remains.
 Actions have no Step or group entity.
 
@@ -15,8 +14,8 @@ Actions have no Step or group entity.
 No model intent or per-tool option selects backgrounding.
 MCP calls are unordered against each other, limited only by call slots and Active Capacity credits; a model that needs order makes the second call after the first returns (Divyansh, 2026-11-19, #1913).
 
-**Published values.** A publication never finishes the Action or changes its Resolution.
-Ordinary stdout and stderr are not publications.
+**Published values.** Ordinary stdout and stderr are not publications.
+A recurring timer is a live Host Action, not a durable schedule. No timer is automatically re-armed after restart.
 
 **Stopping one Action.** Selection acknowledges durable intent, not runner cleanup.
 
@@ -28,14 +27,12 @@ The provider does not check a call against its schema; Rui does.
 The **Tool Catalog** holds definitions, schemas and result contracts, never execution authority.
 A model known not to accept images omits `read_image` from a fresh Session.
 The Host never supplies a tools list (D104), and existing Sessions keep their saved sets.
-An unsafe app record's digest ignores its restart limit.
-A stop cancels an unattempted core tool.
 The agent's Bash starts from the caller's client environment, installed as the task commits.
 
 `watch_github_pr` has no per-Session or per-Host limit.
 The watch is a signal to look, never a merge-readiness verdict.
+The watch tracks skipped Check Runs and reaction removals silently. Reaction additions still report.
 Removal means the item left the account-visible collection, not that GitHub proved deletion.
-Eight request-bucket tokens are reserved for mandatory REST reads.
 Complete Actions coverage does not claim every run can be attributed.
 
 Permission Mode persists per Session across client disconnect, Host restart and reuse until explicitly changed.
@@ -77,7 +74,7 @@ Every later control or settlement rechecks its own canonical authority.
 
 ### Effect interfaces and evidence
 
-Effect modules own handles, bounded windows and charged scratch, never SQLite, permission or retry policy.
+Effect modules own handles, bounded windows and charged scratch, never SQLite, permission or Attempt retry policy.
 After commit, adapters materialize requests into unlinked scratch, and no transaction spans request construction, provider or process execution, target mutation or delivery.
 Core reaches effects through private closed inputs and evidence; no public provider module or generic dispatch registry exists.
 A codec is pinned per Session behind one value contract with no Host callbacks, file access or unstored state, so it can later run outside the Host's address space.
@@ -99,14 +96,13 @@ Captures waiting for the workspace keep their custody without another payload qu
 
 Only the committing owner publishes semantic consequences; Attempt admission hands one-shot launch authority, not canonical-state ownership, to the execution owner.
 These rules cover process crashes; [Store durability](store.md#store-durability) states OS-crash and power-loss behavior, and a completed sync call promises nothing about storage hardware.
-After Authorization commits without an Attempt, capacity selection rechecks applicability before admission.
 A policy-authorized replacement of an uncertain model Attempt may duplicate cost.
 Stop completion follows its semantic obligations, not provider or billing termination.
 Uncertainty alone requires neither User intervention nor Turn termination, and SQLite cannot transact external effects.
 
 ### Retries and timeouts
 
-A present `error.code` always wins over `error.type`, even an unreadable one.
+A string `error.code` wins over `error.type`, even an unrecognized one; a non-string code counts as absent.
 A Turn saved before refusal and sign-in codes became neutral keeps its old code, which reads as an unknown failure with no trouble band or reset time, and the Store does not fence it.
 Classification, retries and continuation never read the failure report.
 Local admission and preparation time is not provider inactivity, but waiting for a connection or the peer's stream limit consumes it.
@@ -128,14 +124,13 @@ The `timed_out` guidance changes neither deadline policy nor automatic-replay ru
 A creation with `parent`, like `start_agent`, snapshots the parent's Host-memory environment and installs it only after the real creation COMMIT and before the Store releases its lock (D169, D176, D178); replays and refusals install nothing.
 The environment never enters the Store, logs or diagnostics.
 The Store calls the intake back after a fresh Message commits and before it releases its lock, so the later admission wins and replays install nothing.
-`message_agent` and `start_agent` deliveries carry no environment, never displace one and fill none.
+A `message_agent` delivery carries no environment, never displaces one and fills none.
 Lock order is the Store lock, then the register's leaf mutex; execution takes only the register's, and the register neither allocates nor frees under it.
 Failure to allocate the launch copy of the environment settles `spawn_failed` before launch.
 
 #### Facts tracked independently
 
 The anchored original process group is the cancellation scope; descendants that make another group or session are outside it.
-A group-signal `EPERM` behind a saved result had no live targets and the result carries no retirement note; other signal failures remain a visible warning.
 
 #### Retiring the original process group
 

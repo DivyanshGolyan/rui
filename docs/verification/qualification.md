@@ -13,6 +13,10 @@ Missing evidence is not a pass.
 
 [On-demand Mac qualification](../../.github/workflows/qualify-macos.yml) runs existing targets on `macos-15` VMs: `gh workflow run qualify-macos.yml -f ref=<revision> -f suite=<suite>`.
 Gates execute fresh.
+Replay a named case on one Apple Silicon worker with `gh workflow run qualify-macos.yml -f ref=<revision> -f witness=configure-current`. Use `configure-receipt` for the Configure receipt case.
+With `-f promotion_run=<run-id>`, the replay checks the exact revision and verifies the release executable and observer from that main Promote run. Omit the run ID to build only the human CLI fixture inputs on the replay worker.
+The job records the checkout and runner, executes the original case and retains available failure evidence.
+Use the full suite to confirm the repair across the native gates.
 A ref lacking the setup action, handoff tooling or targets fails rather than substituting checks.
 Requested-ref qualification cannot publish shared caches (`cache-mode: read`); `contents: read` alone does not stop that. Enforced by tests/ci/test_selection.py.
 Pinned actionlint 1.7.7 predates the policy key, so validation ignores only its top-level-key diagnostic for the workflows that declare it.

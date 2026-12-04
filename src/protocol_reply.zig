@@ -3751,6 +3751,33 @@ test "ADM-27 keyed observation preserves input identity across states" {
     }
 }
 
+test "keyed observation omits work beside a saved outcome and requires it while live" {
+    inline for (.{
+        .{ "completed", testing_observation_binding, ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"text\",\"bytes\":\"11\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}}" },
+        .{ "failed", testing_observation_binding, ",\"result\":{\"status\":\"failed\",\"code\":\"provider_http_422\"}" },
+        .{ "cancelled", "", ",\"result\":{\"status\":\"cancelled\",\"code\":\"cancelled\"}" },
+    }) |case| {
+        const head = testing_observation_message ++ ",\"state\":\"" ++ case[0] ++ "\"" ++ testing_observation_input ++ testing_observation_queue ++ case[1] ++ case[2];
+        const observed = try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ head ++ "}}" }, "k");
+        try std.testing.expect(observed.work == null);
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ head ++ testing_observation_work ++ "}}" }, "k"));
+    }
+    const live = testing_observation_message ++ ",\"state\":\"processing\"" ++ testing_observation_input ++ testing_observation_queue ++ testing_observation_binding;
+    try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ live ++ "}}" }, "k"));
+    const with_work = try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ live ++ testing_observation_work ++ "}}" }, "k");
+    try std.testing.expect(with_work.work != null);
+}
+
+test "keyed observation carries work only on accepted nonterminal Messages" {
+    const rejection = "{\"status\":\"rejected\",\"kind\":\"message\",\"target\":\"k7m2qx\",\"code\":\"invalid_input\",\"state\":\"rejected\"";
+    _ = try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ rejection ++ "}}" }, "k");
+    try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ rejection ++ testing_observation_work ++ "}}" }, "k"));
+    inline for (.{ .{ "queued", "" }, .{ "waiting_for_permission", testing_observation_binding } }) |case| {
+        const head = testing_observation_message ++ ",\"state\":\"" ++ case[0] ++ "\"" ++ testing_observation_input ++ testing_observation_queue ++ case[1];
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ head ++ "}}" }, "k"));
+    }
+}
+
 test "ADM-27 keyed observation rejects invalid Message input owners" {
     const prefix = testing_observation_prefix ++ testing_observation_message ++ ",\"state\":\"queued\"";
     const suffix = "}" ++ testing_observation_queue ++ testing_observation_work ++ "}}";

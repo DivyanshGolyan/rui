@@ -416,7 +416,7 @@ pub fn clearTouchOracleForTesting(self: *Sqlite) void {
 }
 
 pub fn registerCorpusPublication(self: *Sqlite, session: []const u8, position: u64, search_kind: api.Kind) !void {
-    return Corpus.register(self.database, session, position, search_kind);
+    return Corpus.register(self, session, position, search_kind);
 }
 
 pub fn catchUpCorpus(self: *Sqlite, source: anytype, comptime visit: anytype) !bool {
@@ -433,6 +433,7 @@ const Corpus = struct {
     const batch_limit = 32;
     const byte_budget = 256 * 1024;
     const chunk_bytes = 8 * 1024;
+    const linked_marker = "description";
 
     const Publication = struct {
         key: i64,
@@ -441,10 +442,10 @@ const Corpus = struct {
         kind: api.Kind,
     };
 
-    fn register(db: Database, session: []const u8, position: u64, kind: api.Kind) !void {
-        std.debug.assert(c.sqlite3_get_autocommit(db) == 0);
-        const stmt = try sqlite.prepare(db, "INSERT INTO corpus_publication(session_ref,position,kind) VALUES(?1,?2,?3)");
-        defer _ = c.sqlite3_finalize(stmt);
+    fn register(self: *Sqlite, session: []const u8, position: u64, kind: api.Kind) !void {
+        std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
+        const stmt = try self.cachedStatic("INSERT INTO corpus_publication(session_ref,position,kind) VALUES(?1,?2,?3)");
+        defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
         try sqlite.bindI64(stmt, 3, @as(i64, @backingInt(kind)) + 1);
@@ -569,22 +570,31 @@ const Corpus = struct {
         out.reset(.ready);
         out.catching_up = current.indexed < current.latest;
         if (request.* == .start) cursor.before = current.indexed + 1;
+        const words = terms.words[0..terms.count];
+        const include_linked = cursor.start.kinds.contains(.call);
+        var candidate_query_buffer: [max_match_query_bytes]u8 = undefined;
+        const candidate_query = try matchQuery(&candidate_query_buffer, words[0], include_linked);
         var examined: usize = 0;
         while (examined < scan_limit and out.count < cursor.start.limit) : (examined += 1) {
-            const key = (try newest(db, terms.words[0], cursor.before)) orelse return;
-            cursor.before = key;
+            const candidate = (try newest(db, candidate_query, cursor.before)) orelse return;
+            cursor.before = candidate.key;
             const hit = &out.hits[out.count];
-            if (!try metadata(db, key, &cursor.start, hit)) continue;
+            if (!try metadata(db, candidate.key, &cursor.start, hit)) continue;
             hit.witness_count = 0;
-            for (terms.words[0..terms.count]) |word| {
-                const located = &hit.witnesses[hit.witness_count];
-                if (!try witness(db, key, word, located)) break;
-                if (!try verifyWitness(source, visit, hit, located)) break;
-                hit.witness_count += 1;
+            if (candidate.linked) {
+                var match: LinkedMatch = .{ .words = words, .hit = hit };
+                try visit(source, hit.session.slice(), hit.position, hit.kind, &match);
+            } else {
+                for (words) |word| {
+                    const located = &hit.witnesses[hit.witness_count];
+                    if (!try witness(db, candidate.key, word, located)) break;
+                    if (!try verifyWitness(source, visit, hit, located)) break;
+                    hit.witness_count += 1;
+                }
             }
-            if (hit.witness_count == terms.count) out.count += 1;
+            if (hit.witness_count == words.len) out.count += 1;
         }
-        if (cursor.before > 1 and try newest(db, terms.words[0], cursor.before) != null) {
+        if (cursor.before > 1 and try newest(db, candidate_query, cursor.before) != null) {
             out.next = .{};
             try cursor.encode(&out.next.?);
         }
@@ -603,7 +613,7 @@ const Corpus = struct {
         const indexer = mapping.value;
         try sqlite.exec(db, "BEGIN IMMEDIATE");
         errdefer sqlite.rollback(db);
-        const insert = try sqlite.prepare(db, "INSERT INTO corpus_fts(rowid,body,field,part,byte_offset) VALUES(?1,?2,?3,?4,?5)");
+        const insert = try sqlite.prepare(db, "INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
         defer _ = c.sqlite3_finalize(insert);
         indexer.budget = byte_budget;
         for (0..batch_limit) |_| {
@@ -671,10 +681,18 @@ const Corpus = struct {
         }
 
         pub fn inlineText(self: *Indexer, field: api.Field, text: []const u8) !void {
+            try self.indexInline(field, text, false);
+        }
+
+        pub fn linkedCall(self: *Indexer, name: []const u8, _: []const u8) !void {
+            try self.indexInline(.name, name, true);
+        }
+
+        fn indexInline(self: *Indexer, field: api.Field, text: []const u8, linked: bool) !void {
             if (!self.selectField()) return;
             if (text.len > self.budget) return error.CorpusQuantum;
             self.budget -= text.len;
-            try self.chunk(field, null, 0, text);
+            try self.chunk(field, null, 0, text, linked);
             self.finishField();
         }
 
@@ -701,14 +719,14 @@ const Corpus = struct {
                     self.progress.offset += count;
                     continue;
                 }
-                try self.chunk(field, part, self.progress.offset + start, self.buffer[start..end]);
+                try self.chunk(field, part, self.progress.offset + start, self.buffer[start..end], false);
                 self.progress.skipping = false;
                 self.progress.offset += end;
             }
             self.finishField();
         }
 
-        fn chunk(self: *Indexer, field: api.Field, part: ?u32, offset: u64, text: []const u8) !void {
+        fn chunk(self: *Indexer, field: api.Field, part: ?u32, offset: u64, text: []const u8, linked: bool) !void {
             if (text.len == 0) return;
             if (self.progress.chunk == std.math.maxInt(u24)) return error.CorruptStore;
             defer sqlite.resetUnstepped(self.insert);
@@ -717,18 +735,21 @@ const Corpus = struct {
             try sqlite.bindI64(self.insert, 3, @backingInt(field));
             try sqlite.bindI64(self.insert, 4, if (part) |ordinal| @as(i64, ordinal) else -1);
             try sqlite.bindU64(self.insert, 5, offset);
+            if (linked) try sqlite.bindText(self.insert, 6, linked_marker);
             try sqlite.expectDone(self.insert);
             self.progress.chunk += 1;
         }
     };
 
-    fn newest(db: *c.sqlite3, word: []const u8, before: i64) !?i64 {
-        const stmt = try sqlite.prepare(db, "SELECT rowid FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 1");
+    const Candidate = struct { key: i64, linked: bool };
+
+    fn newest(db: *c.sqlite3, query: []const u8, before: i64) !?Candidate {
+        const stmt = try sqlite.prepare(db, "SELECT rowid,linked IS NOT NULL FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 1");
         defer _ = c.sqlite3_finalize(stmt);
-        var quoted: [api.max_query_bytes + 2]u8 = undefined;
-        try sqlite.bindText(stmt, 1, try quoteWord(&quoted, word));
+        try sqlite.bindText(stmt, 1, query);
         try sqlite.bindI64(stmt, 2, before * stride);
-        return if (try row(stmt)) @divTrunc(c.sqlite3_column_int64(stmt, 0), stride) else null;
+        if (!try row(stmt)) return null;
+        return .{ .key = @divTrunc(c.sqlite3_column_int64(stmt, 0), stride), .linked = c.sqlite3_column_int(stmt, 1) != 0 };
     }
 
     fn metadata(db: *c.sqlite3, key: i64, filter: *const api.Start, hit: *api.Hit) !bool {
@@ -753,8 +774,8 @@ const Corpus = struct {
     fn witness(db: *c.sqlite3, key: i64, word: []const u8, out: *api.Witness) !bool {
         const stmt = try sqlite.prepare(db, "SELECT body,field,part,byte_offset FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid>=?2 AND rowid<?3 ORDER BY rowid LIMIT 1");
         defer _ = c.sqlite3_finalize(stmt);
-        var quoted: [api.max_query_bytes + 2]u8 = undefined;
-        try sqlite.bindText(stmt, 1, try quoteWord(&quoted, word));
+        var query_buffer: [max_match_query_bytes]u8 = undefined;
+        try sqlite.bindText(stmt, 1, try matchQuery(&query_buffer, word, false));
         try sqlite.bindI64(stmt, 2, key * stride);
         try sqlite.bindI64(stmt, 3, (key + 1) * stride);
         if (!try row(stmt)) return false;
@@ -763,7 +784,13 @@ const Corpus = struct {
         const field = std.enums.fromInt(api.Field, c.sqlite3_column_int(stmt, 1)) orelse return error.CorruptStore;
         const part = c.sqlite3_column_int64(stmt, 2);
         const base = std.math.cast(u64, c.sqlite3_column_int64(stmt, 3)) orelse return error.CorruptStore;
-        const body = text[0..length];
+        const ordinal = if (part == -1) null else std.math.cast(u32, part) orelse return error.CorruptStore;
+        if (!try matchText(out, field, ordinal, base, text[0..length], word)) return error.CorruptStore;
+        return true;
+    }
+
+    fn matchText(out: *api.Witness, field: api.Field, part: ?u32, base: u64, body: []const u8, word: []const u8) !bool {
+        const length = body.len;
         var index: usize = 0;
         while (index < length) {
             if (!wordByte(body[index])) {
@@ -778,14 +805,36 @@ const Corpus = struct {
             var upper = @min(length, lower + api.max_snippet_bytes);
             while (upper > start and upper < length and (body[upper] & 0xc0) == 0x80) upper -= 1;
             out.field = field;
-            out.part = if (part == -1) null else std.math.cast(u32, part) orelse return error.CorruptStore;
+            out.part = part;
             out.byte_offset = base + lower;
             try out.snippet.set(body[lower..upper]);
             out.highlights[0] = .{ .offset = @intCast(start - lower), .length = @intCast(@min(index, upper) - start) };
             return true;
         }
-        return error.CorruptStore;
+        return false;
     }
+
+    const LinkedMatch = struct {
+        words: []const []const u8,
+        hit: *api.Hit,
+
+        pub fn linkedCall(self: *LinkedMatch, name: []const u8, description: []const u8) !void {
+            for (self.words) |word| {
+                const out = &self.hit.witnesses[self.hit.witness_count];
+                if (!try matchText(out, .name, null, 0, name, word) and
+                    !try matchText(out, .description, null, 0, description, word)) return;
+                self.hit.witness_count += 1;
+            }
+        }
+
+        pub fn inlineText(_: *LinkedMatch, _: api.Field, _: []const u8) !void {
+            return error.CorruptStore;
+        }
+
+        pub fn content(_: *LinkedMatch, _: api.Field, _: ?u32, _: anytype, _: anytype, _: u64) !void {
+            return error.CorruptStore;
+        }
+    };
 
     fn verifyWitness(source: anytype, comptime visit: anytype, hit: *const api.Hit, expected: *const api.Witness) !bool {
         var verifier: Verifier = .{ .expected = expected };
@@ -799,6 +848,10 @@ const Corpus = struct {
     const Verifier = struct {
         expected: *const api.Witness,
         matched: bool = false,
+
+        pub fn linkedCall(_: *Verifier, _: []const u8, _: []const u8) !void {
+            return error.CorruptStore;
+        }
 
         pub fn inlineText(self: *Verifier, field: api.Field, text: []const u8) !void {
             if (self.expected.field != field or self.expected.part != null) return;
@@ -818,8 +871,15 @@ const Corpus = struct {
         }
     };
 
-    fn quoteWord(buffer: *[api.max_query_bytes + 2]u8, word: []const u8) ![]const u8 {
-        return std.fmt.bufPrint(buffer, "\"{s}\"", .{word});
+    const body_query = "body:\"{s}\"";
+    const linked_query = " OR linked:" ++ linked_marker;
+    const max_match_query_bytes = api.max_query_bytes + body_query.len - "{s}".len + linked_query.len;
+
+    fn matchQuery(buffer: *[max_match_query_bytes]u8, word: []const u8, include_linked: bool) ![]const u8 {
+        return if (include_linked)
+            std.fmt.bufPrint(buffer, body_query ++ linked_query, .{word})
+        else
+            std.fmt.bufPrint(buffer, body_query, .{word});
     }
 
     fn row(stmt: *c.sqlite3_stmt) !bool {

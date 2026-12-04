@@ -37,6 +37,9 @@ HEADER = struct.Struct("<QQq16sB")
 # older than a day on the next read under relatime and strictatime alike.
 UNREAD_NS = 86_400 * 10**9
 MARK = "rui-cache-mark.json"
+COMPACTED_PREFIX = re.compile(
+    r"rui-build-(?:v4-Linux-X64-[^-]+-[^-]+-compiled|(?P<unit>v5-Linux-X64-[^-]+-[^-]+-compiled-unit))\."
+)
 
 
 class SnapshotError(ValueError):
@@ -286,14 +289,49 @@ def protected_outputs(local, prefixes, manifest_roots, *, external_release=False
     return protected, set(current)
 
 
-def audit(local, global_cache, *, prefixes=(), unread=None, external_release=False):
+def protected_units(local, prefix, manifest_roots):
+    # Installed unit names include the source root. The compiler cache uses
+    # the unadorned test binary names, so use the actual executable identity.
+    real_namespace(prefix)
+    installed = {path for path in prefix.iterdir() if path.name != "ci-cpu.json"}
+    if not installed or any(not native_cli(path) for path in installed):
+        raise SnapshotError("unit producer is missing its native executable inventory")
+    expected = {(path.stat().st_size, file_digest(path)) for path in installed}
+    sizes = {size for size, _ in expected}
+    protected = set()
+    covered = set()
+    products = set()
+    for directory in (local / "o").iterdir():
+        if not HEX.fullmatch(directory.name) or directory.is_symlink() or not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if not path.is_file() or path.is_symlink() or path.stat().st_size not in sizes or not native_cli(path):
+                continue
+            identity = (path.stat().st_size, file_digest(path))
+            if identity in expected:
+                if directory.name not in manifest_roots:
+                    raise SnapshotError("current unit output is absent from manifest roots")
+                protected.add(directory.name)
+                covered.add(identity)
+                products.add(path.name)
+    if covered != expected:
+        raise SnapshotError("current unit executable has no matching cache provenance")
+    return protected, products
+
+
+def audit(local, global_cache, *, prefixes=(), unread=None, external_release=False, units=False):
     roots = [Path(local), Path(global_cache)]
     if unread is not None and not prefixes:
         raise SnapshotError("read liveness needs the current producer outputs")
     outputs, references, owners, manifest_count, input_count, unfinalized = manifests(roots)
     live = outputs | references
-    protected, products = (protected_outputs(roots[0], prefixes, live, external_release=external_release)
-                           if prefixes else (set(), PRODUCTS))
+    if units:
+        if len(prefixes) != 1 or unread is None:
+            raise SnapshotError("unit compaction requires its current outputs and a usable read mark")
+        protected, products = protected_units(roots[0], Path(prefixes[0]), live)
+    else:
+        protected, products = (protected_outputs(roots[0], prefixes, live, external_release=external_release)
+                               if prefixes else (set(), PRODUCTS))
     cli_live = references | protected if prefixes else live
     report = dict(manifests=manifest_count, inputs=input_count, unfinalized_manifests=unfinalized,
                   unread_manifests=None if unread is None else len(unread), retained_hashes=len(live),
@@ -308,7 +346,7 @@ def audit(local, global_cache, *, prefixes=(), unread=None, external_release=Fal
             if directory.name in protected and unread is not None and all(
                     Path(owner["path"]).name in unread for owner in owners.get(directory.name, [])):
                 raise SnapshotError(f"the mark missed the producer's current output: {directory}")
-        elif obsolete_cli(directory, products) if unread is None else linked_output(directory):
+        elif obsolete_cli(directory, products) if unread is None or units else linked_output(directory):
             all_owners = owners.get(directory.name, [])
             local_owners = [owner for owner in all_owners
                             if Path(owner["path"]).parent == roots[0] / "h"]
@@ -349,10 +387,10 @@ def invalidate_manifest_owners(report, local):
     return len(manifests_to_remove)
 
 
-def compact(local, global_cache, *, prefixes, unread=None, external_release=False):
+def compact(local, global_cache, *, prefixes, unread=None, external_release=False, units=False):
     if not prefixes:
         raise SnapshotError("compaction requires current installed producer outputs")
-    report = audit(local, global_cache, prefixes=prefixes, unread=unread, external_release=external_release)
+    report = audit(local, global_cache, prefixes=prefixes, unread=unread, external_release=external_release, units=units)
     report["invalidated_manifests"] = invalidate_manifest_owners(report, local)
     for item in report["removable"]:
         shutil.rmtree(item["path"])
@@ -366,17 +404,21 @@ def publication_inputs(env):
     if env.get("SETUP_OUTCOME") != "success" or env.get("WORK_OUTCOME") != "success":
         raise SnapshotError("setup and complete compilation must succeed")
     key = env.get("RUI_CACHE_BUILD_KEY", "")
-    if not re.fullmatch(r"rui-build-v4-Linux-X64-0\.17\.1-[a-f0-9]{64}-compiled\.[a-f0-9]{64}-[a-f0-9]{64}", key):
-        raise SnapshotError("no missing exact Linux compiled v4 publication key")
+    prefix = COMPACTED_PREFIX.match(key)
+    if (not prefix or not re.fullmatch(
+            r"rui-build-v[45]-Linux-X64-0\.17\.1-[a-f0-9]{64}-compiled(?:-unit)?\.[a-f0-9]{64}-[a-f0-9]{64}", key)):
+        raise SnapshotError("no missing exact compacted Linux publication key")
+    units = prefix.group("unit") is not None
     import build_artifact
     temporary = Path(env["RUNNER_TEMP"])
     receipt = json.loads((temporary / "rui-compiled" / "compiled.json").read_text())
     if not isinstance(receipt, dict):
         raise SnapshotError("producer receipt must be an object")
     inputs = receipt.get("inputs")
+    parts = ("unit",) if units else ("all", "rest")
     if (not isinstance(inputs, dict) or inputs.get("format") != 5 or inputs.get("pr_ci") is not False
-            or inputs.get("part") not in ("all", "rest")):
-        raise SnapshotError("producer receipt does not describe complete LLVM compilation")
+            or inputs.get("part") not in parts):
+        raise SnapshotError("producer receipt does not describe the complete partition")
     targets = inputs.get("targets")
     if (not isinstance(targets, list) or any(not isinstance(target, str) for target in targets)
             or not {"check", "check-full"}.intersection(targets)):
@@ -389,22 +431,21 @@ def publication_inputs(env):
         raise SnapshotError("producer receipt is stale or differs from this compilation")
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
         raise SnapshotError("manifest format is qualified only for Zig 0.17.1")
-    return temporary / "rui-compiled-build" / "bin", external_release
+    return temporary / "rui-compiled-build" / "bin", external_release, units
 
 
 def publication_report(env, key, local, global_cache, *, prefixes=()):
     original = env.get("RUI_CACHE_BUILD_KEY", "")
-    compiled = r"rui-build-v4-Linux-X64-[^-]+-[^-]+-compiled\."
-    if not any(re.match(compiled, value) for value in (original, key)):
+    if not any(COMPACTED_PREFIX.match(value) for value in (original, key)):
         return dict(key=key)
     if key != original:
         raise SnapshotError("Linux compiled partial publication requires successful complete compaction")
     temporary = env.get("RUNNER_TEMP")
     unread = unread_manifests(local, Path(temporary) / MARK) if temporary else None
-    prefix, external_release = publication_inputs(env)
+    prefix, external_release, units = publication_inputs(env)
     if prefixes and list(prefixes) != [prefix]:
         raise SnapshotError("publisher uses only its current producer prefix")
-    report = compact(local, global_cache, prefixes=[prefix], unread=unread, external_release=external_release)
+    report = compact(local, global_cache, prefixes=[prefix], unread=unread, external_release=external_release, units=units)
     report["key"] = key
     return report
 
@@ -426,10 +467,12 @@ def main():
             report = publication_report(os.environ, args.publication_key, args.local, args.global_cache,
                                         prefixes=args.protect_prefix)
         elif args.prune:
-            prefix, external_release = publication_inputs(os.environ)
+            prefix, external_release, units = publication_inputs(os.environ)
             if args.protect_prefix and args.protect_prefix != [prefix]:
                 raise SnapshotError("publisher uses only its current producer prefix")
-            report = compact(args.local, args.global_cache, prefixes=[prefix], external_release=external_release)
+            unread = unread_manifests(args.local, Path(os.environ["RUNNER_TEMP"]) / MARK) if units else None
+            report = compact(args.local, args.global_cache, prefixes=[prefix], unread=unread,
+                             external_release=external_release, units=units)
         else:
             report = audit(args.local, args.global_cache, prefixes=args.protect_prefix)
     except (SnapshotError, OSError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError) as error:

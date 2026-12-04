@@ -6,6 +6,55 @@
   ],
   "states": [
     {
+      "name": "fold-mixed-activity",
+      "note": "The hosted web action and the local Bash call share the grouped row gutter",
+      "open": "Mixed activity witness",
+      "cast": [
+        {
+          "label": "Mixed activity witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["Run the hosted and local activity specimen."]
+        }
+      ],
+      "steps": [
+        {"wait": "2 steps"},
+        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"wait": "Run local fixture"}
+      ],
+      "expect": ["▾ 2 steps", "✓ Open example.com/fixture", "› ✓ Run local fixture"],
+      "expect_regex": ["(?m)^.* {4}✓ Open example\\.com/fixture"]
+    },
+    {
+      "name": "fold-peer-exchange",
+      "note": "Incoming and outgoing peer messages appear in one activity group",
+      "open": "Peer exchange witness",
+      "cast": [
+        {
+          "label": "Fixture sender",
+          "workspace": "code/peer",
+          "mode": "bypass",
+          "messages": ["Ready."]
+        },
+        {
+          "label": "Peer exchange witness",
+          "workspace": "code/peer",
+          "mode": "bypass",
+          "sender": "Fixture sender",
+          "messages": ["Run the peer exchange specimen."]
+        }
+      ],
+      "steps": [
+        {"wait": "2 steps"},
+        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"wait": "Messaged Fixture sender"}
+      ],
+      "expect": ["▾ 2 steps", "← Received message from Fixture sender", "› → Messaged Fixture sender"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "empty-answer-after-tools",
       "note": "A completed zero-byte answer takes no row after the closed tool group",
       "open": "Check empty answer spacing",
@@ -4451,6 +4500,50 @@
       ]
     },
     {
+      "name": "timer-approval",
+      "note": "The built-in timer asks for normal Action approval with its exact interval and reminder",
+      "open": "Review the hourly timer",
+      "cast": [
+        {
+          "label": "Review the hourly timer",
+          "workspace": "code/rui",
+          "mode": "ask",
+          "messages": [
+            "Request an hourly reminder with a timer consent check."
+          ],
+          "settle": "pending"
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Tool: timer"
+        },
+        {
+          "wait": "Check local CI."
+        },
+        {
+          "wait": "Allow once"
+        },
+        {
+          "wait": "Deny"
+        }
+      ],
+      "expect": [
+        "Tool: timer",
+        "\"interval_minutes\": 60",
+        "Check local CI.",
+        "Allow once",
+        "Deny"
+      ],
+      "absent": [
+        "Server:",
+        "enter sends"
+      ],
+      "absent_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[smhd]) *(?:{divider}.*)?$"
+      ]
+    },
+    {
       "name": "read-image-approval",
       "note": "Built-in image read awaiting approval; exact local path and no MCP server label",
       "open": "Review checkout image",
@@ -4828,6 +4921,69 @@
         "codex",
         "not in host.json; can't move",
         "c check · u/d move"
+      ],
+      "absent": [
+        "Browsing",
+        "earlier message",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-restart",
+      "note": "Settings Connections reference after r asks to restart the Host: a Host line under the connections says what the restart came to, and the bottom edge names the key",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "text": "r"
+        },
+        {
+          "wait": "Host:"
+        }
+      ],
+      "expect": [
+        "codex",
+        "Host:",
+        "r restart"
       ],
       "absent": [
         "Browsing",
@@ -6158,6 +6314,49 @@
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
+    },
+    {
+      "name": "sidebar-resize-start",
+      "note": "The open chat starts with a 40-column sidebar.",
+      "open": "Sidebar chat",
+      "sizes": ["140x40"],
+      "steps": [{"wait": "Check this sidebar."}],
+      "expect": ["Check this sidebar.", "Sidebar chat"],
+      "expect_regex": ["^[╭+](?=.{0,17}Chats).{38}[╮+](?: |$)"],
+      "expect_last": "gpt-6.1-sol"
+    },
+    {
+      "name": "sidebar-resize-wide",
+      "note": "Drag the gap into the chat and release at 65 columns.",
+      "open": "Sidebar chat",
+      "sizes": ["140x40"],
+      "steps": [
+        {"wait": "Check this sidebar."},
+        {"mouse": {"at": [40, 8], "do": "press"}, "repaint": false},
+        {"mouse": {"at": [65, 8], "do": "move"}},
+        {"mouse": {"at": [65, 8], "do": "release"}, "repaint": false}
+      ],
+      "expect": ["Check this sidebar.", "Sidebar chat"],
+      "expect_regex": ["^[╭+](?=.{0,17}Chats).{63}[╮+](?: |$)"],
+      "expect_last": "gpt-6.1-sol"
+    },
+    {
+      "name": "sidebar-resize",
+      "note": "Drag the wide sidebar gap across both panes, then release at the minimum width.",
+      "open": "Sidebar chat",
+      "sizes": ["140x40"],
+      "steps": [
+        {"wait": "Check this sidebar."},
+        {"mouse": {"at": [40, 8], "do": "press"}, "repaint": false},
+        {"mouse": {"at": [65, 8], "do": "move"}},
+        {"mouse": {"at": [65, 8], "do": "release"}, "repaint": false},
+        {"mouse": {"at": [65, 8], "do": "press"}, "repaint": false},
+        {"mouse": {"at": [8, 8], "do": "move"}},
+        {"mouse": {"at": [8, 8], "do": "release"}, "repaint": false}
+      ],
+      "expect": ["Check this sidebar.", "Sidebar chat"],
+      "expect_regex": ["^[╭+](?=.{0,17}Chats).{22}[╮+](?: |$)"],
+      "expect_last": "gpt-6.1-sol"
     },
     {
       "name": "day-start",
