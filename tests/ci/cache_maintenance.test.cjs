@@ -691,6 +691,7 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   assert.match(action, /WORK_OUTCOME: \$\{\{ inputs.work-outcome \}\}/);
   assert.match(action, /JOB_SUCCESS: \$\{\{ job.status == 'success' \}\}/);
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
+  assert.match(setup, /^    - name: Mark restored manifests unread for publication\n      if: .*inputs\.check-part == 'compiled-unit'/m);
   assert.match(setup, /test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "RUI_CACHE_COMPILER_READY=true"/);
 });
 
