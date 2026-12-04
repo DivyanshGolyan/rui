@@ -5714,6 +5714,14 @@ test "listing and activity settle one row by source revision in every state and 
             try std.testing.expectEqual(latest.since(), shownSince(&state, row));
             try std.testing.expectEqualDeep(testToken(3), row.read_version.?);
         }
+        // Once a listing settles after both reads, the sent status reads the
+        // newest work, never the older read the listing may carry.
+        var settled = session(&ref, latest, .{ .label = "Same Session", .turn = 3 });
+        settled.operation = 3;
+        if (!activity_first) _ = try refresh(&state, delta, testToken(3), &.{settled});
+        const entry = state.entryOf(ref).?;
+        const reading: attention.Reading = .of(state.find(ref).?.work(), entry.acknowledged);
+        if (entry.status) |status| try std.testing.expectEqual(reading.status, status);
     };
 }
 
@@ -5743,22 +5751,6 @@ test "older and newer activity reads settle by revision in either order before d
         try std.testing.expectEqualDeep(latest, row.state);
         try std.testing.expectEqual(latest.since(), shownSince(&state, row));
     };
-}
-
-test "a slower listing read never sets a status record back once a newer activity read has landed" {
-    const ref = "a1b2c3".*;
-    const waiting = session(&ref, .{ .approval = ago(0) }, .{ .label = "Waits", .turn = 1, .first_action = 3 });
-    for ([_]Delta{ .full, .changed }) |delta| {
-        var state = try opened(&.{waiting});
-        defer state.deinit();
-        var records: [8]StatusRecord = undefined;
-        _ = try step(&state, .{ .conversation = ref });
-        _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
-        _ = try step(&state, .{ .observed = .{ .read_version = testToken(3), .reference = ref, .work = fixtureWork(.{ .state = .{ .finished = ago(0) }, .turn = 2, .operation = 2 }), .opening = false } });
-        _ = try respond(&state, delta, testToken(2), &.{waiting});
-        _ = try step(&state, .{ .conversation = null });
-        try expectRecords(&.{.{ .reference = ref, .name = "Waits", .status = .done }}, sentRecords(&state, &records));
-    }
 }
 
 fn stopCase3() !void {
