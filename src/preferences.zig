@@ -77,11 +77,9 @@ pub fn update(home: []const u8, edit: Edit, readiness: *const Readinesses) !Valu
     return (try saveWithSync(home, edit, readiness, .edit, NativeDirectorySync{})).values;
 }
 
-pub const Remember = enum { chat, chat_and_default_effort };
-
-pub fn rememberChat(home: []const u8, revision: u64, choice: LastChat, remember: Remember) !bool {
+pub fn rememberChat(home: []const u8, revision: u64, choice: LastChat, default_effort: document.EffortEdit) !bool {
     const readiness: Readinesses = .initFill(.configured);
-    const published = try saveWithSync(home, .{}, &readiness, .{ .chat = .{ .revision = revision, .choice = choice, .remember = remember } }, NativeDirectorySync{});
+    const published = try saveWithSync(home, .{ .reasoning_effort = default_effort }, &readiness, .{ .chat = .{ .revision = revision, .choice = choice } }, NativeDirectorySync{});
     return published.remembered;
 }
 
@@ -141,7 +139,7 @@ const Publication = union(enum) {
     login_selected,
     login: protocol.Provider,
     edit,
-    chat: struct { revision: u64, choice: LastChat, remember: Remember },
+    chat: struct { revision: u64, choice: LastChat },
 };
 
 fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, publication: Publication, directory_sync: anytype) !Saved {
@@ -198,17 +196,15 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, pub
         if (!loginMayReplace(saved.provider.slice(), provider)) return .{ .values = saved, .login = loginOutcome(&saved, false, provider) };
     }
     var values = try apply(saved, edit, readiness);
+    const changes_defaults = document.changesChatDefaults(edit);
     switch (publication) {
-        .edit => if (document.changesChatDefaults(edit)) {
+        .edit => if (changes_defaults) {
             values.defaults_revision +%= 1;
             values.last_chat = null;
         },
         .chat => |chat| {
             if (saved.defaults_revision != chat.revision) return .{ .values = saved, .login = null };
-            if (chat.remember == .chat_and_default_effort) {
-                values.reasoning_effort = chat.choice.effort;
-                values.defaults_revision +%= 1;
-            }
+            if (changes_defaults) values.defaults_revision +%= 1;
             values.last_chat = chat.choice;
         },
         .login_selected, .login => {},
@@ -296,7 +292,7 @@ test "confirmed chat settings belong to one Store and cannot overwrite an explic
         .model = try protocol.Bounded(protocol.max_model_bytes).from("confirmed-model"),
         .effort = .high,
     };
-    try std.testing.expect(try rememberChat(home, old.defaults_revision, choice, .chat));
+    try std.testing.expect(try rememberChat(home, old.defaults_revision, choice, .keep));
     const readback = try load(home);
     try std.testing.expect(readback.lastChat("/store-b") == null);
     const remembered = readback.lastChat("/store-a").?;
@@ -306,38 +302,63 @@ test "confirmed chat settings belong to one Store and cannot overwrite an explic
     try std.testing.expect(unrelated.lastChat("/store-a") != null and unrelated.defaults_revision == old.defaults_revision);
     const changed = try update(home, .{ .model = .{ .set = "new-default" } }, &ready);
     try std.testing.expect(changed.last_chat == null and changed.defaults_revision > old.defaults_revision);
-    try std.testing.expect(!try rememberChat(home, old.defaults_revision, choice, .chat));
+    try std.testing.expect(!try rememberChat(home, old.defaults_revision, choice, .keep));
     const after = try load(home);
     try std.testing.expect(after.last_chat == null and after.model.eql("new-default"));
     const before_first = try update(home, .{ .reasoning_effort = .{ .set = .low } }, &ready);
-    try std.testing.expect(!try rememberChat(home, after.defaults_revision, choice, .chat));
-    try std.testing.expect(try rememberChat(home, before_first.defaults_revision, choice, .chat));
+    try std.testing.expect(!try rememberChat(home, after.defaults_revision, choice, .keep));
+    try std.testing.expect(try rememberChat(home, before_first.defaults_revision, choice, .keep));
     try std.testing.expect((try load(home)).lastChat("/store-a") != null);
 }
 
-test "acknowledged slash effort remembers the chat and saves the default only under its original preference revision" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = path[0..try tmp.dir.realPath(io, &path)];
-    const ready: Readinesses = .initFill(.configured);
-    const old = try update(home, .{ .provider = .{ .set = "codex" }, .model = .{ .set = "saved-model" }, .notifications = false }, &ready);
-    var choice: LastChat = .{
-        .store = try .from("/store-a"),
-        .connection = @import("connection.zig").Name.parse("work").?,
-        .model = try .from("confirmed-model"),
-        .effort = .high,
+test "acknowledged slash effort edits and chat-only choices share the original preference revision" {
+    const Effort = model_capability.ReasoningEffort;
+    const catalog = @import("model_catalog.zig");
+    const defaults = @import("configuration_defaults.zig");
+    const facts: []const catalog.Entry = &.{
+        .{ .id = "high-only", .context_window = 1000, .efforts = .init(.{ .high = true }), .openai_listed = true },
+        .{ .id = "low-or-high", .context_window = 1000, .efforts = .init(.{ .low = true, .high = true }), .openai_listed = true },
     };
-    try std.testing.expect(try rememberChat(home, old.defaults_revision, choice, .chat_and_default_effort));
-    const saved = try load(home);
-    try std.testing.expect(saved.reasoning_effort == .high and saved.lastChat("/store-a").?.effort == .high);
-    try std.testing.expect(saved.defaults_revision == old.defaults_revision + 1 and saved.model.eql("saved-model") and !saved.notifications);
-    choice.effort = null;
-    try std.testing.expect(!try rememberChat(home, old.defaults_revision, choice, .chat_and_default_effort));
-    try std.testing.expect((try load(home)).reasoning_effort == .high);
-    try std.testing.expect(try rememberChat(home, saved.defaults_revision, choice, .chat_and_default_effort));
-    const cleared = try load(home);
-    try std.testing.expect(cleared.reasoning_effort == null and cleared.lastChat("/store-a").?.effort == null);
+    const resolved = defaults.startEffort(facts, "high-only");
+    try std.testing.expectEqual(@as(?Effort, .high), resolved);
+    const ready: Readinesses = .initFill(.configured);
+    const cases = [_]struct { edit: document.EffortEdit, saved: ?Effort, accepted: ?Effort }{
+        .{ .edit = .keep, .saved = .medium, .accepted = resolved },
+        .{ .edit = .clear, .saved = null, .accepted = resolved },
+        .{ .edit = .{ .set = .none }, .saved = .none, .accepted = .none },
+        .{ .edit = .{ .set = .high }, .saved = .high, .accepted = .high },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(io, &path)];
+        const old = try update(home, .{ .provider = .{ .set = "codex" }, .model = .{ .set = "saved-model" }, .reasoning_effort = .{ .set = .medium }, .notifications = false }, &ready);
+        const choice: LastChat = .{
+            .store = try .from("/store-a"),
+            .connection = @import("connection.zig").Name.parse("work").?,
+            .model = try .from("high-only"),
+            .effort = case.accepted,
+        };
+        try std.testing.expect(try rememberChat(home, old.defaults_revision, choice, case.edit));
+        const saved = try load(home);
+        try std.testing.expectEqual(case.saved, saved.reasoning_effort);
+        const chat = saved.lastChat("/store-a").?;
+        try std.testing.expect(chat.connection.eql(choice.connection) and chat.model.eql(choice.model.slice()));
+        try std.testing.expectEqual(choice.effort, chat.effort);
+        try std.testing.expect(saved.lastChat("/store-b") == null and saved.model.eql("saved-model") and !saved.notifications);
+        try std.testing.expectEqual(old.defaults_revision + @intFromBool(case.edit != .keep), saved.defaults_revision);
+        if (case.edit == .clear) {
+            const next = model_capability.startEffort(facts, saved.reasoning_effort, "low-or-high") orelse defaults.startEffort(facts, "low-or-high");
+            try std.testing.expectEqual(@as(?Effort, .low), next);
+        }
+        const newer = try update(home, .{ .reasoning_effort = .{ .set = .xhigh } }, &ready);
+        try std.testing.expect(!try rememberChat(home, saved.defaults_revision, choice, case.edit));
+        const after = try load(home);
+        try std.testing.expectEqual(newer.reasoning_effort, after.reasoning_effort);
+        try std.testing.expectEqual(newer.defaults_revision, after.defaults_revision);
+        try std.testing.expect(after.last_chat == null and after.model.eql(newer.model.slice()));
+    }
 }
 
 test "native directory sync forwards descriptor failures" {

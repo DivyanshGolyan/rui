@@ -797,11 +797,10 @@ fn planIssuer(init: std.process.Init, record: credential_location.Record, fixtur
 }
 
 fn effortEdit(text: []const u8) !@FieldType(preferences.Edit, "reasoning_effort") {
-    if (std.mem.eql(u8, text, "default")) return .clear;
-    return .{ .set = std.meta.stringToEnum(model_capability.ReasoningEffort, text) orelse {
+    return @import("preference_document.zig").EffortEdit.fromText(text) orelse {
         stderr.diagnostic("rui: --reasoning-effort is none, low, medium, high, xhigh, max or default; no preferences saved.\n", .{});
         return error.InvalidArguments;
-    } };
+    };
 }
 
 fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
@@ -2879,29 +2878,27 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     });
 }
 
-pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
-    const Outcome = @import("configure_outcome.zig").Outcome;
+pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
+    var completion: @import("configure_outcome.zig").Completion = .{};
     switch (attempt) {
         .edit => |edit| {
             var tools_buffer: InfoTools = undefined;
             const input = try infoConfiguration(destination, reference, &edit, &tools_buffer);
             const parsed: cli_args.Parsed = .{ .definition = cli_args.live_configure };
             var step: ?client.Step = .store;
-            var outcome: Outcome = .not_sent;
-            _ = configureCaptured(init, read.requests(), &parsed, .{ .store = destination, .session = reference }, input, &step, &outcome) catch |err| {
+            _ = configureCaptured(init, read.requests(), &parsed, .{ .store = destination, .session = reference }, input, &step, &completion.outcome) catch |err| {
                 if (err == error.CanonicalStoreFailure) return err;
                 stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
-                return outcome;
+                return completion;
             };
-            return outcome;
+            return completion;
         },
         .slash => |line| {
-            var outcome: Outcome = .not_sent;
-            sessionCommandWithOutcome(init, read, destination, reference, line, &outcome) catch |err| {
+            sessionCommandWithOutcome(init, read, destination, reference, line, &completion) catch |err| {
                 if (err == error.CanonicalStoreFailure) return err;
-                return outcome;
+                return completion;
             };
-            return outcome;
+            return completion;
         },
     }
 }
@@ -2943,7 +2940,7 @@ fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination:
     return sessionCommandWithOutcome(init, read, destination, reference, input_buffer, null);
 }
 
-fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*@import("configure_outcome.zig").Outcome) !void {
+fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*@import("configure_outcome.zig").Completion) !void {
     const requests_context = read.requests();
     const command = switch (slash_commands.parse(input_buffer)) {
         .command => |command| command,
@@ -3107,7 +3104,7 @@ test "the CLI refuses a line the table does not admit, which the frontend never 
 
 const live_stdin_notice = "Rui: Terminal stdin belongs to this Session. Set instructions separately with rui session configure --instructions -; redirect schema input from a file.\n";
 
-fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
+fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Completion) !bool {
     var nothing = std.heap.FixedBufferAllocator.init(&.{});
     var problem: cli_args.Refusal = undefined;
     const parsed = cli_args.live_configure.parse(arguments, nothing.allocator(), &problem) catch {
@@ -3123,7 +3120,10 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         try std.Io.File.stdout().writeStreamingAll(init.io, live_stdin_notice);
         return false;
     };
-    return configure(init, requests_context, &parsed, live, false, observed) catch |err| {
+    if (observed) |completion| if (parsed.get("reasoning-effort")) |text| {
+        completion.default_effort = try effortEdit(text);
+    };
+    return configure(init, requests_context, &parsed, live, false, if (observed) |completion| &completion.outcome else null) catch |err| {
         if (err == error.InvalidModel or err == error.InvalidLabel) return false;
         stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
         if (err == error.CanonicalStoreFailure) return err;

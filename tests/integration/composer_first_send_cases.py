@@ -115,28 +115,43 @@ def main():
             assert remembered["last_chat_model"] == "first-model", remembered
             assert remembered["connection"] == remembered["model"] == "", remembered
             configure_receipts = []
+            dropped_replies = set()
 
-            def lose_second_configure_reply(response):
+            def configure_reply(response):
                 receipt = json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]
                 configure_receipts.append(receipt)
-                return None if len(configure_receipts) == 2 else response
+                return None if len(configure_receipts) in dropped_replies else response
 
             proxy.match_record = {"session": session}
-            proxy.rewrite = lose_second_configure_reply
+            proxy.rewrite = configure_reply
             proxy.route = "/v1/configure"
+
+            revision = saved_preferences()["defaults_revision"]
+            os.write(master, b'/effort "default"\r')
+            pump_until(lambda: saved_preferences()["defaults_revision"] != revision, "acknowledged default clears the explicit effort")
+            assert configure_receipts[-1]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "low"}
+            assert saved_preferences()["reasoning_effort"] == "", saved_preferences()
+            assert saved_preferences()["last_chat_effort"] == "low", saved_preferences()
+
             os.write(master, b"/effort high\r")
             pump_until(lambda: saved_preferences()["reasoning_effort"] == "high", "acknowledged effort becomes the default")
             assert saved_preferences()["last_chat_model"] == "external-edit"
-            assert configure_receipts[0]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "high"}
+            assert configure_receipts[-1]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "high"}
             pump_until(lambda: b"high" in raw, "current effort redraw")
-            raw.clear()
-            os.write(master, b"/effort low\r")
-            pump_until(lambda: len(configure_receipts) == 2 and b"[reply_unconfirmed]" in raw, "unconfirmed Configure guide")
-            assert configure_receipts[1]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "low"}
-            assert saved_preferences()["reasoning_effort"] == "high", "an uncertain Configure saved defaults"
-            call("session", "configure", "--session", session, "--model", "second-external-edit")
-            os.write(master, b"/requests\r")
-            pump_until(lambda: saved_preferences()["reasoning_effort"] == "low", "recovered Configure becomes the default")
+
+            for command, before, after in ((b"/effort default\r", "high", ""), (b"/effort low\r", "", "low")):
+                raw.clear()
+                next_reply = len(configure_receipts) + 1
+                dropped_replies.add(next_reply)
+                os.write(master, command)
+                pump_until(lambda: len(configure_receipts) >= next_reply and b"[reply_unconfirmed]" in raw, "unconfirmed effort guide")
+                assert configure_receipts[next_reply - 1]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "low"}
+                assert saved_preferences()["reasoning_effort"] == before, "an uncertain Configure edited defaults"
+                if after:
+                    call("session", "configure", "--session", session, "--model", "second-external-edit")
+                os.write(master, b"/requests\r")
+                pump_until(lambda: saved_preferences()["reasoning_effort"] == after, "recovery applies the explicit effort edit")
+                assert saved_preferences()["last_chat_effort"] == "low", saved_preferences()
             assert saved_preferences()["last_chat_model"] == "external-edit", "the newer Current replaced the recovered choice"
             assert saved_preferences()["last_chat_effort"] == "low"
             assert call("session", "inspect", "--session", session)["session"]["model"] == "second-external-edit"
@@ -144,7 +159,7 @@ def main():
             call("defaults", "configure", "--connection", "beta", "--model", "future-model", "--reasoning-effort", "low")
             open_composer("beta · future-model", "explicit CLI defaults supersede the confirmed first Message settings")
             assert len(roster()) == 1, "opening a new draft created durable history"
-            print("Plain PTY recovered the exact first Message and Configure choice, and honored later CLI defaults")
+            print("Plain PTY recovered the exact first Message and Configure choice, and verified explicit effort set, clear, recovery, and later CLI defaults")
         finally:
             if process is not None:
                 stop_process(process, timeout=5)

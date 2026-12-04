@@ -1118,7 +1118,7 @@ pub const ConversationInput = union(enum) {
     pin: bool,
     configure: union(enum) {
         reserve: configure_outcome.Intent,
-        completed: struct { outcome: configure_outcome.Outcome, connection: ?@import("connection.zig").Name = null },
+        completed: struct { outcome: configure_outcome.Outcome, default_effort: configure_outcome.EffortEdit = .keep, connection: ?@import("connection.zig").Name = null },
         observed: configure_outcome.Resolved,
     },
     /// The chat's scan that carried host_link's ticket ended: `read` when it landed.
@@ -1346,6 +1346,7 @@ pub const Request = struct {
     configure_connection: ?@import("connection.zig").Name = null,
     configure_superseded: bool = false,
     configure_remember: ?configure_outcome.Remember = null,
+    configure_default_effort: configure_outcome.EffortEdit = .keep,
 };
 
 pub const RememberChatFailure = enum {
@@ -2308,7 +2309,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                             switch (completion.outcome) {
                                 .accepted => |accepted| {
                                     if (accepted) |receipt| if (state.requests[at].configure_remember) |remember| {
-                                        effects.remember_chat = remember.confirmed(receipt);
+                                        effects.remember_chat = remember.confirmed(receipt, completion.default_effort);
                                     };
                                     if (completion.connection != null) supersedeOlderConfigure(state, input.reference, at);
                                     settleConfigureModels(state, &effects, completion.connection);
@@ -2316,6 +2317,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                                 },
                                 .rejected, .not_sent => state.answer(at, .done, ""),
                                 .unconfirmed => |original| {
+                                    state.requests[at].configure_default_effort = completion.default_effort;
                                     state.requests[at].configure_store = original.store;
                                     state.requests[at].configure_connection = completion.connection;
                                     state.answer(at, .unknown, &original.key);
@@ -2330,7 +2332,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                                 !std.mem.eql(u8, &request.session.?, &input.reference) or !request.text.eql(&original.key) or
                                 !request.configure_store.eql(original.store.slice())) continue;
                             if (resolved.accepted) if (resolved.choice) |choice| if (request.configure_remember) |remember| {
-                                effects.remember_chat = remember.confirmed(.{ .store = original.store, .choice = choice });
+                                effects.remember_chat = remember.confirmed(.{ .store = original.store, .choice = choice }, request.configure_default_effort);
                             };
                             if (resolved.accepted and request.configure_connection != null and !request.configure_superseded) {
                                 supersedeOlderConfigure(state, input.reference, at);
@@ -6028,10 +6030,10 @@ test "SUI-135 identical Configure keys in different Stores retire independently"
     var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
     defer state.deinit();
     const provider = connection.Name.parse("codex").?;
-    for ([_]Original{ a, b }, 7..) |original, revision| {
+    for ([_]Original{ a, b }, [_]configure_outcome.EffortEdit{ .{ .set = .medium }, .clear }, 7..) |original, effort, revision| {
         const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: medium", .remember = .{ .connection = provider, .revision = revision } } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original } } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original }, .default_effort = effort } } } } });
     }
     var snapshot: [max_requests]Original = undefined;
     try std.testing.expectEqual(@as(usize, 2), unknownConfigureKeys(&state, ref, &snapshot));
@@ -6044,6 +6046,7 @@ test "SUI-135 identical Configure keys in different Stores retire independently"
     const confirmed = observed.remember_chat orelse return error.MissingConfirmedChoice;
     try std.testing.expectEqual(@as(?u64, 8), confirmed.revision);
     try std.testing.expect(confirmed.accepted.store.eql("/store-b") and confirmed.accepted.choice.model.eql("gpt-5.5") and confirmed.accepted.choice.effort == .medium);
+    try std.testing.expect(confirmed.default_effort == .clear);
     const replay = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = recovered } } } });
     try std.testing.expect(replay.remember_chat == null);
     try std.testing.expectEqual(@as(usize, 1), state.request_count);

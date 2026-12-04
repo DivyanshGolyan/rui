@@ -49,7 +49,7 @@ pub const RenderedRow = struct {
 };
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
-pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Outcome;
+pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Completion;
 pub const Command = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, []u8) anyerror!void;
 pub const Requests = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, *std.Io.Writer, *SavedRequests) anyerror!void;
 pub const SavedRequests = slash_commands.Requests(protocol.max_key_bytes);
@@ -270,7 +270,7 @@ pub const Job = struct {
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
         command_stderr_restored: bool = false,
-        info_outcome: ?@import("configure_outcome.zig").Outcome = null,
+        configure: @import("configure_outcome.zig").Completion = .{},
         configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
         configure_resolved_count: usize = 0,
         action: ?u64 = null,
@@ -353,7 +353,7 @@ pub fn runCommand(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     var read = task.readContext();
     read.cancellation = job.interrupted;
-    const run: CommandRun = .{ .command = job.command, .init = job.init, .requests = read, .store = job.store, .session = job.session, .line = job.command_text[0..job.command_text_length], .configure = job.configure, .edit = job.info_edit, .slash = job.info_slash, .outcome = &job.result.info_outcome };
+    const run: CommandRun = .{ .command = job.command, .init = job.init, .requests = read, .store = job.store, .session = job.session, .line = job.command_text[0..job.command_text_length], .configure = job.configure, .edit = job.info_edit, .slash = job.info_slash, .completion = &job.result.configure };
     const ended = run.into(job.files.inspection);
     job.result.rendering = ended.rendering;
     job.result.command_stderr_restored = ended.stderr_restored;
@@ -370,13 +370,13 @@ pub const CommandRun = struct {
     configure: ?Configure = null,
     edit: ?ChatInfo.Edit = null,
     slash: bool = false,
-    outcome: ?*?@import("configure_outcome.zig").Outcome = null,
+    completion: ?*@import("configure_outcome.zig").Completion = null,
 
     fn execute(self: CommandRun) !void {
         if (self.edit != null or self.slash) {
             const configure = self.configure orelse return error.ConfigureUnavailable;
             const attempt: ConfigureAttempt = if (self.edit) |edit| .{ .edit = edit } else .{ .slash = self.line };
-            self.outcome.?.* = try configure(self.init, self.requests, self.store, self.session, attempt);
+            self.completion.?.* = try configure(self.init, self.requests, self.store, self.session, attempt);
         } else try self.command(self.init, self.requests, self.store, self.session, self.line);
     }
 

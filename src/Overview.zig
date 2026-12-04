@@ -829,7 +829,6 @@ fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
     if (self.options.home.len != 0) try self.rememberConfirmed(.{
         .revision = created.defaults_revision,
         .accepted = .{ .store = created.store, .choice = created.route },
-        .also_default_effort = false,
     });
     if (self.state.left) return;
     const next = try self.event(.{ .composer_admitted = created.reference });
@@ -845,13 +844,12 @@ fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void 
     const failure: view.RememberChatFailure = settled: {
         const revision = confirmed.revision orelse break :settled .read;
         const choice = confirmed.accepted.choice;
-        const mode: preferences.Remember = if (confirmed.also_default_effort) .chat_and_default_effort else .chat;
         const remembered = preferences.rememberChat(self.options.home, revision, .{
             .store = confirmed.accepted.store,
             .connection = choice.connection,
             .model = choice.model,
             .effort = choice.effort,
-        }, mode) catch break :settled .publish;
+        }, confirmed.default_effort) catch break :settled .publish;
         if (remembered) {
             const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
             std.debug.assert(next == null);
@@ -6541,7 +6539,7 @@ test "App settings typed saves own their strings and settle through the Overview
         .effort = .high,
     };
     const original_revision = (try preferences.load(home)).defaults_revision;
-    try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed, .chat));
+    try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed, .keep));
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
     defer rig.close();
@@ -6572,7 +6570,7 @@ test "App settings typed saves own their strings and settle through the Overview
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
     const page = &overview.root.settings_page;
-    try std.testing.expect(try preferences.rememberChat(home, saved.defaults_revision, confirmed, .chat));
+    try std.testing.expect(try preferences.rememberChat(home, saved.defaults_revision, confirmed, .keep));
     page.select(.notifications);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
@@ -8309,7 +8307,7 @@ const EmptySessionOwner = struct {
         unreachable;
     }
 
-    fn configure(_: std.process.Init, _: client.ReadContext, _: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
+    fn configure(_: std.process.Init, _: client.ReadContext, _: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
         const edit = attempt.edit;
         const row = canonical(reference);
         switch (edit) {
@@ -8324,7 +8322,7 @@ const EmptySessionOwner = struct {
         }
         row.revision += 1;
         configurations += 1;
-        return .{ .accepted = null };
+        return .{ .outcome = .{ .accepted = null } };
     }
 
     fn frontend(self: *EmptySessionOwner) *SessionFrontend {
@@ -8552,13 +8550,13 @@ test "accepted chat preference failures reach the terminal on completion and dep
             wire.respond(fd, "200 OK", "application/json", "", body.slice());
         }
 
-        fn configured(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Outcome {
+        fn configured(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
             _ = try EmptySessionOwner.configure(init, read, store, reference, attempt);
-            return .{ .accepted = .{ .store = try .from(store), .choice = .{
+            return .{ .outcome = .{ .accepted = .{ .store = try .from(store), .choice = .{
                 .connection = view.pn(.codex),
                 .model = try .from(attempt.edit.model),
                 .effort = .low,
-            } } };
+            } } } };
         }
 
         pub fn run(case: *@This(), _: *@This(), _: std.Io.Dir, store: []const u8) !void {

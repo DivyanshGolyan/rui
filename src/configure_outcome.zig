@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Store = @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes);
 const Choice = @import("chat_choice.zig").Choice;
+pub const EffortEdit = @import("preference_document.zig").EffortEdit;
 
 pub const Intent = struct { text: []const u8, remember: ?Remember = null };
 
@@ -16,15 +17,16 @@ pub const Resolved = struct { original: Original, accepted: bool, choice: ?Choic
 pub const Remember = struct {
     revision: ?u64,
     connection: @import("connection.zig").Name,
-    also_default_effort: bool = false,
 
-    pub fn confirmed(self: Remember, accepted: Accepted) ?Confirmed {
+    pub fn confirmed(self: Remember, accepted: Accepted, default_effort: EffortEdit) ?Confirmed {
         if (!self.connection.eql(accepted.choice.connection)) return null;
-        return .{ .revision = self.revision, .accepted = accepted, .also_default_effort = self.also_default_effort };
+        return .{ .revision = self.revision, .accepted = accepted, .default_effort = default_effort };
     }
 };
 
-pub const Confirmed = struct { revision: ?u64, accepted: Accepted, also_default_effort: bool };
+pub const Confirmed = struct { revision: ?u64, accepted: Accepted, default_effort: EffortEdit = .keep };
+
+pub const Completion = struct { outcome: Outcome = .not_sent, default_effort: EffortEdit = .keep };
 
 pub const Outcome = union(enum) {
     accepted: ?Accepted,
