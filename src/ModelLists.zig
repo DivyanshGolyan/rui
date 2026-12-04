@@ -96,7 +96,7 @@ pub fn deinit(self: *Self) void {
 
 pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, body: anyerror![]const u8) void {
     const served = self.providers.liveList(name).?;
-    const bytes = keep(self.allocator, served.list.?, body) catch |err| {
+    const bytes = keep(self.allocator, served.modelDiscovery().?.listing, body) catch |err| {
         stderr.print("rui: {s} model list unavailable ({s}); the last available models remain\n", .{ if (served.label.len != 0) served.label else name.slice(), @errorName(err) });
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

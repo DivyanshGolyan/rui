@@ -24,10 +24,10 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
 
 fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !Result {
     if (cancel.load(.acquire)) return error.Cancelled;
-    const listing = served.list orelse return .unlisted;
+    const discovery = served.modelDiscovery() orelse return .unlisted;
     // The custom endpoint editor can only test key and keyless candidates. Sign-in has its own owner.
     if (served.credential.leased()) return error.ListingUnavailable;
-    const url = try served.modelListUrl(allocator);
+    const url = try discovery.url(allocator);
     defer allocator.free(url);
     var credentials: provider.Credentials = .{ .allocator = allocator, .io = io };
     defer credentials.deinit();
@@ -60,7 +60,7 @@ fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.S
     defer reactor.endListing(slot);
     const finished = try reactor.waitForListing(slot, deadline, cancel);
     const body = try finished.answer(response, false);
-    return listEvidence(allocator, listing, served.policy, body);
+    return listEvidence(allocator, discovery.listing, served.policy, body);
 }
 
 fn listEvidence(allocator: std.mem.Allocator, listing: providers.Listing, policy: ?*const connection.Connection, body: []const u8) !Result {

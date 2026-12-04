@@ -411,12 +411,21 @@ pub const Served = struct {
     list: ?Listing = null,
     policy: ?*const connection.Connection = null,
 
-    pub fn modelListUrl(self: Served, allocator: std.mem.Allocator) ![]u8 {
-        const base = responsesBase(self.endpoint) orelse if (self.policy) |configured|
-            std.mem.trimEnd(u8, configured.base_url, "/")
-        else
-            return error.ListingUnavailable;
-        return std.fmt.allocPrint(allocator, "{s}/models", .{base});
+    pub const ModelDiscovery = struct {
+        listing: Listing,
+        base: []const u8,
+
+        pub fn url(self: ModelDiscovery, allocator: std.mem.Allocator) ![]u8 {
+            return std.fmt.allocPrint(allocator, "{s}/models", .{self.base});
+        }
+    };
+
+    pub fn modelDiscovery(self: Served) ?ModelDiscovery {
+        if (connection.codecFamily(self.codec) != .responses) return null;
+        return .{
+            .listing = self.list orelse return null,
+            .base = responsesBase(self.endpoint) orelse return null,
+        };
     }
 
     /// Every header a request to this connection carries besides the codec's: the credential's, then the
@@ -483,7 +492,7 @@ pub const Providers = struct {
         const index = slot.connectionIndex() orelse return null;
         if (index >= self.table.len) return null;
         const entry = &self.table.values[index];
-        if (entry.list == null or responsesBase(entry.endpoint) == null) return null;
+        if (entry.modelDiscovery() == null) return null;
         return .{ .name = self.table.names[index], .served = entry };
     }
 
@@ -864,6 +873,41 @@ test "each route says how its model list reads, and a provider's list is live on
     try std.testing.expectEqual(@as(?ListingSlot, null), providers.listingSlot(connection.Name.parse("gamma").?));
 }
 
+test "Draft connection and saved model discovery agree on a Responses sibling" {
+    const allocator = std.testing.allocator;
+    const name = connection.Name.parse("gateway").?;
+    const policy: connection.Connection = .{
+        .name = name,
+        .label = "Gateway",
+        .base_url = "https://gateway.example/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{},
+        .assign = &.{},
+        .models = .{ .list = .openai, .allow = null },
+    };
+    for ([_]struct { endpoint: []const u8, codec: provider_name.Codec, listing: ?Listing, url: ?[]const u8 }{
+        .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"openai-responses/2", .listing = .openai, .url = "https://gateway.example/v1/models" },
+        .{ .endpoint = "https://gateway.example/custom", .codec = .@"openai-responses/2", .listing = .openai, .url = null },
+        .{ .endpoint = "https://gateway.example/v1/messages", .codec = .@"anthropic-messages/1", .listing = .openai, .url = null },
+        .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"anthropic-messages/1", .listing = .openai, .url = null },
+        .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"openai-responses/2", .listing = null, .url = null },
+    }) |row| {
+        const draft: Served = .{ .endpoint = row.endpoint, .codec = row.codec, .credential = .none, .list = row.listing, .policy = &policy };
+        var saved: Providers = .{};
+        try saved.table.set(name, draft);
+        const from_draft = draft.modelDiscovery();
+        const from_saved = if (saved.liveList(name)) |served| served.modelDiscovery() else null;
+        try std.testing.expectEqual(from_draft, from_saved);
+        if (row.url) |expected| {
+            const actual = try (from_draft orelse return error.TestUnexpectedResult).url(allocator);
+            defer allocator.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        } else try std.testing.expect(from_draft == null);
+    }
+}
+
 test "fromSettings serves each key connection at its own URL with its own key, and nothing for an absent name" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
@@ -918,8 +962,8 @@ test "two named sign-ins serve their own records and routes, apart from a key co
     defer connected.wipe();
     const presentation: Connected.Presentation = .{ .label = "Work", .codec = .@"openai-responses/3", .web_search = true, .list = .chatgpt_plan };
     try connected.add(connection.Name.parse("work").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .{ .sign_in = .{ .kind = .plan, .path = "/records/work.json" } }, false);
-    try connected.add(connection.Name.parse("personal").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/personal.json", false);
-    try connected.add(connection.Name.parse("device").?, .{ .label = "Device", .codec = .@"openai-responses/2", .web_search = false }, "https://chatgpt.example/backend-api/codex/responses", .device, "/records/device.json", true);
+    try connected.add(connection.Name.parse("personal").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .{ .sign_in = .{ .kind = .plan, .path = "/records/personal.json" } }, false);
+    try connected.add(connection.Name.parse("device").?, .{ .label = "Device", .codec = .@"openai-responses/2", .web_search = false }, "https://chatgpt.example/backend-api/codex/responses", .{ .sign_in = .{ .kind = .device, .path = "/records/device.json" } }, true);
     try connected.add(connection.Name.parse("alpha").?, .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
     const served = fromSettings(&settings, &connected);
     const table = served.served();

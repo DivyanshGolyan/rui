@@ -860,7 +860,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         const found = run.settings.providers.listed(kind) orelse continue;
         const served = found.served;
         const name = found.name;
-        listing_urls.set(kind, served.modelListUrl(run.shared.allocator) catch |err| {
+        listing_urls.set(kind, served.modelDiscovery().?.url(run.shared.allocator) catch |err| {
             if (run.shared.model_lists.request(name)) |_| {
                 if (run.shared.model_lists.startRefresh(name)) |generation|
                     run.shared.model_lists.publishGeneration(name, generation, err);
