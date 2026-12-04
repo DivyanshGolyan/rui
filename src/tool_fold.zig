@@ -98,9 +98,6 @@ pub const Output = struct {
     }
 };
 
-/// How a settled step ended. needs_you and active rows are not steps and break a run.
-pub const Outcome = enum { ok, failed, other };
-
 /// Two or more consecutive steps, as indices into the entries they were derived from.
 pub const Group = struct {
     first: usize,
@@ -114,7 +111,7 @@ pub const Group = struct {
 pub const Row = struct {
     length: usize = 1,
     at: u64 = 0,
-    step: ?Outcome = null,
+    joins_group: bool = false,
 };
 
 /// A read-only sequence of rows. The owner supplies the lookup; of() adapts a slice.
@@ -158,14 +155,14 @@ pub fn stepSeconds(entries: Rows, index: usize) u64 {
 pub fn groupAround(entries: Rows, index: usize) ?Group {
     if (index >= entries.count) return null;
     const here = entries.row(index);
-    if (here.length == 0 or here.step == null) return null;
+    if (here.length == 0 or !here.joins_group) return null;
     var first = index;
     var back = index;
     while (back > 0) {
         back -= 1;
         const prior = entries.row(back);
         if (prior.length == 0) continue;
-        if (prior.step == null) break;
+        if (!prior.joins_group) break;
         first = back;
     }
     var last = index;
@@ -173,7 +170,7 @@ pub fn groupAround(entries: Rows, index: usize) ?Group {
     while (forward < entries.count) : (forward += 1) {
         const next = entries.row(forward);
         if (next.length == 0) continue;
-        if (next.step == null) break;
+        if (!next.joins_group) break;
         last = forward;
     }
     var count: u32 = 0;
@@ -235,7 +232,7 @@ pub fn Folds(comptime Key: type) type {
 }
 
 test "tool fold groups finished steps and splits on rows that are not steps" {
-    const run = [_]Row{ .{ .at = 10, .step = null }, .{ .at = 20, .step = .ok }, .{ .at = 30, .step = .ok }, .{ .at = 40, .step = .failed }, .{ .at = 50, .step = .other }, .{ .at = 60, .step = null } };
+    const run = [_]Row{ .{ .at = 10, .joins_group = false }, .{ .at = 20, .joins_group = true }, .{ .at = 30, .joins_group = true }, .{ .at = 40, .joins_group = true }, .{ .at = 50, .joins_group = true }, .{ .at = 60, .joins_group = false } };
     const group = groupAround(Rows.of(run[0..]), 1).?;
     try std.testing.expectEqual(@as(usize, 1), group.first);
     try std.testing.expectEqual(@as(usize, 4), group.last);
@@ -243,44 +240,40 @@ test "tool fold groups finished steps and splits on rows that are not steps" {
     try std.testing.expectEqual(@as(u64, 40), group.seconds);
     try std.testing.expectEqual(@as(?Group, null), groupAround(Rows.of(run[0..]), 0));
 
-    const single = [_]Row{ .{ .at = 10, .step = null }, .{ .at = 20, .step = .ok }, .{ .at = 30, .step = null } };
+    const single = [_]Row{ .{ .at = 10, .joins_group = false }, .{ .at = 20, .joins_group = true }, .{ .at = 30, .joins_group = false } };
     try std.testing.expectEqual(@as(?Group, null), groupAround(Rows.of(single[0..]), 1));
 
-    const split = [_]Row{ .{ .at = 10, .step = .ok }, .{ .at = 20, .step = .ok }, .{ .at = 25, .step = null }, .{ .at = 30, .step = .ok }, .{ .at = 40, .step = .ok } };
+    const split = [_]Row{ .{ .at = 10, .joins_group = true }, .{ .at = 20, .joins_group = true }, .{ .at = 25, .joins_group = false }, .{ .at = 30, .joins_group = true }, .{ .at = 40, .joins_group = true } };
     const before = groupAround(Rows.of(split[0..]), 0).?;
     try std.testing.expectEqual(@as(usize, 1), before.last);
     const after = groupAround(Rows.of(split[0..]), 4).?;
     try std.testing.expectEqual(@as(usize, 3), after.first);
     try std.testing.expectEqual(@as(?Group, null), groupAround(Rows.of(split[0..]), 2));
 
-    const placeholder = [_]Row{ .{ .at = 10, .step = .ok }, .{ .at = 15, .step = .ok, .length = 0 }, .{ .at = 20, .step = .ok } };
+    const placeholder = [_]Row{ .{ .at = 10, .joins_group = true }, .{ .at = 15, .joins_group = true, .length = 0 }, .{ .at = 20, .joins_group = true } };
     const inside = groupAround(Rows.of(placeholder[0..]), 2).?;
     try std.testing.expectEqual(@as(usize, 0), inside.first);
     try std.testing.expectEqual(@as(u32, 2), inside.count);
     try std.testing.expectEqual(@as(u64, 10), inside.seconds);
 
-    const top = [_]Row{ .{ .at = 10, .step = .ok }, .{ .at = 20, .step = .ok } };
+    const top = [_]Row{ .{ .at = 10, .joins_group = true }, .{ .at = 20, .joins_group = true } };
     const edge = groupAround(Rows.of(top[0..]), 0).?;
     try std.testing.expectEqual(@as(u64, 10), edge.seconds);
     try std.testing.expectEqual(@as(u64, 0), stepSeconds(Rows.of(top[0..]), 0));
     try std.testing.expectEqual(@as(u64, 10), stepSeconds(Rows.of(top[0..]), 1));
 }
 
-test "tool fold counts every finished step including stopped ones" {
-    const many = [_]Row{ .{ .at = 0, .step = .ok }, .{ .at = 5, .step = .ok }, .{ .at = 9, .step = .ok }, .{ .at = 30, .step = .ok }, .{ .at = 31, .step = null } };
+test "tool fold measures the full run on either side of a member" {
+    const many = [_]Row{ .{ .at = 0, .joins_group = true }, .{ .at = 5, .joins_group = true }, .{ .at = 9, .joins_group = true }, .{ .at = 30, .joins_group = true }, .{ .at = 31, .joins_group = false } };
     const group = groupAround(Rows.of(many[0..]), 2).?;
     try std.testing.expectEqual(@as(usize, 0), group.first);
     try std.testing.expectEqual(@as(usize, 3), group.last);
     try std.testing.expectEqual(@as(u32, 4), group.count);
     try std.testing.expectEqual(@as(u64, 30), group.seconds);
-
-    const stopped = [_]Row{ .{ .at = 0, .step = .ok }, .{ .at = 4, .step = .other }, .{ .at = 8, .step = .other } };
-    const halted = groupAround(Rows.of(stopped[0..]), 1).?;
-    try std.testing.expectEqual(@as(u32, 3), halted.count);
 }
 
 test "tool fold skips placeholder rows inside a run and measures a top-edge group from its first step" {
-    const run = [_]Row{ .{ .at = 10, .step = .ok }, .{ .at = 12, .step = .ok, .length = 0 }, .{ .at = 20, .step = .failed }, .{ .at = 50, .step = .ok } };
+    const run = [_]Row{ .{ .at = 10, .joins_group = true }, .{ .at = 12, .joins_group = true, .length = 0 }, .{ .at = 20, .joins_group = true }, .{ .at = 50, .joins_group = true } };
     try std.testing.expect(groupAround(Rows.of(run[0..]), 1) == null);
     const group = groupAround(Rows.of(run[0..]), 3).?;
     try std.testing.expectEqual(@as(usize, 0), group.first);
