@@ -358,10 +358,20 @@ def fixture_answer(text, n, answers="echo"):
 - Backoff stays within time left.
 - The retry draft is ready.
 """
+    if "top-level fence specimen" in text:
+        return """Run these lines:
+
+  ~~~~ sh example
+  echo fence-body
+  ~~~
+  ~~~~~
+
+Fence complete.
+"""
     if "compact rich answer" in text:
         return """## What I changed
 
-1. `retry.zig` checks the deadline.
+1. `retry.zig` checks the deadline. See the [design sketch](</tmp/Session retry.md>).
 
 ```zig
 pub fn next(self: *Retry, now: i64) ?u64 {
@@ -465,7 +475,8 @@ def fixture_main(args):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
-            body = json.dumps({"verify_rui_fixture": run.meta["id"]}).encode()
+            # A signed-in connection's usage read (ChatGPT's usage endpoint beside its responses path).
+            body = json.dumps(fixture_usage(int(time.time())) if self.path.endswith("/wham/usage") else {"verify_rui_fixture": run.meta["id"]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
@@ -843,6 +854,13 @@ def tap_main(args):
 
 
 DEFAULT_SERVE = ("codex",)
+# What the fixture answers a signed-in connection's usage read: all of the 5-hour window and 47% of the weekly window
+# used, resetting a little more than 2 hours and 3 days from the read.
+def fixture_usage(now):
+    return {"plan_type": "plus", "rate_limit": {
+        "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": now + 2 * 3600 + 7 * 60 + 30},
+        "secondary_window": {"used_percent": 47, "limit_window_seconds": 604800, "reset_at": now + 3 * 86400 + 4 * 3600 + 30},
+    }}
 SERVABLE_PROVIDERS = ("codex", "openai", "chatgpt")
 LAUNCH_ATTEMPTS = 5
 
@@ -879,11 +897,15 @@ class HostProcesses:
 PROCESSES = HostProcesses()
 
 
-def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_SERVE, processes=PROCESSES):
+def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_SERVE, signed_in=False, processes=PROCESSES):
     options = run.meta["host_options"]
     expected = set(serve)
     provider_sets = []
     for provider in serve:
+        if signed_in and provider == "codex":
+            # Signed in with the fixture's device-code credential, at a path whose usage endpoint the fixture answers.
+            provider_sets += ["--set", f"providers.codex.endpoint={run.meta['fixture_url'].replace('/responses', '/backend-api/codex/responses')}"]
+            continue
         provider_sets += ["--set", f"providers.{provider}.endpoint={run.meta['fixture_url']}",
                           "--set", f"providers.{provider}.unauthenticated=true"]
     host_argv = [str(run.rui), "host", "serve", "--store", str(run.store),
@@ -988,7 +1010,7 @@ def cmd_new(args):
     sys.argv = [sys.argv[0], str(run.rui)]
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     import codex_integration as codex_fixture
-    codex_fixture.credentials(run.home / ".config/rui/codex.json")
+    codex_fixture.credentials(run.home / ".config/rui/codex.json", id_token=codex_fixture.EMAIL_ID)
     python = sys.executable
     fixture = subprocess.Popen([python, str(HERE), "_fixture", str(root)], stdout=open(run.evidence / "fixture.log", "w"),
                                stderr=subprocess.STDOUT, start_new_session=True, env={**run.env(), "PATH": os.environ["PATH"]})
@@ -2367,7 +2389,7 @@ def validate_scenario(data, sizes=None):
         suspended = False
         for step in steps:
             require(isinstance(step, dict), f"{name}: step must be an object")
-            actions = set(step) - {"timeout", "repaint", "min_columns", "empty_composer", "shot_clock_advance", "shot_settle_message", "serve"}
+            actions = set(step) - {"timeout", "repaint", "min_columns", "empty_composer", "shot_clock_advance", "shot_settle_message", "serve", "signed_in"}
             require(len(actions) == 1 and actions <= {"text", "keys", "wait", "gone", "sleep", "send", "host", "mouse", "exited", "birth", "select_row"}, f"{name}: unknown or ambiguous step {step}")
             action = next(iter(actions))
             require("repaint" not in step or action == "mouse" and type(step["repaint"]) is bool, f"{name}: invalid repaint (mouse boolean only)")
@@ -2379,6 +2401,8 @@ def validate_scenario(data, sizes=None):
             require("shot_clock_advance" not in step or action == "sleep" and type(step["shot_clock_advance"]) is int and step["shot_clock_advance"] >= 0, f"{name}: shot_clock_advance requires nonnegative whole seconds on a sleep")
             require("shot_settle_message" not in step or action == "host" and step[action] == "suspend" and step["shot_settle_message"] is True, f"{name}: shot_settle_message requires Host suspension")
             require("serve" not in step or action == "host" and step[action] in ("restart", "serves"), f"{name}: serve requires a Host restart or serves step")
+            require("signed_in" not in step or action == "host" and step[action] == "restart" and step["signed_in"] is True,
+                    f"{name}: signed_in is true on a Host restart step only")
             value = step[action]
             require("timeout" not in step or action in ("wait", "gone", "exited") and duration(step["timeout"]), f"{name}: invalid timeout")
             if action == "select_row":
@@ -3025,7 +3049,7 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
                 raise FrameFailure(f"Host serves {sorted(served) if ready else 'nothing'}, expected {sorted(step['serve'])}")
         elif step["host"] == "restart":
             serve = tuple(step.get("serve", DEFAULT_SERVE))
-            frame_restart_host(run, serve, processes=processes)
+            frame_restart_host(run, serve, signed_in=step.get("signed_in", False), processes=processes)
             append_jsonl(run.evidence / "frames-host-restart.jsonl", {"t_ns": now_ns(), "wall": wall(), "serve": list(serve)})
         else:
             launch_host(run, processes=processes)
@@ -3035,10 +3059,10 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
     return exiting
 
 
-def frame_restart_host(run, serve, processes=PROCESSES):
+def frame_restart_host(run, serve, signed_in=False, processes=PROCESSES):
     run.frame_served = tuple(serve)
     stop_host(run, processes=processes)
-    launch_host(run, serve=tuple(serve), processes=processes)
+    launch_host(run, serve=tuple(serve), signed_in=signed_in, processes=processes)
 
 
 def frame_restore_served(run, processes=PROCESSES):

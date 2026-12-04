@@ -37,6 +37,7 @@ Remove a Host socket only while holding its interface directory's lock (`host_en
 Clients never auto-start or touch SQLite, and disconnects or timeouts do not cancel work.
 
 There is no `host.lock`: every Host holds an exclusive flock on its interface directory for life, so two Stores can neither share nor reclaim each other's live endpoint.
+A census, a starting Host's neighbour sweep and an occupancy probe also hold that lock, each for a moment, so a starting Host refuses the directory at once only when its socket answers, and waits out any other holder for up to two seconds.
 The endpoint has no regular file for an OS temp cleaner to age: macOS clean-tmps and tmp_cleaner delete only regular files and empty old directories, and systemd-tmpfiles spares live sockets and, from v242, locked directories.
 A Host refreshes its directory times when it claims, binds and unbinds, so an empty directory is never old while served; a Host stalled between claim and bind for a cleaner's whole age finds it gone and fails with `EndpointLost`.
 A previous-release Host does not check the directory's lock, so it must not share a MySQL Store with a current Host, per the no-backward-compatibility policy.
@@ -206,7 +207,7 @@ The flag is not saved: a Host starts with it clear.
 Peer collaboration has no Rui-owned group lifecycle: operators compose ordinary Session stops over known addresses or stop the entire Host, unrelated work included.
 Iterating Session stops is not an atomic group fence, and a stopped Session's address stays reusable.
 Host shutdown preserves saved Sessions, history and pending input without inventing Session stops.
-No swarm registry, paused-Session phase, mandatory Host per collaboration or cross-Host containment is added.
+No fleet registry, paused-Session phase, mandatory Host per collaboration or cross-Host containment is added.
 
 ## Required evidence
 

@@ -17,6 +17,9 @@ ID = "e30.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJydWktdGVzdC1hY2NvdW50In0.c2ln"
 FEDRAMP_ID = "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoicnVpLXRlc3QtYWNjb3VudCIsImNoYXRncHRfYWNjb3VudF9pc19mZWRyYW1wIjp0cnVlfX0.c2ln"
 
 
+EMAIL_ID = "e30.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJydWktdGVzdC1hY2NvdW50IiwiZW1haWwiOiJhZGFAZXhhbXBsZS5jb20ifQ.c2ln"
+
+
 ACCOUNT = "rui-test-account"
 
 
@@ -34,10 +37,10 @@ def expected_user_agent():
     return "rui/" + revision
 
 
-def credentials(path, *, state="ready", access=ACCESS, fedramp=False, generation=1):
+def credentials(path, *, state="ready", access=ACCESS, fedramp=False, generation=1, id_token=None):
     path.write_text(
         "version=3\ngeneration=" + str(generation) + "\naccount_id=" + ACCOUNT +
-        "\nfedramp=" + str(int(fedramp)) + "\nid_token=" + (FEDRAMP_ID if fedramp else ID) +
+        "\nfedramp=" + str(int(fedramp)) + "\nid_token=" + (id_token or (FEDRAMP_ID if fedramp else ID)) +
         "\naccess_token=" + access + "\nrefresh_token=synthetic-not-real\n"
         "expires_at=4102444800\nrefreshed_at=1750000000\nstate=" + state + "\n"
     )

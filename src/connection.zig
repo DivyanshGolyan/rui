@@ -141,6 +141,9 @@ pub const Key = struct {
     };
 };
 
+/// The most extra headers one connection sends; the transport carries a fixed number per request.
+pub const max_extra_headers = 4;
+
 pub const Header = struct {
     name: []const u8,
     from: Source,
@@ -1423,12 +1426,13 @@ pub const Connections = struct {
         for (self.entries) |*entry| {
             const name = entry.value.name.slice();
             if (entry.value.formats.len != 1 or entry.value.formats[0].family != .responses) return .{ .name = name, .field = "formats", .why = "this Rui version serves exactly one format, of the responses family" };
-            if (entry.value.headers.len != 0) return .{ .name = name, .field = "headers", .why = "this Rui version serves no extra headers; use []" };
-            if (entry.value.refusals.len != 0) return .{ .name = name, .field = "refusals", .why = "this Rui version serves no refusal rules; use []" };
+            if (entry.value.headers.len > max_extra_headers) return .{ .name = name, .field = "headers", .why = "this Rui version serves at most 4 extra headers" };
+            for (entry.value.headers) |header| {
+                if (header.from == .claim) return .{ .name = name, .field = "headers", .why = "this Rui version serves only literal extra headers" };
+            }
             switch (entry.value.credential) {
                 .key => |key| {
                     if (key.placement != .bearer) return .{ .name = name, .field = "credential", .why = "this Rui version sends a key only as a bearer token" };
-                    if (key.source == .command) return .{ .name = name, .field = "credential.source", .why = "this Rui version reads a key from a file, an environment variable or the saved key, not from a command" };
                 },
                 .oauth => if (entry.value.formats[0].dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
                 .@"openai-device" => if (entry.value.formats[0].dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },

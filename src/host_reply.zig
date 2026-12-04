@@ -258,7 +258,8 @@ pub const HostInfo = struct {
     custody_occupied: u64,
     paused: bool,
     connections: []const @import("provider_route.zig").Entry,
-    usage: []const ?protocol.UsageReading = &.{},
+    /// Each connection's usage and account, in `connections` order; a missing entry reports neither.
+    facts: []const protocol.UsageFact = &.{},
     doublewrite: ?[]const u8,
     settings_digest: ?@import("host_settings_handoff.zig").Digest,
 };
@@ -273,8 +274,10 @@ pub fn renderHostInfo(response: protocol.JsonOut, info: HostInfo) !void {
     try response.append(shape.connections_head);
     for (info.connections, 0..) |*entry, index| {
         if (index != 0) try response.append(",");
-        const reading: ?protocol.UsageReadingJson = if (index < info.usage.len) if (info.usage[index]) |value| .{ .value = value } else null else null;
-        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, reading });
+        const fact: ?*const protocol.UsageFact = if (index < info.facts.len) &info.facts[index] else null;
+        const reading: ?protocol.UsageReadingJson = if (fact) |known| if (known.reading) |value| .{ .value = value } else null else null;
+        const account: ?protocol.AccountEmailJson = if (fact) |known| if (known.account.slice().len != 0) .{ .value = known.account.slice() } else null else null;
+        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, account, reading });
     }
     try response.append(shape.connections_tail);
 }
@@ -502,8 +505,10 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     try std.testing.expect(host_info.len <= protocol.max_host_info_response_bytes);
     const widest: protocol.UsageWindow = .{ .used_percent = protocol.max_usage_percent * 2, .minutes = max, .reset_at = max };
     const worst_reading: ?protocol.UsageReading = .{ .observed_at = max, .primary = widest, .secondary = widest };
-    const worst_readings: [provider_route.max_served]?protocol.UsageReading = @splat(worst_reading);
-    with_connections.usage = &worst_readings;
+    var worst_account: protocol.AccountEmail = .{};
+    worst_account.set(&(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*)) catch unreachable;
+    const worst_facts: [provider_route.max_served]protocol.UsageFact = @splat(.{ .reading = worst_reading, .account = worst_account });
+    with_connections.facts = &worst_facts;
     host_info.len = 0;
     try host_info.render(renderHostInfo, .{with_connections});
     try std.testing.expect(host_info.len <= protocol.max_host_info_response_bytes);

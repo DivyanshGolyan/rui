@@ -245,7 +245,7 @@ test "coordinator transfers every batch outcome and progress without reduction" 
         try expectRoundTrip(outcomeEvent(.{ .unconfirmed = stage }));
     }
     inline for (std.enums.values(HostLifecycle.Limitation)) |limitation| {
-        try expectRoundTrip(outcomeEvent(.{ .unsupported = limitation }));
+        try expectRoundTrip(outcomeEvent(.{ .unsupported = .because(limitation, "ForeignHostStatusFailed") }));
     }
     inline for (std.enums.values(HostLifecycle.TargetStep)) |step| {
         try expectRoundTrip(outcomeEvent(.{ .target_unusable = step }));

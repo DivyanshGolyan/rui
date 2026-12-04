@@ -3,6 +3,7 @@ const transport_policy = @import("transport_policy.zig");
 const model_capability = @import("model_capability.zig");
 const product_defaults = @import("product_defaults.zig");
 const model_catalog = @import("model_catalog.zig");
+const connection = @import("connection.zig");
 const execution = @import("execution.zig");
 const named_scratch = @import("named_scratch.zig");
 const history_memo = @import("history_memo.zig");
@@ -55,8 +56,8 @@ pub fn outputSchemaRejection(structured: bool, source_length: u64) ?output_decod
     };
 }
 
-pub fn interpretErrorResponse(decode: *output_decode.Decode, codec: protocol.Codec, io: std.Io, source: std.Io.File, length: u64, status: u16, provider_failure: *output_decode.ProviderFailure) execution.ErrorResponse {
-    return output_decode.classify(decode, codec, io, source, length, status, provider_failure);
+pub fn interpretErrorResponse(decode: *output_decode.Decode, codec: protocol.Codec, io: std.Io, source: std.Io.File, length: u64, status: u16, rules: []const connection.RefusalRule, provider_failure: *output_decode.ProviderFailure) execution.ErrorResponse {
+    return output_decode.classify(decode, codec, io, source, length, status, rules, provider_failure);
 }
 
 var testing_decode: output_decode.Decode = undefined;
@@ -78,7 +79,7 @@ test "HTTP 429 quota codes are permanent rather than retryable rate limits" {
         const file = try tmp.dir.createFile(std.testing.io, "quota", .{ .read = true });
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, bytes);
-        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, bytes.len, 429, output_decode.testingProviderFailure());
+        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, bytes.len, 429, &.{}, output_decode.testingProviderFailure());
         const decision = execution.transferDecision(.{ .transport_finished = .{
             .disposition = .temporary_http,
             .http_status = 429,
@@ -90,6 +91,39 @@ test "HTTP 429 quota codes are permanent rather than retryable rate limits" {
         try std.testing.expectEqual(@as(?u64, 1_800_000_123), decision.fail.quota.?.resets_at);
         try std.testing.expect(decision.fail.answered);
         try std.testing.expect(decision.fail.retry_after_ms == null);
+    }
+}
+
+test "a connection's refusal rules read a refused request by status and body text, first match first" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rules = [_]connection.RefusalRule{
+        .{ .status = 403, .body_contains = "budget", .means = .key_rejected },
+        .{ .status = 403, .body_contains = "not allowed", .means = .refused_for_access },
+        .{ .status = 401, .body_contains = "expired", .means = .sign_in_required },
+        .{ .status = 403, .body_contains = "budget", .means = .sign_in_required },
+    };
+    const cases = [_]struct { status: u16, body: []const u8, code: ?[]const u8 }{
+        .{ .status = 403, .body = "{\"message\":\"Your budget has been exhausted\"}", .code = "provider_api_key_rejected" },
+        .{ .status = 403, .body = "{\"message\":\"model not allowed for this key\"}", .code = "provider_model_unavailable" },
+        .{ .status = 401, .body = "token expired", .code = "provider_sign_in_required" },
+        .{ .status = 429, .body = "budget", .code = null },
+        .{ .status = 403, .body = "forbidden", .code = null },
+    };
+    for (cases) |case| {
+        const file = try tmp.dir.createFile(std.testing.io, "refused", .{ .read = true });
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, case.body);
+        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.body.len, case.status, &rules, output_decode.testingProviderFailure());
+        const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = case.status } }, response);
+        var actual: [96]u8 = undefined;
+        if (case.code) |expected| {
+            try std.testing.expectEqualStrings(expected, decision.fail.codeText(&actual));
+            try std.testing.expect(decision.fail.answered);
+            try std.testing.expectEqual(execution.FailureKind.permanent, decision.fail.kind);
+        } else {
+            try std.testing.expect(response == .ordinary);
+        }
     }
 }
 
@@ -125,14 +159,14 @@ test "HTTP 429 quota authority requires an exact valid code but not reset metada
         const file = try tmp.dir.createFile(std.testing.io, "quota-authority", .{ .read = true });
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, case.bytes);
-        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.bytes.len, 429, output_decode.testingProviderFailure());
+        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.bytes.len, 429, &.{}, output_decode.testingProviderFailure());
         const failure = execution.transferDecision(.{ .transport_finished = .{
             .disposition = .temporary_http,
             .http_status = 429,
         } }, response).fail;
         try std.testing.expectEqual(case.permanent, failure.kind == .permanent);
         if (case.permanent and !case.plan) try std.testing.expectEqual(case.reset, failure.quota.?.resets_at);
-        try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.bytes.len, 200, output_decode.testingProviderFailure()) == .ordinary);
+        try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.bytes.len, 200, &.{}, output_decode.testingProviderFailure()) == .ordinary);
     }
 }
 
@@ -308,7 +342,7 @@ test "EXR-67 provider error bodies in the corpus classify by their kind" {
                 const file = try tmp.dir.createFile(std.testing.io, "provider-error-corpus", .{ .read = true });
                 defer file.close(std.testing.io);
                 try file.writeStreamingAll(std.testing.io, entry.body);
-                const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, entry.body.len, entry.status, output_decode.testingProviderFailure());
+                const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, entry.body.len, entry.status, &.{}, output_decode.testingProviderFailure());
                 const outcome = try transport_policy.outcome(.{ .cause = .complete, .status = entry.status });
                 const decision = execution.transferDecision(outcome, response);
                 try std.testing.expectEqual(expected_kind, decision.fail.kind);
@@ -336,9 +370,9 @@ test "provider interpretation closes failure variants without granting settlemen
     const file = try tmp.dir.createFile(std.testing.io, "response", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writeStreamingAll(std.testing.io, overflow);
-    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len, 400, output_decode.testingProviderFailure()) == .context_overflow);
-    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len, 200, output_decode.testingProviderFailure()) == .ordinary);
-    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len + 1, 503, output_decode.testingProviderFailure()) == .unreadable);
+    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len, 400, &.{}, output_decode.testingProviderFailure()) == .context_overflow);
+    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len, 200, &.{}, output_decode.testingProviderFailure()) == .ordinary);
+    try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, overflow.len + 1, 503, &.{}, output_decode.testingProviderFailure()) == .unreadable);
     var root: [protocol.max_store_bytes]u8 = undefined;
     const root_length = try tmp.dir.realPath(std.testing.io, &root);
     const item = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n";
@@ -4411,7 +4445,7 @@ test "a refused effort change retries without the update and later Operations ke
         defer error_body.close(std.testing.io);
         try error_body.writeStreamingAll(std.testing.io, body);
         var provider_failure: output_decode.ProviderFailure = undefined;
-        const classified = interpretErrorResponse(&testing_decode, .@"openai-responses/2", std.testing.io, error_body, body.len, 400, &provider_failure);
+        const classified = interpretErrorResponse(&testing_decode, .@"openai-responses/2", std.testing.io, error_body, body.len, 400, &.{}, &provider_failure);
         const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 400 } }, classified);
         try std.testing.expectEqual(execution.FailureKind.effort_change_refused, decision.fail.kind);
         try std.testing.expectEqualStrings("unsupported_value", provider_failure.report.code.text.slice());

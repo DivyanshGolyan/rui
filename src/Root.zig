@@ -612,7 +612,7 @@ fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.A
     const look: Dialog.Look = .of(self.appCaps());
     const fit = Dialog.bound(size);
     const content = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height }));
-    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size, AppSettings.edges);
+    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size, self.settings_page.edgeLabels());
 }
 
 fn backgroundWidget(self: *Self) vxfw.Widget {

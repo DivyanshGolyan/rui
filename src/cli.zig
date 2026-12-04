@@ -335,7 +335,8 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .host_serve => unreachable,
         .host_set, .host_unset, .host_settings => try hostSettings(init, command, parsed),
         .defaults_inspect, .defaults_configure => try setup(init, parsed, .command_line),
-        .auth_login => try login(init, parsed.positional.?, parsed.has("device-code"), parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint"), codex_auth.login),
+        .auth_login => login(init, parsed.positional.?, parsed.has("device-code"), parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint"), codex_auth.login) catch |err|
+            return if (err == error.LoginInterrupted) loginCancelled() else err,
         .auth_logout => try planLogout(init, parsed.positional.?, parsed.get("connection"), parsed.get("test-chatgpt-fixture-endpoint")),
         .auth_status => {
             const readiness = localReadiness(init);
@@ -415,8 +416,8 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
         .incompatible => .incompatible,
         .access_failure => .access_failure,
     } else .store_unavailable;
-    var shown: codex_auth.Shown = undefined;
-    const account = if (reader != .command_line and readiness.get(provider_route.nameOf(.chatgpt)).usable()) accountDetails(init, &shown) else null;
+    var shown: [2]codex_auth.Shown = undefined;
+    const accounts: defaults_report.Accounts = if (reader != .command_line) accountsOf(init, &readiness, &shown) else .{};
     const facts: defaults_report.Facts = .{
         .changed = changed,
         .values = values,
@@ -425,7 +426,7 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
         .store_available = available_store != null,
         .readiness = &readiness,
         .host = report_host,
-        .account = account,
+        .accounts = accounts,
         .openai_key = overlay.key_source,
         .reader = reader,
         .names = signInNames(),
@@ -444,9 +445,17 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     try output.flush();
 }
 
-fn accountDetails(init: std.process.Init, shown: *codex_auth.Shown) ?defaults_report.Account {
+/// Reads each usable ChatGPT sign-in's account from its own credential file; `shown` holds the emails the result borrows.
+fn accountsOf(init: std.process.Init, readiness: *const provider_selection.Readinesses, shown: *[2]codex_auth.Shown) defaults_report.Accounts {
+    return .{
+        .plan = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) accountDetails(init, .chatgpt, &shown[0]) else null,
+        .device = if (readiness.get(provider_route.nameOf(.codex)).usable()) accountDetails(init, .codex, &shown[1]) else null,
+    };
+}
+
+fn accountDetails(init: std.process.Init, comptime provider: protocol.Provider, shown: *codex_auth.Shown) ?defaults_report.Account {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = signInPath(init, .chatgpt, &path_buffer) catch return null;
+    const path = signInPath(init, provider, &path_buffer) catch return null;
     codex_auth.localSignIn(path, codex_auth.nowSeconds(init.io), shown) catch return null;
     if (!shown.status.usable()) return null;
     var result: defaults_report.Account = .{ .email = shown.email.slice() };
@@ -470,12 +479,12 @@ fn signInNames() defaults_report.Names {
 }
 
 fn writeSignIns(init: std.process.Init, readiness: *const provider_selection.Readinesses) !void {
-    var shown: codex_auth.Shown = undefined;
-    const account = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) accountDetails(init, &shown) else null;
+    var shown: [2]codex_auth.Shown = undefined;
+    const accounts = accountsOf(init, readiness, &shown);
     var buffer: [1024]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const names = signInNames();
-    try defaults_report.writeSignIns(&output.interface, readiness, account, &names, null);
+    try defaults_report.writeSignIns(&output.interface, readiness, accounts, &names, null);
     try output.flush();
 }
 
@@ -518,11 +527,11 @@ const PlanShown = struct {
         const again = " Nothing was saved; run rui auth login chatgpt again.\n";
         switch (self.shown) {
             .link => |link| try writer.print(
-                \\Sign in with ChatGPT. Open this link in a browser where you are already signed in to ChatGPT:
+                \\Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:
                 \\
                 \\{s}
                 \\
-                \\If the page says "Your session has ended", sign in to ChatGPT, then open the link again.
+                \\If the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.
                 \\If the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.
                 \\Waiting for the browser (Ctrl+C cancels)...
                 \\
@@ -553,7 +562,7 @@ const PlanShown = struct {
 
 test "the terminal shows each plan sign-in value in the words the login printed before it took a display" {
     for ([_]struct { chatgpt_plan_login.Shown, []const u8 }{
-        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. Open this link in a browser where you are already signed in to ChatGPT:\n\nhttps://example.test/x\n\nIf the page says \"Your session has ended\", sign in to ChatGPT, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (Ctrl+C cancels)...\n" },
+        .{ .{ .link = "https://example.test/x" }, "Sign in with ChatGPT. First sign in at https://chatgpt.com in your browser, then open this link in that browser:\n\nhttps://example.test/x\n\nIf the page says your session has ended or is no longer valid, sign in at https://chatgpt.com, then open the link again.\nIf the browser ends on a page that cannot load, copy its address and paste it here, then press Enter.\nWaiting for the browser (Ctrl+C cancels)...\n" },
         .{ .{ .stray_paste = 1455 }, "rui: that is not the address the browser ended on. Paste the whole address, which starts with http://127.0.0.1:1455/auth/callback\n" },
         .{ .{ .failed = .{ .invalid_host_id = "/h/host-id" } }, "rui: /h/host-id does not hold a host id Rui wrote; move it aside and sign in again.\n" },
         .{ .{ .failed = .{ .refused = "access_denied" } }, "rui: ChatGPT did not grant the sign-in (access_denied). Nothing was saved.\n" },
@@ -765,7 +774,17 @@ test "logout says how it left each ChatGPT login, and fails while either may rem
         try std.testing.expect(!seen.get(row[0]).contains(row[1]));
         seen.getPtr(row[0]).insert(row[1]);
     }
-    for (std.enums.values(Readiness)) |state| try std.testing.expectEqual(std.enums.values(Readiness).len, seen.get(state).count());
+    const signInState = struct {
+        fn includes(state: Readiness) bool {
+            return switch (state) {
+                .configured, .renewal_due, .missing, .refresh_required, .credential_error => true,
+                .deferred_command => false,
+            };
+        }
+    }.includes;
+    for (std.enums.values(Readiness)) |browser| for (std.enums.values(Readiness)) |device| {
+        try std.testing.expectEqual(signInState(browser) and signInState(device), seen.get(browser).contains(device));
+    };
     for (rows) |row| {
         const said = logoutReceipt(.{ .browser = row[2], .device_code = row[3] });
         const lines = [_]?[]const u8{ said.done, said.browser, said.device_code };
@@ -1590,11 +1609,8 @@ fn saveApiKey(init: std.process.Init) !void {
     defer std.crypto.secureZero(u8, &buffer);
     const line: []const u8 = if (stdin.isTty(init.io) catch false) blk: {
         const entered = TerminalEditor.readSecretLine(init.io, &buffer, "Paste your OpenAI API key, then press Enter (it is not shown): ") catch |err| {
+            if (err == error.SecretEntryInterrupted) return error.LoginInterrupted;
             try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
-            if (err == error.SecretEntryInterrupted) {
-                try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Key entry cancelled. Nothing was saved.\n");
-                return error.LoginInterrupted;
-            }
             if (err == error.StreamTooLong) break :blk &buffer;
             return err;
         };
@@ -1618,6 +1634,13 @@ fn saveApiKey(init: std.process.Init) !void {
         return err;
     };
     _ = try finishLogin(init, .openai, "Rui: OpenAI API key saved. A Host started from now on serves openai; stop and restart a running Host to add it.\n");
+}
+
+// Every way to sign in stops at its publication gate when Ctrl+C arrives first, so a cancelled sign-in saved nothing.
+fn loginCancelled() error{Reported} {
+    stderr.diagnostic("\nrui auth login: Sign-in cancelled. Nothing was saved.\n", .{});
+    recordExit(.unclassified);
+    return error.Reported;
 }
 
 fn loginInterrupted() bool {
@@ -2246,13 +2269,19 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
+    var startup: server.StartupLifetime = undefined;
+    try startup.start(host_start.shutdownPolicy(settings));
+    defer startup.deinit();
     var connected: providers.Connected = .{};
+    defer connected.wipe();
     var failure: ?start_report.Failure = null;
-    host_start.resolveConnections(init, settings, &connected, &preparation_failure) catch |err| {
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{ .serving = .{ .deadline = deadline, .cancel = startup.cancellation() } }) catch |err| {
+        if (err == error.Cancelled) return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, error.EffectAwareShutdown);
         failure = preparation_failure;
         return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, err);
     };
-    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure));
+    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure, &startup));
 }
 
 const HostAdmissionSource = union(enum) { layered: *const cli_args.Parsed, frozen: []const u8 };
@@ -2271,7 +2300,8 @@ fn admitHost(init: std.process.Init, source: HostAdmissionSource, selected: []co
 
 fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *host_settings.Settings, failure: *start_report.Failure, attempt: host_start.Attempt) !host_settings.Prepared {
     var connected: providers.Connected = .{};
-    host_start.resolveConnections(init, settings, &connected, failure) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
+    defer connected.wipe();
+    host_start.resolveConnections(init, settings, &connected, failure, .admission) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
     const served = providers.fromSettings(settings, &connected);
     if (try served.proxyRefusal(std.heap.c_allocator)) |reason| {
         var text: [start_report.max_refusal_message_bytes]u8 = undefined;

@@ -134,10 +134,10 @@ Divyansh chose in-place TUI restart on 2026-11-12, superseding manual restart af
 When a run installs a different Rui, the terminal leaves through its ordinary restoration path and the CLI replaces its process image with the published selection's `bin/rui`, never via PATH or the old executable.
 It reopens the overview or the same conversation on the old client's canonical Store, keeping `--connection` and `--model` and every per-Session draft.
 A run relaunches into the selected build whenever this window does not run from it, and not when it already does.
-Unresolved capture or recovery handles, a failed save, retained cleanup path, run failure, activation guidance or PATH warning prevent relaunching a compatible client.
+Unresolved capture or recovery handles, a failed save, retained cleanup path, run failure, activation guidance that applies to this window or PATH warning prevent relaunching a compatible client.
 A client the new Host's protocol excludes cannot continue, so it relaunches whatever guidance remains, after writing that guidance to the terminal where it stays in scrollback; its recovery hold applies only when handoff or replacement failed.
-Old-client-only protocol holds do not prevent relaunch once target-public readiness is verified; timeouts, malformed replies, failed activation and uncertain identities keep their guidance.
-Resolving guidance later never turns an ordinary quit into a delayed relaunch, and a later run cannot swallow an earlier retained report.
+Old-client-only protocol holds do not prevent relaunch once target-public readiness is verified.
+Resolving guidance later never turns an ordinary quit into a delayed relaunch, and a later run cannot swallow an earlier report that still requires guidance.
 Shell `rui upgrade` never replaces another terminal's client.
 Restart can interrupt work in every Session across all affected Stores; with no running Hosts it installs only, and the pre-install census is warning-only since discovery after publication includes Hosts started meanwhile.
 
@@ -154,7 +154,11 @@ Upgrade revalidates the pinned build against the receipt, never selects through 
 Publication is never rolled back for a restart failure; failed or unconfirmed Hosts yield `host_restart_failed` (operate, exit 6) after reporting the publication, unsupported Hosts are explained successful skips, and unknown future refusal codes or incomplete output never become success.
 For each eligible Host the coordinator follows the [detached launch admission contract](host.md#detached-launch-admission), reobserves the exact old instance and process generation, stops it, and waits for process and runtime/Store lease retirement before starting the target.
 Only `host_start.spawn` constructs Host-child argv.
-Upgrade keeps no single-Store activation path: the TUI derives selected-Store compatibility from that Store's per-Host outcome, and guidance from any Store prevents a compatible client's relaunch but never an incompatible one's.
+Upgrade keeps no single-Store activation path.
+The TUI derives compatibility from the selected Store's Host outcome.
+Once that outcome verifies readiness on the selected build, including when the old client is protocol-incompatible, guidance attributed solely to other Stores neither holds the window nor prints during an otherwise quiet relaunch.
+Guidance still applies when it comes from the selected Store, an entry whose Store is unverified, or a failure of the restart batch.
+Shell `rui upgrade` and `rui host restart --all` report the full batch and retain their aggregate exit behavior.
 A replacement race, failed stop or start, or unsupported or application-owned launch configuration must not blindly stop another process, and is reported as installed but not activated or unconfirmed.
 Source and release installers invoke the newly published `rui host restart --all`; its failure prints a receipt and note without failing or undoing installation.
 `--all` is required; per-Store restart selection is not exposed.
@@ -312,6 +316,7 @@ No generic identifier validator or silent truncation.
 
 | Contract | Canonical checks | Limits and exceptions |
 | --- | --- | --- |
+| [TUI upgrade relaunch](#upgrade) | `SH-69` checks how Host outcomes contribute guidance while preserving the first selected outcome. `SH-75` checks window guidance and aggregate exit behavior across selected Host readiness, unrelated skips and failures, batch failures, PATH warnings and retained cleanup. | Unit checks exercise the owners without replacing the running TUI process. |
 | [Legacy Host activation](#store-format-and-upgrades) | `tests/integration/previous_release_upgrade.py` and `.github/workflows/previous-release-upgrade.yml` run the pinned v0.88.0 Host, require its restart on the candidate, and read the Store with the candidate client. `SH-99`, `SH-132` through `SH-135` and `CLI-31` cover routing, eligibility and refusal. | The release gate uses the historical binary; focused owner tests do not replace it. |
 | [Compound Content values](#compound-content-values) in Action Resolutions | `store/tests/action_parts.zig`, `store/tests/action.zig` | Engine coverage follows the common Store tests. |
 | Times pinned to state | `store/sqlite_tests/` (a direct UPDATE that changes state without its time is rejected) | Wall-clock order is not asserted |

@@ -67,10 +67,45 @@ pub const Served = provider_route.Served;
 pub const servedBuiltIns = provider_route.builtIns;
 pub const servedEntry = provider_route.builtIn;
 
+/// The longest account email a connection fact carries (RFC 5321's path limit, as the sign-in records it).
+pub const max_account_bytes = 320;
+pub const AccountEmail = Bounded(max_account_bytes);
+
+/// Whether an account email can travel: printable ASCII without a quote or backslash, so it needs no JSON escaping and
+/// cannot draw control sequences or spoof layout in a client. Both the Host and the client hold an email to this.
+pub fn plainAccount(text: []const u8) bool {
+    if (text.len == 0 or text.len > max_account_bytes) return false;
+    for (text) |byte| if (byte <= ' ' or byte >= 0x7f or byte == '"' or byte == '\\') return false;
+    return true;
+}
+
+/// A connection's usage reading and the account it was read for, as one snapshot; an empty account names none.
+pub const UsageFact = struct {
+    reading: ?UsageReading = null,
+    account: AccountEmail = .{},
+};
+
+/// An account email on the wire, written unescaped because `plainAccount` admits nothing JSON escapes.
+pub const AccountEmailJson = struct {
+    value: []const u8,
+
+    pub const openapi_name = "AccountEmail";
+    pub const json_shape = .{ "\"", Hole{ .text = max_account_bytes }, "\"" };
+    pub const max_json_bytes = shapeBytes(json_shape);
+
+    pub fn writeJson(self: *const AccountEmailJson, out: *std.Io.Writer) !void {
+        std.debug.assert(plainAccount(self.value));
+        try writeShape(out, json_shape, .{self.value});
+    }
+};
+
 pub const ConnectionFact = struct {
     name: connection.Name,
     label: provider_route.Label,
     route: Route,
+    /// The signed-in account's email, as named by the credential its latest request used; null before one, or for a
+    /// key or a token that names none.
+    account: ?AccountEmail = null,
     usage: ?UsageReading = null,
 };
 
@@ -326,6 +361,7 @@ pub const HostInfo = struct {
             name: []const u8,
             label: []const u8,
             route: Route,
+            account: ?[]const u8 = null,
             usage: ?struct {
                 observed_at: []const u8,
                 primary: ?UsageWindowWire = null,
@@ -2844,7 +2880,7 @@ pub const host_info_reply = struct {
     pub const doublewrite = .{ ",\"innodb_doublewrite\":", Hole{ .string = 32 } };
     pub const settings_digest = .{ ",\"settings_digest\":\"", Hole{ .hex = 32 }, "\"" };
     pub const connections_head = ",\"capabilities\":{\"bash\":true,\"connections\":[";
-    pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
+    pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"account\":", Hole{ .optional_json = AccountEmailJson }, ",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
     pub const connections_tail = "]}}";
     pub const max_bytes = shapeBytes(head) + shapeBytes(doublewrite) + shapeBytes(settings_digest) + shapeBytes(.{connections_head}) +
         provider_route.max_served * shapeBytes(connection_entry) + (provider_route.max_served - 1) + shapeBytes(.{connections_tail});
@@ -2860,10 +2896,13 @@ pub const model_list_reply = struct {
         return head.len + model_list.providersBytes(facts) + tail.len;
     }
 };
-pub const ModelRefreshStatus = enum { accepted, pending, succeeded, failed, superseded, unknown, stale_instance };
+/// `unlisted`: the connection has no live model list to read, so there was nothing to check.
+pub const ModelRefreshStatus = enum { accepted, pending, succeeded, unlisted, failed, superseded, unknown, stale_instance };
+/// Why a connection's model list could not be read; `none` unless the status is `failed`.
+pub const ModelRefreshCause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
 pub const model_refresh_reply = struct {
     pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":";
-    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\"}" };
+    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\",\"cause\":\"", Hole{ .tag = ModelRefreshCause }, "\"}" };
     pub fn maxBytes(facts: []const @import("model_catalog.zig").Entry) usize {
         return head.len + model_list.providersBytes(facts) + shapeBytes(tail);
     }

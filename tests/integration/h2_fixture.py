@@ -20,7 +20,7 @@ class Endpoint(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, tls, population, refuse_at=None, dead_reuse=False, bad_header=False, drop_once=False, sse=False, isolation=None, after_progress=False, early_protocol_error=False, eager_sse=False, observed_shape=False, held=False, flow_probe=False, named_answers=False):
+    def __init__(self, tls, population, refuse_at=None, dead_reuse=False, bad_header=False, drop_once=False, sse=False, isolation=None, after_progress=False, early_protocol_error=False, eager_sse=False, observed_shape=False, held=False, flow_probe=False, named_answers=False, script=None):
         super().__init__(("127.0.0.1", 0), StreamHandler)
         self.tls = tls
         self.population = population
@@ -57,6 +57,8 @@ class Endpoint(socketserver.ThreadingTCPServer):
         self.held = threading.Event()
         self.flow_probe = flow_probe
         self.named_answers = named_answers
+        # script(request, stream_id) answers a model request with an SSE payload, or None to hold it open.
+        self.script = script
         self.flow_release = threading.Event()
         self.flow_ping_acked = threading.Event()
         self.flow_body_sent = threading.Event()
@@ -257,6 +259,15 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         dead = self.server.dead_reuse and len(self.server.streams) == 2
                     if dead:
                         return
+                    if self.server.script is not None:
+                        payload = self.server.script(request, event.stream_id)
+                        if payload is not None:
+                            conn.send_headers(event.stream_id, [
+                                (":status", "200"), ("content-type", "text/event-stream"),
+                                ("content-length", str(len(payload))),
+                            ])
+                            outgoing_bodies[event.stream_id] = payload
+                        continue
                     if refuse:
                         conn.reset_stream(event.stream_id, error_code=h2.errors.ErrorCodes.REFUSED_STREAM)
                         continue

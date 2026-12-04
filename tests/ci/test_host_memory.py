@@ -8,12 +8,14 @@ import sys
 import tempfile
 import unittest
 
-from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, MIN_RAMP_RUNS, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO,
-                         Ramp, Readings, SCENARIOS, raise_descriptor_limit, ramp_runs, summary, verdict)
+from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET, MIN_RAMP_RUNS, PER_AGENT_BUDGET,
+                         RAMP_FROM, RAMP_RUNS, RAMP_TO, Ramp, Readings, SCENARIOS, Work, raise_descriptor_limit, ramp_runs,
+                         summary, verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
 BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
-BASE = 100_000
+BASE = 3_000
+HEADLINE_KIB = HEADLINE_BUDGET // 1024
 
 HOST_REFUSAL = ("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement 4,311 "
                 "(10 ordinary clients). Rui already tried raising it.")
@@ -96,6 +98,13 @@ class PerAgentVerdictTest(unittest.TestCase):
              False, 4097, "4,097 bytes"),
             ("a not-measured reason fails and is quoted", "the model listing never held", False, None,
              "per-agent cost not measured: the model listing never held"),
+            ("total exactly at the headline budget", [Ramp(HEADLINE_KIB - 3000, HEADLINE_KIB)] * 5, True,
+             3000 * 1024 // 900, "within the 8,000,000-byte headline budget"),
+            ("total 1 KiB over the headline budget fails though per agent is within",
+             [Ramp(HEADLINE_KIB - 2999, HEADLINE_KIB + 1)] * 5, False, 3000 * 1024 // 900,
+             "past the 8,000,000-byte headline budget"),
+            ("one low run cannot pull an over-headline median under", [Ramp(4000, HEADLINE_KIB + 1)] * 4 +
+             [Ramp(1000, 4000)], False, (HEADLINE_KIB + 1 - 4000) * 1024 // 900, "past the 8,000,000-byte headline budget"),
         )
         for name, ramps, passes, per_agent, fragment in cases:
             with self.subTest(case=name):
@@ -104,6 +113,13 @@ class PerAgentVerdictTest(unittest.TestCase):
                 self.assertEqual(judged.per_agent, per_agent)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
+
+
+class HeadlineTest(unittest.TestCase):
+    def test_ci_93_readme_headline_is_the_gated_budget(self):
+        readme = (Path(__file__).resolve().parents[2] / "README.md").read_text()
+        headline = f"Run {HEADLINE_AGENTS:,} agents from your app in {HEADLINE_BUDGET / 1_000_000:g} MB."
+        self.assertIn("\n" + headline + "\n", readme)
 
 
 class CleanRampTest(unittest.TestCase):
@@ -182,6 +198,41 @@ class CleanRampTest(unittest.TestCase):
         for name, soft, hard, refuse, returned, calls in raise_cases:
             with self.subTest(case=name):
                 self.assertEqual(raise_once(soft, hard, refuse), (returned, calls))
+
+
+class WorkTest(unittest.TestCase):
+    def test_ci_94_worked_row_counts_only_bash_that_printed(self):
+        def request(last):
+            return {"input": [{"role": "developer", "content": [{"type": "input_text", "text": "system"}]}, last,
+                              {"role": "developer", "content": [{"type": "input_text", "text": "context"}]}]}
+
+        def output(text):
+            return request({"type": "function_call_output", "call_id": "c", "output": text})
+
+        def user(text):
+            return request({"role": "user", "content": [{"type": "input_text", "text": text}]})
+
+        cases = (
+            ("work message gets a Bash call", user("work0-1"), b"function_call", 0, 0, None),
+            ("wait message is held open", user("wait-1"), None, 0, 1, None),
+            ("successful Bash counts", output("Bash succeeded. Exit code: 0.\nstdout:\nworked"), b"done", 1, 0, None),
+            ("failed Bash fails the row", output("Bash failed. Exit code: 1.\nstderr:\nno"), b"done", 0, 0, "Bash failed"),
+            ("refused Bash fails the row", output("Bash was not run: refused"), b"done", 0, 0, "not run"),
+        )
+        for name, sent, payload, answered, held, failure in cases:
+            with self.subTest(case=name):
+                work = Work()
+                answer = work(sent, 1)
+                if payload is None:
+                    self.assertIsNone(answer)
+                else:
+                    self.assertIn(payload, answer)
+                self.assertEqual((work.answered, work.held), (answered, held))
+                if failure is None:
+                    self.assertTrue(work.reached(answered, "answered"))
+                else:
+                    with self.assertRaisesRegex(AssertionError, failure):
+                        work.reached(0, "answered")
 
 
 class MemoryTableTest(unittest.TestCase):

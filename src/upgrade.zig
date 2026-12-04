@@ -484,10 +484,10 @@ test "upgrade selected activation routes by Host directory not SQLite data or My
     for ([_][]const u8{ "/data", "0123456789abcdef0123456789abcdef" }) |identity| {
         var entries = [_]host_restart_report.Entry{
             .{ .socket = "/first.sock", .directory = "/first-host", .store = "/selected-host", .state = .{ .outcome = .not_needed } },
-            .{ .socket = "/selected.sock", .directory = "/selected-host", .store = identity, .state = .{ .outcome = .{ .unsupported = .configuration_unavailable } } },
+            .{ .socket = "/selected.sock", .directory = "/selected-host", .store = identity, .state = .{ .outcome = .{ .unsupported = .of(.configuration_unavailable) } } },
         };
         const result: Result = .{ .installation = .{ .installed = receipt }, .store = "/selected-host", .hosts = .{ .entries = &entries } };
-        try std.testing.expectEqual(HostLifecycle.Limitation.configuration_unavailable, result.selectedAnswer().outcome.unsupported);
+        try std.testing.expectEqual(HostLifecycle.Limitation.configuration_unavailable, result.selectedAnswer().outcome.unsupported.limitation);
         try std.testing.expect(result.hosts.selected(identity).outcome == .not_needed);
     }
 }

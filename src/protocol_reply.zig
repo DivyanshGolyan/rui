@@ -295,6 +295,7 @@ pub const ModelRefreshTicket = struct { instance: protocol.InstanceId, generatio
 pub const ModelRefreshReply = struct {
     ticket: ModelRefreshTicket,
     status: protocol.ModelRefreshStatus,
+    cause: protocol.ModelRefreshCause,
     menu: model_picker.Menu,
 };
 
@@ -305,20 +306,22 @@ pub fn modelRefresh(gpa: std.mem.Allocator, body: []const u8, expected: ?ModelRe
     if (end < head.len) return error.InvalidResponse;
     var tail: [512]u8 = undefined;
     const encoded = std.fmt.bufPrint(&tail, "{{{s}", .{body[end + 1 ..]}) catch return error.InvalidResponse;
-    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8 };
+    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8, cause: []const u8 };
     var scratch: [2048]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&scratch);
     const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), encoded, .{}) catch return error.InvalidResponse;
     const ticket: ModelRefreshTicket = .{ .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse, .generation = std.fmt.parseInt(u64, wire.generation, 10) catch return error.InvalidResponse };
     if (ticket.generation == 0) return error.InvalidResponse;
     const status = std.meta.stringToEnum(protocol.ModelRefreshStatus, wire.status) orelse return error.InvalidResponse;
+    const cause = std.meta.stringToEnum(protocol.ModelRefreshCause, wire.cause) orelse return error.InvalidResponse;
+    if ((status == .failed) == (cause == .none)) return error.InvalidResponse;
     if (expected) |want| {
         if (ticket.generation != want.generation) return error.InvalidResponse;
         if (!std.mem.eql(u8, &ticket.instance, &want.instance) and status != .stale_instance) return error.InvalidResponse;
         if (status == .accepted) return error.InvalidResponse;
     } else if (status != .accepted) return error.InvalidResponse;
     const menu = try model_picker.read(gpa, body[head.len..end]);
-    return .{ .ticket = ticket, .status = status, .menu = menu };
+    return .{ .ticket = ticket, .status = status, .cause = cause, .menu = menu };
 }
 
 pub fn modelListProviders(body: []const u8) error{InvalidModelList}![]const u8 {
@@ -379,6 +382,13 @@ fn usageWindow(wire: ?protocol.UsageWindowWire) !?protocol.UsageWindow {
     return .{ .used_percent = percent, .minutes = minutes, .reset_at = reset_at };
 }
 
+fn accountEmail(text: []const u8) !protocol.AccountEmail {
+    if (!protocol.plainAccount(text)) return error.InvalidHostInfo;
+    var email: protocol.AccountEmail = .{};
+    email.set(text) catch unreachable;
+    return email;
+}
+
 fn connectionFacts(list: anytype) !protocol.Connections {
     if (list.len > provider_route.max_served) return error.InvalidHostInfo;
     var out: protocol.Connections = .{};
@@ -391,7 +401,8 @@ fn connectionFacts(list: anytype) !protocol.Connections {
             .primary = try usageWindow(wire.primary),
             .secondary = try usageWindow(wire.secondary),
         } else null;
-        out.items[out.len] = .{ .name = name, .label = label, .route = item.route, .usage = usage };
+        const account: ?protocol.AccountEmail = if (item.account) |text| try accountEmail(text) else null;
+        out.items[out.len] = .{ .name = name, .label = label, .route = item.route, .account = account, .usage = usage };
         out.len += 1;
     }
     return out;
@@ -4917,8 +4928,8 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
     entries[1] = .{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
     const week: protocol.UsageWindow = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 };
-    const readings = [_]?protocol.UsageReading{ .{ .observed_at = 1795745356, .primary = week, .secondary = .{ .used_percent = 100, .minutes = 300, .reset_at = null } }, null };
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .usage = &readings, .doublewrite = null, .settings_digest = null };
+    const readings = [_]protocol.UsageFact{ .{ .reading = .{ .observed_at = 1795745356, .primary = week, .secondary = .{ .used_percent = 100, .minutes = 300, .reset_at = null } } }, .{} };
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const facts = (try parseHostInfo(response.slice(), "/sqlite")).ready;
@@ -4931,10 +4942,35 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     try std.testing.expectEqual(@as(u64, 300), reported[0].usage.?.secondary.?.minutes);
     try std.testing.expectEqual(@as(?protocol.UsageReading, null), reported[1].usage);
     var none = info;
-    none.usage = &.{};
+    none.facts = &.{};
     response.len = 0;
     try response.render(host_reply.renderHostInfo, .{none});
     for ((try parseHostInfo(response.slice(), "/sqlite")).ready.capabilities.connections.slice()) |fact| try std.testing.expectEqual(@as(?protocol.UsageReading, null), fact.usage);
+}
+
+test "ACC-2 host info carries each connection's account email to the client's facts, and refuses one that is empty, spaced, quoted, escaped, non-ASCII or too long" {
+    const host_reply = @import("host_reply.zig");
+    var entries: [2]provider_route.Entry = undefined;
+    entries[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
+    entries[1] = .{ .name = connection.Name.parse("home").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
+    const longest = &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*);
+    var accounts = [_]protocol.UsageFact{ .{}, .{} };
+    try accounts[0].account.set(longest);
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &accounts, .doublewrite = null, .settings_digest = null };
+    var response: protocol.ResponseBuffer = .{};
+    try response.render(host_reply.renderHostInfo, .{info});
+    const good = response.slice();
+    const reported = (try parseHostInfo(good, "/sqlite")).ready.capabilities.connections.slice();
+    try std.testing.expectEqualStrings(longest, reported[0].account.?.slice());
+    try std.testing.expect(reported[1].account == null);
+    const swaps = [_][]const u8{ "\"\"", "\"a b@example.com\"", "\"a\\\"b@example.com\"", "\"a\\\\b@example.com\"", "\"a\\u0007@example.com\"", "\"\u{e9}@example.com\"", "\"" ++ @as([protocol.max_account_bytes]u8, @splat('a')) ++ "@example.com\"" };
+    var scratch: [protocol.max_host_info_response_bytes]u8 = undefined;
+    const quoted = "\"" ++ longest ++ "\"";
+    const at = std.mem.indexOf(u8, good, quoted) orelse return error.TestUnexpectedResult;
+    for (swaps) |swap| {
+        const bad = std.fmt.bufPrint(&scratch, "{s}{s}{s}", .{ good[0..at], swap, good[at + quoted.len ..] }) catch return error.TestUnexpectedResult;
+        if (parseHostInfo(bad, "/sqlite")) |_| return error.TestUnexpectedResult else |_| {}
+    }
 }
 
 test "CM-68 a host info reply whose usage numbers are not in the Host's own form is refused" {
@@ -4942,8 +4978,8 @@ test "CM-68 a host info reply whose usage numbers are not in the Host's own form
     const codex = connection.Name.parse("codex").?;
     var entries: [1]provider_route.Entry = undefined;
     entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
-    const readings = [_]?protocol.UsageReading{.{ .observed_at = 1795745356, .primary = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 }, .secondary = null }};
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .usage = &readings, .doublewrite = null, .settings_digest = null };
+    const readings = [_]protocol.UsageFact{.{ .reading = .{ .observed_at = 1795745356, .primary = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 }, .secondary = null } }};
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const good = response.slice();
@@ -4988,8 +5024,8 @@ test "CM-68 every used percent a Host admits is shown in a form its own client r
         .{ .used = std.math.floatMax(f64), .shown = protocol.max_usage_percent },
     };
     for (cases) |case| {
-        const readings = [_]?protocol.UsageReading{.{ .observed_at = 1, .primary = .{ .used_percent = case.used, .minutes = 60, .reset_at = null }, .secondary = null }};
-        const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .usage = &readings, .doublewrite = null, .settings_digest = null };
+        const readings = [_]protocol.UsageFact{.{ .reading = .{ .observed_at = 1, .primary = .{ .used_percent = case.used, .minutes = 60, .reset_at = null }, .secondary = null } }};
+        const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
         var response: protocol.ResponseBuffer = .{};
         try response.render(host_reply.renderHostInfo, .{info});
         const facts = (try parseHostInfo(response.slice(), "/sqlite")).ready;
@@ -5000,14 +5036,18 @@ test "CM-68 every used percent a Host admits is shown in a form its own client r
 test "model refresh validates ticket status and model data as one reply" {
     const allocator = std.testing.allocator;
     const ticket: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
-    for ([_]protocol.ModelRefreshStatus{ .pending, .succeeded, .failed, .superseded, .unknown, .stale_instance }) |status| {
-        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status) });
+    for ([_]protocol.ModelRefreshStatus{ .pending, .succeeded, .unlisted, .failed, .superseded, .unknown, .stale_instance }) |status| {
+        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "no_answer" else "none" });
         defer allocator.free(body);
         var reply = try modelRefresh(allocator, body, ticket);
         defer reply.menu.deinit(allocator);
         try std.testing.expectEqual(status, reply.status);
+        try std.testing.expectEqual(if (status == .failed) protocol.ModelRefreshCause.no_answer else .none, reply.cause);
+        const swapped = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "none" else "refused" });
+        defer allocator.free(swapped);
+        try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, swapped, ticket));
     }
-    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\"}";
+    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\",\"cause\":\"none\"}";
     try std.testing.expectError(error.InvalidModelList, modelRefresh(allocator, invalid, ticket));
     try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, invalid[0 .. invalid.len - 1], ticket));
 }
