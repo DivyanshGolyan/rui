@@ -28,7 +28,7 @@ on:
         description: Replay one named native fixture instead of a qualification suite
         type: choice
         default: none
-        options: [none, configure-current, configure-receipt]
+        options: [none, configure-current, configure-receipt, dispatch-retention]
       promotion_run:
         description: Optional Actions run ID with the exact main Promote artifacts for this ref
         type: string
@@ -48,7 +48,7 @@ concurrency:
 
 jobs:
   witness:
-    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' && contains(fromJSON('["configure-current","configure-receipt"]'), inputs.witness) }}
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' && contains(fromJSON('["configure-current","configure-receipt","dispatch-retention"]'), inputs.witness) }}
     name: macOS ${{ inputs.witness }} diagnostic replay
     runs-on: macos-15
     timeout-minutes: 25
@@ -72,12 +72,13 @@ jobs:
           echo "RUI_FAILURE_ARTIFACTS=$RUNNER_TEMP/native-witness-failures" >> "$GITHUB_ENV"
           printf 'Named native diagnostic on %s, image %s %s\n' \
             "$(git rev-parse HEAD)" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Restore the exact Promote actor and screen observer
+      - name: Restore the exact Promote actor and any required screen observer
         if: ${{ inputs.promotion_run != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PROMOTION_RUN: ${{ inputs.promotion_run }}
-        run: PYTHONPATH=tests/ci python3 -B "$RUNNER_TEMP/native_witness_inputs.py" "$PROMOTION_RUN" "$RUNNER_TEMP/witness-inputs"
+          WITNESS: ${{ inputs.witness }}
+        run: PYTHONPATH=tests/ci python3 -B "$RUNNER_TEMP/native_witness_inputs.py" "$PROMOTION_RUN" "$RUNNER_TEMP/witness-inputs" --witness "$WITNESS"
       - name: Install the native fixture's pinned Python packages
         if: ${{ inputs.promotion_run != '' }}
         run: |
@@ -88,19 +89,23 @@ jobs:
       - uses: ./.github/actions/setup
         if: ${{ inputs.promotion_run == '' }}
         with:
-          targets: '["human-cli-integration"]'
+          targets: ${{ inputs.witness == 'dispatch-retention' && '["dispatch-retention-integration"]' || '["human-cli-integration"]' }}
           cache-part: compiled
           publish-caches: 'false'
           reuse-screen-observer: 'true'
-      - name: Build the human CLI fixture inputs on the replay worker
+      - name: Build the named fixture inputs on the replay worker
         if: ${{ inputs.promotion_run == '' }}
+        env:
+          WITNESS: ${{ inputs.witness }}
         run: |
           python3 -B - <<'PY'
+          import os
           import sys
           sys.path.insert(0, "tests/ci")
           from build_artifact import build, refuse_stale_table
           refuse_stale_table()
-          build(["human-cli-integration"])
+          target = "dispatch-retention-integration" if os.environ["WITNESS"] == "dispatch-retention" else "human-cli-integration"
+          build([target])
           PY
       - name: Run the named fixture
         env:
@@ -114,9 +119,13 @@ jobs:
             bins="$RUNNER_TEMP/witness-inputs"
             actor="$bins/rui"
           fi
+          "$actor" --version
+          if [ "$WITNESS" = dispatch-retention ]; then
+            python3 -B tests/integration/dispatch_integration.py "$actor" failed-response-retention
+            exit 0
+          fi
           export RUI_TEST_GHOSTTY_VT="$bins/libghostty-vt.dylib"
           test -r "$RUI_TEST_GHOSTTY_VT"
-          "$actor" --version
           python3 -B - "$actor" "$WITNESS" <<'PY'
           import sys
           sys.path.insert(0, "tests/integration")
@@ -136,7 +145,7 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
   plan:
-    if: ${{ !github.event.repository.private && !contains(fromJSON('["configure-current","configure-receipt"]'), inputs.witness) }}
+    if: ${{ !github.event.repository.private && !contains(fromJSON('["configure-current","configure-receipt","dispatch-retention"]'), inputs.witness) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
