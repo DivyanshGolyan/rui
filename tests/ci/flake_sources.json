@@ -105,7 +105,7 @@
     "test_double": 16
   },
   "tests/ci/test_harness_contracts.py": {
-    "test_double": 2
+    "test_double": 1
   },
   "tests/ci/test_host_fixture_settings.py": {
     "test_double": 1
@@ -286,7 +286,7 @@
     }
   },
   "tests/integration/transport_h2_integration_test.py": {
-    "test_double": 47
+    "test_double": 45
   },
   "tests/qualification/direct-pty/controls.py": {
     "fixed_sleep": {

@@ -506,6 +506,10 @@ RULES = (
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      "Host launch adapters: every startup refusal boundary and managed transport"),
+    (("src/host_serve_*.zig", "src/runtime_options.zig"),
+     ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
+     ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
+     "Host serving boundary: startup, caller traffic and upgrade"),
     (("src/os/*",), ("codex-credential-integration", "codex-h2-integration", "transport-h2-integration"),
      ("codex-credential-integration", "codex-h2-integration", "transport-h2-integration"),
      "Platform boundary: the managed transport and credential store it serves on each OS"),
@@ -634,6 +638,7 @@ BUILD_MODULES = {
     ".github/actions/setup/caches/action.yml": ("test-logic",),
     ".github/actions/setup/caches/save-keys.cjs": ("test-logic",),
     ".github/actions/setup/screen-cache/action.yml": ("terminal-restoration-integration",),
+    ".github/actions/setup/transport-cache/action.yml": ("codex-h2-integration",),
     ".github/actions/setup/fixtures/action.yml":
         ("dispatch-integration", "measurement-check", "ts-client", "upgrade-integration"),
 }
@@ -1194,6 +1199,8 @@ DIRECT, GRAPH, BROAD = 0, 1, 2
 EXTRA_OWN_FILES = {"deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "host-memory": ("tests/ci/host_memory.py",),
+                   # host_process.py is imported by too many fixtures to select them; its own contract runs here.
+                   "host-process-test": (I + "host_process.py",),
                    "measurement-check": tuple(f"{QUALIFICATION_ROOT}*{suffix}" for suffix in QUALIFICATION_GO)}
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store", "session-list-integration")
 

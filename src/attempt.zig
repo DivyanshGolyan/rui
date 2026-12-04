@@ -10,6 +10,12 @@ pub const ActionAttemptBinding = struct {
 
 pub const ActionDispatchPermit = DispatchPermitOf(ActionAttemptBinding);
 
+/// What a launched Action watches for: a Message its Session admits after `cutoff`.
+pub const MessageCutoff = struct {
+    cutoff: u64,
+    session: [@import("change_ring.zig").id_bytes]u8,
+};
+
 pub const AttemptBinding = struct {
     turn_id: u64,
     operation_id: u64,

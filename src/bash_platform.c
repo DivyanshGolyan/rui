@@ -133,26 +133,9 @@ int rui_bash_group_holds_only(pid_t pgid, pid_t leader) {
         char *end;
         long pid = strtol(entry->d_name, &end, 10);
         if (*end != '\0' || pid <= 0 || pid == leader) continue;
-        char path[64], stat[512];
-        snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            if (errno != ENOENT && errno != ESRCH) alone = 0;
-            continue;
-        }
-        ssize_t count = read(fd, stat, sizeof(stat) - 1);
-        close(fd);
-        if (count <= 0) {
-            if (count < 0 && errno != ESRCH) alone = 0;
-            continue;
-        }
-        stat[count] = '\0';
-        /* comm may hold spaces or parentheses; fields resume after the last ')'. */
-        char *fields = strrchr(stat, ')');
-        int parent, group;
-        char state;
-        if (fields == NULL || sscanf(fields + 1, " %c %d %d", &state, &parent, &group) != 3) {
-            alone = 0;
+        pid_t group = getpgid((pid_t)pid);
+        if (group < 0) {
+            if (errno != ESRCH) alone = 0;
         } else if (group == pgid) {
             alone = 0;
         }
