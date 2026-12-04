@@ -179,7 +179,3 @@ def main():
             if proxy is not None:
                 proxy.close()
             stop_process(host)
-
-
-if __name__ == "__main__":
-    main()

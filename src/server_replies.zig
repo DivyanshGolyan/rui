@@ -1637,7 +1637,8 @@ pub const MutationWitness = struct {
                     const OldMessage = union(enum) { message: struct { admission: u64 } };
                     const bytes = switch (value) {
                         .configure => |item| blk: {
-                            comptime requireFields(@TypeOf(item), &.{ "revision", "created", "skills", "configuration" });
+                            comptime requireFields(@TypeOf(item), &.{ "revision", "created", "skills", "configuration", "choice" });
+                            try std.testing.expectEqual(null, item.choice);
                             break :blk try std.json.Stringify.valueAlloc(std.testing.allocator, OldConfigure{ .configure = .{ .revision = item.revision, .created = item.created, .skills = item.skills } }, .{});
                         },
                         .message => |item| blk: {
