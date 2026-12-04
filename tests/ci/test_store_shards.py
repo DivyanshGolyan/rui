@@ -114,6 +114,82 @@ class LauncherTest(unittest.TestCase):
         self.binary.chmod(0o755)
         return str(self.binary)
 
+    def test_workspace_checks_runner_mode_engines_and_available_space(self):
+        enough = SimpleNamespace(f_bavail=shards.MIN_RAM_SCRATCH, f_frsize=1)
+        low = SimpleNamespace(f_bavail=shards.MIN_RAM_SCRATCH - 1, f_frsize=1)
+        sqlite = {shards.live_engines.REQUIRE: "sqlite"}
+        cases = (
+            (True, "linux", "run", sqlite, enough, self.directory, True),
+            (True, "linux", "run", {}, enough, self.directory, True),
+            (False, "linux", "run", sqlite, enough, self.directory, False),
+            (True, "darwin", "run", sqlite, enough, self.directory, False),
+            (True, "linux", "run", sqlite, low, self.directory, False),
+            (True, "linux", "run", sqlite, enough, self.directory / "absent", False),
+            (True, "linux", "run", {shards.live_engines.REQUIRE: "sqlite,mysql"}, enough, self.directory, False),
+            (True, "linux", "run", dict(sqlite, RUI_TEST_MYSQL_SOCKET="fixture"), enough, self.directory, False),
+            (True, "linux", "run", dict(sqlite, RUI_TEST_PG_PORT="8888"), enough, self.directory, False),
+            *((True, "linux", mode, sqlite, enough, self.directory, False) for mode in ("native", "aggregate", "measure")),
+        )
+        for hosted, platform, mode, environ, space, parent, expected in cases:
+            with self.subTest(hosted=hosted, platform=platform, mode=mode, environ=environ, space=space, parent=parent):
+                with patch.object(shards, "RAM_SCRATCH", parent), patch.object(shards.sys, "platform", platform), \
+                        patch.object(shards.os, "statvfs", return_value=space):
+                    with shards.store_workspace(mode, environ, hosted) as cwd:
+                        self.assertEqual(cwd is not None, expected)
+                        if cwd is not None:
+                            self.assertEqual(Path(cwd).parent, self.directory)
+                            self.assertTrue(Path(cwd).is_dir())
+                    if cwd is not None:
+                        self.assertFalse(Path(cwd).exists())
+        with patch.object(shards.sys, "platform", "linux"), patch.object(shards.os, "statvfs", side_effect=OSError):
+            with shards.store_workspace("run", sqlite, True) as cwd:
+                self.assertIsNone(cwd)
+
+    def test_workspace_cleanup_after_success_failure_and_cancellation(self):
+        if sys.platform != "linux":
+            self.skipTest("hosted Linux Store scratch is Linux-only")
+        enough = SimpleNamespace(f_bavail=shards.MIN_RAM_SCRATCH, f_frsize=1)
+        for status in (0, 1, 143):
+            with self.subTest(status=status):
+                marker = self.directory / f"cwd-{status}"
+                self.script(
+                    "from pathlib import Path\n"
+                    f"marker = Path({str(marker)!r})\n"
+                    "marker.with_suffix('.building').write_text(str(Path.cwd()))\n"
+                    "marker.with_suffix('.building').replace(marker)\n"
+                    + ("import signal\nsignal.pause()\n" if status == 143 else
+                       f"print('1/1 store.test.cwd...{'OK' if status == 0 else 'FAIL'}', flush=True)\nraise SystemExit({status})\n"),
+                    names=["store.test.cwd"],
+                )
+                argv = ["run", str(self.binary), "--timeout", "15"]
+                if status == 143:
+                    code = (
+                        "import store_shards as shards\n"
+                        "from pathlib import Path\nfrom types import SimpleNamespace\nfrom unittest.mock import patch\n"
+                        f"shards.RAM_SCRATCH = Path({str(self.directory)!r})\n"
+                        "with patch.object(shards.os, 'statvfs', return_value=SimpleNamespace(f_bavail=2**30, f_frsize=1)):\n"
+                        f"    raise SystemExit(shards.main({argv!r}, hosted=True))\n"
+                    )
+                    with subprocess.Popen([sys.executable, "-B", "-c", code],
+                                          env={"PYTHONPATH": str(Path(shards.__file__).parent), "RUI_UNIT_ONLY": "store.test.cwd"},
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                        try:
+                            shards.host_process.wait_for(marker.is_file, "child working directory")
+                            child.terminate()
+                            output, errors = child.communicate(timeout=15)
+                            self.assertEqual(child.returncode, status, (output, errors))
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+                else:
+                    with patch.object(shards, "RAM_SCRATCH", self.directory), patch.object(shards.os, "statvfs", return_value=enough), \
+                            patch.dict(os.environ, {"RUI_UNIT_ONLY": "store.test.cwd"}, clear=True), \
+                            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        self.assertEqual(shards.main(argv, hosted=True), status)
+                cwd = Path(marker.read_text())
+                self.assertEqual(cwd.parent, self.directory)
+                self.assertFalse(cwd.exists())
+
     def test_run_launches_every_shard_concurrently_and_merges_all_records(self):
         events = self.directory / "events"
         record = self.directory / "record"

@@ -39,6 +39,8 @@ if SHARD_COUNT < 1:
     raise ValueError("RUI_UNIT_SHARD_COUNT must be a positive integer")
 MAX_OUTPUT = 64 * 1024 * 1024
 END = re.compile(rb"(?:^|\n)(OK|SKIP|FAIL[^\n]*)\r?\n")
+RAM_SCRATCH = Path("/dev/shm")
+MIN_RAM_SCRATCH = 1024 ** 3
 
 
 class TerminalTimes:
@@ -429,9 +431,9 @@ def store_workspace(mode, environ, hosted):
             or set(environ.get(live_engines.REQUIRE, "").split(",")) - {"", "sqlite"}):
         return nullcontext()
     try:
-        space = os.statvfs("/dev/shm")
-        if space.f_bavail * space.f_frsize >= 1024 ** 3:
-            return tempfile.TemporaryDirectory(prefix="rui-store-tests-", dir="/dev/shm")
+        space = os.statvfs(RAM_SCRATCH)
+        if space.f_bavail * space.f_frsize >= MIN_RAM_SCRATCH:
+            return tempfile.TemporaryDirectory(prefix="rui-store-tests-", dir=RAM_SCRATCH)
     except OSError:
         pass
     return nullcontext()
