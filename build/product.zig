@@ -190,7 +190,7 @@ pub const PrActors = struct {
     host: *std.Build.Step.Compile,
     transport: PinnedTransport,
 
-    pub fn link(self: PrActors, b: *std.Build, name: []const u8, identity: BuildIdentity) *std.Build.Step.Compile {
+    pub fn link(self: PrActors, b: *std.Build, name: []const u8, identity: BuildIdentity, verified_host: ?std.Build.LazyPath) *std.Build.Step.Compile {
         const target = self.cli.root_module.resolved_target.?;
         const optimize = self.cli.root_module.optimize.?;
         const source = b.fmt(
@@ -222,7 +222,11 @@ pub const PrActors = struct {
         });
         final.root_module.addObject(self.cli);
         final.root_module.addObject(stamp);
-        final.root_module.addObject(self.host);
+        if (verified_host) |object| {
+            final.root_module.addObjectFile(object);
+        } else {
+            final.root_module.addObject(self.host);
+        }
         configureSqlite(b, final, optimize, true);
         configureYaml(b, final, true);
         configureBashPlatform(b, final);

@@ -143,15 +143,18 @@ pub fn build(b: *std.Build) void {
     product.configureTerminalEditor(b, terminal_notice);
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
+    const verified_host = if (b.option([]const u8, "ci-verified-host-object", "Link a verified Host object in the read-only diagnostic")) |path|
+        std.Build.LazyPath{ .cwd_relative = path }
+    else
+        null;
     const pr_actors = if (pr_ci) product.addPrActors(b, target, pinned_transport) else null;
     if (pr_actors) |actors| {
         const locations = b.addSystemCommand(&.{ "printf", "CI_PR_ACTOR_OBJECT=%s\n" });
-        locations.addFileArg(actors.cli.getEmittedBin());
         locations.addFileArg(actors.host.getEmittedBin());
         b.step("pr-actor-objects", "Build the reusable Linux PR objects").dependOn(&locations.step);
     }
     const release_safe_compile = if (pr_actors) |actors|
-        actors.link(b, "rui-pr-check", product.buildIdentity(b))
+        actors.link(b, "rui-pr-check", product.buildIdentity(b), verified_host)
     else
         production_safe;
     // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
@@ -392,7 +395,7 @@ pub fn build(b: *std.Build) void {
     var upgrade_identity = product.buildIdentity(b);
     upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)});
     const upgrade_release = if (pr_actors) |actors|
-        actors.link(b, "rui-upgrade-release-fixture", upgrade_identity)
+        actors.link(b, "rui-upgrade-release-fixture", upgrade_identity, verified_host)
     else
         product.addIntegrationRui(b, target, "rui-upgrade-release-fixture", pinned_transport, pr_ci, upgrade_identity);
     // Keep PR archive work representative of stripped Linux release payloads.

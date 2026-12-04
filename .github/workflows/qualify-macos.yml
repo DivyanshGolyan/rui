@@ -1,4 +1,4 @@
-name: Cross-runner PR actor cache comparison
+name: Verified Host object link comparison
 'on': workflow_dispatch
 permissions:
   contents: read
@@ -6,8 +6,8 @@ permissions:
 cache-mode: read
 jobs:
   seed:
-    name: Produce PR compiler objects once
-    if: ${{ github.ref == 'refs/heads/codex/ci-pr-actor-cache-proof-20261204' }}
+    name: Produce the verified Host object once
+    if: ${{ github.ref == 'refs/heads/codex/ci-verified-host-object-proof-20261204' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 16
     steps:
@@ -19,49 +19,25 @@ jobs:
         targets: '["public-parts-integration"]'
         check-part: baseline
         publish-caches: 'false'
-    - name: Build and pack the cache seed
+    - name: Build the Host object and record its exact source inputs
       run: |
         set -euo pipefail
         logfile="$RUNNER_TEMP/actor-objects.log"
         { /usr/bin/time -f 'elapsed producer compilation %e s' \
           zig build pr-actor-objects -Dci-targets=public-parts-integration -Dpr-ci=true -j3 --summary all; } \
           2>&1 | tee "$logfile"
-        /usr/bin/time -f 'elapsed producer packing %e s' python3 - "$logfile" <<'PYTHON'
-        import os
-        from pathlib import Path
-        import subprocess
-        import sys
-        sys.path.insert(0, str(Path('tests/ci').resolve()))
-        from cache_snapshot import manifests
-
-        base = Path('.zig-cache').resolve()
-        paths = []
-        for line in Path(sys.argv[1]).read_text().splitlines():
-            if line.startswith('CI_PR_ACTOR_OBJECT='):
-                path = Path(line.partition('=')[2]).resolve()
-                paths.append(path.relative_to(base))
-        assert {path.name for path in paths} == {'rui-pr-core.o', 'rui-pr-host.o'}, paths
-        assert all(path.parts[0] == 'o' and len(path.parts) == 3 for path in paths)
-        target = Path(os.environ['RUNNER_TEMP']) / 'actor-seed.tar.zst'
-        _, _, owners, _, _, _ = manifests([base])
-        found = []
-        for path in paths:
-            records = owners[path.parts[1]]
-            assert len(records) == 1, records
-            found.append(Path(records[0]['path']).relative_to(base))
-        subprocess.run(['tar', '--zstd', '-cf', target, '-C', base, *found, *paths], check=True)
-        print(f'packed {len(found)} actor manifests')
-        print(f'actor seed {target.stat().st_size} bytes')
-        PYTHON
+        object=$(sed -n 's/^CI_PR_ACTOR_OBJECT=//p' "$logfile")
+        test -f "$object"
+        python3 -B tests/ci/host_object_replay_lab.py pack "$object" "$RUNNER_TEMP/host-seed"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: actor-seed
-        path: ${{ runner.temp }}/actor-seed.tar.zst
+        path: ${{ runner.temp }}/host-seed
         retention-days: 2
         compression-level: 0
         if-no-files-found: error
   compare:
-    name: PR object reuse / ${{ matrix.first }} first
+    name: Verified Host link / ${{ matrix.first }} first
     needs: seed
     runs-on: ubuntu-24.04
     timeout-minutes: 18
@@ -107,16 +83,14 @@ jobs:
         PYTHON
         build() {
           local arm=$1
+          local -a flags=()
           if [ "$arm" = seeded ]; then
-            /usr/bin/time -f 'elapsed seed extraction %e s' tar --zstd -xf \
-              "$RUNNER_TEMP/actor-download/actor-seed.tar.zst" -C .zig-cache
-            /usr/bin/time -f 'elapsed seed restat %e s' "$RUNNER_TEMP/zig-cache-restat" \
-              .zig-cache/h "$ZIG_GLOBAL_CACHE_DIR/h" -- \
-              "$PWD" "$RUNNER_TEMP/rui-zig/lib" "$PWD/.zig-cache" "$ZIG_GLOBAL_CACHE_DIR"
+            object=$(python3 -B tests/ci/host_object_replay_lab.py restore "$RUNNER_TEMP/actor-download")
+            flags+=("-Dci-verified-host-object=$object")
           fi
           local prefix="$RUNNER_TEMP/$arm"
           /usr/bin/time -f "elapsed $arm compile %e s" zig build ci-build \
-            -Dci-targets=public-parts-integration -Dpr-ci=true --prefix "$prefix" -j3 --summary all
+            -Dci-targets=public-parts-integration -Dpr-ci=true "${flags[@]}" --prefix "$prefix" -j3 --summary all
           test "$("$prefix/bin/rui-pr-check" --version)" = "rui unreleased ($(git rev-parse HEAD))"
           grep -aFq 'This Host runs a different Rui version' "$prefix/bin/rui-pr-check"
           python3 -B tests/integration/public_parts_integration.py \
@@ -128,3 +102,19 @@ jobs:
         mv "$RUNNER_TEMP/original-local" .zig-cache
         mv "$RUNNER_TEMP/original-global" "$ZIG_GLOBAL_CACHE_DIR"
         build "$SECOND"
+        python3 -B tests/integration/host_launch_integration.py \
+          "$RUNNER_TEMP/seeded/bin/rui-pr-check" contention
+        python3 - <<'PYTHON'
+        from pathlib import Path
+        path = Path('src/server.zig')
+        source = path.read_text()
+        old = 'startup diagnostics unavailable'
+        assert source.count(old) == 1
+        path.write_text(source.replace(old, 'startup diagnostics are unavailable'))
+        PYTHON
+        if refusal=$(python3 -B tests/ci/host_object_replay_lab.py restore "$RUNNER_TEMP/actor-download" 2>&1); then
+          echo "The Host input digest should refuse an edit in server.zig" >&2
+          exit 1
+        fi
+        printf '%s\n' "$refusal"
+        grep -qx 'Verified Host input changed: src/server.zig' <<< "$refusal"

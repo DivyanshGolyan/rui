@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
         .{ .description = "shipping Linux product", .artifact = product.addRui(b, linux, .ReleaseSafe, "linux-release", null), .pauses = false },
         .{ .description = "Linux PR CLI", .artifact = pr.cli, .sqlite = null, .pauses = false, .linked_host = true, .llvm = false },
         .{ .description = "Linux PR Host", .artifact = pr.host, .sqlite = null, .pauses = false, .linked_host = false, .llvm = false },
-        .{ .description = "Linux PR executable", .artifact = pr.link(b, "linux-pr-product", product.buildIdentity(b)), .pauses = null, .llvm = false },
+        .{ .description = "Linux PR executable", .artifact = pr.link(b, "linux-pr-product", product.buildIdentity(b), null), .pauses = null, .llvm = false },
     };
     for (cases) |case| {
         const artifact = case.artifact;
