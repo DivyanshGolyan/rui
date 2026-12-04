@@ -38,17 +38,13 @@ This boundary does not define when action permission policy changes take effect;
 ## Skills
 
 `.claude` roots, marketplaces, installation and package machinery are not read (rejected).
-Discovery reads no sibling resources and runs no script.
 Normal defaults offer and load `skill` even with no skills; an explicit restricted tool set stays authoritative.
 There is no `--skill` option or `/skill` command; there is no active-skill state, body pinning, retention exception, reinjection or baseline rewriting.
-An unreadable or oversized bound skill fails a `message_agent` or `start_agent` call with nothing sent or started.
 Catalog suggestions are never a frontend filesystem reader or persistent active-skill registry.
 
 ## AGENTS.md
 
 Rui shows the model the AGENTS.md files that govern where it works, best effort, never by rewriting earlier history ([#2668](https://github.com/DivyanshGolyan/rui/issues/2668)).
-On reload an unreadable captured file keeps its earlier text.
-Unchanged files are not charged to the 256 KiB limit.
 History floors never drop an `agents_md` entry, so a captured file stays shown for the Session's life.
 
 ## Recording and rendering instruction updates

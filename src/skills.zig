@@ -935,6 +935,32 @@ test "skills discovery propagates unreadable roots and candidates instead of rem
     } else |err| try std.testing.expect(err == error.AccessDenied or err == error.PermissionDenied);
 }
 
+test "skills discovery reads no sibling resources and runs no script" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try fixturePath(allocator, tmp.dir);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(io, ".git");
+    try fixtureSkill(tmp.dir, ".agents/skills/demo", "demo", "siblings stay unread");
+    // A symlink loop cannot be opened, so any sibling read by discovery would fail the scan.
+    try tmp.dir.createDirPath(io, ".agents/skills/demo/scripts");
+    try tmp.dir.symLink(io, "run.sh", ".agents/skills/demo/scripts/run.sh", .{});
+    try tmp.dir.symLink(io, "helper.md", ".agents/skills/demo/helper.md", .{});
+    // An executable script that leaves a marker beside itself when run.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".agents/skills/demo/scripts/mark.sh",
+        .data = "#!/bin/sh\n: > \"$(dirname \"$0\")/ran\"\n",
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const catalog = try discover(allocator, io, root, null);
+    defer catalog.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), catalog.entries.len);
+    try std.testing.expectEqualStrings("siblings stay unread", catalog.entries[0].description);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".agents/skills/demo/ran", .{}));
+}
+
 test "skills catalog diff JSON and instruction rendering retain only changed metadata" {
     const allocator = std.testing.allocator;
     const before: Catalog = .{ .entries = &.{
