@@ -114,6 +114,68 @@ class LauncherTest(unittest.TestCase):
         self.binary.chmod(0o755)
         return str(self.binary)
 
+    def test_workspace_checks_runner_mode_engines_and_available_space(self):
+        enough = shards.MIN_RAM_SCRATCH
+        sqlite = {shards.live_engines.REQUIRE: "sqlite"}
+        cases = (
+            (True, "linux", "run", sqlite, enough, True),
+            (True, "linux", "run", {}, enough, True),
+            (False, "linux", "run", sqlite, enough, False),
+            (True, "darwin", "run", sqlite, enough, False),
+            (True, "linux", "run", sqlite, enough - 1, False),
+            (True, "linux", "run", {shards.live_engines.REQUIRE: "sqlite,mysql"}, enough, False),
+            (True, "linux", "run", dict(sqlite, RUI_TEST_MYSQL_SOCKET="fixture"), enough, False),
+            (True, "linux", "run", dict(sqlite, RUI_TEST_PG_PORT="8888"), enough, False),
+            *((True, "linux", mode, sqlite, enough, False) for mode in ("native", "aggregate", "measure")),
+        )
+        for hosted, platform, mode, environ, space, expected in cases:
+            with self.subTest(hosted=hosted, platform=platform, mode=mode, environ=environ, space=space):
+                self.assertEqual(shards.workspace_eligible(mode, environ, hosted=hosted, platform=platform,
+                                                           available_bytes=space), expected)
+        self.assertIsNone(shards.select_workspace("run", sqlite, True, self.directory / "absent"))
+
+    def test_workspace_cleanup_after_success_failure_and_cancellation(self):
+        if sys.platform != "linux":
+            self.skipTest("hosted Linux Store scratch is Linux-only")
+        scratch = self.directory / "workspace"
+        scratch.mkdir()
+        wrapper = ROOT / "tests/integration/host_process.py"
+        for status in (0, 1, 143):
+            with self.subTest(status=status):
+                marker = self.directory / f"cwd-{status}"
+                body = ("import signal\nsignal.pause()\n" if status == 143 else
+                        f"print('1/1 store.test.cwd...{'OK' if status == 0 else 'FAIL'}', flush=True)\nraise SystemExit({status})\n")
+                self.script(
+                    "from pathlib import Path\n"
+                    f"marker = Path({str(marker)!r})\n"
+                    "marker.with_suffix('.building').write_text(str(Path.cwd()))\n"
+                    "marker.with_suffix('.building').replace(marker)\n" + body,
+                    names=["store.test.cwd"],
+                )
+                code = (
+                    "import os, sys\nfrom pathlib import Path\n"
+                    "assert os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'\n"
+                    f"sys.path.insert(0, {str(Path(shards.__file__).parent)!r})\n"
+                    "import store_shards as shards\n"
+                    "environ = dict(os.environ, RUI_UNIT_ONLY='store.test.cwd')\n"
+                    f"raise SystemExit(shards.run_in_workspace({str(self.binary)!r}, [], 15, 'run', environ, None, Path({str(scratch)!r})))\n"
+                )
+                with subprocess.Popen([sys.executable, "-B", str(wrapper), "exec", sys.executable, "-B", "-c", code],
+                                      env=dict(os.environ, RUNNER_ENVIRONMENT="github-hosted"),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        if status == 143:
+                            shards.host_process.wait_for(marker.is_file, "child working directory")
+                            child.terminate()
+                        output, errors = child.communicate(timeout=15)
+                        self.assertEqual(child.returncode, status, (output, errors))
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                cwd = Path(marker.read_text())
+                self.assertEqual(cwd.parent, scratch)
+                self.assertFalse(cwd.exists())
+
     def test_run_launches_every_shard_concurrently_and_merges_all_records(self):
         events = self.directory / "events"
         record = self.directory / "record"
