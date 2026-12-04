@@ -3191,10 +3191,9 @@
           "wait": "The project has a README"
         }
       ],
-      "absent_regex": ["\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
+      "absent_regex": ["[·] [0-9]+ failed", "\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
         "\u2713 3 steps",
-        "2 failed",
         "The project has a README",
         "retry policy notes"
       ],
@@ -4185,10 +4184,10 @@
       ],
       "expect": [
         "✓ 2 steps",
-        "1 failed",
         "◝ Run the slow tests",
         "▪ stop"
       ],
+      "absent_regex": ["[·] [0-9]+ failed"],
       "absent": [
         "List project files"
       ],
