@@ -76,23 +76,10 @@ jobs:
           configure_receipt_case()
           PY
           cp tests/integration/session_chrome_cases.py "$RUNNER_TEMP/original-session-chrome-cases.py"
-      - name: Compare fixture waits using the same archived binary and observer
+      - name: Replay the full renderer gate with the candidate fixture
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/configure-receipt"
           export RUI_TEST_GHOSTTY_VT="$base/libghostty-vt.dylib"
-          revised_failures=0
-          for round in 1 2 3; do
-            arms=(original revised)
-            if [ "$round" = 2 ]; then arms=(revised original); fi
-            for arm in "${arms[@]}"; do
-              cp "$RUNNER_TEMP/$arm-session-chrome-cases.py" tests/integration/session_chrome_cases.py
-              status=0
-              python3 -B "$base/probe.py" "$(cat "$base/executable")" || status=$?
-              echo "Configure receipt round $round, $arm status: $status"
-              if [ "$arm" = revised ] && [ "$status" != 0 ]; then
-                revised_failures=$((revised_failures + 1))
-              fi
-            done
-          done
-          test "$revised_failures" = 0
+          cp "$RUNNER_TEMP/revised-session-chrome-cases.py" tests/integration/session_chrome_cases.py
+          python3 -B tests/integration/human_cli_integration.py "$(cat "$base/executable")" renderer
