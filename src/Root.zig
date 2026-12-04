@@ -47,7 +47,7 @@ pub const MainPresentation = struct {
     close: *const fn (*anyopaque) void,
 };
 clipboard: clipboard_paste.Transaction = .{},
-clipboard_target: ?Input.Insertion = null,
+clipboard_target: ?ClipboardTarget = null,
 tickets: ticket_ledger.Ledger = .{},
 clipboard_supported: bool = false,
 clipboard_enabled: bool = false,
@@ -80,11 +80,21 @@ pub fn deinitClipboard(self: *Self) void {
     self.clipboard.deinit(std.heap.page_allocator);
 }
 
+const ClipboardTarget = struct {
+    generation: u64,
+    insertion: Input.Insertion,
+};
+
+fn clipboardTarget(self: *const Self) ?ClipboardTarget {
+    if (!self.clipboard_supported or self.session == null) return null;
+    const generation = self.input.clipboardDestination() orelse return null;
+    const owner = self.session_focus orelse return null;
+    const receiver = owner.clipboard orelse return null;
+    return .{ .generation = generation, .insertion = receiver.target(owner.context) orelse return null };
+}
+
 fn syncClipboard(self: *Self, ctx: *vxfw.EventContext) !void {
-    const target = if (self.clipboard_supported and self.session != null and self.input.layer == .main and self.input.mainFocused() and self.input.field == .input and !self.input.pasting)
-        if (self.session_focus) |owner| if (owner.clipboard) |clipboard| clipboard.target(owner.context) else null else null
-    else
-        null;
+    const target = self.clipboardTarget();
     if (!std.meta.eql(target, self.clipboard_target)) {
         self.clipboard_target = target;
         self.tickets.supersede(.clipboard_paste);
@@ -106,7 +116,8 @@ fn clipboardFrame(self: *Self, ctx: *vxfw.EventContext, payload: []const u8) !vo
 }
 
 fn clipboardCurrent(self: *const Self, epoch: u64) bool {
-    return self.clipboard_enabled and self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = epoch }, .read) == .apply;
+    return self.clipboard_enabled and std.meta.eql(self.clipboard_target, self.clipboardTarget()) and
+        self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = epoch }, .read) == .apply;
 }
 
 fn clipboardEffect(self: *Self, ctx: *vxfw.EventContext, effect: clipboard_paste.Effect) !void {
@@ -327,6 +338,7 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (routed == .focus_out) self.input.invalidateClipboardDestination();
     // Every key reaches capture first, so a key hides every hover here, whichever widget then handles it.
     if (routed == .key_press) {
         @import("widgets/Hover.zig").keyPressed();
