@@ -13,7 +13,12 @@ Catalog availability and remote key acceptance of a custom service are not promi
 The API binding applies only to prospective Sessions in this terminal.
 The API save's supersession check protects settings pairing, not external edits to a user-owned key file.
 Old immutable key files and their locks stay for lockless startup readers; each attempt keeps at most one max-key-size file plus its lock, with no eager garbage collection.
-An already-chosen API binding with no explicit model returns to guided sign-in because Host facts name routes, not endpoints, so Rui cannot guess a custom service's model.
+A ready API or named connection uses the invocation's Model ID, then a saved Model ID for that connection.
+When neither supplies a Model ID, Rui starts or attaches the Host and opens the Model picker for the selected connection.
+The Model picker accepts a typed ID even if the Host lists no models.
+Choosing an ID binds new Sessions in this terminal and admits the current empty chat through the existing Configure path.
+No Session is created while the picker waits for a choice.
+A Settings save changes the terminal binding only if the edit changes the connection or Model ID.
 A refused replacement is reported but does not fail an otherwise successful login.
 
 The overview caches no last-seen list.

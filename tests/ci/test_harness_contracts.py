@@ -167,7 +167,7 @@ class QualificationEvidenceTest(unittest.TestCase):
 
 class SleepHelperTest(unittest.TestCase):
 
-    def test_python_poll_helper_refuses_a_late_observation_and_reports_the_last_one(self):
+    def test_python_poll_helper_keeps_a_ready_observation_that_outlasts_the_deadline_and_reports_the_last_one(self):
         now = [0.0]
         clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay))
         with patch.object(HOST, "time", clock):
@@ -178,8 +178,9 @@ class SleepHelperTest(unittest.TestCase):
             def late():
                 now[0] += 1
                 return [1, 2]
-            with self.assertRaisesRegex(HOST.WaitTimeout, r"timed out waiting for two; last observed \[1, 2\]"):
-                HOST.wait_for(late, "two", timeout=0.5, ready=lambda found: len(found) == 2)
+            self.assertEqual(HOST.wait_for(late, "two", timeout=0.5, ready=lambda found: len(found) == 2), [1, 2])
+            with self.assertRaisesRegex(HOST.WaitTimeout, r"timed out waiting for three; last observed \[1, 2\]"):
+                HOST.wait_for(late, "three", timeout=0.5, ready=lambda found: len(found) == 3)
 
 
 

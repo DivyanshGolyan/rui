@@ -3,6 +3,7 @@ const credential_location = @import("credential_location.zig");
 const std = @import("std");
 const hs = @import("host_settings.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
+const checkpoint = @import("host_settings_checkpoint.zig");
 const transfer = @import("host_launch_transfer.zig");
 const cli_args = @import("cli_args.zig");
 const providers = @import("providers.zig");
@@ -123,7 +124,7 @@ fn savedPath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![
 fn saved(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !std.json.Value {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const host = try platform.canonicalStoreDestination(init.io, dir, &canonical);
-    return @import("host_settings_file.zig").read(init.io, init.gpa, gpa, host, settings, checks, failure);
+    return @import("host_settings_file.zig").read(init.io, init.gpa, gpa, host, settings, checks, failure, null);
 }
 
 pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, value: ?[]const u8, failure: *start_report.Failure) !void {
@@ -1190,7 +1191,7 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     try resolveProviders(init, settings, failure);
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
-        if (server.stdio) |*stdio| {
+        if (server.stdio) |stdio| {
             for (stdio.env.names[0..stdio.env.len], stdio.env.values[0..stdio.env.len]) |*key, *source| {
                 resolve(init, source) catch |err| {
                     var path_buffer: [start_report.max_refusal_message_bytes]u8 = undefined;
@@ -2704,10 +2705,16 @@ pub fn launchReady(result: *HostLaunchResult, ready: @import("protocol_reply.zig
 pub const ProviderIntent = settings_handoff.ProviderIntent;
 
 pub fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
+    var canonical: [protocol.max_store_bytes]u8 = undefined;
+    const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
+    return readSourcesAt(init, directory, request, settings, failure, null);
+}
+
+fn readSourcesAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, source: ?*?[]u8) !ProviderIntent {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
-    const document = try saved(init, memory.allocator(), request.dir, settings, failure);
+    const document = try @import("host_settings_file.zig").read(init.io, init.gpa, memory.allocator(), directory, settings, checks, failure, source);
     var intent: ProviderIntent = if (document == .object and document.object.contains("providers")) .explicit else .automatic;
     if (request.settings_file) |file| {
         if (try readDocumentAt(init, file, settings, failure)) intent = .explicit;
@@ -2777,7 +2784,7 @@ fn anchorAssignment(gpa: std.mem.Allocator, cwd: *Cwd, assignment: []const u8, f
     return assignment;
 }
 
-fn readDetached(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
+fn readDetachedAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, source: ?*?[]u8) !ProviderIntent {
     if (request.settings_file) |file| {
         if (std.mem.eql(u8, file, "-")) return invalid(failure, "settings", "a Host started by bare rui or rui host start has no stdin; pass a document on stdin with rui host serve --settings -");
         if (!std.fs.path.isAbsolute(file)) return invalid(failure, "settings", relative);
@@ -2787,7 +2794,7 @@ fn readDetached(init: std.process.Init, request: Spawn, settings: *hs.Settings, 
         const value = assignment[equals + 1 ..];
         if (std.mem.startsWith(u8, value, "@") and !std.fs.path.isAbsolute(value[1..])) return invalid(failure, "settings", "@FILE " ++ relative);
     }
-    const intent = try readSources(init, request, settings, failure);
+    const intent = try readSourcesAt(init, directory, request, settings, failure, source);
     try detachedValue(settings, failure);
     return intent;
 }
@@ -2854,7 +2861,8 @@ fn relativeConnections(value: *const @import("connection.zig").Connections, name
 
 fn relativeBelow(comptime T: type, value: *const T, name: *LeafName) bool {
     if (@typeInfo(T) == .optional) {
-        return if (value.*) |*present| relativeLeaf(@typeInfo(T).optional.child, present, name) else false;
+        const present = hs.presentOf(value) orelse return false;
+        return relativeLeaf(hs.Held(T), present, name);
     }
     if (T == @import("connection.zig").Connections) return relativeConnections(value, name);
     const at = name.len;
@@ -2900,9 +2908,22 @@ pub fn checkStart(init: std.process.Init, request: Spawn, failure: *start_report
 }
 
 pub fn freezeStart(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !settings_handoff.Owned {
-    const intent = try readStart(init, request, settings, failure);
+    return freezeStartWithCheckpoint(init, request, settings, failure, null);
+}
+
+fn freezeStartWithCheckpoint(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, pending: ?*?checkpoint.Pending) !settings_handoff.Owned {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
+    if (pending) |slot| {
+        if (request.settings_file == null and request.assignments.len == 0) {
+            slot.* = checkpoint.Pending.begin(init.io, init.gpa, directory) catch |err| result: {
+                reportCheckpointFailure(err);
+                break :result null;
+            };
+        }
+    }
+    const source = if (pending) |slot| if (slot.*) |*candidate| &candidate.document else null else null;
+    const intent = try readStartAt(init, directory, request, settings, failure, source);
     return settings_handoff.freeze(init.gpa, directory, settings, intent, failure);
 }
 
@@ -2926,15 +2947,21 @@ pub fn finishDetached(init: std.process.Init, settings: *hs.Settings, intent: Pr
 }
 
 fn readStart(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
-    const intent = try readDetached(init, request, settings, failure);
-    try anchorPlacement(init, settings, request.dir, failure);
+    var canonical: [protocol.max_store_bytes]u8 = undefined;
+    const directory = try platform.canonicalStoreDestination(init.io, request.dir, &canonical);
+    return readStartAt(init, directory, request, settings, failure, null);
+}
+
+fn readStartAt(init: std.process.Init, directory: []const u8, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure, source: ?*?[]u8) !ProviderIntent {
+    const intent = try readDetachedAt(init, directory, request, settings, failure, source);
+    try anchorPlacement(init, settings, directory, failure);
     if (request.settings_file == null and request.assignments.len == 0) return intent;
     const saved_settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(saved_settings);
     saved_settings.* = .{};
     defer saved_settings.deinit();
-    _ = try readSources(init, .{ .dir = request.dir }, saved_settings, failure);
-    try anchorPlacement(init, saved_settings, request.dir, failure);
+    _ = try readSourcesAt(init, directory, .{ .dir = directory }, saved_settings, failure, null);
+    try anchorPlacement(init, saved_settings, directory, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var comparison: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer comparison.deinit();
@@ -2986,9 +3013,11 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     var cwd: Cwd = .{ .io = io };
     var frozen: ?settings_handoff.Owned = null;
     defer if (frozen) |*owned_frame| owned_frame.deinit(init.gpa);
+    var pending: ?checkpoint.Pending = null;
+    defer if (pending) |*candidate| candidate.deinit(init.gpa);
     const admitted: anyerror!Spawn = admit: {
         const anchored = anchorTyped(anchoring.allocator(), &cwd, typed, &reach_failure) catch |err| break :admit err;
-        if (typed.frozen == null) frozen = freezeStart(init, anchored, settings, &reach_failure) catch |err| break :admit err;
+        if (typed.frozen == null) frozen = freezeStartWithCheckpoint(init, anchored, settings, &reach_failure, &pending) catch |err| break :admit err;
         break :admit anchored;
     };
     const request = admitted catch |err| {
@@ -3112,6 +3141,23 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
                 if (lost) result.startup_len = 0;
                 var facts = ready;
                 const exact = !lost and ops.verify(ops.context, io, &paths, launched_pid, launched_started, executable, until, &facts);
+                if (exact and refusal == null) {
+                    if (pending) |*candidate| {
+                        const proof: CheckpointProof = .{
+                            .ops = ops,
+                            .io = io,
+                            .paths = &paths,
+                            .pid = launched_pid,
+                            .generation = launched_started,
+                            .executable = executable,
+                            .until = until,
+                            .instance = facts.instance,
+                            .store = facts.store.slice(),
+                            .digest = settings_handoff.digest(frame_bytes),
+                        };
+                        saveCheckpoint(init, candidate, proof, facts);
+                    }
+                }
                 return launchReady(result, facts, &paths, !exact);
             },
             .incompatible => return launchFailure(result, .incompatible, error.IncompatibleHost, paths.selector()),
@@ -3129,6 +3175,117 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     }
     if (refusal) |failure| return launchRefusal(result, failure, paths.selector());
     return launchFailure(result, .readiness_timeout, error.HostReadinessUnconfirmed, paths.selector());
+}
+
+const CheckpointProof = struct {
+    ops: Ops,
+    io: std.Io,
+    paths: *const platform.Paths,
+    pid: c_int,
+    generation: u64,
+    executable: []const u8,
+    until: i128,
+    instance: protocol.InstanceId,
+    store: []const u8,
+    digest: settings_handoff.Digest,
+
+    fn matches(self: @This(), observed: @import("protocol_reply.zig").HostInfoFacts) bool {
+        const digest = observed.settings_digest orelse return false;
+        return std.mem.eql(u8, &self.instance, &observed.instance) and
+            std.mem.eql(u8, self.store, observed.store.slice()) and
+            std.mem.eql(u8, &self.digest, &digest);
+    }
+
+    fn reobserve(self: @This()) bool {
+        var observed: @import("protocol_reply.zig").HostInfoFacts = undefined;
+        return self.ops.verify(self.ops.context, self.io, self.paths, self.pid, self.generation, self.executable, self.until, &observed) and self.matches(observed);
+    }
+};
+
+fn saveCheckpoint(init: std.process.Init, candidate: *const checkpoint.Pending, proof: CheckpointProof, facts: @import("protocol_reply.zig").HostInfoFacts) void {
+    if (!proof.matches(facts)) return;
+    publishCheckpoint(candidate, init.gpa, .{
+        .host_directory = proof.paths.selector(),
+        .kind = proof.paths.kind,
+        .store = proof.store,
+        .socket = proof.paths.socket.slice(),
+        .instance = proof.instance,
+        .applied = proof.digest,
+        .document = candidate.document,
+    }, proof, CheckpointProof.reobserve) catch |err| reportCheckpointFailure(err);
+}
+
+fn publishCheckpoint(pending: *const checkpoint.Pending, gpa: std.mem.Allocator, snapshot: checkpoint.Snapshot, proof: anytype, comptime reobserve: anytype) !void {
+    var record = try checkpoint.encode(gpa, snapshot);
+    defer record.deinit(gpa);
+    const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
+    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
+    const Edit = struct {
+        pending: *const checkpoint.Pending,
+        proof: @TypeOf(proof),
+        bytes: []const u8,
+
+        fn apply(ctx: @This(), current: ?[]const u8) !?[]const u8 {
+            if (!ctx.pending.matches(current)) return null;
+            if (!reobserve(ctx.proof)) return null;
+            return ctx.bytes;
+        }
+    };
+    const context: Edit = .{ .pending = pending, .proof = proof, .bytes = record.bytes };
+    switch (try credentials.editPrivate(pending.path, buffer, context, Edit.apply, null)) {
+        .committed => {},
+        .unconfirmed => |cause| return cause,
+    }
+}
+
+fn reportCheckpointFailure(err: anyerror) void {
+    // A checkpoint failure leaves the ready Host usable. Report the private write separately.
+    stderr.diagnostic("rui: could not confirm the Host settings checkpoint ({s}).\n", .{@errorName(err)});
+}
+
+test "applied Host checkpoint advances only with current revision and renewed proof" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(io, "host", .{ .permissions = .fromMode(0o700) });
+    defer host.close(io);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path[0..try host.realPath(io, &path)];
+    const proof = struct {
+        fn observe(verified: bool) bool {
+            return verified;
+        }
+    }.observe;
+    var first = try checkpoint.Pending.begin(io, gpa, directory);
+    defer first.deinit(gpa);
+    var delayed = try checkpoint.Pending.begin(io, gpa, directory);
+    defer delayed.deinit(gpa);
+    var snapshot: checkpoint.Snapshot = .{
+        .host_directory = directory,
+        .kind = .sqlite,
+        .store = "/history/first",
+        .socket = "/first/rui.sock",
+        .instance = @splat(1),
+        .applied = @splat(2),
+        .document = "{}",
+    };
+    try publishCheckpoint(&first, gpa, snapshot, false, proof);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, first.path, .{}));
+    try publishCheckpoint(&first, gpa, snapshot, true, proof);
+    snapshot.instance = @splat(3);
+    snapshot.store = "/history/later";
+    snapshot.socket = "/later/rui.sock";
+    try publishCheckpoint(&delayed, gpa, snapshot, true, proof);
+    const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
+    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
+    const unchanged = try checkpoint.inspect((try @import("private_file.zig").read(io, first.path, buffer)).?, directory);
+    try std.testing.expectEqualStrings("/history/first", unchanged.store);
+    try std.testing.expectEqual(@as(protocol.InstanceId, @splat(1)), unchanged.instance);
+    var later = try checkpoint.Pending.begin(io, gpa, directory);
+    defer later.deinit(gpa);
+    try publishCheckpoint(&later, gpa, snapshot, true, proof);
+    try std.testing.expectEqualDeep(snapshot, try checkpoint.inspect((try @import("private_file.zig").read(io, later.path, buffer)).?, directory));
 }
 
 test "Host start source provider intent distinguishes omission empty and exact sets in every layer" {
@@ -3246,7 +3403,7 @@ test "Host start detached first provider assignment selects an exact ordered set
         settings.* = .{};
         defer settings.deinit();
         var failure: start_report.Failure = undefined;
-        _ = try readDetached(init, .{ .dir = dir, .assignments = case.assignments }, settings, &failure);
+        _ = try readDetachedAt(init, dir, .{ .dir = dir, .assignments = case.assignments }, settings, &failure, null);
         try std.testing.expectEqual(case.openai, settings.providers.entries.openai != null);
         try std.testing.expectEqual(case.codex, settings.providers.entries.codex != null);
         try std.testing.expectEqual(case.chatgpt, settings.providers.entries.chatgpt != null);
@@ -3382,7 +3539,7 @@ test "Host start placement agrees across Store interface and every door without 
                 },
                 .starter => result: {
                     try checkStart(init, .{ .dir = dir }, &failure);
-                    _ = try readDetached(init, .{ .dir = dir }, settings, &failure);
+                    _ = try readDetachedAt(init, dir, .{ .dir = dir }, settings, &failure, null);
                     try anchorPlacement(init, settings, dir, &failure);
                     break :result try platform.placementPaths(init.io, settings);
                 },

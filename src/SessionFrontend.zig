@@ -477,6 +477,7 @@ fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.info_open) return;
     self.closePresentation();
     self.info_open = true;
+    self.app_hooks.root.input.invalidateClipboardDestination();
     if (self.inspection.status != null) self.app_info.refresh();
     self.inspection.status_requested = true;
     self.poll_at = 0;
@@ -530,6 +531,8 @@ fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
     if (field == .model) if (self.lender.models) |snapshot| {
         if (!snapshot(self.lender.context).ready) return;
     };
+    const choice_was_open = self.app_info.standaloneOpen();
+    defer if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
     try self.app_info.openStandaloneChoice(ctx, switch (field) {
         .model => .model,
         .effort => .effort,
@@ -1211,7 +1214,9 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
         .tick => {
             try self.updateReaderPresentation(ctx, .allow_margin);
             try self.app_card.widget().handleEvent(ctx, .tick);
+            const choice_was_open = self.app_info.standaloneOpen();
             try self.app_info.widget().handleEvent(ctx, .tick);
+            if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
             if (self.expansion.queued == .after_frame) {
                 ctx.redraw = true;
@@ -1268,6 +1273,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         self.reading.prepared_action = null;
         self.reading.phase = .activity;
         self.app_consent.adopt(request);
+        self.app_hooks.root.input.invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
         if (!self.info_open and !self.app_info.standaloneOpen() and !self.app_hooks.root.input.layer.settingsOpen())
             try ctx.requestFocus(self.app_card.widget());
@@ -3523,7 +3529,7 @@ fn showStaged(self: *Self) !void {
                 target_count += 1;
             }
         }
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .step = row.step };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group };
         if (!self.insertFeed(entry, backward)) {
             complete = false;
             break;
@@ -11732,6 +11738,42 @@ test "chat footer deferred model choice is cancelled by text paste tab or backgr
         }, self.input.composition().bytes);
         try std.testing.expectEqual(if (interaction == 2) session_chrome.FooterFocus.model else .input, self.app_hooks.root.input.field);
     }
+}
+
+test "clipboard read drops when focus leaves for a drawn model choice and returns before synchronization" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Chat");
+    self.line.read = .{ .revision = 1, .end = 1 };
+    try self.line.model.set("gpt-5.5");
+    try held.keys("kept draft");
+    const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
+    const button = std.mem.indexOfScalar(@import("app_input.zig").Target, held.root.focus_frame.slice(), .model) orelse return error.TestExpectedModelButton;
+    const rect = held.root.focus_rects[button] orelse return error.TestExpectedModelButton;
+    var ctx = held.context();
+    const root = held.root.widget();
+    try root.handleEvent(&ctx, .{ .clipboard_protocol = true });
+    for ([_][]const u8{
+        "type=read:status=OK:pw=dG9rZW4=",
+        "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
+        "type=read:status=DONE",
+        "type=read:status=OK:id=1",
+        "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==",
+    }) |packet| try root.handleEvent(&ctx, .{ .osc_5522 = packet });
+
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{
+        .row = @intCast(rect.row),
+        .col = @intCast(rect.col),
+        .button = .left,
+        .type = kind,
+        .mods = .{},
+    });
+    try std.testing.expect(self.app_info.standaloneOpen());
+    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try std.testing.expect(!self.app_info.standaloneOpen());
+    try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE:id=1" });
+    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
 }
 
 test "chat footer permission transitions follow the current line with absent current or stale inspection" {
