@@ -45,7 +45,6 @@ The footer's model choice waits for the model-list answer before it opens.
 A failed default save shows on the Model field and is not retried.
 The prospective binding comes from the launch selectors and saved defaults, with no per-start override.
 Usage is shown only for device-code sign-ins: a browser sign-in's route sends no usage headers, and an API key or plain endpoint bills per use.
-**r** restarts this Store's Host so it reads the saved settings, by the same policy as `rui host restart --all`; a restart still queued when the terminal leaves is run and reported on departure.
 Scripts use `session start` with stdin.
 
 `rui session resume` validates the existing Store before attaching to or starting its Host, and never creates an alternate Store.
