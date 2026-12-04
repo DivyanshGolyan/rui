@@ -1,0 +1,366 @@
+const std = @import("std");
+const action_attempt = @import("action_attempt.zig");
+const store = @import("store.zig");
+const tool_record = @import("tool_record.zig");
+const Lifecycle = @import("server_host.zig").Lifecycle;
+const arguments = @import("timer_arguments.zig");
+const Interval = @import("timer_interval.zig").Interval;
+const Admission = @import("execution_turn.zig").Admission;
+const Timestamp = std.Io.Clock.Timestamp;
+const timeout_ms = 24 * std.time.ms_per_hour;
+
+const labels: action_attempt.Labels = .{
+    .admission = "timer admission",
+    .custody = "timer custody",
+    .stop = "timer stop",
+    .result = "timer resolution",
+    .failure = "timer resolution",
+};
+
+const Active = struct {
+    attempt: action_attempt.Attempt,
+    sender: @FieldType(store.ActionExecutionInput, "sender_handle"),
+    message: @FieldType(arguments.Arguments, "message"),
+    interval: Interval = undefined,
+    controls_seen: u64,
+
+    const Outcome = enum { waiting, published, closed };
+
+    fn advance(self: *Active, clock: anytype, controls: u64) Outcome {
+        if (controls == self.controls_seen and !self.interval.due(clock.now().raw.nanoseconds)) return .waiting;
+        switch (self.attempt.stopped()) {
+            .fenced => return .closed,
+            .stopped => return self.settle(.cancelled, tool_record.Runner.timer.stoppedText(false, "")),
+            .running => self.controls_seen = controls,
+        }
+        const ordinal = switch (self.interval.advance(clock.now().raw.nanoseconds)) {
+            .waiting => return .waiting,
+            .expired => return self.settle(.timed_out, "The recurring timer reached its 24-hour limit."),
+            .tick => |ordinal| ordinal,
+        };
+        var key_buffer: [32]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buffer, "timer/{d}", .{ordinal}) catch unreachable;
+        const result = self.attempt.publisher(self.sender.slice()).publish(key, self.message.slice());
+        return switch (result) {
+            .held, .delivered => .published,
+            .fenced => .closed,
+            .refused => |refusal| switch (refusal) {
+                .backlog_full => .waiting,
+                .stopped => self.settle(.cancelled, tool_record.Runner.timer.stoppedText(false, "")),
+                .resolved, .unknown_handle, .conflict, .too_large => blk: {
+                    _ = self.attempt.settle(.{ .fence = .{ .phase = "timer publication refusal", .fault = .{ .store = error.UnexpectedTimerPublicationRefusal } } });
+                    break :blk .closed;
+                },
+            },
+        };
+    }
+
+    fn settle(self: *Active, code: store.ActionResolutionCode, text: []const u8) Outcome {
+        _ = self.attempt.settle(.{ .text = .{ .code = code, .text = text } });
+        return .closed;
+    }
+
+    fn destroy(self: *Active, allocator: std.mem.Allocator) void {
+        const closing = self.attempt.close();
+        allocator.destroy(self);
+        closing.finish();
+    }
+};
+
+pub const Calls = struct {
+    entries: []?*Active = &.{},
+
+    pub fn any(self: *const Calls) bool {
+        for (self.entries) |entry| if (entry != null) return true;
+        return false;
+    }
+
+    pub fn contains(self: *const Calls, action: u64) bool {
+        for (self.entries) |entry| if (entry) |active| {
+            if (active.attempt.binding.action_id == action) return true;
+        };
+        return false;
+    }
+
+    pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, allocator: std.mem.Allocator, io: std.Io, call: store.ReadyAction) Admission {
+        if (self.entries.len == 0) {
+            self.entries = allocator.alloc(?*Active, parts.custody.records.len) catch return .retry_later;
+            @memset(self.entries, null);
+        }
+        const entry = for (self.entries) |*slot| {
+            if (slot.* == null) break slot;
+        } else return .retry_later;
+        const active = allocator.create(Active) catch return .retry_later;
+        var installed = false;
+        active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
+            .attempt => |attempt| attempt,
+            .busy, .refused => {
+                allocator.destroy(active);
+                return .retry_later;
+            },
+            .none, .unattached => {
+                allocator.destroy(active);
+                return .admitted;
+            },
+        };
+        defer if (!installed) active.destroy(allocator);
+        active.controls_seen = parts.store.controlGeneration();
+        prepare(active, parts.store, io) catch |err| {
+            switch (err) {
+                error.HostDispatchSuppressed => {},
+                error.SupersededByControl => _ = active.settle(.cancelled, tool_record.Runner.timer.stoppedText(false, "")),
+                else => _ = active.attempt.settle(.{ .failure = .{ .phase = "timer start", .fault = .{ .store = err } } }),
+            }
+            return .admitted;
+        };
+        entry.* = active;
+        installed = true;
+        return .admitted;
+    }
+
+    pub fn service(self: *Calls, allocator: std.mem.Allocator, lifecycle: *const Lifecycle, clock: anytype, controls: u64) bool {
+        var progress = false;
+        for (self.entries) |*entry| if (entry.*) |active| {
+            if (!lifecycle.launchAllowed()) break;
+            switch (active.advance(clock, controls)) {
+                .waiting => {},
+                .published => progress = true,
+                .closed => {
+                    active.destroy(allocator);
+                    entry.* = null;
+                    progress = true;
+                },
+            }
+        };
+        return progress;
+    }
+
+    pub fn shutdown(self: *Calls, allocator: std.mem.Allocator) void {
+        for (self.entries) |entry| if (entry) |active| active.destroy(allocator);
+        allocator.free(self.entries);
+        self.entries = &.{};
+    }
+};
+
+noinline fn prepare(active: *Active, storage: *store.Store, io: std.Io) !void {
+    var input: store.ActionExecutionInput = undefined;
+    try storage.readActionExecutionInput(.timer, active.attempt.binding, &input);
+    const parsed = try readArguments(storage, input.arguments);
+    active.sender = input.sender_handle;
+    active.message = parsed.message;
+    const Launch = struct {
+        io: std.Io,
+        active: *Active,
+        interval_minutes: u16,
+        budget_ms: u64,
+
+        fn start(context: @This()) !void {
+            const now = Timestamp.now(context.io, .awake);
+            context.active.interval = .start(now.raw.nanoseconds, context.interval_minutes, context.budget_ms);
+        }
+    };
+    const launch: Launch = .{ .io = io, .active = active, .interval_minutes = parsed.interval_minutes, .budget_ms = input.timeout_ms };
+    switch (active.attempt.launch(.effect, Timestamp.now(io, .awake), launch, Launch.start)) {
+        .started => {},
+        .authority, .handoff => |err| return err,
+    }
+}
+
+fn readArguments(storage: *store.Store, reference: store.ContentReference) !arguments.Arguments {
+    var bytes: [arguments.max_argument_bytes]u8 = undefined;
+    if (reference.length > bytes.len) return error.CorruptStore;
+    const length: usize = @intCast(reference.length);
+    var reader: store.ContentReader = undefined;
+    reader.open(try storage.openContent(reference));
+    defer reader.close();
+    var offset: usize = 0;
+    while (offset < length) {
+        const count = try reader.read(offset, bytes[offset..length]);
+        if (count == 0) return error.ShortCanonicalRead;
+        offset += count;
+    }
+    return arguments.parse(bytes[0..length]) orelse error.CorruptStore;
+}
+
+const TestFixture = struct {
+    const testing = store.testing;
+    const host = @import("server_host.zig");
+    const execution = @import("execution.zig");
+    const Read = @import("action_read.zig").Read;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const reminder = "Check café.";
+
+    tmp: std.testing.TmpDir,
+    storage: store.Store,
+    session: @FieldType(Read, "session"),
+    id: u64,
+    lifecycle: host.Lifecycle,
+    probes: host.Probes,
+    records: [1]execution.CustodyRecord,
+    custody: execution.CustodyPool,
+    calls: Calls,
+
+    fn open(self: *TestFixture) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try testing.testingSqliteStore(&self.storage, &self.tmp, io);
+        errdefer self.storage.close() catch unreachable;
+        self.lifecycle = .init(io, undefined, false, null);
+        self.probes = .{};
+        self.records = @splat(.{});
+        self.custody = .initialize(&self.records);
+        self.calls = .{};
+        errdefer self.shutdown();
+        var root: [@import("workspace_path.zig").max_bytes]u8 = undefined;
+        const length = try self.tmp.dir.realPath(io, &root);
+        var configure = try testing.completeConfiguration("timer-config", "", root[0..length], "model-a");
+        configure.configuration.tools = try .of(&.{"timer"});
+        configure.configuration.permission_mode.state = .value;
+        try configure.configuration.permission_mode.value.set("bypass");
+        self.session = (try self.storage.configure(&configure, .{})).accepted.session;
+        try testing.submitTestMessage(&self.storage, &self.tmp, "timer-input", "timer-message", self.session.slice(), "Set a recurring timer.");
+        const model = (try self.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try store.settleCallsForTesting(&self.storage, &self.tmp, model, "timer-call", &.{.{
+            .item_id = "timer-item",
+            .name = "timer",
+            .encoded_call_id = "timer-call",
+            .decoded_call_id = "timer-call",
+            .encoded_arguments = "{\\\"interval_minutes\\\":1,\\\"message\\\":\\\"" ++ reminder ++ "\\\"}",
+            .decoded_arguments = "{\"interval_minutes\":1,\"message\":\"" ++ reminder ++ "\"}",
+        }});
+        const selected = (try self.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.TimerNotSelected).timer;
+        self.id = selected.action_id;
+        const parts: action_attempt.Parts = .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody };
+        try std.testing.expectEqual(Admission.admitted, self.calls.admit(parts, allocator, io, selected));
+        try std.testing.expect(self.calls.contains(self.id));
+        try std.testing.expectEqual(@as(usize, 1), self.custody.occupied());
+    }
+
+    fn close(self: *TestFixture) void {
+        self.shutdown();
+        self.storage.close() catch unreachable;
+        self.tmp.cleanup();
+    }
+
+    fn shutdown(self: *TestFixture) void {
+        _ = self.lifecycle.advance(.stopping);
+        self.calls.shutdown(allocator);
+    }
+
+    fn advance(self: *TestFixture, at_ns: i96) bool {
+        const Clock = struct {
+            at_ns: i96,
+            fn now(clock: @This()) Timestamp {
+                return std.Io.Timestamp.fromNanoseconds(clock.at_ns).withClock(.awake);
+            }
+        };
+        return self.calls.service(allocator, &self.lifecycle, Clock{ .at_ns = at_ns }, self.storage.controlGeneration());
+    }
+
+    fn background(self: *TestFixture) !void {
+        try std.testing.expect(self.storage.backgroundAction(.{ .live_action = self.id }, .{}) == .accepted);
+    }
+
+    fn read(self: *TestFixture, after: u64, result: *Read) !void {
+        try self.storage.readAction(&.{ .session = self.session, .action_id = self.id, .after = after }, result);
+        try std.testing.expectEqual(self.id, result.action_id);
+    }
+
+    fn expectResolution(self: *TestFixture, code: []const u8) !void {
+        var result: Read = undefined;
+        try self.read(0, &result);
+        try std.testing.expect(result.status == .resolved);
+        try std.testing.expectEqualStrings(code, result.status.resolved.resolution.code.slice());
+    }
+
+    fn expectValue(self: *TestFixture, after: u64, expected_key: []const u8) !void {
+        var result: Read = undefined;
+        try self.read(after, &result);
+        try std.testing.expectEqual(@as(usize, 1), result.values.count);
+        const value = result.values.items[0];
+        try std.testing.expectEqualStrings(expected_key, value.key.slice());
+        try std.testing.expectEqualStrings(reminder, result.values.bytes[value.start..][0..value.length]);
+    }
+};
+
+test "recurring timer keeps foreground values held, wakes through background input, and stops on its next service" {
+    var fixture: TestFixture = undefined;
+    try fixture.open();
+    defer fixture.close();
+    const interval = &fixture.calls.entries[0].?.interval;
+    const first_due = interval.next_due_ns;
+    const before_first_due = first_due - 1;
+    try std.testing.expect(!fixture.advance(before_first_due));
+    var read: TestFixture.Read = undefined;
+    try fixture.read(0, &read);
+    try std.testing.expectEqual(@as(usize, 0), read.values.count);
+    try std.testing.expect(fixture.advance(first_due));
+    try fixture.expectValue(0, "timer/1");
+    try std.testing.expect(try fixture.storage.admitNextModelAttempt(.{}) == null);
+    try fixture.background();
+    const continuation = (try fixture.storage.admitNextModelAttempt(.{}) orelse return error.ExpectedContinuation).permit.binding;
+    try TestFixture.testing.settleItemsForTesting(&fixture.storage, &fixture.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
+    try std.testing.expect(try fixture.storage.admitNextModelAttempt(.{}) == null);
+    const fourth_due = first_due + 180 * std.time.ns_per_s;
+    const later = fourth_due + 5 * std.time.ns_per_s;
+    try std.testing.expect(fixture.advance(later));
+    try std.testing.expect(!fixture.advance(later));
+    try fixture.expectValue(1, "timer/4");
+    try std.testing.expect((try fixture.storage.admitNextModelAttempt(.{})) != null);
+
+    var stop: @import("command_input.zig").ActionStopCommand = .{ .session = fixture.session, .action_id = fixture.id };
+    try stop.key.set("timer-stop");
+    try std.testing.expect(fixture.storage.requestActionStop(&stop, .{}) == .accepted);
+    try std.testing.expect(fixture.advance(later));
+    try fixture.expectResolution("cancelled");
+    try fixture.expectValue(1, "timer/4");
+    try std.testing.expectEqual(@as(usize, 0), fixture.custody.occupied());
+}
+
+test "recurring timer preserves its budget and its publications across ordinary recovery" {
+    for ([_]enum { expire, restart }{ .expire, .restart }) |ending| {
+        var fixture: TestFixture = undefined;
+        try fixture.open();
+        defer fixture.close();
+        try fixture.background();
+        const interval = &fixture.calls.entries[0].?.interval;
+        try std.testing.expect(fixture.advance(interval.next_due_ns));
+        switch (ending) {
+            .expire => {
+                try std.testing.expect(fixture.advance(interval.deadline_ns));
+                try fixture.expectResolution("timed_out");
+            },
+            .restart => {
+                fixture.shutdown();
+                try fixture.storage.close();
+                try TestFixture.testing.testingSqliteStore(&fixture.storage, &fixture.tmp, TestFixture.io);
+                try std.testing.expect(try fixture.storage.recoverOneUncertainAction(.empty()));
+                try fixture.expectResolution("indeterminate");
+            },
+        }
+        try fixture.expectValue(0, "timer/1");
+        try std.testing.expect(try fixture.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
+        try std.testing.expectEqual(@as(usize, 0), fixture.custody.occupied());
+    }
+}
+
+test "recurring timer drops a tick at full backlog and resumes on a later interval" {
+    var fixture: TestFixture = undefined;
+    try fixture.open();
+    defer fixture.close();
+    try fixture.background();
+    const interval = &fixture.calls.entries[0].?.interval;
+    const capacity = TestFixture.testing.action_value_backlog_limit;
+    for (0..capacity) |_| try std.testing.expect(fixture.advance(interval.next_due_ns));
+    const full_due = interval.next_due_ns;
+    try std.testing.expect(!fixture.advance(full_due));
+    var read: TestFixture.Read = undefined;
+    try fixture.read(capacity, &read);
+    try std.testing.expectEqual(@as(usize, 0), read.values.count);
+    try std.testing.expect((try fixture.storage.admitNextModelAttempt(.{})) != null);
+    try std.testing.expect(!fixture.advance(full_due));
+    try std.testing.expect(fixture.advance(interval.next_due_ns));
+    var key: [32]u8 = undefined;
+    try fixture.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
+}
