@@ -297,9 +297,17 @@ fn labelValue(self: *const Self) []const u8 {
     return edited;
 }
 
-fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, width: u16) !line.Viewport {
+fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, focused: bool, width: u16) !line.Viewport {
     if (width == 0) return .{ .text = "", .caret = 0 };
-    if (!masked) return line.viewport(ctx, input.text(), input.cursor(), width, .codepoint);
+    if (!masked) {
+        const text = input.text();
+        if (focused) return line.viewport(ctx, text, input.cursor(), width, .codepoint);
+        const visible = line.fit(ctx, text, width).text;
+        if (visible.len == text.len) return .{ .text = visible, .caret = 0 };
+        const ellipsis = "..."[0..@min(width, 3)];
+        const prefix = line.fit(ctx, text, width - @as(u16, @intCast(ellipsis.len))).text;
+        return .{ .text = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, ellipsis }), .caret = 0 };
+    }
     const caret: u16 = @intCast(@min(input.cursor(), width - 1));
     const start = input.cursor() - caret;
     const mask = try ctx.arena.alloc(u8, @min(width, input.text().len - start));
@@ -325,7 +333,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     for (std.enums.values(Field), &self.fields) |field, *row| {
         if (self.submitted) row.selectable = false;
         if (self.editor(field)) |input| {
-            const shown = try view(ctx, input, field == .source and self.authentication.masked(), width);
+            const shown = try view(ctx, input, field == .source and self.authentication.masked(), active == field, width);
             if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
             if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };
         }
@@ -507,6 +515,30 @@ test "Connection editor edits one drawn revision, preserving an unchanged endpoi
     _ = try drive.frame(1, 1);
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Connection editor truncates an unfocused URL from the end" {
+    const target = try testTarget();
+    const url = "http://localhost:8800/v1/long-prefix-example";
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from(url) } }, &fixture);
+    defer drive.deinit();
+    const width = comptime Panel.valueWidth(46);
+    const truncated = url[0 .. width - 3] ++ "...";
+    for ([_]u16{ 46, 140 }) |columns| {
+        const surface = try drive.frame(columns, 30);
+        const row = drive.editor.panel.fieldRow(@backingInt(Field.url)).?;
+        const expected: []const u8 = if (columns == 46) truncated else url;
+        for (expected, 0..) |byte, col| {
+            try std.testing.expectEqualStrings(&.{byte}, surface.readCell(Panel.value_column + @as(u16, @intCast(col)), row).char.grapheme);
+        }
+    }
+    try drive.key(vaxis.Key.tab);
+    const focused = try drive.frame(46, 30);
+    const row = drive.editor.panel.fieldRow(@backingInt(Field.url)).?;
+    try std.testing.expectEqual(row, focused.cursor.?.row);
+    try std.testing.expectEqual(Panel.value_column + width - 1, focused.cursor.?.col);
+    try std.testing.expectEqualStrings("e", focused.readCell(focused.cursor.?.col - 1, row).char.grapheme);
 }
 
 test "Connection editor removes only after confirmation and carries the displayed revision" {
