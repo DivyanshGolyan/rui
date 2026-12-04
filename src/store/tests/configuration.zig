@@ -613,6 +613,34 @@ test "an unserved connection name rejects mixed configuration atomically and rep
     }.run);
 }
 
+test "an omitted tool list offers skill with no skills, and an explicit list stays without it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+
+            var defaulted = try completeConfiguration("skill-default", "", workspace, "model-a");
+            defaulted.configuration.tools.state = .omitted;
+            const defaulted_reply = try storage.configure(&defaulted, .{});
+            try std.testing.expect(defaulted_reply == .accepted);
+            const observed = try storage.inspectSessionForTesting(defaulted_reply.accepted.session.slice());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?1 AND tool.name=?2", .{ observed.tool_set_id, "skill" }));
+
+            var restricted = try completeConfiguration("skill-restricted", "", workspace, "model-a");
+            restricted.configuration.tools = try .of(&.{"bash"});
+            const restricted_reply = try storage.configure(&restricted, .{});
+            try std.testing.expect(restricted_reply == .accepted);
+            const narrowed = try storage.inspectSessionForTesting(restricted_reply.accepted.session.slice());
+            try expectToolSetNames(&storage, narrowed.tool_set_id, &.{"bash"});
+        }
+    }.run);
+}
+
 test "creation accepts omitted Host settings and preserves its supplied Workspace without Bash" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

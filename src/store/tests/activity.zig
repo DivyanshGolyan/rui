@@ -1200,6 +1200,42 @@ test "each setting a revision changes is one session_changed row at the position
     }.run);
 }
 
+test "a fresh equal instruction value records an entry, and a matching replay adds none" {
+    try store_testing.forEachEngine(struct {
+        const text = "Be brief.";
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var create = try completeConfiguration("same-instruction-create", "", workspace, "model-a");
+            create.configuration.instructions = try testingBytesContent(&tmp, "same-instruction-create-text", text);
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            const entries_before = try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=2", .{session.slice()});
+            const revisions_before = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()});
+
+            var update = try completeConfiguration("same-instruction-update", session.slice(), workspace, "model-a");
+            update.configuration.instructions = try testingBytesContent(&tmp, "same-instruction-update-text", text);
+            const accepted = try storage.configure(&update, .{});
+            try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
+            try std.testing.expectEqual(revisions_before + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()}));
+            const answer = [_]TestingAnswerPart{.{ .encoded = "ok", .decoded = "ok" }};
+            try answerTestTurn(&storage, &tmp, session.slice(), "same-instruction-turn-0", &answer);
+            try std.testing.expectEqual(entries_before + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=2", .{session.slice()}));
+
+            const replay = try storage.configure(&update, .{});
+            try std.testing.expect(replay == .accepted and replay.accepted.replayed);
+            try answerTestTurn(&storage, &tmp, session.slice(), "same-instruction-turn-1", &answer);
+            try std.testing.expectEqual(entries_before + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=2", .{session.slice()}));
+            try std.testing.expectEqual(revisions_before + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()}));
+        }
+    }.run);
+}
+
 test "instruction rows serve each entry that gave the model its instructions, at its own position" {
     try store_testing.forEachEngine(struct {
         const first = "Instruction text A: be brief.";

@@ -487,6 +487,43 @@ test "refused creation and addressed sends keep their command identity and repla
     }.run);
 }
 
+test "a refused Message leaves the configuration its Session already had" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var configure = try completeConfiguration("configured-then-refused", "", workspace, "model-a");
+            configure.configuration.tools = try .of(&.{"bash"});
+            const configured = try storage.configure(&configure, .{});
+            try std.testing.expect(configured == .accepted);
+            const session = configured.accepted.session;
+            const before = try storage.inspectSessionForTesting(session.slice());
+
+            storage.servedSet().* = protocol.Served{};
+            const text = "refused after configure";
+            const file = try tmp.dir.createFile(std.testing.io, "configured-then-refused-message", .{ .read = true });
+            try file.writeStreamingAll(std.testing.io, text);
+            try file.sync(std.testing.io);
+            var message = try completeMessage("configured-then-refused-message", session.slice(), file, text);
+            message.require_model = true;
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            const reply = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expect(reply == .rejected);
+            try std.testing.expectEqual(protocol.MessageRejection.model_capability_unavailable, reply.rejected.code);
+
+            const after = try storage.inspectSessionForTesting(session.slice());
+            try std.testing.expectEqual(before.revision, after.revision);
+            try std.testing.expectEqual(before.tool_set_id, after.tool_set_id);
+            try std.testing.expectEqual(@as(u64, 0), after.pending_messages);
+        }
+    }.run);
+}
+
 test "ADM-31 Message replay fences when stored content disagrees with the accepted input" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
