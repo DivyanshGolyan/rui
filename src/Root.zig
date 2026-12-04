@@ -178,6 +178,17 @@ pub fn closePresentations(self: *Self) void {
     self.settings_page.cancelChoice();
 }
 
+pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_command: usize) void {
+    if (self.input.layer == .main and self.input.mainFocused()) return;
+    var kept = first_command;
+    for (ctx.cmds.items[first_command..]) |command| {
+        if (command == .request_focus) continue;
+        ctx.cmds.items[kept] = command;
+        kept += 1;
+    }
+    ctx.cmds.items.len = kept;
+}
+
 pub fn tickHiddenSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     if (!self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
 }
@@ -396,16 +407,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (ctx.quit) return;
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
-            if (self.input.layer != .main or !self.input.mainFocused()) {
-                var kept = first_command;
-                for (ctx.cmds.items[first_command..]) |command| {
-                    if (command == .request_focus) continue;
-                    ctx.cmds.items[kept] = command;
-                    kept += 1;
-                }
-                ctx.cmds.items.len = kept;
-                if (self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
-            }
+            self.keepBackgroundFocus(ctx, first_command);
+            if (self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
             if (!ctx.quit) {
