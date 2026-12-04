@@ -30,17 +30,21 @@ class BuildTransportTest(unittest.TestCase):
             (nghttp2 / 'lib/includes/nghttp2').mkdir(parents=True)
             (openssl / 'include/openssl/generated.h.in').touch()
             (openssl / 'include/openssl/opensslv.h').write_text('# define OPENSSL_VERSION_STR "3.6.5"\n')
+            (openssl / 'VERSION.dat').write_text('RELEASE_DATE="29 Sep 2026"\n')
             (nghttp2 / 'lib/includes/nghttp2/nghttp2ver.h').write_text('#define NGHTTP2_VERSION "1.71.0"\n')
             tools.mkdir()
-            real_tail, real_rm = shutil.which('tail'), shutil.which('rm')
-            for command in ('cat', 'chmod', 'cp', 'dirname', 'grep', 'ln', 'mkdir', 'mktemp', 'sh'):
+            real_tail, real_rm, real_perl = (shutil.which(tool) for tool in ('tail', 'rm', 'perl'))
+            for command in ('cat', 'chmod', 'cp', 'dirname', 'grep', 'ln', 'mkdir', 'mktemp', 'sed', 'sh'):
                 (tools / command).symlink_to(shutil.which(command))
 
             def write_script(path, body):
                 path.write_text('#!/bin/sh\nset -eu\n' + STAGE + body)
                 path.chmod(0o700)
 
-            write_script(tools / 'perl', 'stage openssl-configure\n')
+            write_script(tools / 'perl', '''
+if [ "$1" = '-MTime::Piece' ]; then exec "$REAL_PERL" "$@"; fi
+stage openssl-configure
+''')
             write_script(nghttp2 / 'configure', 'stage nghttp2-configure\n')
             write_script(tools / 'tail', '''
 printf '%s\\n' log >> "$WITNESS"
@@ -56,10 +60,13 @@ exec "$REAL_RM" "$@"
 case "$1 $*" in
     'install_sw '*)
         stage openssl-install
-        mkdir -p "$PREFIX/include/openssl" "$PREFIX/lib"
-        cp "$OPENSSL/include/openssl/opensslv.h" "$PREFIX/include/openssl/"
-        : > "$PREFIX/lib/libssl.a"
-        : > "$PREFIX/lib/libcrypto.a" ;;
+        test -n "${2#DESTDIR=}"
+        test "$SOURCE_DATE_EPOCH" = 1790640000
+        installed="${2#DESTDIR=}/usr/lib/rui/transport"
+        mkdir -p "$installed/include/openssl" "$installed/lib"
+        cp "$OPENSSL/include/openssl/opensslv.h" "$installed/include/openssl/"
+        : > "$installed/lib/libssl.a"
+        : > "$installed/lib/libcrypto.a" ;;
     'install '*)
         stage nghttp2-install
         mkdir -p "$PREFIX/include/nghttp2"
@@ -88,7 +95,7 @@ esac
                             os.environ, PATH=str(tools), TMPDIR=str(scratch), WITNESS=str(witness),
                             PREFIX=str(prefix), OPENSSL=str(openssl), NGHTTP2=str(nghttp2), FAIL_STAGE=failed,
                             LOG_STATUS=str(log_status), CLEANUP_STATUS=str(cleanup_status),
-                            REAL_TAIL=real_tail, REAL_RM=real_rm,
+                            REAL_TAIL=real_tail, REAL_RM=real_rm, REAL_PERL=real_perl,
                         )
                         command = ['/bin/sh', str(ROOT / 'src' / script), str(openssl), str(nghttp2), str(prefix), target, 'zig']
                         result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=20)

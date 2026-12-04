@@ -1776,8 +1776,13 @@ fi
                     self.assertNotIn('persist-credentials: true', checkout)
                 if name == 'qualify-macos.yml':
                     self.assertIn('workflow_call:', workflow)
-                self.assertEqual(workflow.count("publish-caches: 'false'"),
-                                 workflow.count('uses: ./.github/actions/setup'))
+                setup_calls = workflow.count('uses: ./.github/actions/setup')
+                if name == 'release-platform.yml':
+                    transport = Path('.github/actions/setup/transport-cache/action.yml').read_text()
+                    self.assertIn('actions/cache/restore@', transport)
+                    self.assertNotIn('actions/cache/save@', transport)
+                    setup_calls -= workflow.count('uses: ./.github/actions/setup/transport-cache')
+                self.assertEqual(workflow.count("publish-caches: 'false'"), setup_calls)
         for path in Path('.github/workflows').glob('*.yml'):
             if path.name not in read_only:
                 workflow = path.read_text()
