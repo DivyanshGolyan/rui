@@ -52,6 +52,20 @@ To review each command first, open chat info with **Alt+I**, select **Permission
 Review the command and choose **Allow once** or **Deny**. If you were drafting when the request arrived, press Esc or Ctrl-G to show the choice.
 Your draft stays intact and typing does not authorize the command.
 
+## Long-running Bash commands
+
+Rui can move a running Bash command to the background after `execution.backgroundAfterMs` milliseconds (30 seconds by default).
+The original tool call returns a receipt with the Action ID, and the same command keeps running.
+Rui delivers the final result to the agent as new input and can wake an idle Session.
+The agent can end its turn while the command runs and receive the result later.
+
+Bash has a separate execution deadline, set by `tools.bash.timeoutMs` (five minutes by default).
+For a command that needs longer, ask the agent to set `timeout_ms` on the Bash call.
+The budget starts when the process starts and includes time the command spends waiting inside the shell.
+Output and backgrounding leave the original deadline in effect.
+At expiry, Rui terminates the process group.
+For CLI inspection and progress updates, see [Read an Action](scripting.md#read-an-action) and [Publish progress from Bash](scripting.md#publish-progress-from-bash).
+
 ## Input
 
 You can edit and paste multiline text at the prompt.
