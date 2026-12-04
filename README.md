@@ -67,4 +67,4 @@ Rui is in development.
 Report bugs and ask questions in [Issues](https://github.com/DivyanshGolyan/rui/issues).
 
 - [Terminal guide](docs/using-rui.md), [scripting guide](docs/scripting.md) and [Host guide](docs/host.md).
-- [Architecture](ARCHITECTURE.md), [development](docs/development.md) and [contributing rules](AGENTS.md).
+- Architecture, [development](docs/development.md) and [contributing rules](AGENTS.md).

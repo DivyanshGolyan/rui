@@ -6,7 +6,7 @@ description: Triage CI: find why a Rui run is red and whether the commit under t
 # rui-ci-triage
 
 Name the failing fixture and assertion from the log, decide whether the commit under test caused it, and route the fix.
-Rerun, retry and assertion rules live in [Landing](../../../docs/agents/landing.md#ci-failures) and [Evidence](../../../CODING_STANDARDS.md#evidence); this skill never relaxes them.
+Rerun, retry and assertion rules live in [Landing](../../../docs/agents/landing.md#ci-failures) and Evidence; this skill never relaxes them.
 
 ## 1. Find the failure record
 
@@ -74,7 +74,7 @@ Search the open CI issues for the signature before filing, and group them by fix
 ## 4. Fix and prove an intermittent
 
 - Mac-only reds can be timing or buffer-size races that slower hosted Macs expose, not named Darwin divergences.
-  Reproduce on Linux by forcing the suspected ordering, using the peer delays from [Evidence](../../../CODING_STANDARDS.md#evidence), or by imposing Darwin-sized limits such as a small AF_UNIX send buffer.
+  Reproduce on Linux by forcing the suspected ordering, using the peer delays from Evidence, or by imposing Darwin-sized limits such as a small AF_UNIX send buffer.
 - Darwin's temp root is long and is a symlink (`/var` to `/private/var`, `/tmp` to `/private/tmp`).
   A test that compares a resolved path with an unresolved one, or packs a temp path into a fixed-size field such as a socket path, fails only on Mac.
   Reproduce it on Linux by pointing `TMPDIR` at a long symlinked directory.

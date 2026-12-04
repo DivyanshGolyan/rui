@@ -1,7 +1,7 @@
 # Using the terminal conversation
 
 This page covers the interactive `rui` client: its commands, input, screen, Sessions, models and context compaction.
-For a first conversation, see [Start a conversation](../README.md#start-a-conversation).
+For a first conversation, see Start a conversation.
 
 ## Sign in
 

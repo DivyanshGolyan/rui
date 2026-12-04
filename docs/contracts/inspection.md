@@ -1,8 +1,5 @@
 # Reports, Activity, and local protocol
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Inspection and local protocol
@@ -257,7 +254,6 @@ A Message request alone carries its sender's [environment](execution.md#bash-env
 A Message carries either `text` or an ordered `parts` array, never both; the Host validates decoded image bytes and asserted MIME before admission.
 Accepted Message replies and observations identify compound input as `type:parts` with its manifest length and digest and the admission as owner; a rejected reply carries the submitted form and identity without an owner, and a rejected observation carries no input.
 
-
 An accepted admission with complete delivery exits zero, and an accepted answer stays authoritative if later cleanup fails; nonzero never proves noncommit. A rejected, conflicting or unconfirmed one is nonzero; a delivered rejection or conflict exits 1 with its saved answer on stdout, and stderr names the replay the caller holds (`rui request recover`), which returns that same answer and never resubmits.
 A successful one-shot observation of pending, rejected, failed or cancelled work exits zero because the read succeeded; `request wait` exit 0 reports the observed condition, not successful work or permission approval.
 An accepted answer stays authoritative if later cleanup fails, and nonzero never proves noncommit.
@@ -312,12 +308,9 @@ Ingress stays connection-owned through the receiving core owner's import or reje
 Disconnect before complete capture releases it without mutation; once admission is in progress, disconnect cannot revoke it or close its source before commit or rollback and the last read.
 Complete upload alone is not admission, a lost state-changing reply recovers through its idempotency key, and restart never imports leftover ingress.
 
-
 ## Required evidence
 
-
 ### Controls, inspection and local server
-
 
 ### Inspection and waits
 
@@ -339,7 +332,6 @@ Complete upload alone is not admission, a lost state-changing reply recovers thr
 | First Message, starter and `from_person_at` | `peer_integration.py` | Configure-only Sessions report `null` |
 | [Ingress through admission](#ingress-ownership-through-admission) | `admission_integration.sh` | None |
 | Slow report readers beside controls | `server_delivery_integration.py` | Mid-capture and partial-delivery failure: none located |
-
 
 ### Server ownership and connection capacity
 
