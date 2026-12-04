@@ -74,7 +74,7 @@ It uses a deterministic local provider and deletes its temporary project and Sto
 
 The crash happens after Rui has saved the result and cleanup.
 So the walkthrough checks saved-result recovery, not an interrupted command or power loss.
-See [the walkthrough's checks](contracts/execution.md#runnable-bash-caller-acceptance-audit).
+`zig build bash-walkthrough` runs it.
 
 ## What's next
 

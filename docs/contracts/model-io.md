@@ -42,7 +42,6 @@ The adapter derives it from the originating Operation, so replacement Attempts, 
 The address is not a PID, slot, Workspace or provider identifier and grants no authority.
 Shared guidance tells the model to link Sessions as `[label](rui-session:EXACT_ID)` only with exact same-Store IDs known from Rui tools or context.
 
-The collaboration context supplies the Session's own address, a pointer to installed `rui --help`, the commands that read and set its own Label and the Session-link guidance.
 The model names an unnamed Session once and never renames it unless asked, so a long-running coordinator keeps the name it was given.
 It does not teach reaching other Sessions: the `start_agent` and `message_agent` descriptions do, so a tool's description is the one place it is explained.
 Shared text files own the wording; request builders and fixtures encode their facts independently.
@@ -78,6 +77,9 @@ The rules below follow lifecycle parent links alone:
 
 Peer composition supports one Host, which owns one Store.
 A Message request carries no sender, so a forged wire request cannot claim one; there is no cross-Host authentication, RPC, foreign Store read or claimed-sender mode.
+Noncanonical references are never coerced or prefix-matched.
+An ID is admission, not execution.
+Iterated stops are not group cancellation.
 
 #### Retaining accepted output
 
@@ -112,7 +114,10 @@ The [history memo](#history-memo) never selects or certifies a base, and provide
 
 User Messages have no token-admission quota and are never silently split or truncated.
 The **Compaction Trigger** estimates pressure, anchored on provider usage where available; it is not a content ceiling.
-Compaction covers only context already applied. At an ordinary input boundary the next assistant-response request includes pending Messages and instructions, including arrivals during compaction, even if the estimate stays above the threshold. A Turn started by a [Session retry](admission.md#retrying-a-failed-session) first responds from its saved Conversation. Later Messages stay queued through that response boundary.
+Compaction covers only context already applied.
+At an ordinary input boundary the next assistant-response request includes pending Messages and instructions, including arrivals during compaction, even if the estimate stays above the threshold.
+A Turn started by a [Session retry](admission.md#retrying-a-failed-session) first responds from its saved Conversation.
+Later Messages stay queued through that response boundary.
 Overflow recovery applies only within an active Turn; a terminal Turn's overflow does not force compaction in a new Turn.
 A Session stop excludes the pending prefix, so the successor exemption never suppresses proactive checks for later work.
 Context overflow reported before accepted output or effects resolves the rejected Operation without removing its applied input, and compaction continues as a new Operation, not an equal-manifest retry.
@@ -157,11 +162,6 @@ A Session's connection and codec are fixed today, so Bindings differ only by mod
 A model change applies from the next Turn, a running reply finishes on its model, and Rui never moves a chat to another connection by itself.
 A switch rebuilds from visible history, costing one cache miss, changes no canonical output and needs no Store column; old-model compaction floors and successor exemptions do not apply.
 If complete retained input cannot fit, fail `ResourceExceeded`; never discard pending instructions to fit or impose a durable-history limit.
-
-#### Example: compaction coverage and availability
-
-A compaction C covers the historical view fixed at its admission.
-A Message M admitted while C runs stays pending; accepting C's result makes its base usable without widening coverage to M, and M applies in the next assistant-response request.
 
 #### Ordered Message and Tool Result input
 
@@ -233,6 +233,7 @@ Each Attempt owns its stream, sealed request file and capture; a connection, TLS
   The owner makes every decision as a short call under the transport lock, never holding it across a Store call, and the transport thread never touches the Store.
   Writes are synchronous, so a stalled disk pauses every stream until it returns: the accepted trade for no writer thread and no queued capture bytes.
 - When a stream finishes the owner seals the capture in the same turn and settles from the sealed bytes; a control cancels it and releases custody in the same turn.
+  A mutation reply is inactive after 60 s, a limit shared with transfers.
 
 The [provider-wire probe](../../research/README.md#provider-wire-contract) supports this shape, not production qualification.
 
@@ -331,7 +332,7 @@ Schema 65 added the Operation offer reference, backfilled so historical requests
 #### Codex wire binding
 
 Every request sets `text.verbosity` to `low` and `parallel_tool_calls` to `true` for every model, since the Host decodes, dispatches and replays several calls in call order.
-A codec never branches on a model name ([provider_locality.py](../../tests/ci/provider_locality.py) fails CI when it does); a fact that differs by model belongs in `src/model_catalog.zig`.
+Codecs never branch on a model name, enforced by tests/ci/provider_locality.py; a fact that differs by model belongs in `src/model_catalog.zig`.
 The field sits before the history span, so changing it under `/1` leaves seals and memos valid.
 These are source-parity settings, not live backend qualification.
 
@@ -384,13 +385,17 @@ Resume uses the persisted provider binding, never fixture or provider substituti
 Configuration and saved-result inspection need no credential.
 
 Allowance observation: a managed native response's six numeric primary/secondary used-percent, window-minutes and reset-at headers are captured from one final head (interim heads and trailers change nothing), and the hidden foreground option `--observe-allowance` (default off) only adds a bounded stderr line after completion.
+Live provider header availability and stderr delivery are unverified.
 Missing, malformed or conflicting fields stay unavailable without refusing the stream, the account stays unconfirmed, and the observation proves neither a current account nor usage availability.
 The Host keeps the latest readable observation per served connection name in memory only (`ConnectionUsage`, `host_info` `usage`).
-A reading belongs to the owner epoch its request started under, so another account's first request drops it and a late reply of an older epoch is never kept, even if that account returns (CM-71).
+A reading belongs to the owner epoch its request started under, so another account's first request drops it and a late reply of an older epoch is never kept, even if that account returns.
 A signed-out connection keeps its reading until another request starts, since `host_info` reads no credentials.
-Headers arrive only with a model call, so a reading would outlive a window ChatGPT reset or another client used since; a `host_info` read therefore asks, at most once a minute, for a fresh reading of each device-code connection whose reading is missing or a minute old (`usage_fetch.zig`, `UsageAsks.zig`, USG-1 to USG-7).
-The execution thread sends `GET …/backend-api/wham/usage` (the source the Codex app reads) on that connection's listing slot, which a device-code sign-in leaves free because it lists no models, with the same credential and owner binding a Turn uses; its main limit becomes the same two windows, admitted by the same epoch rule. A failed read leaves the last reading and its age.
-Each ChatGPT connection also names its signed-in account: the email in the ID token of the credential its request or usage read leased, carried on that request's usage observation and kept with the reading under the same epoch rule (`ConnectionUsage.fact`, `host_info` `account`, ACC-1 and ACC-2). A reading and its account are one fact, so a new owner shows neither until its own observation and Settings never shows one account's usage under another's email. A token naming no email, or one with a space, quote, backslash or non-ASCII byte, leaves `account` null; nothing reads a credential file to answer `host_info`.
+Headers arrive only with a model call, so a reading would outlive a window ChatGPT reset or another client used since; a `host_info` read therefore asks, at most once a minute, for a fresh reading of each device-code connection whose reading is missing or a minute old (`usage_fetch.zig`, `UsageAsks.zig`).
+The execution thread sends `GET …/backend-api/wham/usage` (the source the Codex app reads) on that connection's listing slot, which a device-code sign-in leaves free because it lists no models, with the same credential and owner binding a Turn uses; its main limit becomes the same two windows, admitted by the same epoch rule.
+A failed read leaves the last reading and its age.
+Each ChatGPT connection also names its signed-in account: the email in the ID token of the credential its request or usage read leased, carried on that request's usage observation and kept with the reading under the same epoch rule (`ConnectionUsage.fact`, `host_info` `account`).
+A reading and its account are one fact, so a new owner shows neither until its own observation and Settings never shows one account's usage under another's email.
+A token naming no email, or one with a space, quote, backslash or non-ASCII byte, leaves `account` null; nothing reads a credential file to answer `host_info`.
 
 Token claims decoded from a trusted-TLS-peer token are routing metadata, not verified identity, and refresh preserves the account binding.
 Access tokens may be opaque or compact (a compact one needs a valid consumed `exp`): the pinned first-party login tests accept opaque tokens without `exp`, so mandatory `exp` would reject supported exchanges.
@@ -415,11 +420,11 @@ Providers:
   The Host's one sign-in worker serves both ChatGPT sign-ins.
 - Browser sign-in (`src/chatgpt_plan_login.zig`) also accepts a pasted callback address, so a machine whose browser cannot reach the loopback listener can still sign in.
   A returning sign-in reuses the saved issued client id and refuses an answer for another client.
-  Either ChatGPT sign-in fills- `rui auth logout chatgpt` ends both ChatGPT logins, each whether or not the other could be ended (Divyansh chose this on 2026-11-13).
+  `rui auth logout chatgpt` ends both ChatGPT logins, each whether or not the other could be ended (Divyansh chose this on 2026-11-13).
 - `rui auth login chatgpt --connection NAME` signs in one named account into the connection's own record, leaving built-in sign-ins and the default provider alone.
   A record serves one way in, so the other kind is refused until its logout ends it.
   A browser record revokes its refresh token (retrying server failures); a device-code record has no revocation Rui sends and is only marked locally.
-  Both publish `signed_out`- `subscription_sharing_usage_limit_exceeded` and `subscription_sharing_usage_unavailable` are quota refusals, never retried.
+  Both publish `signed_out`; `subscription_sharing_usage_limit_exceeded` and `subscription_sharing_usage_unavailable` are quota refusals, never retried.
 
 Refresh:
 
@@ -479,70 +484,27 @@ Call/result pairs stay intact when selecting the frontier, and missing or unknow
 Automatic compaction, if a protocol later enables it, must likewise produce a slice of its Operation retaining every item after the anchor, with its own capability evidence first.
 Another client's message truncation, local summary or model fallback policy is not copied.
 
-## Required evidence
+### Context, provider output and compaction
 
-#### Allowance observer
-
-`test-native -Dtest-filter=allowance` covers the observer.
-The fixture is synthetic; actual provider header availability and stderr delivery are unverified.
-
-### Asynchronous peer collaboration
-
-These rows target the accepted [peer composition](#agent-identity-and-peer-composition) and [non-interactive CLI](cli.md#cli-modes-and-commands).
-Extend existing owners and gates, keeping capture, original-result, control, delivery and cleanup coverage.
-
-#### Native behavior and failure cases
-
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| Self-address, help pointer and label command; peer start and reply taught only by tool descriptions; separate sender, local-result and how-to-reply facts; Host-recorded sender | `peer_integration.py`, `human_cli_integration.py` | Scripted provider proves workflow and rendered facts, not model compliance. Native Linux x86-64 and macOS arm64. Compaction and replacement Attempt identity: none located |
-| A `message_agent` report carries the call's sender; plain answers are saved results with no implicit delivery | `peer_integration.py` | No sender is inferred for human or script sends, including from a Session's Bash |
-| Peer page identities and TUI labels share the full six-character ID | `activity_integration.py`, `session_view.zig` | No label allocation or abbreviation collision machinery |
-| Exact `--session ID` grammar; six CSPRNG Crockford characters allocated under unique insertion; `session start` allocates and admits its first Message atomically | `peer_integration.py`, `store/tests/`, `server.zig` | Noncanonical references are never coerced or prefix-matched. Forced draws exercise the collision branch. An ID is admission, not execution |
-| Message and instruction stdin preserve NUL, UTF-8 and trailing newlines | `peer_integration.py`, `admission_integration.sh` | Linux/synthetic evidence is separate from physical Mac qualification |
-| Action-issued handle for `rui action publish`; exit, stop and restart retire authority | `'APV-8 stopped and retired senders reject new values'` | Single Host only |
-| 60 s mutation reply inactivity, shared with transfers | `ResponseTiming.zig`, TS `unit.test.ts` | Intake independence, held credit, peer burst and native stall: none located |
-| Peer selection progress and Host stop | `host-stop-integration` | Peer input: none located. Iterated stops are not group cancellation |
+Synthetic fixtures do not qualify live provider behaviour, and no live provider vision is qualified.
+Fixture endpoints prove neither account entitlement nor live qualification.
+Synthetic streams are not recovered live captures; the partial-answer shape comes from the pinned first-party fixture, not executed upstream-test proof.
+Only the built-in native codec is served.
+Codec headers count toward h2's 16 fields.
+Empty selected answers complete with no result text; missing-final, duplicate-final, malformed and incomplete controls remain required.
+Listed unsupported efforts and null stay refused.
+Unknown IDs retain no inferred trigger and no parallel calls.
+Saved call lines: 200-byte MCP lines survive every read path; Bash and Labels remain 100 bytes.
+The Store fences a Session pinned to a codec this Host cannot build.
+Live refresh HTTP is unverified, and stop during refresh is untested.
+Live compaction is unverified; the superseding shape comes from the plan-route probe, not a gate.
+Live Codex journey: `python3 tests/integration/codex_live.py /absolute/path/to/rui --live --model EXACT_MODEL` is opt-in with authorized credentials and never a gate.
+These checks alone do not qualify MCP image ingress or live model vision.
 
 #### Per-call accounting and 100-agent acceptance
 
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| Per-call cost decomposition of a real send | planned | None |
-| 100 collaborating Sessions | planned | A live task needs spending authorization |
-| ≤25,000,000 bytes Rui memory and 95% of sends in ≤1 s | planned | Includes CLI helpers. No throttling to pass |
+Planned targets, not yet measured:
 
-### Context, provider output and compaction
-
-#### Historical inputs and settings
-
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| [Frozen request inputs](#operations-and-frozen-requests) | `'selection freezes its'`, `'request preparation'` | Sizes are qualification workloads |
-| [Built-in model instructions](#codex-wire-binding) | `model_catalog.zig`, `model_adapter.zig`, `turn_policy.zig`, `store/tests/compaction.zig`, `dispatch_integration.py`, `measurement-check` | Omitting built-in bytes must fail the intended pressure assertion. No live provider acceptance or quality claim |
-| [Reasoning effort](conversation.md#selecting-current-settings), listed-model admission and unlisted-model passthrough | `'reasoning effort checks listed models'`, `'unlisted effort passes configure preset Message creation'` | Listed unsupported efforts and null stay refused. No live backend qualification |
-| Effort update refusal (D77, D137, D218) | `codecs/responses.zig`, `model_adapter.zig`, `store/tests/`, `store/sqlite_tests/`, TS feed `'a refused effort change'` | Format-65 migration tests run on SQLite and, when a live server is configured, MySQL. No live-provider refusal qualification |
-
-#### Provider validation and output ownership
-
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| [Requested and reported model identity](#codex-wire-binding); [answer and tool-call acceptance](execution.md#accepting-an-answer-or-tool-calls); [refusal preservation](#codex-wire-binding) | `output_decode.zig`, `model_adapter.zig`, `dispatch-integration` | Synthetic streams, not recovered live captures. The partial-answer shape comes from the pinned first-party fixture, not executed upstream-test proof |
-| [Saved call lines](execution.md#accepting-an-answer-or-tool-calls) | `store/tests/`, `session_work.zig`, `overview_view.zig`, `tool_presentation.zig` | 200-byte MCP lines survive every read path; Bash and Labels remain 100 bytes |
-| [Usage counts](#choosing-and-validating-compacted-context) | `"responses usage maps onto Rui's four counts"` | No live cached-token report |
-| [Session codec binding](store.md#store-format-and-upgrades) | `'a Session pinned to a codec this Host cannot build fences its settings'` | No second served provider yet |
-| [MCP image results](#operations-and-frozen-requests) and image model admission | `tool_result.zig`, `result_layout.zig`, `image_intake.zig`, `server_mcp_tests.zig`, `model_adapter.zig`, `read_image_integration.py mcp-mixed` | Reverting mutations must fail the relevant checks. No live provider vision is qualified |
-| Additive Responses image encoding under `/1`, `/2` and `/3` | `test_image_input_fixtures.py`, `codecs_tests.zig`, `responses.zig`, `request_encoding.zig` | Six full-request goldens pin each codec's regular and compaction bytes. These checks alone do not qualify MCP image ingress or live model vision |
-| [Message text stored once](#retaining-accepted-output); [prefix seal](#prefix-seal) | `'replay fences part damage that keeps every digest'`, `'prefix seal'` in `model_adapter.zig` and `prefix_seal.zig` | A memo hit reads no part text, so it checks nothing. No upgrade between real Host versions |
-| [Codec encode contract](execution.md#effect-interfaces-and-evidence) and the append-only history span | `'request preparation'` goldens, `"request N+1 begins with request N's history span"`, `'CM-45 input boundary transitions cover each version and carry state'` | Only the built-in native codec |
-| `provider_codec_failed` | `server_execution.zig`, `model_adapter.zig` | `provider_codec_unavailable` is not reachable: the Store fences a Session pinned to a codec this Host cannot build |
-| [Codec request headers, classify and interpret contracts](execution.md#effect-interfaces-and-evidence) | `model_adapter.zig`, `providers.zig`, `output_decode.zig`, `transport_policy.zig`, `failure_class.zig`, `codex-h2-integration` | An oracle over 153 accepted and 369 rejected streams proved parity with the deleted `provider_output.zig` validation. Codec headers count toward h2's 16 fields. Only the built-in native codec |
-| [Reasoning text is private evidence, not replay input](#codex-wire-binding) | `'every replayed output item parses equal to the item the provider sent'`, `'without its private reasoning text'` | Synthetic saved items. Not live backend acceptance evidence |
-| Empty selected answers complete with no result text | `'completed empty assistant answers'`, `dispatch_integration.py empty-answers` | Missing-final, duplicate-final, malformed and incomplete controls remain required |
-| [Codex per-Turn sticky routing](#adapter-historical-reads) | `'turn state observation'`, `'owner changes invalidate paused Turns'`, `codex-integration` | Synthetic h2c fixture; its credential cannot switch accounts, so owner transitions are value tests. Not live routing evidence |
-| Codex credentials, H2 and cache affinity | `codex-integration`, `codex-credential-integration`, `codex-h2-integration`, `'refresh transport'`, `'sent or uncertain refresh'` | Synthetic. H2 needs `h2==4.3.0` ([requirements.txt](../../tests/integration/requirements.txt)) and is not in `check-full`. Live refresh HTTP is unverified |
-| [One forced refresh after a managed model 401](#authentication-and-transport-lifetime) | `'a refresh claim'`, `'a forced refresh runs only'`, `codex-integration` | The fixture republishes synthetic tokens, not remote refresh HTTP. Cross-Host generation exclusion is a unit test; crash recovery is Store reopen, not a Host-process cut. Stop during refresh is untested |
-| [Codex request envelope](#codex-wire-binding) and supported-model compaction defaults | `codex-integration`, `codex-h2-integration`, `'supported model compaction'` | Synthetic bodies. Unknown IDs retain no inferred trigger and no parallel calls. No live backend qualification |
-| Live Codex journey | `python3 tests/integration/codex_live.py /absolute/path/to/rui --live --model EXACT_MODEL` | Opt-in with authorized credentials. Never a gate |
-| Compaction on context overflow; [superseded compaction prefix](#response-owned-compaction) | `'compaction overflow'`, `dispatch-integration`, `output_decode.zig` | Synthetic. Live compaction: none located; the superseding shape is from the plan-route probe, not a gate |
-| [Release-supported model IDs](cli.md#supported-model-ids) and [runtime model catalog](cli.md#supported-model-ids) | `human_cli_integration.py compiled-models`, `store/tests/` `runtime catalog` cases on SQLite and MySQL, `codex_h2_cases.py saved_catalog_run` | Fixture endpoints do not prove account entitlement or live qualification. The Store round-budget test pins one catalog-read round and one added configuration-admission round |
+- Per-call cost decomposition of a real send.
+- 100 collaborating Sessions; a live task needs spending authorization.
+- At most 25,000,000 bytes of Rui memory and 95% of sends in at most 1 s, including CLI helpers, with no throttling to pass.
