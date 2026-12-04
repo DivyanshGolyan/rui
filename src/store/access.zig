@@ -164,7 +164,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         claimed: u8 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
-        obligation_shadow_dirty: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+        obligation_inputs_changed: bool = false,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
         taken_count: u64 = 0,
@@ -308,7 +308,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 };
             }
             inline for (S.session_fields) |field| a.touch(@field(args, field));
-            if (@import("builtin").is_test and comptime rsql.changesObligationInputs(S)) a.obligation_shadow_dirty = true;
+            if (comptime rsql.changesObligationInputs(S)) a.obligation_inputs_changed = true;
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
 
@@ -552,7 +552,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         pub fn obligationsChanged(a: *Self, head: rsql.SessionHead) void {
             comptime std.debug.assert(transacts);
             a.touch(head);
-            if (@import("builtin").is_test) a.obligation_shadow_dirty = true;
+            a.obligation_inputs_changed = true;
         }
 
         pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
@@ -567,7 +567,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         noinline fn reconcileObligations(a: *Self) Error!void {
             if (a.failure) |err| return err;
             if (a.obligation_count == 0) return;
-            obligation.reconcile(a, a.obligation_heads[0..a.obligation_count]);
+            obligation.reconcile(a, a.obligation_heads[0..a.obligation_count], a.obligation_inputs_changed);
             a.obligation_count = 0;
         }
 
@@ -719,8 +719,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
-                    if (@import("builtin").is_test and comptime obligation.writesProjection(S))
-                        std.debug.print("obligation shadow: dirty={} updated={d}\n", .{ a.obligation_shadow_dirty, changed });
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },
                         .at_most => |rows| .{ .at_most = rows },

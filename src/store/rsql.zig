@@ -307,9 +307,11 @@ pub const ReadSpec = struct {
 };
 pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect };
 
-// Shadow a candidate invalidation rule while the full production projection still runs.
+/// Whether the write can change a table input to the Session obligation projection.
 pub fn changesObligationInputs(comptime S: type) bool {
-    if (!@hasDecl(S, "made_from") or @TypeOf(S.made_from) != WriteSpec) return false;
+    if (!@hasDecl(S, "made_from")) return true;
+    if (@TypeOf(S.made_from) == ObligationProjectionSpec) return false;
+    if (@TypeOf(S.made_from) != WriteSpec) return true;
     const statement = (comptime parse(S.made_from.sql)).accepted.statement;
     const table = switch (statement) {
         .insert => |insert| insert.table,
