@@ -6,7 +6,6 @@ const handoff = @import("host_settings_handoff.zig");
 const secret_value = @import("secret_value.zig");
 const store_id = @import("store_id.zig");
 const private_file = @import("private_file.zig");
-const publication = @import("codex_credentials.zig");
 
 const Checksum = std.crypto.hash.sha2.Sha256;
 const magic = "rui-host-checkpoint-v1\n";
@@ -40,27 +39,8 @@ pub const Pending = struct {
         self.* = undefined;
     }
 
-    pub fn publish(self: *const Pending, gpa: std.mem.Allocator, snapshot: Snapshot, proof: anytype, comptime reobserve: anytype) !void {
-        var record = try encode(gpa, snapshot);
-        defer record.deinit(gpa);
-        const buffer = try gpa.alloc(u8, max_bytes + 1);
-        defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
-        const Edit = struct {
-            pending: *const Pending,
-            proof: @TypeOf(proof),
-            bytes: []const u8,
-
-            fn apply(ctx: @This(), current: ?[]const u8) !?[]const u8 {
-                if (!std.meta.eql(ctx.pending.previous, revision(current))) return null;
-                if (!reobserve(ctx.proof)) return null;
-                return ctx.bytes;
-            }
-        };
-        const context: Edit = .{ .pending = self, .proof = proof, .bytes = record.bytes };
-        switch (try publication.editPrivate(self.path, buffer, context, Edit.apply, null)) {
-            .committed => {},
-            .unconfirmed => |cause| return cause,
-        }
+    pub fn matches(self: *const Pending, current: ?[]const u8) bool {
+        return std.meta.eql(self.previous, revision(current));
     }
 };
 
@@ -252,49 +232,4 @@ test "applied Host checkpoint enforces the saved settings byte bound" {
     try std.testing.expectError(error.InvalidCheckpoint, inspect(record.bytes, candidate.host_directory));
     candidate.document = document;
     try std.testing.expectError(error.InvalidCheckpoint, encode(gpa, candidate));
-}
-
-test "applied Host checkpoint advances only with current revision and renewed proof" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var host = try tmp.dir.createDirPathOpen(io, "host", .{ .permissions = .fromMode(0o700) });
-    defer host.close(io);
-    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory = path[0..try host.realPath(io, &path)];
-    const proof = struct {
-        fn observe(verified: bool) bool {
-            return verified;
-        }
-    }.observe;
-    var first = try Pending.begin(io, gpa, directory);
-    defer first.deinit(gpa);
-    var delayed = try Pending.begin(io, gpa, directory);
-    defer delayed.deinit(gpa);
-    var snapshot: Snapshot = .{
-        .host_directory = directory,
-        .kind = .sqlite,
-        .store = "/history/first",
-        .socket = "/first/rui.sock",
-        .instance = @splat(1),
-        .applied = @splat(2),
-        .document = "{}",
-    };
-    try first.publish(gpa, snapshot, false, proof);
-    try std.testing.expectError(error.FileNotFound, host.statFile(io, filename, .{}));
-    try first.publish(gpa, snapshot, true, proof);
-    snapshot.instance = @splat(3);
-    snapshot.store = "/history/later";
-    snapshot.socket = "/later/rui.sock";
-    try delayed.publish(gpa, snapshot, true, proof);
-    const buffer = try gpa.alloc(u8, max_bytes + 1);
-    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
-    const unchanged = try inspect((try private_file.read(io, first.path, buffer)).?, directory);
-    try std.testing.expectEqualStrings("/history/first", unchanged.store);
-    try std.testing.expectEqual(@as(protocol.InstanceId, @splat(1)), unchanged.instance);
-    var later = try Pending.begin(io, gpa, directory);
-    defer later.deinit(gpa);
-    try later.publish(gpa, snapshot, true, proof);
-    try std.testing.expectEqualDeep(snapshot, try inspect((try private_file.read(io, later.path, buffer)).?, directory));
 }

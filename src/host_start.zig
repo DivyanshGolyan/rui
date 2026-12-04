@@ -3203,7 +3203,7 @@ const CheckpointProof = struct {
 
 fn saveCheckpoint(init: std.process.Init, candidate: *const checkpoint.Pending, proof: CheckpointProof, facts: @import("protocol_reply.zig").HostInfoFacts) void {
     if (!proof.matches(facts)) return;
-    candidate.publish(init.gpa, .{
+    publishCheckpoint(candidate, init.gpa, .{
         .host_directory = proof.paths.selector(),
         .kind = proof.paths.kind,
         .store = proof.store,
@@ -3214,9 +3214,77 @@ fn saveCheckpoint(init: std.process.Init, candidate: *const checkpoint.Pending, 
     }, proof, CheckpointProof.reobserve) catch |err| reportCheckpointFailure(err);
 }
 
+fn publishCheckpoint(pending: *const checkpoint.Pending, gpa: std.mem.Allocator, snapshot: checkpoint.Snapshot, proof: anytype, comptime reobserve: anytype) !void {
+    var record = try checkpoint.encode(gpa, snapshot);
+    defer record.deinit(gpa);
+    const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
+    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
+    const Edit = struct {
+        pending: *const checkpoint.Pending,
+        proof: @TypeOf(proof),
+        bytes: []const u8,
+
+        fn apply(ctx: @This(), current: ?[]const u8) !?[]const u8 {
+            if (!ctx.pending.matches(current)) return null;
+            if (!reobserve(ctx.proof)) return null;
+            return ctx.bytes;
+        }
+    };
+    const context: Edit = .{ .pending = pending, .proof = proof, .bytes = record.bytes };
+    switch (try credentials.editPrivate(pending.path, buffer, context, Edit.apply, null)) {
+        .committed => {},
+        .unconfirmed => |cause| return cause,
+    }
+}
+
 fn reportCheckpointFailure(err: anyerror) void {
     // A checkpoint failure leaves the ready Host usable. Report the private write separately.
     stderr.diagnostic("rui: could not confirm the Host settings checkpoint ({s}).\n", .{@errorName(err)});
+}
+
+test "applied Host checkpoint advances only with current revision and renewed proof" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(io, "host", .{ .permissions = .fromMode(0o700) });
+    defer host.close(io);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path[0..try host.realPath(io, &path)];
+    const proof = struct {
+        fn observe(verified: bool) bool {
+            return verified;
+        }
+    }.observe;
+    var first = try checkpoint.Pending.begin(io, gpa, directory);
+    defer first.deinit(gpa);
+    var delayed = try checkpoint.Pending.begin(io, gpa, directory);
+    defer delayed.deinit(gpa);
+    var snapshot: checkpoint.Snapshot = .{
+        .host_directory = directory,
+        .kind = .sqlite,
+        .store = "/history/first",
+        .socket = "/first/rui.sock",
+        .instance = @splat(1),
+        .applied = @splat(2),
+        .document = "{}",
+    };
+    try publishCheckpoint(&first, gpa, snapshot, false, proof);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, first.path, .{}));
+    try publishCheckpoint(&first, gpa, snapshot, true, proof);
+    snapshot.instance = @splat(3);
+    snapshot.store = "/history/later";
+    snapshot.socket = "/later/rui.sock";
+    try publishCheckpoint(&delayed, gpa, snapshot, true, proof);
+    const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
+    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
+    const unchanged = try checkpoint.inspect((try @import("private_file.zig").read(io, first.path, buffer)).?, directory);
+    try std.testing.expectEqualStrings("/history/first", unchanged.store);
+    try std.testing.expectEqual(@as(protocol.InstanceId, @splat(1)), unchanged.instance);
+    var later = try checkpoint.Pending.begin(io, gpa, directory);
+    defer later.deinit(gpa);
+    try publishCheckpoint(&later, gpa, snapshot, true, proof);
+    try std.testing.expectEqualDeep(snapshot, try checkpoint.inspect((try @import("private_file.zig").read(io, later.path, buffer)).?, directory));
 }
 
 test "Host start source provider intent distinguishes omission empty and exact sets in every layer" {
