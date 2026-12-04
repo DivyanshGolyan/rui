@@ -24,6 +24,7 @@ jobs:
         persist-credentials: false
     - uses: ./.github/actions/setup
       with:
+        targets: '["public-parts-integration"]'
         cold: 'true'
         reuse-release-maker: 'true'
         publish-caches: 'false'
@@ -49,7 +50,8 @@ jobs:
           ldd "$prefix/bin/rui"
           objcopy --only-keep-debug "$prefix/bin/rui" "$prefix/bin/rui.debug"
           objcopy --strip-all "--add-gnu-debuglink=$prefix/bin/rui.debug" "$prefix/bin/rui"
-          readelf -n "$prefix/bin/rui.debug" >/dev/null
+          readelf -SW "$prefix/bin/rui.debug" | grep -F " .debug_info "
+          objdump -s -j .gnu_debuglink "$prefix/bin/rui"
         }
         build "$FIRST"
         build "$SECOND"
