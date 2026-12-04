@@ -487,6 +487,58 @@ test "refused creation and addressed sends keep their command identity and repla
     }.run);
 }
 
+fn expectOfferedToolNames(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, names: []const []const u8) !void {
+    const bytes = try shared_fixtures.testingSessionReport(storage, tmp, session, 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const offered = parsed.value.object.get("session").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(names.len, offered.len);
+    for (names, offered) |name, tool| try std.testing.expectEqualStrings(name, tool.string);
+}
+
+test "a refused Message leaves the configuration its Session already had" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var configure = try completeConfiguration("configured-then-refused", "", workspace, "model-a");
+            configure.configuration.tools = try .of(&.{"bash"});
+            const configured = try storage.configure(&configure, .{});
+            try std.testing.expect(configured == .accepted);
+            const session = configured.accepted.session;
+            const before = try storage.inspectSessionForTesting(session.slice());
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
+
+            storage.servedSet().* = protocol.Served{};
+            const text = "refused after configure";
+            const file = try tmp.dir.createFile(std.testing.io, "configured-then-refused-message", .{ .read = true });
+            try file.writeStreamingAll(std.testing.io, text);
+            try file.sync(std.testing.io);
+            var message = try completeMessage("configured-then-refused-message", session.slice(), file, text);
+            message.require_model = true;
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            const reply = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expect(reply == .rejected);
+            try std.testing.expectEqual(protocol.MessageRejection.model_capability_unavailable, reply.rejected.code);
+
+            const after = try storage.inspectSessionForTesting(session.slice());
+            try std.testing.expectEqual(before.revision, after.revision);
+            try std.testing.expectEqualStrings(before.model.slice(), after.model.slice());
+            try std.testing.expectEqualStrings(before.permission_mode.slice(), after.permission_mode.slice());
+            try std.testing.expectEqual(before.compaction_trigger, after.compaction_trigger);
+            try std.testing.expectEqual(before.reasoning_effort, after.reasoning_effort);
+            try std.testing.expectEqual(@as(u64, 0), after.pending_messages);
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
+        }
+    }.run);
+}
+
 test "ADM-31 Message replay fences when stored content disagrees with the accepted input" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

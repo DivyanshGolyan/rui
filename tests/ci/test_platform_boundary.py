@@ -8,9 +8,10 @@ import textwrap
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from platform_boundary import (bind_sites, build_violations, flag_violations, host_socket_unlink_violations, mac_path,  # noqa: E402
-                               pty_close_violations, python_sites, self_executable_violations, shell_sites, sites,
-                               typescript_sites, unlistened_binds, violations, zig_sites)
+from platform_boundary import (bind_sites, build_violations,  # noqa: E402
+                               flag_violations, host_socket_unlink_violations, mac_path, pty_close_violations, python_sites,
+                               quic_violations, self_executable_violations, shell_sites, sites, typescript_sites,
+                               unlistened_binds, violations, zig_sites)
 import build_files  # noqa: E402
 from select_tests import select  # noqa: E402
 
@@ -311,6 +312,20 @@ class PlatformBoundaryTest(unittest.TestCase):
         self.assertEqual([line.split(":")[0] for line in found],
                          ["src/client.zig", "src/client.zig", "src/client.zig", "src/server.zig", "tests/integration/fixture.zig"])
         self.assertTrue(all("only src/host_endpoint.zig may unlink" in line for line in found), found)
+
+    def test_build_inputs_name_no_http3_or_quic_dependency(self):
+        self.assertEqual(quic_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build").mkdir()
+            (root / "build.zig").write_text("const x = 1;\n")
+            (root / "build.zig.zon").write_text('.{ .name = "rui" }\n')
+            (root / "build" / "unit.zig").write_text("const quick = 2; // nghttp2, http2\n")
+            self.assertEqual(quic_violations(root), [])
+            (root / "build.zig.zon").write_text(".{ .dependencies = .{ .ngtcp2 = .{} } }\n")
+            (root / "build" / "unit.zig").write_text("// MsQuic\n")
+            found = quic_violations(root)
+        self.assertEqual([line.split(":")[0] for line in found], ["build.zig.zon", "build/unit.zig"], found)
 
     def test_sites_outside_mac_paths_are_violations(self):
         self.assertEqual(violations({}), [])
