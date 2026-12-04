@@ -401,8 +401,9 @@ fn run(case: Case) !void {
     const expected = switch (case) {
         .success, .two_calls => "page payload",
         .image, .image_bad, .image_exhausted, .image_stop_race, .retention_saved, .retention_refused, .retention_tight, .retention_no_bash, .retention_settlement_failure, .retention_settlement_unlink_failure => unreachable,
-        .timeout, .stop => "Outcome unknown",
-        .stop_unsent => "not sent",
+        .timeout => "Outcome unknown",
+        .stop => "Outcome unknown: Session stop closed the connection after the MCP request was sent. The call may or may not have run; it was not retried.",
+        .stop_unsent => "Cancelled by Session stop. Failed, not run: the MCP request was not sent.",
         .shutdown, .concurrent => "Outcome unknown",
         .down => "Failed, not run",
     };
@@ -414,7 +415,6 @@ fn run(case: Case) !void {
         try std.testing.expectEqual(@as(u64, if (case == .stop) 1 else 0), indeterminate_count);
         const cancelled_count = try store.testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{});
         try std.testing.expectEqual(@as(u64, if (case == .stop_unsent) 1 else 0), cancelled_count);
-        if (case == .stop) try expectHere(@src(), std.mem.indexOf(u8, report, "not retried") != null);
         if (case == .stop_unsent) try std.testing.expect(!script.request_received.load(.acquire));
         try expectHere(@src(), (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
         return;

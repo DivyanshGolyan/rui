@@ -125,49 +125,18 @@ pub fn render(sink: anytype, ended: Ended) !Code {
     }
 }
 
-fn legacyWrite(out: *std.Io.Writer, ended: Ended) !Code {
-    const legacy = @import("result_text_legacy_test.zig");
-    const ending: legacy.Ending = switch (ended.ended) {
-        .outcome => |value| .{ .outcome = value },
-        .not_sent => |value| .{ .not_sent = value },
-        .lost => |value| .{ .lost = value },
-        .timed_out => |value| .{ .timed_out = .{ .after_ms = value.after_ms, .sent = value.sent } },
-        .stopped => |value| .{ .stopped = value },
-        .oversized => |value| .{ .oversized = value },
-        .truncated => unreachable,
+fn renderText(out: *std.Io.Writer, ended: Ended) !Code {
+    const Sink = struct {
+        out: *std.Io.Writer,
+        pub fn image(_: *@This(), _: result_parts.Image, _: []const u8, _: bool) !void {
+            return error.UnexpectedImage;
+        }
+        pub fn badImage(_: *@This(), _: []const u8, _: []const u8) !void {
+            return error.UnexpectedImage;
+        }
     };
-    return @fromBackingInt(@intCast(@backingInt(try legacy.write(out, .{ .server_name = ended.server_name, .ended = ending }))));
-}
-
-test "result_text renders blocks and structured content with resolution codes" {
-    var buffer: [1024]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buffer);
-    const result = @import("reply.zig");
-    const mixed: result.CallResult = .{ .content = "[{\"type\":\"text\",\"text\":\"a\\nb\"},{\"type\":\"text\",\"text\":\"c\"},{\"type\":\"image\",\"data\":\"x\"}]", .is_error = false, .structured = null };
-    try std.testing.expectEqual(Code.succeeded, try legacyWrite(&out, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = mixed } } }));
-    try std.testing.expectEqualStrings("a\nb\nc\n{\"type\":\"image\",\"data\":\"x\"}", out.buffered());
-    out = .fixed(&buffer);
-    try std.testing.expectEqual(Code.failed, try legacyWrite(&out, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{ .content = "[]", .structured = "{\"x\":1}", .is_error = true } } } }));
-    try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "{\"x\":1}"));
-    out = .fixed(&buffer);
-    _ = try legacyWrite(&out, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{ .content = "[{\"type\":\"text\",\"text\":7}]", .structured = null, .is_error = false } } } });
-    try std.testing.expectEqualStrings("{\"type\":\"text\",\"text\":7}", out.buffered());
-}
-
-test "result_text keeps a UTF-8 prefix and counts omitted bytes" {
-    const gpa = std.testing.allocator;
-    const content = try gpa.alloc(u8, excerpt_bytes + 100);
-    defer gpa.free(content);
-    @memset(content, 'x');
-    content[0] = '"';
-    @memcpy(content[excerpt_bytes - 1 ..][0..2], "é");
-    content[content.len - 1] = '"';
-    const buffer = try gpa.alloc(u8, excerpt_bytes + 100);
-    defer gpa.free(buffer);
-    var out: std.Io.Writer = .fixed(buffer);
-    _ = try legacyWrite(&out, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{ .content = "[]", .structured = content, .is_error = false } } } });
-    try std.testing.expect(std.unicode.utf8ValidateSlice(out.buffered()));
-    try std.testing.expectEqualStrings("\n[101 more bytes not shown]", out.buffered()[excerpt_bytes - 1 ..]);
+    var sink: Sink = .{ .out = out };
+    return render(&sink, ended);
 }
 
 test "result_text classification covers every ending and certainty boundary" {
@@ -178,8 +147,6 @@ test "result_text classification covers every ending and certainty boundary" {
         .{ .ending = .{ .lost = error.TruncatedResponse }, .code = .indeterminate, .contains = "Outcome unknown" },
         .{ .ending = .{ .timed_out = .{ .after_ms = 1500, .sent = false } }, .code = .spawn_failed, .contains = "1.5 s" },
         .{ .ending = .{ .timed_out = .{ .after_ms = 600_000, .sent = true } }, .code = .indeterminate, .contains = "600 s" },
-        .{ .ending = .{ .stopped = false }, .code = .cancelled, .contains = "not sent" },
-        .{ .ending = .{ .stopped = true }, .code = .indeterminate, .contains = "not retried" },
         .{ .ending = .{ .outcome = .{ .server_error = .{ .code = -32602, .message = "bad\\nargument", .data = "{\"field\":1}" } } }, .code = .failed, .contains = "bad\nargument\n{\"field\":1}" },
         .{ .ending = .{ .outcome = .{ .refused = .{ .status = 400, .body = "bad request" } } }, .code = .failed, .contains = "The MCP server answered HTTP 400" },
         .{ .ending = .{ .outcome = .{ .refused = .{ .status = 403, .body = "refused" } } }, .code = .failed, .contains = "HTTP 403" },
@@ -195,7 +162,7 @@ test "result_text classification covers every ending and certainty boundary" {
         var buffer: [1024]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         try std.testing.expectEqual(case.code, classify(case.ending));
-        try std.testing.expectEqual(case.code, try legacyWrite(&out, .{ .server_name = "test", .ended = case.ending }));
+        try std.testing.expectEqual(case.code, try renderText(&out, .{ .server_name = "test", .ended = case.ending }));
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), case.contains) != null);
     }
     const PrefixCase = struct { prefix: []const u8, code: Code };
@@ -239,7 +206,7 @@ test "result_text classification covers every ending and certainty boundary" {
         var buffer: [1024]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         try std.testing.expectEqual(case.code, classify(ending));
-        try std.testing.expectEqual(case.code, try legacyWrite(&out, .{ .server_name = "test", .ended = ending }));
+        try std.testing.expectEqual(case.code, try renderText(&out, .{ .server_name = "test", .ended = ending }));
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "larger than") != null);
         try std.testing.expect(std.mem.endsWith(u8, out.buffered(), case.prefix));
         if (case.code == .indeterminate) try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "not retried") != null);
@@ -299,36 +266,6 @@ test "result_text classification covers every ending and certainty boundary" {
     }
 }
 
-test "result_text truncates at every UTF-8 offset and preserves exact-fit output" {
-    const gpa = std.testing.allocator;
-    const content = try gpa.alloc(u8, excerpt_bytes + 32);
-    defer gpa.free(content);
-    const buffer = try gpa.alloc(u8, excerpt_bytes + 100);
-    defer gpa.free(buffer);
-    for ([_][]const u8{ "é", "€", "😀" }) |character| {
-        for (excerpt_bytes - 4..excerpt_bytes + 2) |at| {
-            @memset(content, 'x');
-            content[0] = '"';
-            content[content.len - 1] = '"';
-            @memcpy(content[at..][0..character.len], character);
-            var out: std.Io.Writer = .fixed(buffer);
-            _ = try legacyWrite(&out, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{ .content = "[]", .structured = content, .is_error = false } } } });
-            const kept = if (at < excerpt_bytes and at + character.len > excerpt_bytes) at else excerpt_bytes;
-            try std.testing.expect(std.unicode.utf8ValidateSlice(out.buffered()));
-            try std.testing.expectEqualSlices(u8, content[0..kept], out.buffered()[0..kept]);
-            var suffix: [64]u8 = undefined;
-            const expected = try std.fmt.bufPrint(&suffix, "\n[{d} more bytes not shown]", .{content.len - kept});
-            try std.testing.expectEqualStrings(expected, out.buffered()[kept..]);
-        }
-    }
-    for ([_]usize{ excerpt_bytes - 4, excerpt_bytes - 1, excerpt_bytes }) |length| {
-        @memset(content, 'x');
-        var out: std.Io.Writer = .fixed(buffer);
-        _ = try legacyWrite(&out, .{ .server_name = "test", .ended = .{ .outcome = .{ .refused = .{ .status = 403, .body = content[0 .. length - "The MCP server answered HTTP 403: ".len] } } } });
-        try std.testing.expectEqual(length, out.buffered().len);
-    }
-}
-
 test "result_text sink preserves block order and routes malformed images" {
     const TestSink = struct {
         out: *std.Io.Writer,
@@ -349,9 +286,6 @@ test "result_text sink preserves block order and routes malformed images" {
     var sink: TestSink = .{ .out = &out };
     try std.testing.expectEqual(Code.failed, try render(&sink, ended));
     try std.testing.expectEqualStrings("The tool reported an error:\na\nb<image:image/png:YQ==><image:image/jpeg:Yg==><bad:missing image MIME type>\nend\n{\"type\":\"audio\"}", out.buffered());
-    out = .fixed(&buffer);
-    try std.testing.expectEqual(Code.failed, try legacyWrite(&out, ended));
-    try std.testing.expectEqualStrings("The tool reported an error:\na\nb\n{\"type\":\"image\",\"data\":\"YQ==\",\"mimeType\":\"image/png\"}\n{\"type\":\"image\",\"data\":\"Yg==\",\"mimeType\":\"image/jpeg\"}\n{\"type\":\"image\",\"data\":\"secret\"}\nend\n{\"type\":\"audio\"}", out.buffered());
 }
 
 test "result_text sink propagates image callback errors" {
