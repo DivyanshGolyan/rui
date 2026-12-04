@@ -6,7 +6,7 @@ const http = @import("http1").request;
 const post = @import("mcp/post.zig");
 const system_path = @import("os/system_path.zig");
 const Connection = @import("mcp/Connection.zig");
-const retry = @import("mcp/relist.zig");
+const reconnect = @import("mcp/reconnect.zig");
 const stderr = @import("stderr.zig");
 
 pub const Client = post.Client;
@@ -70,7 +70,7 @@ pub const Server = struct {
     pub fn wakeAt(self: *const Server) ?u64 {
         return switch (self.transport) {
             .http => null,
-            .stdio => |*stdio| if (stdio.connection) |connection| connection.wakeAt() else stdio.retry_at_ms,
+            .stdio => |*stdio| if (stdio.connection) |connection| connection.wakeAt() else stdio.lifecycle.wakeAt(),
         };
     }
 
@@ -97,34 +97,29 @@ const Stdio = struct {
     launch: StdioLaunch,
     next_generation: u64,
     connection: ?*Connection = null,
-    retry_at_ms: ?u64 = 0,
-    failures: u32 = 0,
-    ready_since_ms: ?u64 = null,
+    lifecycle: reconnect.Slot = .{},
 
     /// Returns true on the first successful probe of a generation.
     fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64) bool {
         if (self.connection) |connection| {
             connection.step(now_ms);
-            switch (connection.state()) {
-                .probing => {},
-                .ready => if (self.ready_since_ms == null) {
-                    self.ready_since_ms = now_ms;
-                    return true;
-                },
-                .closed => |failure| {
-                    if (self.retry_at_ms == null) {
-                        stderr.diagnostic("rui: MCP stdio server {s} disconnected ({s})\n", .{ name, @tagName(failure) });
-                        self.backoff(now_ms);
-                    }
-                    if (connection.isReaped() and !connection.hasTickets()) {
-                        connection.deinit();
-                        self.connection = null;
-                    }
-                },
+            const state = connection.state();
+            const event: reconnect.Slot.Event = switch (state) {
+                .probing => .probing,
+                .ready => .ready,
+                .closed => .{ .closed = .{ .reaped = connection.isReaped(), .drained = !connection.hasTickets() } },
+            };
+            const effect = self.lifecycle.apply(event, now_ms, self.next_generation);
+            if (effect == .diagnose or effect == .diagnose_and_release) {
+                stderr.diagnostic("rui: MCP stdio server {s} disconnected ({s})\n", .{ name, @tagName(state.closed) });
             }
-            return false;
+            if (effect == .release or effect == .diagnose_and_release) {
+                connection.deinit();
+                self.connection = null;
+            }
+            return effect == .publish_ready;
         }
-        if (now_ms < self.retry_at_ms.?) return false;
+        if (self.lifecycle.apply(.idle, now_ms, self.next_generation) != .launch) return false;
         const generation = self.next_generation;
         self.next_generation += hs.max_mcp_servers;
         self.connection = Connection.start(gpa, .{
@@ -135,20 +130,11 @@ const Stdio = struct {
             .client = client,
         }, now_ms) catch |err| {
             stderr.diagnostic("rui: MCP stdio server {s} could not start ({s})\n", .{ name, @errorName(err) });
-            self.backoff(now_ms);
+            _ = self.lifecycle.apply(.launch_failed, now_ms, self.next_generation);
             return false;
         };
-        self.retry_at_ms = null;
+        _ = self.lifecycle.apply(.started, now_ms, self.next_generation);
         return false;
-    }
-
-    fn backoff(self: *Stdio, now_ms: u64) void {
-        if (self.ready_since_ms) |since| if (now_ms -| since >= 60_000) {
-            self.failures = 0;
-        };
-        self.ready_since_ms = null;
-        self.failures +|= 1;
-        self.retry_at_ms = now_ms +| retry.jittered(retry.retryDelay(self.failures), retry.mix(0, 0, self.next_generation, now_ms));
     }
 };
 

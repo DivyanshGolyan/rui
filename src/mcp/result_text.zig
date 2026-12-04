@@ -11,7 +11,7 @@ pub const Ending = union(enum) {
     not_sent: anyerror,
     lost: anyerror,
     timed_out: struct { after_ms: u64, sent: bool },
-    stopped: bool,
+    truncated: reply.Answer,
     oversized: reply.Answer,
 };
 
@@ -21,8 +21,7 @@ pub fn classify(ending: Ending) Code {
         .not_sent => .spawn_failed,
         .lost => .indeterminate,
         .timed_out => |timeout| if (timeout.sent) .indeterminate else .spawn_failed,
-        .stopped => |sent| if (sent) .indeterminate else .cancelled,
-        .oversized => |answer| answerCode(reply.judgeCall(answer)),
+        .oversized, .truncated => |answer| answerCode(reply.judgeCall(answer)),
     };
 }
 
@@ -103,16 +102,16 @@ pub fn render(sink: anytype, ended: Ended) !Code {
             try out.print("Outcome unknown: the connection to MCP server {s} failed after the call was sent ({s}). The call may or may not have run; it was not retried.", .{ name, @errorName(err) });
             return code;
         },
-        .oversized => |answer| {
+        .oversized, .truncated => |answer| {
             if (code == .indeterminate) try out.writeAll("Outcome unknown: ");
-            try out.print("The MCP server's answer was larger than the {d}-byte limit; the retained prefix follows.", .{max_answer_bytes});
+            if (ended.ended == .oversized) {
+                try out.print("The MCP server's answer was larger than the {d}-byte limit; the retained prefix follows.", .{max_answer_bytes});
+            } else {
+                try out.writeAll("The MCP connection closed before the answer was complete; the retained prefix follows.");
+            }
             if (code == .indeterminate) try out.writeAll(" The call may or may not have run; it was not retried.");
             try out.writeByte('\n');
             try out.writeAll(answer.bytes);
-            return code;
-        },
-        .stopped => |sent| {
-            try out.writeAll(if (sent) @import("../mcp_action_text.zig").stop_unknown else @import("../mcp_action_text.zig").stop_not_sent);
             return code;
         },
         .timed_out => |timeout| {
@@ -135,6 +134,7 @@ fn legacyWrite(out: *std.Io.Writer, ended: Ended) !Code {
         .timed_out => |value| .{ .timed_out = .{ .after_ms = value.after_ms, .sent = value.sent } },
         .stopped => |value| .{ .stopped = value },
         .oversized => |value| .{ .oversized = value },
+        .truncated => unreachable,
     };
     return @fromBackingInt(@intCast(@backingInt(try legacy.write(out, .{ .server_name = ended.server_name, .ended = ending }))));
 }

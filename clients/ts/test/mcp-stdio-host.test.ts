@@ -26,7 +26,11 @@ const socket = connect(Number(process.argv[2]), "127.0.0.1", () => {
 });
 createInterface({ input: process.stdin }).on("line", line => socket.write(line + "\\n")).on("close", () => socket.end());
 createInterface({ input: socket }).on("line", line => {
-    if (JSON.parse(line).method === "fixture/crash") process.exit(17);
+    const message = JSON.parse(line);
+    if (message.method === "fixture/crash") {
+        process.stdout.write(message.prefix, () => process.exit(17));
+        return;
+    }
     process.stdout.write(line + "\\n");
 });
 `;
@@ -249,10 +253,14 @@ test("the native Host shares one modern stdio connection across lists, subscript
 		await observed("tools/list", (event) => event.socket === started.socket, beforeNotice);
 		await catalogPublished(2);
 		const doomed = await begin("stdio_updated", "lost");
-		await call("lost");
+		const lost = await call("lost");
 		catalog = ["stdio_restarted"];
-		jsonLine(started.socket, { method: "fixture/crash" });
-		assert.match((await results(doomed, signal)).join("\n"), /Outcome unknown/i);
+		const prefix = `{"jsonrpc":"2.0","id":${lost.request.id},"result":{"content":[`;
+		jsonLine(started.socket, { method: "fixture/crash", prefix });
+		const outcome = (await results(doomed, signal)).join("\n");
+		assert.match(outcome, /Outcome unknown: .*connection closed before the answer was complete/i);
+		assert.ok(outcome.includes(prefix));
+		assert.doesNotMatch(outcome, /larger than/);
 		const replacement = await observed("fixture/start", ({ socket }) => socket !== started.socket);
 		const secondPid = replacement.request.params?.pid;
 		assert.ok(secondPid);

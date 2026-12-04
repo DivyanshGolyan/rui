@@ -21,7 +21,7 @@ Credentials, endpoints and transport stay late-bound.
 
 MCP results (owners: `mcp/reply.zig`, `mcp/result_text.zig`):
 
-- An answer over 4 MiB keeps its received JSON prefix through optional scratch with a larger-than-limit note, never a claim that the whole answer was saved.
+- An answer over 4 MiB keeps its received JSON prefix through optional scratch with a larger-than-limit note, never a claim that the whole answer was saved. A short stdio read with a correlated response prefix keeps that prefix with a connection-closed note.
 - An unsent request is failed-not-run; a lost sent request is indeterminate.
   A proven JSON-RPC outcome beats HTTP status; otherwise 4xx is a definite refusal and other statuses, 5xx included, are indeterminate, without retry.
 - A cut result must establish each defaultable field (`resultType`, content shape, `isError`) explicitly or close its object before defaults apply; an unread field is never invented.
@@ -307,7 +307,7 @@ Under `/1` the top-level `tools` holds the whole set.
 MCP tool lists (D110): the Host lists every configured server at startup and re-lists on ask.
 A named server uses either loopback HTTP or one Host-owned local stdio child. The child starts with the configured executable, arguments, directory and environment, and serves lists, subscriptions and calls across Sessions.
 Stdio probes `server/discover` for MCP `2026-07-28` before sending requests. An incompatible probe gives a startup diagnostic for that server and keeps its last saved tools.
-The Host reaps a failed child before starting a replacement on monotonic backoff. A replacement probes, re-lists and re-subscribes through the existing owners. Host shutdown closes input and reaps the child.
+The Host waits for the failed child to be reaped and its outstanding lists, subscriptions and calls to release their tickets before starting a replacement on monotonic backoff. A replacement probes, re-lists and re-subscribes through the existing owners. Host shutdown closes input and reaps the child.
 One owner on the execution loop keeps at most one list per server in flight, folds asks that arrive mid-list into one more list, and publishes only a complete list in one Store step.
 A failed list keeps the previous tools and retries with backoff (1 second doubling to 5 minutes); an unreachable server keeps its saved tools until a retry lists it, and startup publishes every first list with the others' saved tools in one merge.
 A positive `ttlMs` re-lists after the smallest page ttl (at least one minute, plus jitter) on the monotonic awake clock; anything else sets no timer, and nothing persists across restarts.

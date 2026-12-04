@@ -40,14 +40,16 @@ pub const Delivery = enum { unsent, possibly_sent };
 pub const Loss = struct { delivery: Delivery, reason: Failure };
 pub const Completion = union(enum) { reply: OwnedReply, lost: Loss };
 
+pub const FrameExtent = enum { complete, truncated, oversized };
+
 pub const OwnedReply = struct {
     allocator: Allocator,
     id: u64,
     bytes: []u8,
-    extent: reply.Extent,
+    extent: FrameExtent,
 
     pub fn answer(self: *const OwnedReply) reply.Answer {
-        return .{ .bytes = self.bytes, .id = self.id, .extent = self.extent };
+        return .{ .bytes = self.bytes, .id = self.id, .extent = if (self.extent == .complete) .complete else .cut };
     }
 
     pub fn deinit(self: *OwnedReply) void {
@@ -529,7 +531,7 @@ fn endRead(self: *Connection, why: Failure, now_ms: u64) void {
     const bytes = self.inbound.items;
     if (reply.stdioPrefixId(bytes)) |id| if (self.slotFor(id)) |slot| {
         const exchange = &slot.*.?;
-        if (exchange.kind == .call and exchange.wait == .awaiting) _ = self.keepReply(exchange, bytes, .cut);
+        if (exchange.kind == .call and exchange.wait == .awaiting) _ = self.keepReply(exchange, bytes, if (why == .frame_too_large) .oversized else .truncated);
     };
     self.retire(why, now_ms);
 }
@@ -583,7 +585,7 @@ fn subscriber(self: *Connection, id: u64) ?*Exchange {
     return if (exchange.kind == .subscribe_tools and exchange.wait == .awaiting) exchange else null;
 }
 
-fn keepReply(self: *Connection, exchange: *Exchange, bytes: []const u8, extent: reply.Extent) bool {
+fn keepReply(self: *Connection, exchange: *Exchange, bytes: []const u8, extent: FrameExtent) bool {
     const copy = self.reserve(bytes.len) catch return false;
     @memcpy(copy, bytes);
     self.finishExchange(exchange, .{ .answered = .{

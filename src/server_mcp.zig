@@ -6,10 +6,7 @@ const tool_result = @import("tool_result.zig");
 const store = @import("store.zig");
 const protocol = @import("protocol.zig");
 const Running = @import("mcp/Running.zig");
-const Connection = @import("mcp/Connection.zig");
-const call_arguments = @import("mcp/arguments.zig");
 const post = @import("mcp/post.zig");
-const mcp_reply = @import("mcp/reply.zig");
 const result_text = @import("mcp/result_text.zig");
 const action_attempt = @import("action_attempt.zig");
 const result_fault = @import("result_fault.zig");
@@ -33,7 +30,7 @@ pub const Active = struct {
     attempt: action_attempt.Attempt = undefined,
     store: *store.Store = undefined,
     arena: std.heap.ArenaAllocator,
-    call: union(enum) { none, http: Running, stdio: StdioCall } = .none,
+    running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
@@ -43,11 +40,7 @@ pub const Active = struct {
 
     fn destroy(self: *Active, results: tool_result.Results) void {
         const closing = self.attempt.close();
-        switch (self.call) {
-            .none => {},
-            .http => |*http| http.deinit(),
-            .stdio => |stdio| stdio.connection.discard(stdio.ticket, nowMs(results.io)),
-        }
+        if (self.running) |*running| running.deinit();
         self.freeLocal(results.allocator);
         closing.finish();
     }
@@ -99,7 +92,7 @@ pub const Calls = struct {
             active.destroy(results);
             return .admitted;
         };
-        if (active.call == .none) {
+        if (active.running == null) {
             active.destroy(results);
             return .admitted;
         }
@@ -111,26 +104,36 @@ pub const Calls = struct {
         var progress = false;
         for (&self.entries) |*entry| if (entry.*) |active| {
             const now = nowMs(results.io);
-            const outcome: Progress = switch (active.attempt.stopped()) {
+            const running = &active.running.?;
+            var outcome: Running.Step = switch (active.attempt.stopped()) {
                 .fenced => return progress,
-                .stopped => stopped: {
-                    switch (active.call) {
-                        .none => unreachable,
-                        .http => |*http| settleStop(active, http.requestSent()),
-                        .stdio => |*stdio| stdio.stop(results, active, now),
-                    }
-                    break :stopped .finished;
-                },
-                .running => switch (active.call) {
-                    .none => unreachable,
-                    .http => |*http| serviceHttp(http, results, active, now),
-                    .stdio => |*stdio| stdio.service(results, active, now),
-                },
+                .stopped => running.step(now, .stop),
+                .running => running.step(now, .observe),
             };
+            if (outcome == .waiting and running.mayWrite()) {
+                active.attempt.dispatch(.{ .running = running, .now = now, .outcome = &outcome }, struct {
+                    fn send(context: anytype) !void {
+                        context.outcome.* = context.running.step(context.now, .write);
+                    }
+                }.send) catch |err| switch (err) {
+                    error.SupersededByControl => outcome = running.step(now, .stop),
+                    else => {
+                        if (err != error.HostDispatchSuppressed) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });
+                        active.destroy(results);
+                        entry.* = null;
+                        progress = true;
+                        continue;
+                    },
+                };
+            }
             switch (outcome) {
                 .waiting => {},
                 .progress => progress = true,
-                .finished => {
+                .ended => |ended| {
+                    switch (ended) {
+                        .answer => |answer| complete(results, active, answer),
+                        .stopped => |sent| settleStop(active, sent),
+                    }
                     active.destroy(results);
                     entry.* = null;
                     progress = true;
@@ -145,114 +148,6 @@ pub const Calls = struct {
             active.destroy(results);
             entry.* = null;
         };
-    }
-};
-
-const Progress = enum { waiting, progress, finished };
-
-fn serviceHttp(http: *Running, results: tool_result.Results, active: *Active, now: u64) Progress {
-    const fd = http.fd();
-    if (fd >= 0 and now < http.deadlineMs()) {
-        var poll: std.c.pollfd = .{ .fd = fd, .events = http.events(), .revents = 0 };
-        if (std.c.poll(@ptrCast(&poll), 1, 0) == 0) return .waiting;
-    }
-    var ended: ?result_text.Ended = null;
-    if (http.requestSent()) {
-        ended = http.poll(now);
-    } else {
-        active.attempt.dispatch(.{ .http = http, .now = now, .ended = &ended }, struct {
-            fn send(context: anytype) !void {
-                context.ended.* = context.http.poll(context.now);
-            }
-        }.send) catch |err| {
-            switch (err) {
-                error.SupersededByControl => settleStop(active, http.requestSent()),
-                error.HostDispatchSuppressed => {},
-                else => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } }),
-            }
-            return .finished;
-        };
-    }
-    const finished = ended orelse return .waiting;
-    complete(results, active, finished);
-    return .finished;
-}
-
-const StdioCall = struct {
-    connection: *Connection,
-    ticket: Connection.Ticket,
-    server_name: []const u8,
-    timeout_ms: u64,
-    deadline_ms: u64,
-
-    const End = enum { connection, timeout, stop };
-
-    fn service(self: *StdioCall, results: tool_result.Results, active: *Active, now: u64) Progress {
-        if (self.settle(results, active, .connection)) return .finished;
-        if (now >= self.deadline_ms) {
-            self.connection.cancel(self.ticket, now);
-            const settled = self.settle(results, active, .timeout);
-            std.debug.assert(settled);
-            return .finished;
-        }
-        if (!self.connection.mayAdvanceCall(self.ticket)) return .waiting;
-        var fds = self.connection.pollfds();
-        const writable = for (&fds) |*fd| {
-            if (fd.fd < 0 or (fd.events & std.posix.POLL.OUT) == 0) continue;
-            break (std.posix.poll(@as(*[1]std.posix.pollfd, @ptrCast(fd)), 0) catch 0) > 0;
-        } else false;
-        if (!writable) return .waiting;
-        var written: Connection.WriteProgress = .blocked;
-        active.attempt.dispatch(.{ .call = self, .now = now, .written = &written }, struct {
-            fn send(context: anytype) !void {
-                context.written.* = context.call.connection.advanceCall(context.call.ticket, context.now);
-            }
-        }.send) catch |err| {
-            switch (err) {
-                error.SupersededByControl => self.stop(results, active, now),
-                error.HostDispatchSuppressed => {},
-                else => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } }),
-            }
-            return .finished;
-        };
-        if (self.settle(results, active, .connection)) return .finished;
-        return if (written == .blocked) .waiting else .progress;
-    }
-
-    fn settle(self: *StdioCall, results: tool_result.Results, active: *Active, end: End) bool {
-        const finished = self.connection.take(self.ticket) orelse return false;
-        switch (finished) {
-            .reply => |answer| {
-                var owned = answer;
-                defer owned.deinit();
-                const ending: result_text.Ending = if (owned.extent == .cut)
-                    .{ .oversized = owned.answer() }
-                else
-                    .{ .outcome = mcp_reply.readCallAnswer(owned.answer()) };
-                complete(results, active, .{ .server_name = self.server_name, .ended = ending });
-            },
-            .lost => |loss| {
-                const sent = loss.delivery == .possibly_sent;
-                if (end == .stop) {
-                    settleStop(active, sent);
-                    return true;
-                }
-                const ending: result_text.Ending = if (end == .timeout)
-                    .{ .timed_out = .{ .after_ms = self.timeout_ms, .sent = sent } }
-                else if (sent)
-                    .{ .lost = error.StdioConnectionLost }
-                else
-                    .{ .not_sent = error.StdioConnectionLost };
-                complete(results, active, .{ .server_name = self.server_name, .ended = ending });
-            },
-        }
-        return true;
-    }
-
-    fn stop(self: *StdioCall, results: tool_result.Results, active: *Active, now: u64) void {
-        self.connection.cancel(self.ticket, now);
-        const settled = self.settle(results, active, .stop);
-        std.debug.assert(settled);
     }
 };
 
@@ -407,61 +302,37 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
             .turn_id = turn.written(),
         },
     };
-    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-    const launched = switch (config.link()) {
-        .http => active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
-            .server = config.httpTarget() orelse return error.ServerUnavailable,
-            .client = server_settings.client,
-            .name = call.name,
-            .input_schema = call.input_schema,
-            .arguments = call.arguments,
-            .caller = call.caller,
-            .id = 1,
-            .server_name = config.name(),
-            .timeout_ms = input.timeout_ms,
-        } }, begin),
-        .connected => |connection| active.attempt.launch(.channel, now, .{
-            .active = active,
-            .call = call,
-            .connection = connection,
-            .server_name = config.name(),
-            .timeout_ms = input.timeout_ms,
-            .now = nowMs(results.io),
-        }, beginStdio),
+    const target: Running.Target = switch (config.link()) {
+        .http => .{ .http = config.httpTarget() orelse return error.ServerUnavailable },
+        .connected => |connection| .{ .stdio = connection },
         .probing, .unavailable => {
             const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{config.name()});
             settle(active, .spawn_failed, text);
             return;
         },
     };
+    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
+    const launched = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
+        .target = target,
+        .client = server_settings.client,
+        .name = call.name,
+        .input_schema = call.input_schema,
+        .arguments = call.arguments,
+        .caller = call.caller,
+        .id = 1,
+        .server_name = config.name(),
+        .timeout_ms = input.timeout_ms,
+    } }, begin);
     switch (launched) {
         .started => {},
         .authority, .handoff => |err| return err,
     }
 }
 
-fn beginStdio(context: anytype) !void {
-    const scratch = try context.active.arena.allocator().alloc(u8, context.call.arguments.len);
-    var writer: std.Io.Writer = .fixed(scratch);
-    _ = try call_arguments.writeForServer(&writer, context.call.input_schema, context.call.arguments);
-    const ticket = try context.connection.queue(.{ .call = .{
-        .name = context.call.name,
-        .arguments = writer.buffered(),
-        .caller = context.call.caller,
-    } });
-    context.active.call = .{ .stdio = .{
-        .connection = context.connection,
-        .ticket = ticket,
-        .server_name = context.server_name,
-        .timeout_ms = context.timeout_ms,
-        .deadline_ms = context.now +| context.timeout_ms,
-    } };
-}
-
 fn begin(context: anytype) !void {
-    context.active.call = .{ .http = undefined };
-    errdefer context.active.call = .none;
-    try context.active.call.http.start(context.results.allocator, context.input, nowMs(context.results.io));
+    context.active.running = @as(Running, undefined);
+    errdefer context.active.running = null;
+    try context.active.running.?.start(context.results.allocator, context.input, nowMs(context.results.io));
 }
 
 fn readContent(canonical: *store.Store, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {
@@ -756,7 +627,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
             if (case != .preparation and case != .unavailable) {
                 const active = calls.entries[0].?;
                 try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
-                try std.testing.expectEqual(@as(std.posix.fd_t, -1), active.call.http.fd());
+                try std.testing.expectEqual(@as(std.posix.fd_t, -1), active.running.?.fd());
                 try std.testing.expectError(error.DispatchPermitConsumed, execution_state.custody.consumeLaunchAuthority(active.attempt.token, .{ .action = active.attempt.binding }, std.Io.Clock.Timestamp.now(host.io, .awake)));
                 if (case == .shutdown) {
                     _ = host.lifecycle.advance(.stopping);
@@ -789,7 +660,7 @@ fn adapterTestInput(port: u16) Running.Input {
     var target = @import("http1").request.parseTarget("http://127.0.0.1:1/mcp") catch unreachable;
     target.port = port;
     return .{
-        .server = .{ .target = target, .bearer_token = "t" },
+        .target = .{ .http = .{ .target = target, .bearer_token = "t" } },
         .client = .{ .name = "rui", .version = "test" },
         .name = "search",
         .input_schema = "{\"properties\":{\"q\":{}}}",

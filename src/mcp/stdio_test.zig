@@ -93,7 +93,7 @@ fn expectReply(connection: *Connection, ticket: Connection.Ticket, expected: []c
     var completion = try take(connection, ticket);
     try testing.expect(completion == .reply);
     defer completion.reply.deinit();
-    try testing.expectEqual(reply.Extent.complete, completion.reply.extent);
+    try testing.expectEqual(Connection.FrameExtent.complete, completion.reply.extent);
     const decoded = try reply.readMessage(completion.reply.bytes, ticket.id);
     try testing.expectEqualStrings(expected, decoded.result);
 }
@@ -278,7 +278,7 @@ test "MCP stdio keeps definite replies and attributes an overlong prefix only to
             var outcome = try take(connection, second);
             defer if (outcome == .reply) outcome.reply.deinit();
             try testing.expect(outcome == .reply);
-            try testing.expectEqual(reply.Extent.cut, outcome.reply.extent);
+            try testing.expectEqual(Connection.FrameExtent.oversized, outcome.reply.extent);
             try testing.expectEqual(Connection.max_frame_bytes, outcome.reply.bytes.len);
             try testing.expectEqual(reply.Code.succeeded, reply.judgeCall(outcome.reply.answer()));
         } else try expectLoss(connection, second, .possibly_sent, .frame_too_large);
@@ -430,4 +430,80 @@ fn exerciseWrapperExit(mode: []const u8, generation: u64) !void {
     const stopped = try tmp.dir.readFileAlloc(testing.io, "status", testing.allocator, .limited(64));
     defer testing.allocator.free(stopped);
     try testing.expectEqualStrings("stopped", stopped);
+}
+
+const Running = @import("Running.zig");
+const result_text = @import("result_text.zig");
+
+fn runningInput(connection: *Connection, args: []const u8) Running.Input {
+    return .{
+        .target = .{ .stdio = connection },
+        .client = test_client,
+        .name = "hello",
+        .input_schema = "{\"properties\":{\"args\":{}}}",
+        .arguments = args,
+        .caller = caller,
+        .id = 7,
+        .server_name = "fixture",
+        .timeout_ms = 10_000,
+    };
+}
+
+test "MCP shared call settles unsent stop, partial stop, and a reply already received before stop" {
+    const connection = try begin(probe_script ++
+        \\IFS= read -r call && IFS= read -r list || exit 13
+        \\case "$call" in *'"id":3,"method":"tools/call"'*) ;; *) exit 14 ;; esac
+        \\case "$list" in *'"id":4,"method":"tools/list"'*) ;; *) exit 15 ;; esac
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"kept"}]}}'
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
+        \\wc -c >/dev/null
+    , null, 21);
+    defer connection.deinit();
+    try ready(connection);
+
+    var unsent: Running = undefined;
+    try unsent.start(testing.allocator, runningInput(connection, "{}"), 0);
+    defer unsent.deinit();
+    try testing.expectEqualDeep(Running.Ended{ .stopped = false }, unsent.step(0, .stop).ended);
+
+    var definite: Running = undefined;
+    try definite.start(testing.allocator, runningInput(connection, "{}"), 0);
+    defer definite.deinit();
+    try testing.expectEqual(Running.Step.progress, definite.step(0, .write));
+    // The list is behind the reply on stdout, so taking it proves the reply is latched.
+    try expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
+    const answered = definite.step(0, .stop).ended.answer.ended;
+    try testing.expectEqual(result_text.Code.succeeded, result_text.classify(answered));
+    try testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"kept\"}]", answered.outcome.result.content);
+
+    var partial: Running = undefined;
+    try partial.start(testing.allocator, runningInput(connection, large_call_args), 0);
+    defer partial.deinit();
+    try testing.expectEqual(Running.Step.progress, partial.step(0, .write));
+    try testing.expectEqualDeep(Running.Ended{ .stopped = true }, partial.step(0, .stop).ended);
+    try testing.expectEqualDeep(Connection.State{ .closed = .partial_cancel }, connection.state());
+    try testing.expect(!connection.hasTickets());
+}
+
+test "MCP shared call distinguishes stdio deadlines by delivery evidence" {
+    const connection = try begin(probe_script ++
+        \\IFS= read -r call && IFS= read -r cancel || exit 13
+        \\case "$call" in *'"id":3,"method":"tools/call"'*) ;; *) exit 14 ;; esac
+        \\case "$cancel" in *'"method":"notifications/cancelled"'*'"requestId":3'*) ;; *) exit 15 ;; esac
+        \\IFS= read -r list || exit 16
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
+    , null, 22);
+    defer connection.deinit();
+    try ready(connection);
+    for ([_]bool{ false, true }) |sent| {
+        var running: Running = undefined;
+        try running.start(testing.allocator, runningInput(connection, "{}"), 0);
+        defer running.deinit();
+        if (sent) try testing.expectEqual(Running.Step.progress, running.step(0, .write));
+        try testing.expectEqual(Running.Step.waiting, running.step(running.deadlineMs() - 1, .observe));
+        const expired = running.step(running.deadlineMs(), .observe).ended.answer.ended;
+        try testing.expectEqualDeep(result_text.Ending{ .timed_out = .{ .after_ms = 10_000, .sent = sent } }, expired);
+        try testing.expectEqual(if (sent) result_text.Code.indeterminate else .spawn_failed, result_text.classify(expired));
+    }
+    try expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
 }
