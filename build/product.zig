@@ -151,7 +151,7 @@ const BuildIdentity = struct {
 
 /// Both Linux PR actors use the same runtime and build configuration. Keep
 /// their executable identity in the separate object that the final link receives.
-fn addPrCli(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTransport) *std.Build.Step.Compile {
+fn addPrCli(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTransport, fast_backend: bool) *std.Build.Step.Compile {
     const core = b.addObject(.{
         .name = "rui-pr-core",
         .root_module = b.createModule(.{
@@ -161,10 +161,10 @@ fn addPrCli(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTrans
         }),
     });
     configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linkage = .pr_cli }, false, .ReleaseSafe);
-    return withX86Backend(core, true);
+    return withX86Backend(core, fast_backend);
 }
 
-fn addPrHost(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTransport) *std.Build.Step.Compile {
+fn addPrHost(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTransport, fast_backend: bool) *std.Build.Step.Compile {
     const core = b.addObject(.{
         .name = "rui-pr-host",
         .root_module = b.createModule(.{
@@ -174,14 +174,19 @@ fn addPrHost(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTran
         }),
     });
     configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linkage = .pr_host }, false, .ReleaseSafe);
-    return withX86Backend(core, true);
+    return withX86Backend(core, fast_backend);
 }
 
 pub fn addPrActors(b: *std.Build, target: std.Build.ResolvedTarget, transport: PinnedTransport) PrActors {
+    return addActors(b, target, transport, true);
+}
+
+pub fn addActors(b: *std.Build, target: std.Build.ResolvedTarget, transport: PinnedTransport, fast_backend: bool) PrActors {
     return .{
-        .cli = addPrCli(b, target, transport),
-        .host = addPrHost(b, target, transport),
+        .cli = addPrCli(b, target, transport, fast_backend),
+        .host = addPrHost(b, target, transport, fast_backend),
         .transport = transport,
+        .fast_backend = fast_backend,
     };
 }
 
@@ -189,6 +194,7 @@ pub const PrActors = struct {
     cli: *std.Build.Step.Compile,
     host: *std.Build.Step.Compile,
     transport: PinnedTransport,
+    fast_backend: bool,
 
     pub fn link(self: PrActors, b: *std.Build, name: []const u8, identity: BuildIdentity) *std.Build.Step.Compile {
         const target = self.cli.root_module.resolved_target.?;
@@ -231,7 +237,7 @@ pub const PrActors = struct {
             final.root_module.addObjectFile(self.transport.output.path(b, archive));
         final.root_module.linkSystemLibrary("pthread", .{});
         final.root_module.linkSystemLibrary("dl", .{});
-        return withX86Backend(final, true);
+        return withX86Backend(final, self.fast_backend);
     }
 };
 
