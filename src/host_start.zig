@@ -201,6 +201,7 @@ fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, v
         try hs.apply(settings, init.gpa, bytes, .file, checks, failure);
         document = try parse(gpa, bytes, failure);
     }
+    const prior_connections = lookup(document, "connections");
     var automatic_buffer: AutomaticBuffer = undefined;
     const automatic_set: []const protocol.Provider = if (!document.object.contains("providers")) automaticProviders(init, &automatic_buffer) else &.{};
     if (value) |given| {
@@ -239,12 +240,289 @@ fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, v
         }
         try editProviders(gpa, &document, path, null, automatic_set);
     }
+    if (std.mem.eql(u8, path, "connections")) {
+        const after = if (lookup(document, "connections")) |list| list.array.items else &.{};
+        if (prior_connections) |before| {
+            for (before.array.items) |item| {
+                const name = item.object.get("name").?.string;
+                if (connection_order.indexOf(after, name) == null) try retireConnection(gpa, &document, name);
+            }
+        }
+    }
+    const replacement = try encodeSaved(init, gpa, document, settings, failure);
+    if (std.mem.eql(u8, path, "connections")) try hs.checkServedConnections(settings, failure);
+    return replacement;
+}
+
+fn encodeSaved(init: std.process.Init, gpa: std.mem.Allocator, document: std.json.Value, settings: *hs.Settings, failure: *start_report.Failure) ![]const u8 {
     const bytes = try encoded(gpa, document);
     if (bytes.len > hs.max_document_bytes) return invalid(failure, "settings", "saved document exceeds the document byte bound");
     settings.deinit();
     try hs.apply(settings, init.gpa, bytes, .file, checks, failure);
     try detachedPaths(settings, failure);
     return bytes;
+}
+
+fn newConnectionKeyPath(init: std.process.Init, gpa: std.mem.Allocator, parent: []const u8, name: []const u8) ![]const u8 {
+    var random: [16]u8 = undefined;
+    try std.Io.randomSecure(init.io, &random);
+    return std.fmt.allocPrint(gpa, "{s}/.{s}-{s}.key", .{ parent, name, std.fmt.bytesToHex(random, .lower) });
+}
+
+pub const SavedRevision = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+pub const SavedConnection = struct {
+    name: served_connection.Name,
+    label: protocol.Bounded(served_connection.max_label_bytes),
+    revision: SavedRevision,
+};
+
+pub const SavedConnections = struct {
+    entries: [served_connection.max_list]SavedConnection = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const SavedConnections) []const SavedConnection {
+        return self.entries[0..self.len];
+    }
+};
+
+/// `dir` is the local Host settings directory selected by the caller.
+pub fn inspectSavedConnections(init: std.process.Init, dir: []const u8, failure: *start_report.Failure) !SavedConnections {
+    if (platform.resolveClientSelection(dir) == .mysql) return error.LocalSettingsRequired;
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const settings = try init.gpa.create(hs.Settings);
+    defer init.gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    _ = try saved(init, memory.allocator(), dir, settings, failure);
+    var result: SavedConnections = .{};
+    for (settings.connections.entries) |*entry| {
+        var row: SavedConnection = .{
+            .name = entry.value.name,
+            .label = .{},
+            .revision = try entryRevision(memory.allocator(), .{ .object = entry.document }),
+        };
+        try row.label.set(entry.value.label);
+        result.entries[result.len] = row;
+        result.len += 1;
+    }
+    return result;
+}
+
+pub const CredentialEdit = union(enum) {
+    keyless,
+    /// The caller owns and wipes the borrowed input. The transaction never adds it to JSON.
+    pasted_key: []const u8,
+    file: []const u8,
+    environment: []const u8,
+    command: []const u8,
+};
+
+pub const ConnectionPatch = struct {
+    label: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    credential: ?CredentialEdit = null,
+};
+
+pub const ConnectionChange = union(enum) {
+    add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit },
+    edit: struct { expected: SavedRevision, patch: ConnectionPatch },
+    remove: SavedRevision,
+};
+
+pub const PublicationCheck = struct {
+    name: served_connection.Name,
+    expected: union(enum) { entry: SavedRevision, retired },
+};
+
+pub const ConnectionPublication = union(enum) {
+    unchanged,
+    committed: PublicationCheck,
+    conflict: ?SavedRevision,
+    reserved,
+    unconfirmed: struct { check: PublicationCheck, cause: anyerror },
+    failed: struct { cause: anyerror, cleanup: anyerror },
+};
+
+pub fn editSavedConnection(init: std.process.Init, dir: []const u8, name: served_connection.Name, change: ConnectionChange, failure: *start_report.Failure) !ConnectionPublication {
+    return publishNamedConnection(init, dir, name, .{ .change = change }, failure, .{});
+}
+
+/// Recheck the attempted publication under the settings lock without replaying it.
+pub fn confirmSavedConnection(init: std.process.Init, dir: []const u8, check: PublicationCheck, failure: *start_report.Failure) !ConnectionPublication {
+    return publishNamedConnection(init, dir, check.name, .{ .confirm = check.expected }, failure, .{});
+}
+
+fn entryRevision(gpa: std.mem.Allocator, entry: std.json.Value) !SavedRevision {
+    var revision: SavedRevision = undefined;
+    std.crypto.hash.sha2.Sha256.hash(try encoded(gpa, entry), &revision, .{});
+    return revision;
+}
+
+fn retireConnection(gpa: std.mem.Allocator, document: *std.json.Value, name: []const u8) !void {
+    var reservations = lookup(document.*, "retiredConnections") orelse std.json.Value{ .array = .init(gpa) };
+    try reservations.array.append(.{ .string = name });
+    try put(gpa, document, "retiredConnections", reservations);
+}
+
+fn jsonValue(gpa: std.mem.Allocator, value: anytype, failure: *start_report.Failure) !std.json.Value {
+    return parse(gpa, try std.json.Stringify.valueAlloc(gpa, value, .{ .emit_null_optional_fields = false }), failure);
+}
+
+const NamedConnectionEdit = struct {
+    init: std.process.Init,
+    gpa: std.mem.Allocator,
+    directory: std.Io.Dir,
+    parent: []const u8,
+    name: served_connection.Name,
+    operation: Operation,
+    failure: *start_report.Failure,
+    fault: ConnectionFault,
+    outcome: ConnectionPublication = .unchanged,
+    key_file: ?[]const u8 = null,
+    staged: bool = false,
+
+    const Operation = union(enum) { change: ConnectionChange, confirm: @FieldType(PublicationCheck, "expected") };
+
+    fn apply(ctx: *@This(), current: ?[]const u8) !?[]const u8 {
+        const settings = try ctx.init.gpa.create(hs.Settings);
+        defer ctx.init.gpa.destroy(settings);
+        settings.* = .{};
+        defer settings.deinit();
+        var document: std.json.Value = .{ .object = .{} };
+        if (current) |bytes| {
+            try hs.apply(settings, ctx.init.gpa, bytes, .file, checks, ctx.failure);
+            document = try parse(ctx.gpa, bytes, ctx.failure);
+        }
+        const name = ctx.name.slice();
+        const retired = settings.retired_connections.contains(name);
+        var list = lookup(document, "connections") orelse std.json.Value{ .array = .init(ctx.gpa) };
+        const index = connection_order.indexOf(list.array.items, name);
+        const revision = if (index) |i| try entryRevision(ctx.gpa, list.array.items[i]) else null;
+        switch (ctx.operation) {
+            .confirm => |want| {
+                const matches_entry = switch (want) {
+                    .entry => |expected| revision != null and std.mem.eql(u8, &expected, &revision.?),
+                    .retired => revision == null and retired,
+                };
+                if (!matches_entry) {
+                    ctx.outcome = .{ .conflict = revision };
+                } else {
+                    const check: PublicationCheck = .{ .name = ctx.name, .expected = want };
+                    credentials.syncPrivateDirectory(ctx.directory) catch |cause| {
+                        ctx.outcome = .{ .unconfirmed = .{ .check = check, .cause = cause } };
+                        return null;
+                    };
+                    ctx.outcome = .{ .committed = check };
+                }
+                return null;
+            },
+            .change => |change| switch (change) {
+                .add => {
+                    if (revision != null) {
+                        ctx.outcome = .{ .conflict = revision };
+                        return null;
+                    }
+                    if (retired or std.meta.stringToEnum(protocol.Provider, name) != null) {
+                        ctx.outcome = .reserved;
+                        return null;
+                    }
+                },
+                .edit, .remove => {
+                    const expected = if (change == .edit) change.edit.expected else change.remove;
+                    if (revision == null or !std.mem.eql(u8, &expected, &revision.?)) {
+                        ctx.outcome = .{ .conflict = revision };
+                        return null;
+                    }
+                },
+            },
+        }
+        const change = ctx.operation.change;
+        const patch: ConnectionPatch = switch (change) {
+            .add => |add| .{ .label = add.label, .base_url = add.base_url, .credential = add.credential },
+            .edit => |edit| edit.patch,
+            .remove => .{},
+        };
+        var check: PublicationCheck = .{ .name = ctx.name, .expected = .retired };
+        if (change == .remove) {
+            _ = list.array.orderedRemove(index.?);
+            try retireConnection(ctx.gpa, &document, name);
+        } else {
+            const entry = if (index) |i| &list.array.items[i] else add: {
+                try list.array.append(try jsonValue(ctx.gpa, .{
+                    .name = name,
+                    .formats = .{.{ .family = "responses", .dialect = "openai-responses/2", .web_search = false }},
+                    .headers = &[_]std.json.Value{},
+                    .refusals = &[_]std.json.Value{},
+                    .assign = &[_]std.json.Value{},
+                    .models = .{ .list = "openai" },
+                }, ctx.failure));
+                break :add &list.array.items[list.array.items.len - 1];
+            };
+            if (patch.label) |label| try put(ctx.gpa, entry, "label", .{ .string = label });
+            if (patch.base_url) |base_url| try put(ctx.gpa, entry, "base_url", .{ .string = base_url });
+            if (patch.credential) |credential| try put(ctx.gpa, entry, "credential", try ctx.credentialValue(credential));
+            const next = try entryRevision(ctx.gpa, entry.*);
+            if (revision != null and std.mem.eql(u8, &next, &revision.?)) return null;
+            check.expected = .{ .entry = next };
+        }
+        try put(ctx.gpa, &document, "connections", list);
+        const replacement = try encodeSaved(ctx.init, ctx.gpa, document, settings, ctx.failure);
+        try hs.checkServedConnections(settings, ctx.failure);
+        if (ctx.key_file) |path| {
+            if (!try api_key.create(path, patch.credential.?.pasted_key, &ctx.staged, ctx.fault.key)) return error.PathAlreadyExists;
+        }
+        ctx.outcome = .{ .committed = check };
+        return replacement;
+    }
+
+    fn credentialValue(ctx: *@This(), credential: CredentialEdit) !std.json.Value {
+        if (credential == .keyless) return jsonValue(ctx.gpa, .{ .kind = "none" }, ctx.failure);
+        const source = switch (credential) {
+            .keyless => unreachable,
+            .pasted_key => |key| staged: {
+                if (!api_key.valid(key)) return error.InvalidApiKey;
+                const path = try newConnectionKeyPath(ctx.init, ctx.gpa, ctx.parent, ctx.name.slice());
+                ctx.key_file = path;
+                break :staged try jsonValue(ctx.gpa, .{ .kind = "file", .path = path }, ctx.failure);
+            },
+            .file => |path| try jsonValue(ctx.gpa, .{ .kind = "file", .path = path }, ctx.failure),
+            .environment => |env| try jsonValue(ctx.gpa, .{ .kind = "env", .name = env }, ctx.failure),
+            .command => |command| try jsonValue(ctx.gpa, .{ .kind = "command", .command = command }, ctx.failure),
+        };
+        return jsonValue(ctx.gpa, .{ .kind = "key", .placement = "bearer", .source = source }, ctx.failure);
+    }
+};
+
+fn publishNamedConnection(init: std.process.Init, dir: []const u8, name: served_connection.Name, operation: NamedConnectionEdit.Operation, failure: *start_report.Failure, fault: ConnectionFault) !ConnectionPublication {
+    if (platform.resolveClientSelection(dir) == .mysql) return error.LocalSettingsRequired;
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const gpa = memory.allocator();
+    const target = try savedPath(init, gpa, dir);
+    const parent = std.fs.path.dirname(target).?;
+    const directory_options: std.Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+    var directory = if (operation == .change and operation.change == .add)
+        try std.Io.Dir.cwd().createDirPathOpen(init.io, parent, .{ .permissions = .fromMode(0o700), .open_options = directory_options })
+    else
+        std.Io.Dir.cwd().openDir(init.io, parent, directory_options) catch |err| switch (err) {
+            error.FileNotFound => return .{ .conflict = null },
+            else => return err,
+        };
+    defer directory.close(init.io);
+    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    var edit: NamedConnectionEdit = .{ .init = init, .gpa = gpa, .directory = directory, .parent = parent, .name = name, .operation = operation, .failure = failure, .fault = fault };
+    const published = credentials.editPrivate(target, buffer, &edit, NamedConnectionEdit.apply, fault.document) catch |err| {
+        if (edit.staged) discardStagedKey(init, directory, edit.key_file.?, fault) catch |cleanup| return .{ .failed = .{ .cause = err, .cleanup = cleanup } };
+        return err;
+    };
+    return switch (published) {
+        .committed => edit.outcome,
+        .unconfirmed => |cause| .{ .unconfirmed = .{ .check = edit.outcome.committed, .cause = cause } },
+    };
 }
 
 pub const openai_endpoint = @import("provider_name.zig").api_endpoint;
@@ -266,6 +544,16 @@ pub fn saveConnection(init: std.process.Init, dir: []const u8, endpoint_edit: En
 
 const ConnectionFault = struct { key: ?credentials.PrivateFault = null, document: ?credentials.PrivateFault = null, cleanup: ?anyerror = null, cleanup_sync: ?anyerror = null };
 
+fn discardStagedKey(init: std.process.Init, directory: std.Io.Dir, path: []const u8, fault: ConnectionFault) !void {
+    if (fault.cleanup) |cause| return cause;
+    std.Io.Dir.cwd().deleteFile(init.io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    if (fault.cleanup_sync) |cause| return cause;
+    try credentials.syncPrivateDirectory(directory);
+}
+
 fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edit: EndpointEdit, key: ConnectionKey, model: []const u8, publish: *const fn () bool, fault: ConnectionFault) !ConnectionSave {
     if (key == .provided and !api_key.valid(key.provided)) return error.InvalidApiKey;
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
@@ -283,9 +571,7 @@ fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edi
     const parent = std.fs.path.dirname(target).?;
     var directory = try std.Io.Dir.cwd().createDirPathOpen(init.io, parent, .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true } });
     defer directory.close(init.io);
-    var random: [16]u8 = undefined;
-    try std.Io.randomSecure(init.io, &random);
-    const key_file = try std.fmt.allocPrint(gpa, "{s}/.openai-{s}.key", .{ parent, std.fmt.bytesToHex(random, .lower) });
+    const key_file = try newConnectionKeyPath(init, gpa, parent, "openai");
     var connection: Connection = .{};
     try connection.endpoint.set(endpoint);
     try connection.key_file.set(key_file);
@@ -324,6 +610,7 @@ fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edi
                     try matchConnectionSource(ctx.init, ctx.key.existing, ctx.endpoint, entry);
                 }
             }
+            if (settings.retired_connections.contains("openai")) return error.ConnectionSuperseded;
             if (automatic) try defaultProviders(ctx.init, settings, &failure);
             const key_bytes = switch (ctx.key) {
                 .provided => |value| value,
@@ -342,10 +629,8 @@ fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edi
                 },
             };
             try putOpenAiConnection(ctx.gpa, &document, ctx.endpoint, ctx.key_file, &failure);
-            const bytes = try encoded(ctx.gpa, document);
-            if (bytes.len > hs.max_document_bytes) return error.SettingsInvalid;
-            settings.deinit();
-            try hs.apply(settings, ctx.init.gpa, bytes, .file, checks, &failure);
+            const bytes = try encodeSaved(ctx.init, ctx.gpa, document, settings, &failure);
+            try hs.checkServedConnections(settings, &failure);
             if (std.Io.Dir.cwd().statFile(ctx.init.io, ctx.key_file, .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
@@ -362,15 +647,9 @@ fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edi
     const publication = credentials.editPrivate(target, buffer, &edit, Edit.apply, fault.document) catch |err| {
         var cleanup_error: ?anyerror = null;
         if (edit.staged) {
-            if (fault.cleanup) |cleanup| cleanup_error = cleanup else std.Io.Dir.cwd().deleteFile(init.io, key_file) catch |cleanup| switch (cleanup) {
-                error.FileNotFound => {},
-                else => cleanup_error = cleanup,
+            discardStagedKey(init, directory, key_file, fault) catch |cause| {
+                cleanup_error = cause;
             };
-            if (cleanup_error == null) {
-                if (fault.cleanup_sync) |cause| cleanup_error = cause else credentials.syncPrivateDirectory(directory) catch |cause| {
-                    cleanup_error = cause;
-                };
-            }
         }
         if (edit.staged) return .{ .failed = .{ .cause = err, .cleanup = if (cleanup_error) |cause| .{ .cause = cause, .key_file = connection.key_file } else null } };
         return err;
@@ -560,6 +839,9 @@ pub fn inspectConnections(init: std.process.Init, dir: []const u8, readiness: *p
     const parsed = try cli_args.Command.host_serve.definition().parse(&.{}, init.arena.allocator(), &problem);
     var failure: start_report.Failure = undefined;
     try fillAt(init, &parsed, dir, settings, &failure);
+    for (@import("provider_route.zig").built_in_names) |name| {
+        if (settings.retired_connections.contains(name.slice())) readiness.set(name, .missing);
+    }
     for (settings.connections.entries) |*entry| {
         const served = &entry.value;
         readiness.set(served.name, connectionReadiness(init, served));
@@ -647,7 +929,10 @@ pub fn showSaved(init: std.process.Init, dir: []const u8, out: *std.Io.Writer, f
     settings.* = .{};
     defer settings.deinit();
     const document = try saved(init, memory.allocator(), dir, settings, failure);
-    if (!document.object.contains("providers")) try defaultProviders(init, settings, failure);
+    if (!document.object.contains("providers")) {
+        try defaultProviders(init, settings, failure);
+        suppressRetiredProviders(settings);
+    }
     try hs.write(settings, out);
     try out.writeByte('\n');
 }
@@ -875,10 +1160,18 @@ fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []
 }
 
 fn supersedeProviders(settings: *hs.Settings) void {
+    suppressRetiredProviders(settings);
     for (settings.connections.entries) |*entry| {
         inline for (std.enums.values(protocol.Provider)) |named| {
             if (std.mem.eql(u8, entry.value.name.slice(), @tagName(named))) @field(settings.providers.entries, @tagName(named)) = null;
         }
+    }
+}
+
+fn suppressRetiredProviders(settings: *hs.Settings) void {
+    inline for (std.enums.values(protocol.Provider)) |provider| {
+        const name = @tagName(provider);
+        if (settings.retired_connections.contains(name)) @field(settings.providers.entries, name) = null;
     }
 }
 
@@ -1617,6 +1910,246 @@ test "moving a saved connection rewrites host.json in order, and says when it ca
     try std.testing.expect(std.mem.indexOf(u8, moved_bytes, "\"alpha\"").? < std.mem.indexOf(u8, moved_bytes, "\"beta\"").?);
 }
 
+test "named settings edits preserve order and raw fields, and conflict only on the addressed entry" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &host_path);
+    var failure: start_report.Failure = undefined;
+    const alpha = served_connection.Name.parse("alpha").?;
+    const beta = served_connection.Name.parse("beta").?;
+    const add: ConnectionChange = .{ .add = .{ .label = "Beta", .base_url = "http://localhost:42069/v1", .credential = .keyless } };
+    const raw_alpha =
+        \\[{
+        \\ "name":"alpha", "label":"Alpha", "base_url":"https://example.test/v1",
+        \\ "credential":{"kind":"key","source":{"kind":"command","command":"exit 1"},"placement":"bearer"},
+        \\ "formats":[{"family":"responses","dialect":"openai-responses/3","path":"/custom","web_search":true}],
+        \\ "headers":[{"name":"x-team","from":{"kind":"literal","value":"ops"}}],
+        \\ "refusals":[{"status":403,"body_contains":"denied","means":"refused_for_access"}],
+        \\ "assign":[], "models":{"list":"openai","allow":["sample"]}
+        \\}]
+    ;
+    try savedEdit(init, dir, "connections", raw_alpha, &failure);
+    const initial = try inspectSavedConnections(init, dir, &failure);
+    const alpha_revision = initial.slice()[0].revision;
+    const added = try editSavedConnection(init, dir, beta, add, &failure);
+    try std.testing.expectEqual(.committed, std.meta.activeTag(added));
+    const duplicate = try editSavedConnection(init, dir, beta, add, &failure);
+    try std.testing.expectEqual(added.committed.expected.entry, duplicate.conflict.?);
+    try savedEdit(init, dir, "execution.activeCapacity", "7", &failure);
+    _ = try moveSavedConnection(init, dir, "beta", .up, &failure);
+    const patch: ConnectionChange = .{ .edit = .{ .expected = alpha_revision, .patch = .{ .label = "Alpha renamed" } } };
+    const edited = try editSavedConnection(init, dir, alpha, patch, &failure);
+    try std.testing.expectEqual(.committed, std.meta.activeTag(edited));
+    const stale = try editSavedConnection(init, dir, alpha, patch, &failure);
+    try std.testing.expectEqual(edited.committed.expected.entry, stale.conflict.?);
+    const stale_remove = try editSavedConnection(init, dir, alpha, .{ .remove = alpha_revision }, &failure);
+    try std.testing.expectEqual(stale.conflict, stale_remove.conflict);
+    const current = try inspectSavedConnections(init, dir, &failure);
+    try std.testing.expectEqual(beta, current.slice()[0].name);
+    try std.testing.expectEqual(added.committed.expected.entry, current.slice()[0].revision);
+    try std.testing.expectEqual(alpha, current.slice()[1].name);
+    try std.testing.expectEqualStrings("Alpha renamed", current.slice()[1].label.slice());
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const doc = try saved(init, arena.allocator(), dir, settings, &failure);
+    try std.testing.expectEqual(@as(usize, 7), settings.execution.active_capacity.value);
+    var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
+    try put(arena.allocator(), &expected, "label", .{ .string = "Alpha renamed" });
+    try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[1]);
+
+    // The CLI can replace the whole list. An older form then conflicts with that entry.
+    const cli_alpha = try std.mem.replaceOwned(u8, arena.allocator(), raw_alpha, "Alpha", "CLI Alpha");
+    try savedEdit(init, dir, "connections", cli_alpha, &failure);
+    const stale_after_cli = try editSavedConnection(init, dir, alpha, .{ .remove = edited.committed.expected.entry }, &failure);
+    const after_cli = try inspectSavedConnections(init, dir, &failure);
+    try std.testing.expectEqual(after_cli.slice()[0].revision, stale_after_cli.conflict.?);
+    try std.testing.expectEqualStrings("CLI Alpha", after_cli.slice()[0].label.slice());
+    try std.testing.expectEqual(.reserved, std.meta.activeTag(try editSavedConnection(init, dir, beta, add, &failure)));
+}
+
+test "named settings publication serializes simultaneous CLI and entry edits" {
+    const Worker = struct {
+        init: std.process.Init,
+        dir: []const u8,
+        start: *std.Io.Event,
+        job: union(enum) { cli, change: ConnectionChange },
+        result: anyerror!ConnectionPublication = .unchanged,
+        fn run(self: *@This()) void {
+            self.start.waitUncancelable(self.init.io);
+            var failure: start_report.Failure = undefined;
+            self.result = switch (self.job) {
+                .cli => run_cli: {
+                    savedEdit(self.init, self.dir, "execution.activeCapacity", "3", &failure) catch |err| break :run_cli err;
+                    break :run_cli .unchanged;
+                },
+                .change => |change| editSavedConnection(self.init, self.dir, served_connection.Name.parse("alpha").?, change, &failure),
+            };
+        }
+    };
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const name = served_connection.Name.parse("alpha").?;
+    const add: ConnectionChange = .{ .add = .{ .label = "Alpha", .base_url = "http://localhost/v1", .credential = .keyless } };
+    const first = try editSavedConnection(init, dir, name, add, &failure);
+    const revision = first.committed.expected.entry;
+    var start: std.Io.Event = .unset;
+    var workers = [_]Worker{
+        .{ .init = init, .dir = dir, .start = &start, .job = .cli },
+        .{ .init = init, .dir = dir, .start = &start, .job = .{ .change = .{ .edit = .{ .expected = revision, .patch = .{ .label = "First" } } } } },
+        .{ .init = init, .dir = dir, .start = &start, .job = .{ .change = .{ .edit = .{ .expected = revision, .patch = .{ .label = "Second" } } } } },
+    };
+    var threads: [workers.len]std.Thread = undefined;
+    var started: usize = 0;
+    errdefer {
+        start.set(init.io);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&threads, &workers) |*thread, *worker| {
+        thread.* = try std.Thread.spawn(.{}, Worker.run, .{worker});
+        started += 1;
+    }
+    start.set(init.io);
+    for (threads) |thread| thread.join();
+    started = 0;
+    _ = try workers[0].result;
+    const one = try workers[1].result;
+    const two = try workers[2].result;
+    try std.testing.expect((one == .committed and two == .conflict) or (one == .conflict and two == .committed));
+    const winner = if (one == .committed) one.committed else two.committed;
+    const loser = if (one == .conflict) one.conflict else two.conflict;
+    try std.testing.expectEqual(winner.expected.entry, loser.?);
+    const rows = try inspectSavedConnections(init, dir, &failure);
+    try std.testing.expectEqual(winner.expected.entry, rows.slice()[0].revision);
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    _ = try saved(init, arena.allocator(), dir, settings, &failure);
+    try std.testing.expectEqual(@as(usize, 3), settings.execution.active_capacity.value);
+}
+
+test "named settings keeps private key generations across uncertain publication and removal" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const name = served_connection.Name.parse("private").?;
+    const key = "test-pasted-key-unique";
+    const add: NamedConnectionEdit.Operation = .{ .change = .{ .add = .{ .label = "Private", .base_url = "https://example.test/v1", .credential = .{ .pasted_key = key } } } };
+    try std.testing.expectError(error.InjectedCredentialWriteFailure, publishNamedConnection(init, dir, name, add, &failure, .{ .document = .write }));
+    const empty = try inspectSavedConnections(init, dir, &failure);
+    try std.testing.expectEqual(@as(usize, 0), empty.slice().len);
+    const uncertain = try publishNamedConnection(init, dir, name, add, &failure, .{ .document = .directory_sync });
+    try std.testing.expectEqual(.unconfirmed, std.meta.activeTag(uncertain));
+    const confirmed = try confirmSavedConnection(init, dir, uncertain.unconfirmed.check, &failure);
+    try std.testing.expectEqual(.committed, std.meta.activeTag(confirmed));
+    const target = try savedPath(init, arena.allocator(), dir);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, target, arena.allocator(), .limited(hs.max_document_bytes));
+    try std.testing.expect(std.mem.indexOf(u8, bytes, key) == null);
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    _ = try saved(init, arena.allocator(), dir, settings, &failure);
+    const file = settings.connections.entries[0].value.credential.key.source.file;
+    var stored: api_key.Key = .{};
+    defer stored.wipe();
+    try std.testing.expect(try api_key.read(file, &stored));
+    try std.testing.expectEqualStrings(key, stored.slice());
+    const removed = try publishNamedConnection(init, dir, name, .{ .change = .{ .remove = confirmed.committed.expected.entry } }, &failure, .{ .document = .directory_sync });
+    try std.testing.expectEqual(.unconfirmed, std.meta.activeTag(removed));
+    const settled = try confirmSavedConnection(init, dir, removed.unconfirmed.check, &failure);
+    try std.testing.expectEqual(.retired, std.meta.activeTag(settled.committed.expected));
+    const superseded = try confirmSavedConnection(init, dir, uncertain.unconfirmed.check, &failure);
+    try std.testing.expectEqual(@as(?SavedRevision, null), superseded.conflict);
+    try std.testing.expect(try api_key.read(file, &stored));
+    try std.testing.expectEqual(.reserved, std.meta.activeTag(try publishNamedConnection(init, dir, name, add, &failure, .{})));
+    try std.testing.expectError(error.SettingsInvalid, savedEdit(init, dir, "connections", try encoded(arena.allocator(), lookup(try parse(arena.allocator(), bytes, &failure), "connections").?), &failure));
+}
+
+test "named settings retirement suppresses shadowed OpenAI across the frozen settings handoff" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const name = served_connection.Name.parse("openai").?;
+    try env.put("HOME", dir);
+    const gate = struct {
+        fn yes() bool {
+            return true;
+        }
+    };
+    const saved_key = try saveConnection(init, dir, .{ .base = "https://example.test/v1" }, .{ .provided = "test-key" }, "test-model", gate.yes);
+    try std.testing.expectEqual(.saved, std.meta.activeTag(saved_key));
+    try env.put("RUI_OPENAI_KEY_FILE", saved_key.saved.key_file.slice());
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var before = try freezeStart(init, .{ .dir = dir }, settings, &failure);
+    defer before.deinit(gpa);
+    settings.deinit();
+    try intakeFrozen(init, before.bytes, dir, settings, &failure);
+    try std.testing.expectEqual(name, settings.connections.entries[0].value.name);
+    const rows = try inspectSavedConnections(init, dir, &failure);
+    const removed = try editSavedConnection(init, dir, name, .{ .remove = rows.slice()[0].revision }, &failure);
+    try std.testing.expectEqual(.committed, std.meta.activeTag(removed));
+    var readiness = provider_selection.Readinesses.initFill(.configured);
+    try inspectConnections(init, dir, &readiness);
+    try std.testing.expectEqual(.missing, readiness.get(name));
+    for ([_]?[]const u8{ null, "{\"openai\":{},\"codex\":{}}" }) |providers_value| {
+        if (providers_value) |value| try savedEdit(init, dir, "providers", value, &failure);
+        settings.deinit();
+        var frame = try freezeStart(init, .{ .dir = dir }, settings, &failure);
+        defer frame.deinit(gpa);
+        settings.deinit();
+        const intent = try decodeStart(init, frame.bytes, dir, settings, &failure);
+        try finishSources(init, settings, intent, &failure);
+        try std.testing.expectEqual(@as(usize, 0), settings.connections.entries.len);
+        try std.testing.expect(settings.providers.entries.openai == null);
+        try std.testing.expect(settings.providers.entries.codex != null);
+    }
+    // An administrator can explicitly restore this name. CLI removal reserves it again.
+    try savedEdit(init, dir, "retiredConnections", "[]", &failure);
+    const connection = try openAiConnectionText(arena.allocator(), saved_key.saved.endpoint.slice(), saved_key.saved.key_file.slice());
+    const list = try std.fmt.allocPrint(arena.allocator(), "[{s}]", .{connection});
+    try savedEdit(init, dir, "connections", list, &failure);
+    try savedEdit(init, dir, "connections", null, &failure);
+    try std.testing.expectError(error.SettingsInvalid, savedEdit(init, dir, "connections", list, &failure));
+}
+
 test "Host start saved edits below providers materialize the automatic set and only providers replaces it" {
     const gpa = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(gpa);
@@ -2014,7 +2547,9 @@ pub fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Setting
 }
 
 pub fn finishSources(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
+    try hs.checkRetiredConnections(settings, failure);
     if (intent == .automatic) try defaultProviders(init, settings, failure);
+    suppressRetiredProviders(settings);
 }
 
 pub const Cwd = struct {
