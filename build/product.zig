@@ -15,11 +15,12 @@ pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled:
 /// direct imports. Their contents fingerprint the generated table (src/store/rsql_table.zig): an edit
 /// to any of them makes every statement and schema value miss until tests/ci/rsql_table.py regenerates it.
 pub const rsql_table_inputs = [_][]const u8{
-    "src/store/rsql.zig",       "src/store/schema.zig",                 "src/provider_name.zig",    "src/change_ring.zig",
-    "src/session_settings.zig", "src/store_path.zig",                   "src/store_id.zig",         "src/tool_name.zig",
-    "src/bounded.zig",          "src/tool_record.zig",                  "src/prefix_seal.zig",      "src/retry_policy.zig",
-    "src/turn_policy.zig",      "src/store/domain/model_admission.zig", "src/store/sqlite.zig",     "src/store/mysql_literal.zig",
-    "src/outcome_code.zig",     "src/store/catalog.zig",                "src/store/rules/rule.zig",
+    "src/store/rsql.zig",                "src/store/schema.zig",                 "src/provider_name.zig",    "src/change_ring.zig",
+    "src/session_settings.zig",          "src/store_path.zig",                   "src/store_id.zig",         "src/tool_name.zig",
+    "src/bounded.zig",                   "src/tool_record.zig",                  "src/prefix_seal.zig",      "src/retry_policy.zig",
+    "src/turn_policy.zig",               "src/store/domain/model_admission.zig", "src/store/sqlite.zig",     "src/store/mysql_literal.zig",
+    "src/outcome_code.zig",              "src/store/catalog.zig",                "src/store/rules/rule.zig", "src/store/domain/obligation_projection.zig",
+    "src/store/domain/session_link.zig",
 };
 
 /// The Store format number declared in src/store/schema.zig, read as text: importing schema.zig

@@ -307,7 +307,13 @@ pub const ReadSpec = struct {
 };
 pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect };
 
-/// Whether the write can change a table input to the Session obligation projection.
+const obligation_reads = switch (parse(@import("domain/obligation_projection.zig").projection_sql)) {
+    .accepted => |projection| projection,
+    .refused => |message| @compileError(message),
+};
+
+/// Read the projection's real table sources, including its CTE bodies and subqueries.
+/// Match column names conservatively across those tables to include unqualified reads.
 fn changesObligationInputs(comptime statement: Statement) bool {
     const table = switch (statement) {
         .insert => |insert| insert.table,
@@ -315,26 +321,17 @@ fn changesObligationInputs(comptime statement: Statement) bool {
         .delete => |delete| delete.table,
         .select => return false,
     };
-    const projected_fields = .{
-        .session = .{ "session_ref", "parent_ref" },
-        .session_admission = .{ "session_ref", "admission_id", "turn_id", "admitted_at" },
-        .turn = .{ "turn_id", "session_ref", "first_admission_id", "outcome_code" },
-        .session_stop = .{ "session_ref", "admission_cutoff" },
-        .session_forward = .{ "target_ref", "child_ref", "kind", "source_id", "position", "message_delivered" },
-        .action_operation = .{ "action_id", "parent_operation_id" },
-        .model_operation = .{ "operation_id", "turn_id" },
-    };
-    inline for (@typeInfo(@TypeOf(projected_fields)).@"struct".field_names) |name| {
-        if (std.mem.eql(u8, table, name)) {
-            if (statement != .update) return true;
-            inline for (@field(projected_fields, name)) |column| {
-                for (statement.update.assigned) |assigned| {
-                    if (std.mem.eql(u8, assigned, column)) return true;
-                }
+    if (obligation_reads.implicit_reads) return true;
+    for (obligation_reads.queries) |query| for (query.sources) |source| {
+        if (source.defined or !std.ascii.eqlIgnoreCase(source.table, table)) continue;
+        if (statement != .update) return true;
+        for (obligation_reads.columns) |column| {
+            for (statement.update.assigned) |assigned| {
+                if (std.ascii.eqlIgnoreCase(assigned, column.name)) return true;
             }
-            return false;
         }
-    }
+        return false;
+    };
     return false;
 }
 
@@ -778,6 +775,8 @@ fn parseAs(comptime sql: []const u8, comptime fixture: bool) Checked {
             .uses_now = p.uses_now,
             .compounds = p.compounds,
             .queries = p.queries,
+            .columns = p.columns,
+            .implicit_reads = p.implicit_reads,
         } };
     }
 }
@@ -890,6 +889,8 @@ const Parsed = struct {
     uses_now: bool,
     compounds: usize,
     queries: []const Query,
+    columns: []const Column,
+    implicit_reads: bool,
 };
 
 const Query = struct { id: usize, parent: ?usize, sources: []const Source, where: ?Expr };
@@ -1044,6 +1045,7 @@ const Parser = struct {
     scope: ?usize = null,
     next_query: usize = 0,
     columns: []const Column = &.{},
+    implicit_reads: bool = false,
     bytes_columns: []const []const u8 = &.{},
     fixture: bool = false,
 
@@ -1495,6 +1497,8 @@ const Parser = struct {
     }
 
     fn marker(p: *Parser) Refused!Expr {
+        // Expression markers can expand to reads that do not occur in the parsed text.
+        p.implicit_reads = true;
         const written = p.next().text;
         const marker_name = written[1..];
         if (std.mem.eql(u8, marker_name, "now")) {
@@ -3032,6 +3036,23 @@ test "a typed DELETE builds only into tests (D202)" {
     try std.testing.expectEqual(@as(?[]const u8, null), comptime deleteError(parsed.statement, true));
     const update = comptime accepted(.write, "UPDATE content SET private=1 WHERE content_id=?1", struct { content_id: u64 }, void, false);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime deleteError(update.statement, false));
+}
+
+test "obligation invalidation follows the projection's reads" {
+    const changes = .{
+        "UPDATE session SET parent_ref=?1 WHERE session_ref=?2",
+        "UPDATE turn SET outcome_code=?1 WHERE turn_id=?2",
+        "UPDATE session_admission SET admitted_at=?1 WHERE admission_id=?2",
+        "UPDATE session_forward SET message_delivered=1 WHERE target_ref=?1",
+        "DELETE FROM session_stop WHERE session_ref=?1",
+    };
+    const neutral = .{
+        "UPDATE session SET next_position=?1 WHERE session_ref=?2",
+        "UPDATE action_operation SET background_position=?1 WHERE action_id=?2",
+        "DELETE FROM content WHERE content_id=?1",
+    };
+    inline for (changes) |sql| try std.testing.expect(comptime changesObligationInputs(parse(sql).accepted.statement));
+    inline for (neutral) |sql| try std.testing.expect(!comptime changesObligationInputs(parse(sql).accepted.statement));
 }
 
 test "a statement calls only the functions every engine spells, by argument count, and no CAST" {
