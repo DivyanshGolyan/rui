@@ -303,6 +303,8 @@ test "positional I/O errors retain provenance across the whole domain" {
 }
 
 test "functional cores stay within the core boundary" {
+    // Each Core builds an import allowlist from the full inventory.
+    @setEvalBranchQuota(8 * cores.len * cores.len);
     var previous: ?[]const u8 = null;
     inline for (cores) |core| {
         if (previous) |path| {
@@ -328,7 +330,6 @@ test "functional cores stay within the core boundary" {
 }
 
 fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
-    @setEvalBranchQuota(100_000);
     const directory = importer[0..if (std.mem.lastIndexOfScalar(u8, importer, '/')) |slash| slash + 1 else 0];
     var up: []const u8 = "";
     for (0..std.mem.count(u8, directory, "/")) |_| up = up ++ "../";

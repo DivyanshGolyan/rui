@@ -350,7 +350,7 @@ test "recurring timer drops a tick at full backlog and resumes on a later interv
     defer fixture.close();
     try fixture.background();
     const interval = &fixture.calls.entries[0].?.interval;
-    const capacity = @import("store/domain/action_value.zig").max_pending;
+    const capacity = TestFixture.testing.action_value_backlog_limit;
     for (0..capacity) |_| try std.testing.expect(fixture.advance(interval.next_due));
     const full_due = interval.next_due;
     try std.testing.expect(!fixture.advance(full_due));
