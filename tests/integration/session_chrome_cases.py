@@ -849,7 +849,7 @@ def configure_receipt_case():
                 fixture.wait_for(lambda: len(attempts) == 1, "first original Configure")
                 a = json.loads(attempts[0])["key"]
                 assert draft_visible(failed), failed
-                # The unconfirmed choice reopens as an edit after the notice; Esc before it opens only cancels the pending open.
+                # The unconfirmed choice reopens as an edit after the notice; an Esc before then closes the hidden choice and draws nothing.
                 settled = chrome.frame(master, b"", lambda frame: "gpt-6.1-terra · high" in frame and "Effort" in conversation_text(frame)
                                        and footer(frame).endswith("enter edit · esc close"))
                 closed = chrome.frame(master, b"\x1b", lambda frame: "Effort" not in conversation_text(frame))
