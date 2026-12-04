@@ -42,7 +42,11 @@ def restore_original(destination):
                 fixture_tar.unlink()
                 receipts.append(receipt)
     artifacts.verify(receipts)
+    release = release_original(destination)
+    artifacts.install_release_actor(release, artifacts.roots()["binaries"], True)
 
+
+def release_original(destination):
     with artifacts.verified_zip(RELEASE, name="rui-linux-x86_64") as (archive, _):
         version, = [match[1] for name in archive.namelist()
                     if (match := re.fullmatch(r"rui-(0\.\d+\.\d+)-linux-x86_64\.tar\.gz", name))]
@@ -54,7 +58,7 @@ def restore_original(destination):
                 shutil.copyfileobj(source, target)
     release = release_under_test.extract("linux-x86_64", version, SHA, destination)
     release_under_test.linux_debug_file(release)
-    artifacts.install_release_actor(release, artifacts.roots()["binaries"], True)
+    return release
 
 
 def command(argv, *, log=None):
@@ -77,44 +81,76 @@ def case_results(log):
         r"^([\w-]+) (passed|failed): exit=(\d+) elapsed=", log.read_text(), re.MULTILINE))
 
 
-def main():
-    selector = Path(sys.argv[1]).resolve()
-    scratch = Path(os.environ["RUNNER_TEMP"]) / "caller-replay"
-    scratch.mkdir()
-    package_dir = scratch / "release"
-    package_dir.mkdir()
+def original_artifact(operation, package_dir):
     print("Original artifact acquisition", flush=True)
     start = time.monotonic()
     # Reuse the production archive verification on the pinned historical run.
     saved = {key: os.environ[key] for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}
     os.environ.update(GITHUB_RUN_ID=RUN, GITHUB_RUN_ATTEMPT="3")
     try:
-        artifacts.clear()
-        restore_original(package_dir)
+        result = operation(package_dir)
     finally:
         os.environ.update(saved)
     print(f"Original artifact acquisition elapsed={time.monotonic() - start:.3f}s", flush=True)
+    return result
 
-    paths = artifacts.roots()
-    binary_dir = paths["binaries"]
+
+def configured_plan(selector, binary_dir, part):
     release = binary_dir / artifacts.RELEASE_EXECUTABLE
-    prepare_status, configure_time = command(["zig", "build", "--fetch=all"])
-    if prepare_status:
-        raise SystemExit(prepare_status)
-    options = [f"-Dci-artifacts={binary_dir}", f"-Drui-under-test={release}", "-Dcheck-part=execution",
-               "-Dfull-execution=processes"]
+    options = [f"-Dci-artifacts={binary_dir}", f"-Drui-under-test={release}", f"-Dcheck-part={part}"]
+    if part == "execution":
+        options.append("-Dfull-execution=processes")
     graph = subprocess.check_output(["zig", "build", "check-full", *options, "--print-configuration-path"], text=True).strip()
     plan = [json.loads(line) for line in subprocess.check_output(["zig", "run", str(selector), "--", graph], text=True).splitlines()]
-    if len(plan) != 4 or sum(step["test_protocol"] for step in plan) != 1:
-        raise ValueError("Expected formatting, the OS test executable, the renderer allocation check and the process harness")
+    steps, units, inputs = {"callers": (2, 0, 11), "execution": (4, 1, 13)}[part]
+    if len(plan) != steps or sum(step["test_protocol"] for step in plan) != units:
+        raise ValueError(f"Unexpected {part} steps")
     expected_paths = set()
     for step in plan:
         for argument in step["argv"]:
             path = Path(argument.split("=", 1)[-1])
             if path.parent == binary_dir:
                 expected_paths.add(path.name)
-    if release.name not in expected_paths or len(expected_paths) != 13:
-        raise ValueError(f"Unexpected execution input inventory: {sorted(expected_paths)}")
+    if release.name not in expected_paths or len(expected_paths) != inputs:
+        raise ValueError(f"Unexpected {part} input inventory: {sorted(expected_paths)}")
+    return options, plan, expected_paths
+
+
+def execute_plan(plan, direct_log):
+    direct_time = 0
+    direct = 0
+    unit_results = []
+    for index, step in enumerate(plan):
+        argv = step["argv"]
+        if step["test_protocol"]:
+            result = store_shards.execute(argv[0], argv[1:], os.environ.copy(), 300,
+                                          "execution OS unit tests", test_timeout=300)
+            store_shards.report(result)
+            unit_results = result.tests
+            direct |= result.status
+            direct_time += result.seconds
+        else:
+            status, elapsed = command(argv, log=direct_log if index == len(plan) - 1 else None)
+            direct |= status
+            direct_time += elapsed
+    return direct, direct_time, unit_results
+
+
+def main():
+    selector = Path(sys.argv[1]).resolve()
+    scratch = Path(os.environ["RUNNER_TEMP"]) / "caller-replay"
+    scratch.mkdir()
+    package_dir = scratch / "release"
+    package_dir.mkdir()
+    artifacts.clear()
+    original_artifact(restore_original, package_dir)
+    paths = artifacts.roots()
+    binary_dir = paths["binaries"]
+    prepare_status, configure_time = command(["zig", "build", "--fetch=all"])
+    if prepare_status:
+        raise SystemExit(prepare_status)
+    options, plan, expected_paths = configured_plan(selector, binary_dir, "execution")
+    release = binary_dir / artifacts.RELEASE_EXECUTABLE
     debug = release.with_name(release_under_test.LINUX_DEBUG_FILE)
     if debug.is_file():
         expected_paths.add(debug.name)
@@ -135,22 +171,7 @@ def main():
                 tar.add(binary_dir / name, arcname=name, recursive=False)
         print(f"Slim fixture archive (measured locally): {thin_archive.stat().st_size} bytes", flush=True)
         direct_log = scratch / "direct.log"
-        direct_time = 0
-        direct = 0
-        unit_results = []
-        for index, step in enumerate(plan):
-            argv = step["argv"]
-            if step["test_protocol"]:
-                result = store_shards.execute(argv[0], argv[1:], os.environ.copy(), 300,
-                                              "execution OS unit tests", test_timeout=300)
-                store_shards.report(result)
-                unit_results = result.tests
-                direct |= result.status
-                direct_time += result.seconds
-            else:
-                status, elapsed = command(argv, log=direct_log if index == len(plan) - 1 else None)
-                direct |= status
-                direct_time += elapsed
+        direct, direct_time, unit_results = execute_plan(plan, direct_log)
         cases = case_results(original_log)
         same_cases = bool(cases) and cases == case_results(direct_log)
         counts = re.search(r"(\d+)/(\d+) tests passed", original_log.read_text())
