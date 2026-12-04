@@ -12,6 +12,7 @@ Scanning the full custody array is an algorithm choice, not a ban on bounded ind
 Cross-Session winner order is not public.
 Approval, retry and restart preserve identity, authorization, deadlines and allowance, not scheduling rank.
 Discovery uses bounded storage queries, not per-Session resident tasks, and needs no SQLite watcher.
+Within a kind, try the oldest eligible identity first.
 A circular pointer that forgets skipped kinds does not satisfy the four-kind preference order.
 
 An eligible candidate is eventually admitted under sustained competition, given a healthy continuing Host, satisfied prerequisites, recurring matching capacity and finite effects that retire.

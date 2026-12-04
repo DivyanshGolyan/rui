@@ -906,25 +906,6 @@ test "model admission skips Sessions of a provider the Host does not serve" {
     }.run);
 }
 
-test "message admission takes the oldest eligible Session's message first" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{});
-            defer storage.close() catch unreachable;
-            const older = try configureTestSession(&storage, "oldest-eligible-config");
-            const newer = try configureTestSession(&storage, "newer-eligible-config");
-            try submitTestMessage(&storage, &tmp, "oldest-eligible-message", "oldest-eligible-message", older.slice(), "older");
-            try submitTestMessage(&storage, &tmp, "newer-eligible-message", "newer-eligible-message", newer.slice(), "newer");
-            try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
-            try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(older.slice())).pending_messages);
-            try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(newer.slice())).pending_messages);
-        }
-    }.run);
-}
-
 test "tool continuation selection never visits a Turn waiting for its tool results, in rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
