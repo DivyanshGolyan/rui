@@ -1,391 +1,55 @@
-name: On-demand macOS qualification
+name: Compare Apple Silicon unit compiler backends
 on:
-  workflow_call:
-    inputs:
-      ref:
-        type: string
-        required: true
-      suite:
-        type: string
-        default: native
-      platform:
-        type: string
-        default: macos
   workflow_dispatch:
-    inputs:
-      ref:
-        description: Rui branch, tag or commit to qualify (resolved once for every job)
-        required: true
-        default: main
-        type: string
-      suite:
-        description: Existing suites, one isolated job per target or full-check partition
-        required: true
-        default: footprint
-        type: choice
-        options: [footprint, resources, native, all]
-      witness:
-        description: Replay one named native fixture instead of a qualification suite
-        type: choice
-        default: none
-        options: [none, configure-current, configure-receipt, dispatch-retention]
-      promotion_run:
-        description: Optional Actions run ID with the exact main Promote artifacts for this ref
-        type: string
-        default: ''
-
 permissions:
   contents: read
   actions: read
-
-# Requested refs execute their own setup/build code, but must not publish
-# caches into the dispatching workflow's trusted ref. Tokens enforce this cap.
 cache-mode: read
-
-concurrency:
-  group: qualification-${{ inputs.platform || 'macos' }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.witness || 'none' }}-${{ inputs.promotion_run }}
-  cancel-in-progress: true
-
 jobs:
-  witness:
-    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' && contains(fromJSON('["configure-current","configure-receipt","dispatch-retention"]'), inputs.witness) }}
-    name: macOS ${{ inputs.witness }} diagnostic replay
+  compare:
+    if: ${{ github.ref == 'refs/heads/codex/ci-macos-unit-backend-proof-20261204' }}
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 42
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ inputs.promotion_run != '' }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: Stage the workflow's artifact verifier
-        if: ${{ inputs.promotion_run != '' }}
-        run: cp tests/ci/native_witness_inputs.py tests/ci/build_artifact.py "$RUNNER_TEMP/"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
         with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - name: Record the native runner and exact candidate
+          targets: '["test-native", "test-store"]'
+          check-part: execution
+          cold: 'true'
+          reuse-release-maker: 'true'
+          publish-caches: 'false'
+      - name: Compare complete Store and native unit gates
+        env:
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/unit-backend-failures
         run: |
           set -euo pipefail
           test "$(uname -s)/$(uname -m)" = Darwin/arm64
-          echo "RUI_FAILURE_ARTIFACTS=$RUNNER_TEMP/native-witness-failures" >> "$GITHUB_ENV"
-          printf 'Named native diagnostic on %s, image %s %s\n' \
-            "$(git rev-parse HEAD)" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Restore the exact Promote actor and any required screen observer
-        if: ${{ inputs.promotion_run != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PROMOTION_RUN: ${{ inputs.promotion_run }}
-          WITNESS: ${{ inputs.witness }}
-        run: PYTHONPATH=tests/ci python3 -B "$RUNNER_TEMP/native_witness_inputs.py" "$PROMOTION_RUN" "$RUNNER_TEMP/witness-inputs" --witness "$WITNESS"
-      - name: Install the native fixture's pinned Python packages
-        if: ${{ inputs.promotion_run != '' }}
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/witness-python"
-          "$RUNNER_TEMP/witness-python/bin/pip" install --retries 1 -r tests/integration/requirements.txt
-          echo "$RUNNER_TEMP/witness-python/bin" >> "$GITHUB_PATH"
-      - uses: ./.github/actions/setup
-        if: ${{ inputs.promotion_run == '' }}
+          git rev-parse HEAD
+          zig version
+          printf 'Image %s %s\n' "$ImageOS" "$ImageVersion"
+          # Warm the shared native dependencies before measuring either compiler.
+          zig build ci-dependency-seed -Dcpu=baseline --summary all
+          for arm in native llvm; do
+            prefix="$RUNNER_TEMP/$arm"
+            if [ "$arm" = native ]; then export RUI_PROBE_MACOS_NATIVE_UNITS=1; else unset RUI_PROBE_MACOS_NATIVE_UNITS; fi
+            { /usr/bin/time -p zig build ci-build -Dci-targets=check-full -Dci-part=unit \
+                --prefix "$prefix" --summary all; } 2>&1 | tee "$RUNNER_TEMP/$arm-compile.log"
+            unset RUI_PROBE_MACOS_NATIVE_UNITS
+            { /usr/bin/time -p python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units \
+              --ci-artifacts "$prefix/bin"; } 2>&1 | tee "$RUNNER_TEMP/$arm-run.log"
+            ls -lh "$prefix/bin"
+          done
+      - name: Retain the paired logs and any recorded failure
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          targets: ${{ inputs.witness == 'dispatch-retention' && '["dispatch-retention-integration"]' || '["human-cli-integration"]' }}
-          cache-part: compiled
-          publish-caches: 'false'
-          reuse-screen-observer: 'true'
-      - name: Build the named fixture inputs on the replay worker
-        if: ${{ inputs.promotion_run == '' }}
-        env:
-          WITNESS: ${{ inputs.witness }}
-        run: |
-          python3 -B - <<'PY'
-          import os
-          import sys
-          sys.path.insert(0, "tests/ci")
-          from build_artifact import build, refuse_stale_table
-          refuse_stale_table()
-          target = "dispatch-retention-integration" if os.environ["WITNESS"] == "dispatch-retention" else "human-cli-integration"
-          build([target])
-          PY
-      - name: Run the named fixture
-        env:
-          WITNESS: ${{ inputs.witness }}
-          ARCHIVED: ${{ inputs.promotion_run != '' }}
-        run: |
-          set -euo pipefail
-          bins="$RUNNER_TEMP/rui-compiled-build/bin"
-          actor="$bins/rui-release-safe-check"
-          if [ "$ARCHIVED" = true ]; then
-            bins="$RUNNER_TEMP/witness-inputs"
-            actor="$bins/rui"
-          fi
-          "$actor" --version
-          if [ "$WITNESS" = dispatch-retention ]; then
-            python3 -B tests/integration/dispatch_integration.py "$actor" failed-response-retention
-            exit 0
-          fi
-          export RUI_TEST_GHOSTTY_VT="$bins/libghostty-vt.dylib"
-          test -r "$RUI_TEST_GHOSTTY_VT"
-          python3 -B - "$actor" "$WITNESS" <<'PY'
-          import sys
-          sys.path.insert(0, "tests/integration")
-          witness = sys.argv.pop()
-          import host_process
-          import session_chrome_cases
-          cases = {"configure-current": "configure_refresh_case", "configure-receipt": "configure_receipt_case"}
-          host_process.enter()
-          getattr(session_chrome_cases, cases[witness])()
-          PY
-      - name: Retain bounded counterexample evidence
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: native-witness-failure-${{ github.run_attempt }}
-          path: ${{ env.RUI_FAILURE_ARTIFACTS }}
-          retention-days: 3
+          name: macos-unit-backends
+          path: |
+            ${{ runner.temp }}/*-compile.log
+            ${{ runner.temp }}/*-run.log
+            ${{ runner.temp }}/unit-backend-failures
           if-no-files-found: ignore
-  plan:
-    if: ${{ !github.event.repository.private && !contains(fromJSON('["configure-current","configure-receipt","dispatch-retention"]'), inputs.witness) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      sha: ${{ steps.plan.outputs.sha }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      platform: ${{ steps.plan.outputs.platform }}
-      targets: ${{ steps.plan.outputs.targets }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - id: plan
-        env:
-          SUITE: ${{ inputs.suite }}
-          PLATFORM: ${{ inputs.platform || 'macos' }}
-        run: |
-          set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
-          python3 tests/ci/qualification.py --suite "$SUITE" --platform "$PLATFORM" > matrix.json
-          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          rows = json.load(open('matrix.json'))['include']
-          targets = {target for row in rows for target in row['targets']}
-          if any(row['resource'] for row in rows):
-              targets.add('measurement-check')
-          print('targets=' + json.dumps(sorted(targets)))
-          PY
-  compile:
-    needs: plan
-    runs-on: ${{ needs.plan.outputs.platform == 'linux' && 'ubuntu-24.04' || 'macos-15' }}
-    # A cold macos-15 compile of the native suite overran 15 minutes (run
-    # 42817865735). The budget is unchanged: this job already compiles every
-    # selected part in one run, so check.yml's macos_build rise does not apply.
-    timeout-minutes: ${{ needs.plan.outputs.platform == 'linux' && 15 || 60 }}
-    outputs:
-      artifact: ${{ steps.publish.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          publish-caches: 'false'
-          targets: ${{ needs.plan.outputs.targets }}
-          check-part: compiled
-      - name: Compile selected gates once, never test acceptance
-        env:
-          TARGETS: ${{ needs.plan.outputs.targets }}
-        run: python3 -B tests/ci/build_artifact.py build "$TARGETS"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: publish
-        with:
-          name: compiled-${{ needs.plan.outputs.platform }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rui-compiled
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
-  qualify:
-    needs: [plan, compile]
-    name: ${{ needs.plan.outputs.platform }} / ${{ matrix.name }}
-    runs-on: ${{ needs.plan.outputs.platform == 'linux' && 'ubuntu-24.04' || 'macos-15' }}
-    # The macOS plan emits one row that replaces three 30-minute rows, so it takes
-    # 60 minutes, matching check.yml's macos_suites job.
-    timeout-minutes: ${{ needs.plan.outputs.platform == 'linux' && 30 || 60 }}
-    strategy:
-      # Linux shards run in parallel; the single macOS row runs alone on its Mac.
-      fail-fast: false
-      max-parallel: ${{ needs.plan.outputs.platform == 'linux' && 10 || 1 }}
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    steps:
-      - name: Select runner-owned evidence directories
-        run: |
-          echo "EVIDENCE=$RUNNER_TEMP/qualification-evidence" >> "$GITHUB_ENV"
-          echo "RUI_FAILURE_ARTIFACTS=$RUNNER_TEMP/qualification-evidence/failures" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          persist-credentials: false
-      - name: Record the actual VM and source before setup
-        env:
-          REQUESTED_REF: ${{ inputs.ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-          TARGETS: ${{ toJSON(matrix.targets) }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$EVIDENCE"
-          {
-            printf 'requested_ref=%s\nworkflow_sha=%s\ntargets=%s\n' "$REQUESTED_REF" "$WORKFLOW_SHA" "$TARGETS"
-            git rev-parse HEAD
-            git status --porcelain
-            uname -a
-            if [ "$(uname -s)" = Darwin ]; then
-              sw_vers
-              sysctl hw.model hw.ncpu hw.memsize
-              sysctl vm.swapusage
-              memory_pressure
-              xcodebuild -version
-              xcrun --sdk macosx --show-sdk-version
-              test "$(uname -m)" = arm64
-            else
-              nproc
-              free -m
-              test "$(uname -m)" = x86_64
-            fi
-            df -h "${TMPDIR:-/tmp}"
-            ulimit -a
-          } | tee "$EVIDENCE/environment.txt"
-          echo "Tested SHA $(git rev-parse HEAD); hosted $(uname -s)/$(uname -m). VM-specific resource evidence, not personal-machine or pacing equivalence." >> "$GITHUB_STEP_SUMMARY"
-      - uses: ./.github/actions/setup
-        id: setup
-        with:
-          publish-caches: 'false'
-          targets: ${{ toJSON(matrix.targets) }}
-          compiled: 'true'
-      - name: Verify the successful producer's compiled artifact
-        env:
-          TARGETS: ${{ needs.plan.outputs.targets }}
-          ARTIFACT_ID: ${{ needs.compile.outputs.artifact }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID"
-      - name: Record the compiler used by every suite
-        run: zig version | tee "$EVIDENCE/zig-version.txt"
-      - name: Existing measurement setup and tests
-        id: measurement
-        if: ${{ matrix.resource }}
-        run: |
-          set -euo pipefail
-          { zig version; go version; shasum -a 256 tests/qualification/go.mod tests/qualification/go.sum; } | tee "$EVIDENCE/toolchains.txt"
-          GOTOOLCHAIN=local go -C tests/qualification mod download
-          zig build measurement-check -Dci-artifacts=.zig-cache/o/ci-compiled -j2 --summary all 2>&1 | tee "$EVIDENCE/measurement-check.log"
-      - name: Execute the existing gates without changing their verdicts
-        id: gates
-        env:
-          TARGETS: ${{ toJSON(matrix.targets) }}
-          PART: ${{ matrix.part }}
-          RESOURCE: ${{ matrix.resource }}
-          ARGS: ${{ toJSON(matrix.args) }}
-        run: |
-          set -euo pipefail
-          if [ "$RESOURCE" = true ]; then
-            target=$(python3 -c 'import json,os; print(json.loads(os.environ["TARGETS"])[0])')
-            trap 'cat "$EVIDENCE/build.log" >&2' EXIT
-            # This existing runner publishes a summary plus compressed evidence
-            # to files instead of stdout; keep both under the upload directory.
-            if [ "$target" = measure-execution-service ]; then
-              zig build "$target" -Dci-artifacts=.zig-cache/o/ci-compiled -j2 --summary all -- --output "$EVIDENCE/result.json" 2> "$EVIDENCE/build.log" | tee "$EVIDENCE/runner.log"
-            else
-              python3 - <<'PY' 2> "$EVIDENCE/build.log" | tee "$EVIDENCE/result.json"
-          import json, os, subprocess
-          target = json.loads(os.environ['TARGETS'])[0]
-          args = json.loads(os.environ['ARGS'])
-          command = ['zig', 'build', target, '-Dci-artifacts=.zig-cache/o/ci-compiled', '-j2', '--summary', 'all']
-          raise SystemExit(subprocess.call(command + (['--', *args] if args else [])))
-          PY
-            fi
-          else
-            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$PART" --ci-artifacts .zig-cache/o/ci-compiled 2>&1 | tee "$EVIDENCE/gates.log"
-          fi
-      - name: Retain raw measurement diagnostics, never Stores or payload files
-        id: retention
-        if: ${{ always() && matrix.resource }}
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib, re, shutil, stat, tempfile
-          destination = pathlib.Path(os.environ['EVIDENCE'])
-          destination.mkdir(parents=True, exist_ok=True)
-          receipt = {'copied': [], 'omitted': [], 'limits': '4 MiB/file, 64 MiB total'}
-          remaining = 64 * 1024 * 1024
-          # Only fixture-created roots and known diagnostic labels. Do not upload
-          # whole temporary trees: they also contain Store, HOME and result data.
-          labels = re.compile(r'(?:.*footprint.*\.(?:txt|json)(?:\.[a-z-]+\.json|\.json)?|host-(?:heap|vmmap)\.txt|(?:controller-)?facts\.jsonl)')
-          parents = {pathlib.Path('/private/tmp').resolve(), pathlib.Path(tempfile.gettempdir()).resolve()}
-          roots = sorted({root for parent in parents for root in parent.glob('rui-*')})
-          for root in roots:
-              if root.is_symlink() or not root.is_dir():
-                  continue
-              for directory, children, names in os.walk(root, followlinks=False):
-                  children[:] = [n for n in children if not (pathlib.Path(directory, n).is_symlink()
-                      or any(word in n.lower() for word in ('store', 'home', 'credential', 'scratch', 'auth')))]
-                  for name in sorted(names):
-                      if not labels.fullmatch(name):
-                          continue
-                      source = pathlib.Path(directory, name)
-                      info = source.lstat()
-                      if not stat.S_ISREG(info.st_mode):
-                          continue
-                      relative = pathlib.Path('raw', root.name, source.relative_to(root))
-                      if info.st_size > min(4 * 1024 * 1024, remaining):
-                          receipt['omitted'].append(str(relative))
-                          continue
-                      target = destination / relative
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      shutil.copyfile(source, target)
-                      remaining -= info.st_size
-                      receipt['copied'].append(str(relative))
-          (destination / 'retention.json').write_text(json.dumps(receipt, indent=2))
-          PY
-          if [ "$(uname -s)" = Darwin ]; then
-            { sysctl vm.swapusage; memory_pressure; df -h /private/tmp; } > "$EVIDENCE/environment-after.txt"
-          else
-            { free -m; df -h /tmp; } > "$EVIDENCE/environment-after.txt"
-          fi
-      - name: Retain setup's actual native-tool identity even if setup failed
-        if: ${{ always() }}
-        run: |
-          mkdir -p "$EVIDENCE"
-          if [ -f "$RUNNER_TEMP/rui-native-tools.txt" ]; then
-            cp "$RUNNER_TEMP/rui-native-tools.txt" "$EVIDENCE/native-tools.txt"
-          fi
-      - name: Upload evidence even after a failed qualification
-        id: evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ needs.plan.outputs.platform }}-${{ matrix.name }}-${{ needs.plan.outputs.sha }}-${{ github.run_attempt }}
-          path: ${{ env.EVIDENCE }}
           retention-days: 3
-          if-no-files-found: warn
-      - name: Summarize outcome and evidence
-        if: ${{ always() }}
-        env:
-          NAME: ${{ matrix.name }}
-          PART: ${{ matrix.part }}
-          SETUP: ${{ steps.setup.outcome }}
-          MEASUREMENT: ${{ steps.measurement.outcome }}
-          GATES: ${{ steps.gates.outcome }}
-          RETENTION: ${{ steps.retention.outcome }}
-          ARTIFACT: ${{ steps.evidence.outputs.artifact-url }}
-        run: |
-          python3 - <<'PY'
-          import os
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              print(f"\n### {os.environ['NAME']} (partition {os.environ['PART']})", file=output)
-              for key in ('SETUP', 'MEASUREMENT', 'GATES', 'RETENTION'):
-                  print(f"- {key.lower()}: {os.environ[key] or 'unavailable'}", file=output)
-              artifact = os.environ['ARTIFACT']
-              print(f'\n[Evidence (expires after three days)]({artifact})' if artifact else '\nArtifact unavailable.', file=output)
-              print('\nInspect the failed step and retained diagnostics before rerunning. A skipped gate or missing measurement is not acceptance; hosted measurements describe this VM only.', file=output)
-          PY

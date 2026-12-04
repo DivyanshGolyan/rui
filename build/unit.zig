@@ -150,6 +150,8 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     } else null;
     const native_step = b.step(root(.native).target, "Run non-Store unit tests");
     const store_step = b.step(root(.store).target, "Run Store unit tests");
+    const probe_native_arm = target.result.os.tag == .macos and target.result.cpu.arch == .aarch64 and
+        b.graph.environ_map.get("RUI_PROBE_MACOS_NATIVE_UNITS") != null;
     for (tests, identities) |*entry, identity| {
         const unit_runner: ?std.Build.LazyPath = if (test_filters.len == 0) runner: {
             const generate = b.addSystemCommand(&.{ "python3", "-B" });
@@ -168,7 +170,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .max_rss = darwin.unitMaxRss(test_filters.len, target),
             // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
             // so that one compile takes the default backend; rsql_table.py reads only its exports.
-            .use_llvm = if (target.result.cpu.arch == .x86_64 and !collecting_store) false else null,
+            .use_llvm = if ((target.result.cpu.arch == .x86_64 or probe_native_arm) and !collecting_store) false else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
