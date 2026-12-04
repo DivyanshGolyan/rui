@@ -307,11 +307,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     defer if (input == .paste_end) {
         self.pasting = false;
     };
-    const before = self.focus;
-    self.focus.edit();
     const outcome = panel_editor.event(&self.editor, input, self.pasting, &self.failure);
+    if (outcome != .submit) switch (input) {
+        .key_press, .paste_start, .paste_end => self.focus.edit(),
+        else => {},
+    };
     if (outcome == .submit) {
-        self.focus = before;
         try self.pick(ctx);
     } else if (outcome == .append or outcome == .redraw) {
         switch (step.edit(self.focus.selected(), self.menu.entries, self.context())) {
@@ -472,8 +473,16 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         .{ .entries = &listed, .text = "model", .row = true, .expected = "model-listed" },
         .{ .entries = &listed, .text = "unlisted-id", .row = true, .expected = "unlisted-id" },
         .{ .entries = &listed, .text = "", .row = false, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "", .row = true, .expected = "model-listed" },
     };
-    for (cases) |case| {
+    const notifications = [_][]const vxfw.Event{
+        &.{},
+        &.{.focus_in},
+        &.{.focus_out},
+        &.{ .focus_out, .focus_in },
+        &.{ .mouse_enter, .mouse_leave },
+    };
+    for (cases) |case| for (notifications) |sequence| {
         var fixture: SourceFixture = .{ .menu = .{ .entries = case.entries } };
         var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = SourceFixture.pickModel } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -483,16 +492,17 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         choice.openStartup(.{ .context = &fixture, .read = SourceFixture.read }, provider);
         _ = try choice.field(0).value_widget.?.draw(draw_ctx);
         _ = try choice.widget().draw(draw_ctx);
-        for ([_]vxfw.Event{ .focus_in, .focus_out, .focus_in }) |focus_event| {
-            try choice.widget().handleEvent(&ctx, focus_event);
-            try std.testing.expect(!ctx.consume_event);
-        }
         for (case.text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
         if (case.row) try press(&choice, &ctx, vaxis.Key.down);
+        for (sequence) |focus_event| {
+            ctx.consume_event = false;
+            try choice.widget().handleEvent(&ctx, focus_event);
+            if (focus_event == .focus_in or focus_event == .focus_out) try std.testing.expect(!ctx.consume_event);
+        }
         try press(&choice, &ctx, vaxis.Key.enter);
         try std.testing.expectEqualStrings(case.expected, fixture.picked.slice());
         try std.testing.expectEqual(case.expected.len == 0, choice.active);
-    }
+    };
 }
 
 test "SUI-185 a model choice uses the inputs it was last given, all of them at once" {
