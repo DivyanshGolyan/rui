@@ -243,40 +243,113 @@ pub const SavedConnection = struct {
     name: served_connection.Name,
     label: protocol.Bounded(served_connection.max_label_bytes),
     revision: SavedRevision,
+    credential: SavedCredentialKind,
 };
 
 pub const SavedConnections = struct {
     entries: [served_connection.max_list]SavedConnection = undefined,
     len: usize = 0,
+    retired: [@FieldType(hs.Settings, "retired_connections").max]served_connection.Name = undefined,
+    retired_len: usize = 0,
 
     pub fn slice(self: *const SavedConnections) []const SavedConnection {
         return self.entries[0..self.len];
+    }
+
+    pub fn isRetired(self: *const SavedConnections, name: served_connection.Name) bool {
+        for (self.retired[0..self.retired_len]) |reserved| {
+            if (reserved.eql(name)) return true;
+        }
+        return false;
     }
 };
 
 /// `dir` is the local Host settings directory selected by the caller.
 pub fn inspectSavedConnections(init: std.process.Init, dir: []const u8, failure: *start_report.Failure) !SavedConnections {
-    if (platform.resolveClientSelection(dir) == .mysql) return invalid(failure, "settings", "a local Host settings directory is required");
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
-    const settings = try init.gpa.create(hs.Settings);
-    defer init.gpa.destroy(settings);
-    settings.* = .{};
+    const scratch = memory.allocator();
+    const settings = try readSavedConnectionSettings(init, dir, scratch, failure);
     defer settings.deinit();
-    _ = try saved(init, memory.allocator(), dir, settings, failure);
     var result: SavedConnections = .{};
+    for (settings.retired_connections.entries, 0..) |name, i| {
+        result.retired[i] = served_connection.Name.parse(name).?;
+    }
+    result.retired_len = settings.retired_connections.entries.len;
     for (settings.connections.entries) |*entry| {
         var row: SavedConnection = .{
             .name = entry.value.name,
             .label = .{},
-            .revision = try entryRevision(memory.allocator(), .{ .object = entry.document }),
+            .revision = try entryRevision(scratch, .{ .object = entry.document }),
+            .credential = .fromAccess(entry.value.access()),
         };
         try row.label.set(entry.value.label);
         result.entries[result.len] = row;
         result.len += 1;
     }
     return result;
+}
+
+pub const SavedCredentialKind = enum {
+    keyless,
+    key,
+    sign_in,
+
+    fn fromAccess(access: served_connection.Connection.Access) SavedCredentialKind {
+        return switch (access) {
+            .none => .keyless,
+            .key => .key,
+            .sign_in => .sign_in,
+        };
+    }
+};
+
+pub const SavedConnectionDetail = struct {
+    name: served_connection.Name,
+    label: []const u8,
+    base_url: []const u8,
+    revision: SavedRevision,
+    credential: SavedCredentialKind,
+
+    pub fn deinit(self: *SavedConnectionDetail, allocator: std.mem.Allocator) void {
+        allocator.free(self.label);
+        allocator.free(self.base_url);
+        self.* = undefined;
+    }
+};
+
+/// Returns editable fields and their revision from one private settings read.
+pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: served_connection.Name, allocator: std.mem.Allocator, failure: *start_report.Failure) !?SavedConnectionDetail {
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    const settings = try readSavedConnectionSettings(init, dir, scratch, failure);
+    defer settings.deinit();
+    for (settings.connections.entries) |*entry| {
+        if (!entry.value.name.eql(name)) continue;
+        const revision = try entryRevision(scratch, .{ .object = entry.document });
+        const label = try allocator.dupe(u8, entry.value.label);
+        errdefer allocator.free(label);
+        return .{
+            .name = name,
+            .label = label,
+            .base_url = try allocator.dupe(u8, entry.value.base_url),
+            .revision = revision,
+            .credential = .fromAccess(entry.value.access()),
+        };
+    }
+    return null;
+}
+
+fn readSavedConnectionSettings(init: std.process.Init, dir: []const u8, scratch: std.mem.Allocator, failure: *start_report.Failure) !*hs.Settings {
+    if (platform.resolveClientSelection(dir) == .mysql) return invalid(failure, "settings", "a local Host settings directory is required");
+    const settings = try scratch.create(hs.Settings);
+    settings.* = .{};
+    errdefer settings.deinit();
+    _ = try saved(init, scratch, dir, settings, failure);
+    return settings;
 }
 
 pub const CredentialEdit = union(enum) {
@@ -2007,6 +2080,65 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     try std.testing.expectEqual(.reserved, std.meta.activeTag(try editSavedConnection(init, dir, beta, add, &failure)));
 }
 
+test "saved connection detail is safe to read offline and carries the entry revision" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const name = served_connection.Name.parse("local-endpoint").?;
+    try std.testing.expectEqual(null, try inspectSavedConnection(init, dir, name, gpa, &failure));
+    const added = try editSavedConnection(init, dir, name, .{ .add = .{
+        .label = "Command endpoint",
+        .base_url = "https://example.test/v1",
+        .credential = .{ .command = "exit 1" },
+    } }, &failure);
+    var before = (try inspectSavedConnection(init, dir, name, gpa, &failure)).?;
+    defer before.deinit(gpa);
+    try std.testing.expectEqual(name, before.name);
+    try std.testing.expectEqual(.key, before.credential);
+    try std.testing.expectEqual(added.committed.expected.entry, before.revision);
+    const edited = try editSavedConnection(init, dir, name, .{ .edit = .{
+        .expected = before.revision,
+        .patch = .{ .label = "Local endpoint", .base_url = "http://localhost:42069/v1", .credential = .keyless },
+    } }, &failure);
+    const rows = try inspectSavedConnections(init, dir, &failure);
+    var after = (try inspectSavedConnection(init, dir, name, gpa, &failure)).?;
+    defer after.deinit(gpa);
+    try std.testing.expectEqualStrings("Command endpoint", before.label);
+    try std.testing.expectEqualStrings("https://example.test/v1", before.base_url);
+    try std.testing.expectEqualStrings(rows.slice()[0].label.slice(), after.label);
+    try std.testing.expectEqualStrings("http://localhost:42069/v1", after.base_url);
+    try std.testing.expectEqual(.keyless, after.credential);
+    try std.testing.expectEqual(rows.slice()[0].credential, after.credential);
+    try std.testing.expectEqual(edited.committed.expected.entry, after.revision);
+    try std.testing.expectEqual(rows.slice()[0].revision, after.revision);
+    try std.testing.expect(!rows.isRetired(name));
+    try std.testing.expectEqual(after.revision, (try editSavedConnection(init, dir, name, .{ .remove = before.revision }, &failure)).conflict.?);
+
+    const managed =
+        \\[{
+        \\ "name":"team", "label":"Team", "base_url":"https://chatgpt.com/backend-api/codex",
+        \\ "credential":{"kind":"openai-device","client_id":"app_x","audience":"https://chatgpt.com/backend-api/codex"},
+        \\ "formats":[{"family":"responses","dialect":"openai-responses/2","web_search":false}],
+        \\ "headers":[], "refusals":[], "assign":[], "models":{"list":"catalog"}
+        \\}]
+    ;
+    try savedEdit(init, dir, "connections", managed, &failure);
+    const managed_rows = try inspectSavedConnections(init, dir, &failure);
+    var managed_detail = (try inspectSavedConnection(init, dir, managed_rows.slice()[0].name, gpa, &failure)).?;
+    defer managed_detail.deinit(gpa);
+    try std.testing.expectEqual(.sign_in, managed_rows.slice()[0].credential);
+    try std.testing.expectEqual(managed_rows.slice()[0].credential, managed_detail.credential);
+    try std.testing.expect(managed_rows.isRetired(name));
+}
+
 test "named settings publication serializes simultaneous CLI and entry edits" {
     const Worker = struct {
         init: std.process.Init,
@@ -2161,8 +2293,14 @@ test "named settings retirement suppresses shadowed OpenAI across the frozen set
     try intakeFrozen(init, before.bytes, dir, settings, &failure);
     try std.testing.expectEqual(name, settings.connections.entries[0].value.name);
     const rows = try inspectSavedConnections(init, dir, &failure);
+    try std.testing.expect(!rows.isRetired(name));
     const removed = try editSavedConnection(init, dir, name, .{ .remove = rows.slice()[0].revision }, &failure);
     try std.testing.expectEqual(.committed, std.meta.activeTag(removed));
+    const after = try inspectSavedConnections(init, dir, &failure);
+    try std.testing.expectEqual(@as(usize, 0), after.slice().len);
+    try std.testing.expect(after.isRetired(name));
+    try std.testing.expect(!after.isRetired(served_connection.Name.parse("codex").?));
+    try std.testing.expectEqual(null, try inspectSavedConnection(init, dir, name, gpa, &failure));
     var readiness = provider_selection.Readinesses.initFill(.configured);
     try inspectConnections(init, dir, &readiness);
     try std.testing.expectEqual(.missing, readiness.get(name));
