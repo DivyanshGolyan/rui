@@ -66,7 +66,8 @@ pub const max_configure_intent_bytes = 1024;
 const configure_departure_prefix = "rui: Configure for {s} in Store ";
 const configure_departure_suffix = " is not confirmed: {s}. Original: ~/.config/rui/requests/{s}.json. Recovery with rui request recover {s} may apply this older setting.\n";
 pub const max_departure_entry_bytes = @max(512, configure_departure_prefix.len + configure_departure_suffix.len + @sizeOf(Reference) + TerminalText.max_bytes_per_byte * @import("store_path.zig").max_bytes + max_configure_intent_bytes + 2 * @max(max_handle_bytes, session_work.max_code_bytes));
-pub const max_departure_bytes = @as(usize, max_requests) * max_departure_entry_bytes;
+const remember_chat_departure = "rui: Chat settings confirmed; could not {s}.\n";
+pub const max_departure_bytes = @as(usize, max_requests) * max_departure_entry_bytes + remember_chat_departure.len + @max(RememberChatFailure.read.text().len, RememberChatFailure.publish.text().len);
 
 pub const Selection = union(enum) { none, new_session, sessions, archived, session: Reference, settings };
 pub const Mark = state_marks.Mark;
@@ -434,7 +435,7 @@ pub const Event = union(enum) {
     model_refresh: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer },
 
     defaults_saved: ?Default,
-    remember_chat_failed: bool,
+    remember_chat_failed: RememberChatFailure,
     startup_model_picked: Default,
     composer_admitted: Reference,
     signed_in: SignedIn,
@@ -1347,6 +1348,18 @@ pub const Request = struct {
     configure_remember: ?configure_outcome.Remember = null,
 };
 
+pub const RememberChatFailure = enum {
+    read,
+    publish,
+
+    fn text(self: RememberChatFailure) []const u8 {
+        return switch (self) {
+            .read => "read New chat preferences",
+            .publish => "remember them for New chat",
+        };
+    }
+};
+
 pub const Notice = struct {
     bytes: [768]u8 = undefined,
     len: usize = 0,
@@ -1483,6 +1496,7 @@ pub const State = struct {
     chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
+    remember_chat_departure_failure: ?RememberChatFailure = null,
 
     requests: [max_requests]Request = undefined,
     request_count: usize = 0,
@@ -2482,10 +2496,13 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 if (admitHostRequest(state)) effects.add(.{ .compose = picked });
             };
         },
-        .remember_chat_failed => |reading_preferences| state.say(.attention, "Chat settings confirmed · Could not {s}", .{if (reading_preferences)
-            "read New chat preferences"
-        else
-            "remember them for New chat"}),
+        .remember_chat_failed => |failure| {
+            if (state.left) {
+                state.remember_chat_departure_failure = failure;
+            } else {
+                state.say(.attention, "Chat settings confirmed · Could not {s}", .{failure.text()});
+            }
+        },
         .defaults_saved => |saved| {
             if (saved) |binding| state.default = binding;
         },
@@ -2511,6 +2528,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
 }
 
 pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (state.remember_chat_departure_failure) |failure| try writer.print(remember_chat_departure, .{failure.text()});
     for (state.requests[0..state.request_count]) |*request| {
         const text = request.text.slice();
         switch (request.kind) {

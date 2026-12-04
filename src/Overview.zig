@@ -32,6 +32,7 @@ const stderr = @import("stderr.zig");
 const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
+const configure_outcome = @import("configure_outcome.zig");
 const say_text = @import("testing/say_text.zig");
 const provider_selection = @import("provider_selection.zig");
 const connection_names = @import("connection_names.zig");
@@ -825,6 +826,11 @@ fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
     self.started = created.reference;
     self.opened = created.reference;
     if (self.app_session) |*attached| attached.session = created.reference;
+    if (self.options.home.len != 0) try self.rememberConfirmed(.{
+        .revision = created.defaults_revision,
+        .accepted = .{ .store = created.store, .choice = created.route },
+        .also_default_effort = false,
+    });
     if (self.state.left) return;
     const next = try self.event(.{ .composer_admitted = created.reference });
     std.debug.assert(next == null);
@@ -835,23 +841,24 @@ fn defaultsRevision(raw: *anyopaque) !u64 {
     return (try preferences.load(self.options.home)).defaults_revision;
 }
 
-fn rememberConfirmed(raw: *anyopaque, revision: u64, store: ?[]const u8, choice: @import("SessionSubmission.zig").Choice) !void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    try self.publishRememberedChat(revision, store, choice, .chat);
-}
-
-fn publishRememberedChat(self: *Self, revision: u64, store: ?[]const u8, choice: @import("chat_choice.zig").Choice, remember: preferences.Remember) !void {
-    const identity = if (store) |canonical|
-        try protocol.Bounded(protocol.max_store_bytes).from(canonical)
-    else
-        (try client.resolveClientPaths(self.init.io, self.options.store)).store_identity;
-    if (!try preferences.rememberChat(self.options.home, revision, .{
-        .store = identity,
-        .connection = choice.connection,
-        .model = choice.model,
-        .effort = choice.effort,
-    }, remember)) return;
-    const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
+fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
+    const failure: view.RememberChatFailure = settled: {
+        const revision = confirmed.revision orelse break :settled .read;
+        const choice = confirmed.accepted.choice;
+        const mode: preferences.Remember = if (confirmed.also_default_effort) .chat_and_default_effort else .chat;
+        const remembered = preferences.rememberChat(self.options.home, revision, .{
+            .store = confirmed.accepted.store,
+            .connection = choice.connection,
+            .model = choice.model,
+            .effort = choice.effort,
+        }, mode) catch break :settled .publish;
+        if (remembered) {
+            const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
+            std.debug.assert(next == null);
+        }
+        return;
+    };
+    const next = try self.event(.{ .remember_chat_failed = failure });
     std.debug.assert(next == null);
 }
 
@@ -894,7 +901,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .preferences = if (self.options.home.len != 0) .{ .revision = defaultsRevision, .remember = rememberConfirmed } else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref });
@@ -1619,17 +1626,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
 
 /// Runs what the view asked for: queues the reads and writes, and runs host_link's line effects.
 fn runEffects(self: *Self, effects: view.Effects) !EventResult {
-    if (effects.remember_chat) |remember| {
-        const saved = if (remember.revision) |revision| self.publishRememberedChat(revision, remember.accepted.store.slice(), remember.accepted.choice, if (remember.also_default_effort) .chat_and_default_effort else .chat) else error.InvalidPreferences;
-        saved catch {
-            if (self.state.left) {
-                stderr.diagnostic("rui: Chat settings confirmed; could not remember them for New chat.\n", .{});
-            } else {
-                const next = try self.event(.{ .remember_chat_failed = remember.revision == null });
-                std.debug.assert(next == null);
-            }
-        };
-    }
+    if (effects.remember_chat) |remember| try self.rememberConfirmed(remember);
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
@@ -8520,6 +8517,119 @@ const EmptySessionOwner = struct {
         }
     }
 };
+
+test "accepted chat preference failures reach the terminal on completion and departure" {
+    const wire = @import("testing/fake_host.zig");
+    const replies = @import("command_reply.zig");
+    const Case = struct {
+        kind: enum { first_message, configure },
+        departing: bool,
+        read_failure: bool,
+
+        pub fn answer(_: *@This(), fd: std.posix.fd_t) !void {
+            var request_buffer: [8192]u8 = undefined;
+            const request = try wire.readRequest(fd, &request_buffer) orelse return;
+            if (!request.is("/v1/message")) return error.UnexpectedRequest;
+            const message = EmptySessionOwner.message;
+            const config: replies.CreationConfiguration = .{
+                .connection = view.pn(.codex),
+                .model = try .from("gpt-6-luna"),
+                .workspace = try .from("/work"),
+                .tools = .{},
+                .loaded_tools = .{},
+                .reasoning_effort = .low,
+                .permission_mode = .ask,
+                .compaction_trigger = null,
+            };
+            var body: protocol.ResponseBuffer = .{};
+            try body.render(@import("host_reply.zig").renderMessageReply, .{ "", replies.MessageReply{ .accepted = .{
+                .replayed = false,
+                .admission_id = 37,
+                .content = .{ .text = .{ .length = message.len, .digest = protocol.contentDigest(message) } },
+                .session = try .from("k7m2qx"),
+                .configuration = &config,
+            } } });
+            wire.respond(fd, "200 OK", "application/json", "", body.slice());
+        }
+
+        fn configured(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Outcome {
+            _ = try EmptySessionOwner.configure(init, read, store, reference, attempt);
+            return .{ .accepted = .{ .store = try .from(store), .choice = .{
+                .connection = view.pn(.codex),
+                .model = try .from(attempt.edit.model),
+                .effort = .low,
+            } } };
+        }
+
+        pub fn run(case: *@This(), _: *@This(), _: std.Io.Dir, store: []const u8) !void {
+            const fixture = try EmptySessionOwner.create();
+            defer fixture.destroy();
+            const rig = fixture.rig;
+            const overview = rig.overview;
+            overview.options.store = store;
+            try overview.state.host.?.served.insert(view.pn(.codex));
+            overview.hooks.configure = configured;
+            switch (case.kind) {
+                .first_message => try std.testing.expect(try rig.press("\r") == null),
+                .configure => {
+                    _ = try fixture.resumeHistoricalEmpty();
+                    try std.testing.expect(try rig.press("\t\r") == null);
+                    try std.testing.expect(try rig.press("gpt-5.5") == null);
+                },
+            }
+            const frontend = fixture.frontend();
+            const fault = if (case.read_failure) ".config/rui/preferences" else ".config/rui/.preferences.lock";
+            const file = try fixture.tmp.dir.openFile(std.testing.io, fault, .{});
+            defer file.close(std.testing.io);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.fchmod(file.handle, 0o644));
+            defer std.debug.assert(std.c.fchmod(file.handle, 0o600) == 0);
+            switch (case.kind) {
+                .first_message => {
+                    try std.testing.expect(try rig.press(EmptySessionOwner.message ++ "\r") == null);
+                    try std.testing.expect(frontend.submission.task.thread != null);
+                    try EmptySessionOwner.wait(&frontend.submission.task);
+                },
+                .configure => {
+                    try std.testing.expect(try rig.press("\r") == null);
+                    frontend.poll_at = std.math.maxInt(i96);
+                    try fixture.tick();
+                    try EmptySessionOwner.wait(&frontend.reader);
+                },
+            }
+            const expected = if (case.read_failure) "read New chat preferences" else "remember them for New chat";
+            if (case.departing) {
+                _ = try overview.event(.leave);
+                const result = frontend.settleDeparture(.detached, {});
+                try std.testing.expectEqual(SessionFrontend.Outcome.detached, try result.end);
+                try std.testing.expect(!frontend.isDraft());
+                var bytes: [1024]u8 = undefined;
+                var departure = std.Io.Writer.fixed(&bytes);
+                overview.departureText(&departure);
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, departure.buffered(), expected));
+            } else {
+                switch (case.kind) {
+                    .first_message => try fixture.tick(),
+                    .configure => {
+                        try fixture.joinRead();
+                        try std.testing.expect(std.mem.indexOf(u8, view.footerNotice(&overview.state).?.words, expected) != null);
+                        try fixture.readCurrent();
+                    },
+                }
+                var shown = try rig.shown(140, 40);
+                defer shown.deinit();
+                const frame = try shown.text();
+                errdefer std.debug.print("{s}\n", .{frame});
+                try std.testing.expect(std.mem.indexOf(u8, frame, expected) != null);
+            }
+            try std.testing.expect(!frontend.isDraft());
+        }
+    };
+    for (std.enums.values(@FieldType(Case, "kind"))) |kind| for ([_]bool{ true, false }) |departing| for ([_]bool{ false, true }) |read_failure| {
+        errdefer std.debug.print("confirmation {t}, departing={}, read_failure={}\n", .{ kind, departing, read_failure });
+        var case: Case = .{ .kind = kind, .departing = departing, .read_failure = read_failure };
+        try wire.withHost(&case, &case);
+    };
+}
 
 test "Overview reader wake settles only the open Session and preserves sidebar focus" {
     const fixture = try EmptySessionOwner.create();

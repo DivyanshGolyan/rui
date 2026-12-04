@@ -413,10 +413,7 @@ pub const AppHooks = struct {
     copy: *const fn (*anyopaque, std.Io.File, u64, u64) anyerror!void,
     on_open: *const fn (*anyopaque, *vxfw.EventContext, *const [session_id.bytes]u8) anyerror!void,
     created: ?*const fn (*anyopaque, Created) anyerror!void = null,
-    preferences: ?struct {
-        revision: *const fn (*anyopaque) anyerror!u64,
-        remember: *const fn (*anyopaque, u64, ?[]const u8, Submission.Choice) anyerror!void,
-    } = null,
+    defaults_revision: ?*const fn (*anyopaque) anyerror!u64 = null,
     connections: ?*const fn (*anyopaque) @import("connection_names.zig").NameSet = null,
     keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, ?Input.Image) anyerror!void = null,
     parked_image_bytes: ?*const fn (*anyopaque) usize = null,
@@ -642,7 +639,7 @@ fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
 
 fn reserveConfigure(self: *Self, intent: []const u8, remember: enum { none, chat, slash_effort }) !overview_view.IntentAdmission {
     var reservation: @import("configure_outcome.zig").Intent = .{ .text = intent };
-    if (remember != .none and self.app_hooks.preferences != null) if (self.line.provider) |connection| {
+    if (remember != .none and self.app_hooks.defaults_revision != null) if (self.line.provider) |connection| {
         reservation.remember = .{ .connection = connection, .revision = self.preferencesRevision(), .also_default_effort = remember == .slash_effort };
     };
     return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = reservation } });
@@ -3638,17 +3635,8 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
 }
 
 fn preferencesRevision(self: *Self) ?u64 {
-    const hooks = self.app_hooks.preferences orelse return null;
-    return hooks.revision(self.app_hooks.context) catch null;
-}
-
-fn rememberConfirmed(self: *Self, revision: ?u64, store: ?[]const u8, choice: Submission.Choice) void {
-    const hooks = self.app_hooks.preferences orelse return;
-    if (revision) |value| {
-        hooks.remember(self.app_hooks.context, value, store, choice) catch {
-            self.notice = Say.attention("Chat settings confirmed · Could not remember them for New chat");
-        };
-    } else self.notice = Say.attention("Chat settings confirmed · Could not read New chat preferences");
+    const revision = self.app_hooks.defaults_revision orelse return null;
+    return revision(self.app_hooks.context) catch null;
 }
 
 fn attachCreated(self: *Self, created: Created) !void {
@@ -3660,7 +3648,6 @@ fn attachCreated(self: *Self, created: Created) !void {
     self.line.model = created.route.model;
     self.line.effort = created.route.effort;
     if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
-    self.rememberConfirmed(created.defaults_revision, created.store.slice(), created.route);
 }
 
 fn sayFirstFailure(self: *Self, err: anyerror) void {
@@ -4185,6 +4172,14 @@ fn queuedProjection() !void {
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.reading.phase == .inspection and self.inspection.kind == .command) {
+        if (size == 0 and self.job.result.info_outcome != null and self.job.result.info_outcome.? == .accepted) {
+            // An empty accepted Configure has no output to show over an Overview warning.
+            const line = self.lender.line(self.lender.context, false);
+            if (line.notice) |notice| if (notice.tone == .attention) {
+                self.notice = null;
+                return;
+            };
+        }
         var bytes: [slash_commands_shared.short_result_bytes + 1]u8 = undefined;
         const read = try self.files.inspection.readPositionalAll(self.init.io, bytes[0..@intCast(@min(size, bytes.len))], 0);
         if (slash_commands_shared.resultNotice(self.notice_buffer[0..slash_commands_shared.short_result_bytes], bytes[0..read])) |said| {
@@ -11060,9 +11055,6 @@ test "confirmed model edits are remembered before any status frame, including on
             }
             return effects.intent_admission;
         }
-        fn firstMessage(_: *anyopaque, _: u64, _: ?[]const u8, _: Submission.Choice) !void {
-            return error.UnexpectedMessage;
-        }
         fn configure(_: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
             try std.testing.expectEqualStrings("gpt-5.5", attempt.edit.model);
             return .{ .accepted = .{ .store = try .from(store), .choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high } } };
@@ -11083,7 +11075,7 @@ test "confirmed model edits are remembered before any status frame, including on
                 self.line.provider = .parse("codex");
                 self.app_hooks.context = fixture;
                 self.app_hooks.configure = configure;
-                self.app_hooks.preferences = .{ .revision = revision, .remember = firstMessage };
+                self.app_hooks.defaults_revision = revision;
                 self.lender.context = fixture;
                 self.lender.step = step;
                 const backend = self.infoBackend();
