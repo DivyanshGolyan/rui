@@ -424,6 +424,7 @@ pub const Execution = struct {
     faults: Faults,
     read_fault_used: bool = false,
     service_fault_used: bool = false,
+    reported_cutoff: bool = false,
     stdin_capture: ?OwnedFile = null,
     /// The Session the command runs for, whose AGENTS.md captures its places extend.
     session: protocol.Bounded(protocol.max_session_bytes) = .{},
@@ -454,7 +455,15 @@ pub const Execution = struct {
         return .{ .deadline_ns = @intCast(expiry.deadline.raw.nanoseconds), .signal_failed = self.lifecycle.view().signal_failed };
     }
 
+    const CleanupObservation = struct {
+        spawn_pgid: std.process.Child.Id,
+        reason: BashLifecycle.StopReason,
+        phase: std.meta.Tag(BashLifecycle.Process),
+        signal_failed: bool,
+    };
+
     pub const ServiceResult = struct {
+        cleanup: ?CleanupObservation,
         made_progress: bool,
         retired: bool,
         leader_observed_with_open_pipes: bool,
@@ -472,6 +481,7 @@ pub const Execution = struct {
 
     fn serviceWithTime(self: *Execution, scratch: Scratch, window: []u8, time: ServiceTime, source: ObservationSource) ServiceResult {
         std.debug.assert(window.len == copy_window_bytes);
+        var cleanup: ?CleanupObservation = null;
         var now = time.observe();
         var fault: ?anyerror = null;
         if (self.faults.service and !self.service_fault_used) {
@@ -488,7 +498,7 @@ pub const Execution = struct {
             break :observed false;
         };
         made_progress = leader_observed or made_progress;
-        made_progress = self.cutCapture(scratch.io, now, &fault) or made_progress;
+        made_progress = self.cutCapture(scratch.io, now, &fault, &cleanup) or made_progress;
         made_progress = self.servicePipe(scratch, .stdout, window, time, &now, &fault) or made_progress;
         made_progress = self.servicePipe(scratch, .stderr, window, time, &now, &fault) or made_progress;
         if (self.lifecycle.apply(.{ .grace = now }).signal) |signal| {
@@ -514,7 +524,7 @@ pub const Execution = struct {
                 fault = fault orelse error.BashGroupProbeFailed;
             }
         }
-        made_progress = self.cutCapture(scratch.io, now, &fault) or made_progress;
+        made_progress = self.cutCapture(scratch.io, now, &fault, &cleanup) or made_progress;
         if (self.lifecycle.view().phase == .gone) {
             made_progress = self.servicePipe(scratch, .stdout, window, time, &now, &fault) or made_progress;
             made_progress = self.servicePipe(scratch, .stderr, window, time, &now, &fault) or made_progress;
@@ -524,6 +534,7 @@ pub const Execution = struct {
             .retired = self.retired(),
             .leader_observed_with_open_pipes = leader_observed and !self.lifecycle.view().pipes_closed,
             .timeout_action = timeout_action,
+            .cleanup = cleanup,
             .fault = fault,
         };
     }
@@ -754,8 +765,13 @@ pub const Execution = struct {
         return faultGateActive(scratch.io, scratch.path);
     }
 
-    fn cutCapture(self: *Execution, io: std.Io, now: std.Io.Clock.Timestamp, fault: *?anyerror) bool {
+    fn cutCapture(self: *Execution, io: std.Io, now: std.Io.Clock.Timestamp, fault: *?anyerror, cleanup: *?CleanupObservation) bool {
         const cutoff = self.lifecycle.cutoff(now) orelse return false;
+        const seen = self.lifecycle.view();
+        if (cutoff.unconfirmed and !self.reported_cutoff and (seen.stop_reason == .timed_out or seen.stop_reason == .stopped)) {
+            cleanup.* = .{ .spawn_pgid = self.pgid, .reason = seen.stop_reason, .phase = seen.phase, .signal_failed = seen.signal_failed };
+            self.reported_cutoff = true;
+        }
         var snapshots = cutoff.snapshot.iterator();
         while (snapshots.next()) |stream| self.beginTail(io, stream);
         if (cutoff.unconfirmed) fault.* = fault.* orelse error.BashCleanupUnconfirmed;
@@ -1030,9 +1046,9 @@ fn goneLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
 }
 
 /// Stopped and killed but leader not yet reaped: `reaping`, cleanup at `started + cleanup_observation_ms`.
-fn reapingLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
+fn reapingLifecycle(started: std.Io.Clock.Timestamp, reason: BashLifecycle.StopReason) BashLifecycle {
     var lifecycle: BashLifecycle = .start(started, 100);
-    _ = lifecycle.apply(.{ .stop = .{ .reason = .stopped, .at = started } });
+    _ = lifecycle.apply(.{ .stop = .{ .reason = reason, .at = started } });
     _ = lifecycle.apply(.{ .grace = deadline.after(started, BashLifecycle.termination_grace_ms) });
     return lifecycle;
 }
@@ -1171,7 +1187,7 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
     std.posix.sigaction(.PIPE, &ignore_sigpipe, &old_sigpipe);
     defer std.posix.sigaction(.PIPE, &old_sigpipe, null);
 
-    for (phases) |phase| for (observations) |observation| {
+    for ([_]BashLifecycle.StopReason{ .stopped, .timed_out }) |reason| for (phases) |phase| for (observations) |observation| {
         var stdout_fds: [2]std.c.fd_t = undefined;
         var stderr_fds: [2]std.c.fd_t = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stdout_fds));
@@ -1209,12 +1225,12 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
         defer execution.stderr_capture.cleanup(scratch) catch {};
         switch (phase) {
             .reaping => {
-                execution.lifecycle = reapingLifecycle(started);
+                execution.lifecycle = reapingLifecycle(started, reason);
                 execution.leader = 1;
                 execution.faults.lifecycle = .reap_watchdog;
             },
             .checking_group => {
-                execution.lifecycle = reapingLifecycle(started);
+                execution.lifecycle = reapingLifecycle(started, reason);
                 _ = execution.lifecycle.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = started } });
                 execution.faults.lifecycle = .cleanup_watchdog;
             },
@@ -1226,13 +1242,20 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
         try std.testing.expect(!result.retired);
         try std.testing.expectError(error.BashNotRetired, execution.checkRetired());
         if (observation.cutoff) {
+            const cleanup = result.cleanup.?;
+            try std.testing.expectEqual(reason, cleanup.reason);
+            try std.testing.expectEqualStrings(@tagName(phase), @tagName(cleanup.phase));
+            try std.testing.expectEqual(execution.pgid, cleanup.spawn_pgid);
+            try std.testing.expect(!cleanup.signal_failed);
             try std.testing.expect(result.fault.? == error.BashCleanupUnconfirmed);
             try std.testing.expectEqual(@as(isize, -1), std.c.write(stdout_fds[1], "x", 1));
             try std.testing.expectEqual(std.c.E.PIPE, std.c.errno(-1));
             const repeated = execution.serviceAt(scratch, &window, after, .none);
+            try std.testing.expect(repeated.cleanup == null);
             try std.testing.expect(!repeated.made_progress);
             try std.testing.expect(repeated.fault.? == error.BashCleanupUnconfirmed);
         } else {
+            try std.testing.expect(result.cleanup == null);
             try std.testing.expect(result.fault == null);
             try std.testing.expectEqual(@as(isize, 1), std.c.write(stdout_fds[1], "x", 1));
         }
