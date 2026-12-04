@@ -808,7 +808,7 @@ jobs:
         env:
           LINUX_MATRIX: ${{ needs.plan.outputs.linux_matrix }}
         run: |
-          if jq -e 'any(.include[]; .targets == ["check-full"] and (.groups // []) == [] and (.part == "callers" or .part == "execution"))' <<< "$LINUX_MATRIX"; then
+          if jq -e '[.include[] | select(.targets == ["check-full"] and (.groups // []) == [] and (.part == "callers" or .part == "execution")) | .part] | unique == ["callers", "execution"]' <<< "$LINUX_MATRIX"; then
             python3 -B tests/ci/native_runtime.py pack "$RUNNER_TEMP/rui-compiled-build/bin" "$RUNNER_TEMP/rui-native-runtime"
             echo 'packed=true' >> "$GITHUB_OUTPUT"
           fi
