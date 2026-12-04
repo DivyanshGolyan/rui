@@ -1,6 +1,10 @@
 const std = @import("std");
 const Translator = @import("translate_c").Translator;
 
+pub fn splitReleaseHostSupported(target: std.Build.ResolvedTarget) bool {
+    return target.result.os.tag == .macos and target.result.cpu.arch == .aarch64;
+}
+
 pub fn screenLibraryName(host: std.Target.Os.Tag) []const u8 {
     return if (host.isDarwin()) "libghostty-vt.dylib" else "libghostty-vt.so";
 }

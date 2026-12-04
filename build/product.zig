@@ -229,7 +229,12 @@ const ActorLink = struct {
             configureHostLaunch(b, final);
             linkOpenSsl(b, final.root_module, host.transport);
             linkNghttp2(b, final.root_module, host.transport);
-            linkUnixTransport(final.root_module);
+            if (target.result.os.tag == .macos) {
+                darwin.configureClipboard(b, final.root_module, target, host.transport.output);
+                darwin.linkTrust(final.root_module);
+            } else {
+                linkUnixTransport(final.root_module);
+            }
         }
         return withX86Backend(final, self.fast_backend);
     }
@@ -285,7 +290,8 @@ fn configureRui(
         configureHostLaunch(b, executable);
     }
     configureTerminalEditor(b, executable);
-    darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
+    if (link_native)
+        darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
     const transport = if (pinned_transport) |pinned| PinnedTransport{
         .output = pinned.output,
         .link_objects = link_native,
