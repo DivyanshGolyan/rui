@@ -183,10 +183,14 @@ def assistant_session_link_journey(installed, store, home, workspace, session_a,
     env = {"PATH": os.environ["PATH"], "HOME": str(home)}
 
     def showing(frame, x, y):
-        return chat_footer_shown(frame)
+        return chat_footer_shown(frame) and "Opening…" not in footer_text(frame)
 
-    def footer_of(frame):
-        return footer_text(frame)
+    def links_ready(frame, x, y):
+        return showing(frame, x, y) and all(label in frame for label in (
+            "Open worker", "Open empty", "Open archived", "Open stopped", "Open missing"))
+
+    def draft_restored(frame, x, y):
+        return links_ready(frame, x, y) and "draft survives" in frame
 
     def pointer(frame, label, drag=False):
         rows = frame.split("\n")
@@ -199,7 +203,7 @@ def assistant_session_link_journey(installed, store, home, workspace, session_a,
     with terminal_process([str(installed), "session", "resume", "--store", str(store), session_a], env=env) as (_, master):
         read_terminal(master, "✓ Run a-ask peer command")
         endpoint.b_release.set()
-        frame = keyed_frame(master, b"", lambda screen, x, y: showing(screen, x, y) and "Open worker" in screen, chat=A_LABEL)
+        frame = keyed_frame(master, b"", links_ready, chat=A_LABEL)
         assert "rui-session:" not in frame and "[Open worker]" not in frame, frame
         for session in (session_a, session_b):
             def settled(session=session):
@@ -214,7 +218,7 @@ def assistant_session_link_journey(installed, store, home, workspace, session_a,
         assert before_messages[empty] == [] and before_messages[endpoint.archived] == [], before_messages
         assert len(before_messages[endpoint.stopped]) == 1, before_messages[endpoint.stopped]
         before_requests = len(endpoint.requests)
-        frame = keyed_frame(master, b"draft survives", lambda screen, x, y: "draft survives" in screen)
+        frame = keyed_frame(master, b"draft survives", draft_restored, chat=A_LABEL)
         capture = terminal_capture(master)
         before = len(capture.clipboard)
         frame = keyed_frame(master, pointer(frame, "Open worker", drag=True),
@@ -222,29 +226,29 @@ def assistant_session_link_journey(installed, store, home, workspace, session_a,
         assert len(capture.clipboard) == before + 1, capture.clipboard
         worker = keyed_frame(master, pointer(frame, "Open worker"), showing, chat=B_LABEL)
         assert "draft survives" not in worker, worker
-        frame = keyed_frame(master, b"\x1b", lambda screen, x, y: showing(screen, x, y) and "draft survives" in screen, chat=A_LABEL)
+        frame = keyed_frame(master, b"\x1b", draft_restored, chat=A_LABEL)
         target = keyed_frame(master, pointer(frame, "Open empty"), showing, chat=EMPTY_LABEL)
         assert "draft survives" not in target, target
-        frame = keyed_frame(master, b"\x1b", lambda screen, x, y: showing(screen, x, y) and "draft survives" in screen, chat=A_LABEL)
+        frame = keyed_frame(master, b"\x1b", draft_restored, chat=A_LABEL)
         linked_footers = {}
         for text, label in (("Open archived", ARCHIVED_LABEL), ("Open stopped", STOPPED_LABEL)):
             target = keyed_frame(master, pointer(frame, text), lambda screen, x, y:
                                  showing(screen, x, y) and (label != STOPPED_LABEL or "Work to stop" in screen), chat=label)
-            linked_footers[label] = footer_of(target)
-            frame = keyed_frame(master, b"\x1b", lambda screen, x, y: showing(screen, x, y) and "draft survives" in screen, chat=A_LABEL)
+            linked_footers[label] = footer_text(target)
+            frame = keyed_frame(master, b"\x1b", draft_restored, chat=A_LABEL)
         assert "Archived" in linked_footers[ARCHIVED_LABEL], linked_footers
 
     for session, label in ((endpoint.archived, ARCHIVED_LABEL), (endpoint.stopped, STOPPED_LABEL)):
         with terminal_process([str(installed), "session", "resume", "--store", str(store), session], env=env) as (_, master):
             direct = keyed_frame(master, b"", lambda screen, x, y:
                                  showing(screen, x, y) and (label != STOPPED_LABEL or "Work to stop" in screen), chat=label)
-            footer = footer_of(direct)
+            footer = footer_text(direct)
             assert footer == linked_footers[label], (label, footer, linked_footers[label])
 
     with terminal_process([str(installed), "session", "resume", "--store", str(store), session_a], env=env) as (caller, master):
-        frame = keyed_frame(master, b"", lambda screen, x, y: showing(screen, x, y) and "Open worker" in screen, chat=A_LABEL)
+        frame = keyed_frame(master, b"", links_ready, chat=A_LABEL)
         keyed_frame(master, pointer(frame, "Open worker"), showing, chat=B_LABEL)
-        frame = keyed_frame(master, b"\x1b", showing, chat=A_LABEL)
+        frame = keyed_frame(master, b"\x1b", links_ready, chat=A_LABEL)
         returned = keyed_frame(master, pointer(frame, "Open missing"), lambda screen, x, y:
                                showing(screen, x, y) and "That Session no longer exists" in screen, chat=A_LABEL)
         assert caller.poll() is None, returned
