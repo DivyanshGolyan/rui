@@ -26,3 +26,10 @@ class WitnessInputsTest(unittest.TestCase):
         self.assertEqual(select_artifacts(listed, 3), (release, observer, 2))
         with self.assertRaisesRegex(ValueError, "later attempt"):
             select_artifacts(listed, 1)
+
+    def test_process_replay_accepts_the_release_without_a_screen_artifact(self):
+        release = dict(id=42, name="rui-darwin-arm64", expired=False)
+        listed = dict(total_count=1, artifacts=[release])
+        self.assertEqual(select_artifacts(listed, 3, observer_required=False), (release, None, None))
+        with self.assertRaisesRegex(ValueError, "No unexpired Mac fixture"):
+            select_artifacts(listed, 3)
