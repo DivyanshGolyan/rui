@@ -1,8 +1,5 @@
 # Model requests and provider context
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Model requests, continuation and compaction
@@ -43,7 +40,7 @@ MCP results (owners: `mcp/reply.zig`, `mcp/result_text.zig`):
 Every assistant-response and compaction request carries Rui-owned context holding the Session's bare six-character ID.
 The adapter derives it from the originating Operation, so replacement Attempts, compaction and Host restart agree, and keeps it apart from user instructions.
 The address is not a PID, slot, Workspace or provider identifier and grants no authority.
-Shared guidance tells the model to link Sessions as `[label](rui-session:EXACT_ID)` only with exact same-Store IDs known from Rui tools or context.
+Shared guidance tells the model to link Sessions as `label` only with exact same-Store IDs known from Rui tools or context.
 
 The collaboration context supplies the Session's own address, a pointer to installed `rui --help`, the commands that read and set its own Label and the Session-link guidance.
 The model names an unnamed Session once and never renames it unless asked, so a long-running coordinator keeps the name it was given.
@@ -366,7 +363,6 @@ Replay rebuilds each item from its neutral form and bags, keeping absence versus
   An empty `summary` does not justify dropping the item; absent or empty `encrypted_content` fails `continuation_unavailable` for this binding.
 - Assistant `message`: `commentary`, `partial_answer` or `final_answer` phase is kept when present and never fabricated.
 - `compaction`: exact nonempty `encrypted_content`, private.
-
 
 Legacy reasoning `text` and `compaction_summary` variants are rejected pending replay evidence rather than normalized or dropped.
 Consequential variants close before acceptance: item/content type, role, phase, status, annotation variant, Action control.

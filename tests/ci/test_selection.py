@@ -389,7 +389,7 @@ class WorkflowEntrypointsTest(unittest.TestCase):
     def test_removed_scheduled_wrappers_have_no_live_references(self):
         removed = ("daily-macos.yml", "cold-acceptance.yml",
                    "Daily changed-main macOS", "Scheduled cold acceptance")
-        paths = [*Path(".github").rglob("*.y*ml"), Path("VERIFICATION.md"),
+        paths = [*Path(".github").rglob("*.y*ml"),
                  *Path("docs/contracts").glob("*.md"),
                  *Path("docs/verification").glob("*.md"),
                  Path("tests/ci/platform_boundary.py")]
@@ -1022,7 +1022,7 @@ class SelectionTest(unittest.TestCase):
                     self.assertTrue(set(result["targets"]) & {"check", "check-full"})
 
     def test_docs_are_not_runtime_acceptance(self):
-        self.assertEqual(select(["VERIFICATION.md"], "review", AVAILABLE)["targets"], [])
+        self.assertEqual(select(["CODING_STANDARDS.md"], "review", AVAILABLE)["targets"], [])
 
     def test_linux_status_requires_policy_even_without_native_work(self):
         workflow = Path('.github/workflows/check.yml').read_text()

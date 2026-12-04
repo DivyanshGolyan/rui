@@ -17,6 +17,16 @@ pub const Lint = enum {
     pub fn parse(text: []const u8) ?Lint {
         return std.meta.stringToEnum(Lint, text);
     }
+
+    /// The question that leads to a real fix, printed once per lint that has a new finding.
+    pub fn help(lint: Lint) []const u8 {
+        return switch (lint) {
+            .@"module-cycle", .tangle => "what is the intended layer of abstraction, and which module belongs at which layer?",
+            .@"field-leak", .@"shallow-module" => "why do these fields or functions exist, and how are they used? Hide them behind a narrow interface, and fix a type's leaks together rather than one at a time.",
+            .@"hand-set-flag" => "which one place knows when this field must change? Derive it from what was last drawn, or have the functions return what happened and let that place set it.",
+            .@"scattered-transition" => "where is the one decision table for this state? Give the state's own type one transition function that takes what happened and returns the next state; the handlers call it.",
+        };
+    }
 };
 
 pub const Location = struct {

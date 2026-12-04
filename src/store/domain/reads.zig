@@ -938,7 +938,7 @@ pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.Activ
     const last = if (forward) boundary else null;
     const call_position = activity_facts.Aggregates.position(end, forward, page.more, if (last) |item| item.position else null);
     var missing: missing_assistant_entry.Result = null;
-    // The aggregates fill in place: sixteen call entries are too big for a Host frame (CODING_STANDARDS.md, Host stacks).
+    // The aggregates fill in place: sixteen call entries are too big for a Host frame.
     page.aggregates = .{ .as_of = call_position };
     const aggregates = &page.aggregates.?;
     var calls: CallRows = .{ .activity = &aggregates.call_activity, .args = .{ .session = session_ref, .position = call_position, .ordinal = if (last) |item| item.ordinal else null } };

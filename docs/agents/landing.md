@@ -5,8 +5,8 @@
 
 ## Publish and merge
 
-Before publishing, establish or reuse the relevant focused evidence in [Evidence](../../CODING_STANDARDS.md#evidence).
-A PR description has a [Goal](../../CODING_STANDARDS.md#goal), a Summary, the Evidence it was checked with, and its Merge danger.
+Before publishing, establish or reuse the relevant focused evidence in Evidence.
+A PR description has a Goal, a Summary, the Evidence it was checked with, and its Merge danger.
 The description lists every behavior change in the diff, small ones included, so the summary and the diff agree.
 PRs changing `src/` follow [Shape before code](../../CODING_STANDARDS.md#shape-before-code); the plan checks the description, and review checks the shape.
 Every PR commit states its actual test commands and results.
@@ -92,8 +92,8 @@ Arm auto-merge only on a PR whose base is `main`; on a stacked PR it would merge
 
 ## CI failures
 
-Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKILL.md) and follow [Evidence](../../CODING_STANDARDS.md#evidence) for reruns, strict-path holds and failure retention.
-The pre-push hook re-runs the last CI red as described in [local feedback evidence](../../CODING_STANDARDS.md#evidence).
+Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKILL.md) and follow Evidence for reruns, strict-path holds and failure retention.
+The pre-push hook re-runs the last CI red as described in local feedback evidence.
 A red whose failing file or fixture is outside the PR's diff is first reproduced on `main`; when `main` itself is red, it gets one fix owner, and the PR's owner is not asked to fix it.
 
 `main` is red while an open `main-red` issue says so.
