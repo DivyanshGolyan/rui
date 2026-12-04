@@ -20,7 +20,7 @@ POLICY_JOB = "qualify / selected / policy"
 PUBLISH_STEP = "Publish freshly verified formal results"
 RESULT = "formal-result.json"
 LIMIT = 16 * 1024
-INPUTS = ("tests/formal", "tests/ci/formal_evidence.py", "tests/ci/test_formal_models.py",
+INPUTS = ("tests/formal", "tests/ci/formal_evidence.py", "tests/ci/test_formal_models.py", "tests/ci/test_formal_evidence.py",
           "tests/ci/policy_suite.py", "tests/ci/build_artifact.py", "tests/ci/git_command.py",
           "tests/ci/requirements.txt", "tests/integration/requirements.txt", ".github/actions/policy",
           ".github/workflows/check.yml", ".github/workflows/qualification-tier.yml", WORKFLOW)
@@ -53,8 +53,8 @@ def identity(check):
     }
 
 
-def trusted_run(run, producer, repository_id, source):
-    return (producer["id"] != int(os.environ["GITHUB_RUN_ID"])
+def trusted_run(run, producer, repository_id, source, consumer_id):
+    return (producer["id"] != consumer_id
             and producer["head_branch"] == run["head_branch"] == "main"
             and producer["head_sha"] == run["head_sha"] != source
             and producer["repository_id"] == producer["head_repository_id"] == repository_id
@@ -65,9 +65,30 @@ def trusted_run(run, producer, repository_id, source):
                                capture_output=True).returncode == 0)
 
 
-def restored(name, inputs, source):
-    repository_id = int(os.environ["GITHUB_REPOSITORY_ID"])
-    api_root = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+def published_by_policy(jobs, created):
+    return any(job["name"] == POLICY_JOB and job["conclusion"] == "success"
+               and any(step["name"] == PUBLISH_STEP and step["conclusion"] == "success"
+                       and step["started_at"] <= created <= step["completed_at"] for step in job["steps"])
+               for job in jobs)
+
+
+def verified_archive(archive, digest, expected):
+    try:
+        if "sha256:" + build_artifact.digest(archive) != digest:
+            return False
+        with zipfile.ZipFile(archive) as zipped:
+            if zipped.namelist() != [RESULT] or not 0 < zipped.getinfo(RESULT).file_size <= LIMIT:
+                return False
+            found = json.loads(zipped.read(RESULT))
+            return isinstance(found, dict) and found.get("passed") is True and found == expected
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+        return False
+
+
+def restored(name, inputs, source, environment):
+    repository_id = int(environment["GITHUB_REPOSITORY_ID"])
+    consumer_id = int(environment["GITHUB_RUN_ID"])
+    api_root = f"repos/{environment['GITHUB_REPOSITORY']}/actions"
     artifacts = build_artifact.api(f"{api_root}/artifacts?name={name}&per_page=5", timeout=5)["artifacts"]
     for artifact in artifacts:
         producer = artifact.get("workflow_run")
@@ -78,57 +99,61 @@ def restored(name, inputs, source):
             continue
         run_id = producer["id"]
         run = build_artifact.api(f"{api_root}/runs/{run_id}", timeout=5)
-        if not trusted_run(run, producer, repository_id, source):
+        if not trusted_run(run, producer, repository_id, source, consumer_id):
             continue
         if git_command.git("ls-tree", run["head_sha"], "--", *INPUTS) != inputs["inputs"]:
             continue
         jobs = build_artifact.api(f"{api_root}/runs/{run_id}/attempts/1/jobs?per_page=100", timeout=5)["jobs"]
-        if not any(job["name"] == POLICY_JOB and job["conclusion"] == "success"
-                   and any(step["name"] == PUBLISH_STEP and step["conclusion"] == "success"
-                           and step["started_at"] <= artifact["created_at"] <= step["completed_at"]
-                           for step in job["steps"])
-                   for job in jobs):
+        if not published_by_policy(jobs, artifact["created_at"]):
             continue
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "result.zip"
             build_artifact.download_artifact(f"{api_root}/artifacts/{artifact['id']}/zip", archive, opportunistic=True)
-            if "sha256:" + build_artifact.digest(archive) != digest:
+            expected = {"inputs": inputs, "source": run["head_sha"], "run": run_id, "passed": True}
+            if not verified_archive(archive, digest, expected):
                 continue
-            with zipfile.ZipFile(archive) as zipped:
-                if zipped.namelist() != [RESULT] or not 0 < zipped.getinfo(RESULT).file_size <= LIMIT:
-                    continue
-                found = json.loads(zipped.read(RESULT))
-        if found == {"inputs": inputs, "source": run["head_sha"], "run": run_id, "passed": True}:
-            print(f"Formal models, known findings and mutations verified by Promote run {run_id} "
-                  f"on {run['head_sha']}", flush=True)
-            return True
+        print(f"Formal models, known findings and mutations verified by Promote run {run_id} "
+              f"on {run['head_sha']}", flush=True)
+        return True
     return False
 
 
-def verify(check):
-    if (os.environ.get("RUI_CI_VERIFIED_FORMAL") != "true"
-            or os.environ.get("GITHUB_REF") != "refs/heads/main"
-            or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
-            or os.environ.get("GITHUB_EVENT_NAME") not in ("schedule", "workflow_dispatch")):
-        return check.failures(workers=2)
-    inputs = None
+def previous(check, environment):
+    if (environment.get("RUI_CI_VERIFIED_FORMAL") != "true"
+            or environment.get("GITHUB_REF") != "refs/heads/main"
+            or environment.get("GITHUB_RUN_ATTEMPT") != "1"
+            or environment.get("GITHUB_EVENT_NAME") not in ("schedule", "workflow_dispatch")):
+        return False, None
+    claim = None
     try:
         source = git_command.git("rev-parse", "HEAD")
-        if source != os.environ["GITHUB_SHA"]:
+        if source != environment["GITHUB_SHA"]:
             raise ValueError("formal evidence requires the checked-out main candidate")
         inputs = identity(check)
         name = "rui-formal-verified-v1-" + hashlib.sha256(encode(inputs).encode()).hexdigest()
-        if restored(name, inputs, source):
-            return []
+        claim = name, {"inputs": inputs, "source": source, "run": int(environment["GITHUB_RUN_ID"]), "passed": True}
+        return restored(name, inputs, source, environment), claim
     except OPTIONAL_ERRORS as error:
         print(f"Formal result lookup failed ({type(error).__name__}); run all cases.", flush=True)
+        return False, claim
+
+
+def publish(claim, results, environment):
+    if results or claim is None:
+        return
+    name, receipt = claim
+    try:
+        (Path(environment["RUNNER_TEMP"]) / RESULT).write_text(encode(receipt))
+        with open(environment["GITHUB_OUTPUT"], "a") as output:
+            print(f"formal-artifact={name}", file=output)
+    except OPTIONAL_ERRORS as error:
+        print(f"Formal result publication unavailable ({type(error).__name__}).", flush=True)
+
+
+def verify(check):
+    reused, claim = previous(check, os.environ)
+    if reused:
+        return []
     results = check.failures(workers=2)
-    if not results and inputs is not None:
-        try:
-            result = {"inputs": inputs, "source": source, "run": int(os.environ["GITHUB_RUN_ID"]), "passed": True}
-            (Path(os.environ["RUNNER_TEMP"]) / RESULT).write_text(encode(result))
-            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                print(f"formal-artifact={name}", file=output)
-        except OPTIONAL_ERRORS as error:
-            print(f"Formal result publication unavailable ({type(error).__name__}).", flush=True)
+    publish(claim, results, os.environ)
     return results
