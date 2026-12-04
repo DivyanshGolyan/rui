@@ -522,6 +522,17 @@ class DeepModulesSelectionTest(unittest.TestCase):
                 self.assertEqual(fast & {"deep-modules", "deep-modules-test"}, expected)
 
 
+class SharedHarnessSelectionTest(unittest.TestCase):
+    def test_a_host_process_change_runs_its_own_contract_on_the_pr_tier(self):
+        from ci_plan import plan
+        from docs_only import ChangeKind
+        result = select(["tests/integration/host_process.py"], "review", AVAILABLE)
+        self.assertIn("host-process-test", result["fast_targets"])
+        ready = plan(result, event_name="pull_request", draft=False, promotion=False,
+                     change_kind=ChangeKind.NORMAL).outputs
+        self.assertIn("host-process-test", ready["targets"])
+
+
 class SelectionTest(unittest.TestCase):
     def test_ordered_message_capture_selects_provider_and_capture_witnesses(self):
         for path in ("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",

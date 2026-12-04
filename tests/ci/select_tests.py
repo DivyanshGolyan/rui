@@ -1193,6 +1193,8 @@ DIRECT, GRAPH, BROAD = 0, 1, 2
 EXTRA_OWN_FILES = {"deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "host-memory": ("tests/ci/host_memory.py",),
+                   # host_process.py is imported by too many fixtures to select them; its own contract runs here.
+                   "host-process-test": (I + "host_process.py",),
                    "measurement-check": tuple(f"{QUALIFICATION_ROOT}*{suffix}" for suffix in QUALIFICATION_GO)}
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store", "session-list-integration")
 
