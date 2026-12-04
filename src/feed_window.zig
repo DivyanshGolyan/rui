@@ -739,12 +739,15 @@ pub const Window = struct {
     /// The step row that replaces a run member's first line: marker, heading, and the right-aligned duration when it fits.
     fn stepDoc(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) ?FoldLine {
         const entry = self.entries[index];
-        if (!self.document.toolHeading(entry.offset)) return null;
-        const start = entry.offset + tool_fold.heading_uri.len;
+        const start = self.document.activityTextStart(entry.offset) orelse return null;
         const end = self.document.lineEnd(entry.offset);
         if (end < start or end - start > step_heading_limit) return null;
         const open = self.opened.has(entry.key);
-        const marker: []const u8 = if (presentation.unicode) (if (open) "  ▾ " else "  › ") else (if (open) "  v " else "  > ");
+        const marker: []const u8 = if (!self.document.toolHeading(entry.offset))
+            "    "
+        else if (presentation.unicode)
+            if (open) "  ▾ " else "  › "
+        else if (open) "  v " else "  > ";
         const timed = self.stepLine(index, start, end, marker, layout, true);
         if (timed.doc.lineRows(layout, 0) == 1) return timed;
         return self.stepLine(index, start, end, marker, layout, false);
@@ -760,7 +763,7 @@ pub const Window = struct {
         const pad = @as(usize, layout.width) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
         const tail: []const []const u8 = if (fits) &.{ fold_pad[0..pad], duration } else &.{};
-        const at = doc.copyHeading(&self.document, self.entries[index].offset, marker, tail);
+        const at = doc.copyActivity(&self.document, self.entries[index].offset, marker, tail);
         return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start } };
     }
 
@@ -783,15 +786,16 @@ pub const Window = struct {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.length == 0 or entry.offset != position.offset) continue;
             const fold = self.foldFor(i, layout, presentation);
+            const expandable = fold.first != null and self.document.toolHeading(entry.offset);
             switch (self.roleOf(i)) {
                 .first => |head| {
                     if (!head.open) return .{ .group = self.entries[head.group.first].key };
                     if (fold.prefix) |*prefix| {
                         if (@as(u32, position.row) < prefix.lineRows(layout, 0)) return .{ .group = self.entries[head.group.first].key };
                     }
-                    return if (fold.first != null) .{ .step = entry.key } else null;
+                    return if (expandable) .{ .step = entry.key } else null;
                 },
-                .member => return if (fold.first != null) .{ .step = entry.key } else null,
+                .member => return if (expandable) .{ .step = entry.key } else null,
                 .plain, .hidden => return null,
             }
         }
@@ -1723,6 +1727,42 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
         });
         try testing.expectEqual(@as(u1, 1), window.gapAfter(0));
         try testing.expectEqual(@as(u1, 1), window.gapAfter(1));
+    }
+}
+
+test "grouped activities share a gutter and only rows with details can open" {
+    const protocol = @import("protocol.zig");
+    const Sink = struct {
+        document: *viewport.Sized(256, true),
+
+        pub fn feed(self: @This(), bytes: []const u8) !void {
+            try self.document.append(bytes);
+        }
+    };
+    var brief: viewport.Sized(256, true) = .{};
+    try brief.append(tool_fold.row_marker);
+    try View.toolResult(.{ .line = try protocol.ToolLine.plain("Open example.com"), .code = .succeeded, .sign = .finished, .publication_position = null }, Sink{ .document = &brief }, false);
+    try brief.prepare();
+    var expandable: viewport.Sized(256, true) = .{};
+    try expandable.append(tool_fold.heading_marker ++ "✓ Check local tools\n");
+    try expandable.prepare();
+
+    const layout: viewport.Layout = .{ .width = 28, .method = .unicode };
+    for ([_]bool{ false, true }) |reverse| {
+        var window: Window = .{};
+        const brief_entry: Entry = .{ .key = .{ .position = if (reverse) 2 else 1 }, .text = Text.fromDocument(&brief), .tight = true, .step = .ok };
+        const expandable_entry: Entry = .{ .key = .{ .position = if (reverse) 1 else 2 }, .text = Text.fromDocument(&expandable), .tight = true, .step = .ok };
+        try window.append(if (reverse) &.{ expandable_entry, brief_entry } else &.{ brief_entry, expandable_entry });
+        try window.toggleGroup(.{ .position = 1 });
+        var screen: TestScreen = .{};
+        try window.drawWith(.{ .first = 0 }, screen.window(layout.width, 4), false, .{}, .{}, .{}, testing.allocator);
+        var storage: [128]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, screen.row(if (reverse) 2 else 1, &storage), "    ✓ Open example.com"));
+        try testing.expect(std.mem.startsWith(u8, screen.row(if (reverse) 1 else 2, &storage), "  › ✓ Check local tools"));
+        const brief_index: usize = @intFromBool(reverse);
+        const with_details = 1 - brief_index;
+        try testing.expect(window.foldAt(.{ .offset = window.entries[brief_index].offset, .row = @intFromBool(brief_index == 0) }, .{}, layout) == null);
+        try testing.expectEqual(FoldHit{ .step = expandable_entry.key }, window.foldAt(.{ .offset = window.entries[with_details].offset, .row = @intFromBool(with_details == 0) }, .{}, layout).?);
     }
 }
 
