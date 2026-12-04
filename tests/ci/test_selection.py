@@ -785,8 +785,8 @@ class SelectionTest(unittest.TestCase):
     def test_workflow_consumes_mysql_provisioning_and_postgres_condition(self):
         workflow = Path(".github/workflows/check.yml").read_text()
 
-        workers = workflow.split("  linux_early_units:\n", 1)[1].split("  linux:\n", 1)[0]
-        units, processes = workers.split("  linux_suites:\n", 1)
+        units = workflow.split("  linux_build_unit:\n", 1)[1].split("  linux_fallback:\n", 1)[0]
+        processes = workflow.split("  linux_suites:\n", 1)[1].split("  linux:\n", 1)[0]
         self.assertIn("mysql: 'true'", units)
         self.assertIn("postgres: 'true'", units)
         self.assertIn("live_engine_step.py verify mysql", units)
@@ -1803,7 +1803,7 @@ fi
                     self.assertEqual(pr_job.count("publish-caches: 'false'"), 1)
                     self.assertEqual(pr_job.count('uses: ./.github/actions/setup'), 1)
                     workflow = workflow.replace(pr_job, pr_job.replace("publish-caches: 'false'", ''), 1)
-                    for name in ('memory', 'linux_fallback', 'linux_early_units'):
+                    for name in ('memory', 'linux_fallback'):
                         reader = re.search(r'(?ms)^  ' + name + r':\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                         self.assertEqual(reader.count("publish-caches: 'false'"), 1, name)
                         self.assertEqual(reader.count('uses: ./.github/actions/setup'), 1, name)

@@ -146,6 +146,18 @@ AssertionError
                 self.configure(run=dict(RUN, run_attempt=len(name)), jobs=[job(name)], log="src/foo.zig:1: error: no field\nzig build ci-build -Dci-targets=request-wait-integration -Dci-part=rest failed with exit 1; no gates executed.\n")
                 self.assertEqual(self.plan()[1][0][1], command)
 
+    def test_fused_linux_unit_job_replays_its_failed_phase(self):
+        failed = job(prepush.LINUX_UNIT_GATE)
+        cause = report_issue.Cause("Store case", ["src/store/tests/activity.zig"],
+                                  zig_test="store.tests.activity.test.queued input",
+                                  zig_binary="unit-store-store_tests")
+        failed["steps"] = [dict(name=prepush.UNIT_COMPILE_STEP, conclusion="failure")]
+        self.assertEqual(prepush.red_command(failed, cause, AVAILABLE), prepush.unit_compile())
+        failed["steps"] = [dict(name="Run the selected unit roots with the live databases", conclusion="failure")]
+        command = prepush.red_command(failed, cause, AVAILABLE)
+        self.assertIsInstance(command, prepush.NeedsMySQL)
+        self.assertIn("test-store", command.command)
+
     def test_single_pr_job_reruns_the_failed_phase_with_its_logged_targets(self):
         def pr_job(step, run_step=prepush.PR_RUN_STEP):
             failed = job("linux pr")
