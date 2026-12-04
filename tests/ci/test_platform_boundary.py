@@ -322,8 +322,11 @@ class PlatformBoundaryTest(unittest.TestCase):
             (root / "src" / "output_retention.zig").write_text(
                 '// fsync is not used here\nconst s = "F_FULLFSYNC";\n')
             (root / "src" / "bash.zig").write_text("_ = std.c.fcntl(fd, F_FULLFSYNC);\n")
+            for name in ("wire_request.zig", "server_input_scratch.zig", "history_memo.zig"):
+                (root / "src" / name).write_text("const capture = io.async(read);\n")
+            (root / "src" / "provider.zig").write_text("try response.file.syncAll(io);\n")
             found = scratch_sync_violations(root)
-        self.assertEqual([line.split(":")[0] for line in found], ["src/named_scratch.zig", "src/bash.zig"])
+        self.assertEqual([line.split(":")[0] for line in found], ["src/named_scratch.zig", "src/bash.zig", "src/provider.zig"])
 
     def test_build_inputs_name_no_http3_or_quic_dependency(self):
         self.assertEqual(quic_violations(), [])

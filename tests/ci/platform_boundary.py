@@ -281,7 +281,8 @@ def host_socket_unlink_violations(root=ROOT):
     return found
 
 
-SCRATCH_FILES = ("src/named_scratch.zig", "src/output_retention.zig", "src/bash.zig")
+SCRATCH_FILES = ("src/named_scratch.zig", "src/output_retention.zig", "src/bash.zig", "src/wire_request.zig",
+                 "src/server_input_scratch.zig", "src/history_memo.zig", "src/provider.zig")
 SYNC_WORDS = re.compile(r"(?<![A-Za-z])(?:f|fdata|data)?sync(?:all)?(?![A-Za-z])|FULLFSYNC", re.I)
 
 
