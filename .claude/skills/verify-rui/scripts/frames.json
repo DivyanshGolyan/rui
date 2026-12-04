@@ -3893,6 +3893,26 @@
       ]
     },
     {
+      "name": "markdown-links",
+      "note": "A titled local link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+      "open": "Link specimen",
+      "cast": [
+        {
+          "label": "Link specimen",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": ["Show the inline link specimen."]
+        }
+      ],
+      "steps": [{"wait": "guide."}],
+      "expect": ["See retry notes.", "Preview `badge status.", "Build `badge details", "Read a]`b guide."],
+      "absent": ["[retry notes]", "draft title", "img.svg", "example.com", "[status]", "[details]", "[``"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "markdown-fence",
       "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
       "open": "Fence specimen",

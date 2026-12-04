@@ -24,6 +24,10 @@ Live recipe: open a terminal on `demo` with `doctor` PASS. Send `--keys M-i`, wa
 
 Check tool results after their stored output has loaded. Compare headings, wrapped code, tables and links in **markdown** and **markdown-wrapped**. **chat-new-below** checks the scrolled position while an answer arrives.
 
+Frame states: `markdown-links`
+
+Run `$V frames FULLSHA --only markdown-links --sizes 140x40,46x30`. Check that the local link shows `retry notes`, the image and linked image show ``Preview `badge status.`` and ``Build `badge details``, and the last link shows ``a]`b guide``. The titles and addresses stay out of the layout.
+
 Frame states: `markdown-fence`
 
 Run `$V frames FULLSHA --only markdown-fence --sizes 140x40,46x30`. The code band must hold `echo fence-body`, and the four-tilde opener and five-tilde closer must not appear.
