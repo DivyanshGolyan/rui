@@ -33,6 +33,7 @@ pub const mysqlMigrationFrom = store_schema.mysqlMigrationFrom;
 pub const ActivityTool = reads_domain.ActivityTool;
 pub const AcceptedMessageQueue = reads_domain.AcceptedMessageQueue;
 pub const ActionAttemptBinding = action_domain.ActionAttemptBinding;
+pub const MessageCutoff = @import("attempt.zig").MessageCutoff;
 pub const ActionValueReceipt = @import("store/domain/action_value.zig").Receipt;
 pub const ActionValueRefusal = @import("store/domain/action_value.zig").Refusal;
 pub const SupersedingControl = action_domain.SupersedingControl;

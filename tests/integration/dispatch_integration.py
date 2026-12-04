@@ -5298,6 +5298,9 @@ def main(mode="all", correlation_case="all"):
             ).fetchall()
         assert retry == [(1, 0, None, "provider_transport_failure", 1)], retry
 
+        # Inspect the first failure and its persisted retry across a restart.
+        # The production backoff can expire while a loaded runner inspects it.
+        diagnostic_retry_waits = ("--test-retry-waits-ms", "60000,60000,60000")
         for path in ("/large-422", "/large-429", "/429", "/503", "/disconnect"):
             case_state = state / (path[1:] + "-records")
             case_state.mkdir(mode=0o700)
@@ -5307,7 +5310,7 @@ def main(mode="all", correlation_case="all"):
             host = start_host(
                 transient_store,
                 f"http://127.0.0.1:{endpoint.server_port}{path}",
-                accelerated_retries=False,
+                *diagnostic_retry_waits,
             )
             processes.append(host)
             transient_session = configure(case_state, transient_store, "config", None, "gpt-6-sol")
@@ -5359,7 +5362,7 @@ def main(mode="all", correlation_case="all"):
             host = start_host(
                 transient_store,
                 f"http://127.0.0.1:{endpoint.server_port}{path}",
-                accelerated_retries=False,
+                *diagnostic_retry_waits,
             )
             processes.append(host)
             assert observe(transient_store, "message") == observation

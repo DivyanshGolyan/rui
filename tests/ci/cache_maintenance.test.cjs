@@ -548,7 +548,7 @@ test('cleanup follows every cache producer, including failed workflows with succ
     'privileged cleanup must use default-branch code, not producer code or caches');
 });
 
-test('cold release restores only the stock driver after selecting empty caches', () => {
+test('cold release keeps project caches empty and verifies any restored library inputs', () => {
   const root = `${__dirname}/../..`;
   const setup = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
   const release = readFileSync(`${root}/.github/workflows/release-platform.yml`, 'utf8');
@@ -561,7 +561,9 @@ test('cold release restores only the stock driver after selecting empty caches',
   assert.match(release, /cache-mode: read/);
   assert.match(release, /publish-caches: 'false'/);
   assert.match(release, /reuse-release-maker: 'true'/);
-  assert.doesNotMatch(coldExecution, /reuse-release-maker/);
+  assert.match(release, /uses: \.\/\.github\/actions\/setup\/transport-cache\n\s+id: transport\n\s+if:.*inputs\.platform == 'linux-x86_64'/);
+  assert.match(release, /TRANSPORT_BUNDLE: \$\{\{ steps\.transport\.outputs\.bundle \}\}/);
+  assert.doesNotMatch(coldExecution, /reuse-release-maker|transport-cache/);
 });
 
 test('post-publication cleanup retains partial saves and reconciles later concurrent saves', async () => {
@@ -846,7 +848,8 @@ test('every saved cache x work outcome x restore state chooses exact, partial, o
   const saves = Object.fromEntries(action.split(/(?=^    - uses: actions\/cache\/save@)/m).slice(1)
     .map(step => [step.match(/key: \$\{\{ steps.save-keys.outputs.([a-z]+)-key \}\}/)[1], step]));
   const maintenance = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
-  const actionlint = workflowSteps(maintenance.baseline).find(step => step.includes('uses: actions/cache/save@'));
+  const actionlint = workflowSteps(maintenance.baseline)
+    .find(step => step.includes('uses: actions/cache/save@') && step.includes('runner.temp }}/actionlint'));
   assert.doesNotMatch(actionlint, /always\(\)/, 'actionlint remains save-on-success');
   assert.match(actionlint, /success\(\)/);
   assert.match(actionlint, /steps\.actionlint-install\.outcome == 'success'/);

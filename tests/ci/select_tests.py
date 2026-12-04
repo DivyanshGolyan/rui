@@ -637,6 +637,7 @@ BUILD_MODULES = {
     ".github/actions/setup/caches/action.yml": ("test-logic",),
     ".github/actions/setup/caches/save-keys.cjs": ("test-logic",),
     ".github/actions/setup/screen-cache/action.yml": ("terminal-restoration-integration",),
+    ".github/actions/setup/transport-cache/action.yml": ("codex-h2-integration",),
     ".github/actions/setup/fixtures/action.yml":
         ("dispatch-integration", "measurement-check", "ts-client", "upgrade-integration"),
 }
