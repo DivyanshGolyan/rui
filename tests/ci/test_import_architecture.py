@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from import_architecture import (TOKEN, production_imports, store_access_sources, store_boundary, tests_reached,
-                                 widgets_boundary)
+from import_architecture import (TOKEN, production_imports, server_overview_boundary, store_access_sources,
+                                 store_boundary, tests_reached, widgets_boundary)
 
 
 class ImportArchitectureTest(unittest.TestCase):
@@ -43,6 +43,21 @@ class ImportArchitectureTest(unittest.TestCase):
 
     def test_repository_widgets_are_independent(self):
         widgets_boundary(Path(__file__).resolve().parents[2])
+
+    def test_repository_server_does_not_import_overview_view(self):
+        server_overview_boundary(Path(__file__).resolve().parents[2])
+
+    def test_server_overview_boundary_rejects_server_imports_and_allows_the_view_client(self):
+        clean = {"src/overview_view.zig": "const x = 1;", "src/OverviewLines.zig": 'const v = @import("overview_view.zig");',
+                 "src/server.zig": 'const std = @import("std");'}
+        for declaration in ('const v = @import("overview_view.zig");', 'const v = @import("./overview_view.zig");',
+                            'test { _ = @import("overview_view.zig"); }'):
+            with self.subTest(declaration=declaration), tempfile.TemporaryDirectory() as directory:
+                root = self.store_tree(directory, clean)
+                server_overview_boundary(root)
+                self.store_tree(root, {"src/server_mcp_tests.zig": declaration})
+                with self.assertRaisesRegex(ValueError, "must not"):
+                    server_overview_boundary(root)
 
     def test_widgets_boundary_covers_unreached_files_and_test_imports(self):
         clean = {
@@ -152,7 +167,8 @@ const y = @import("after.zig");
                 ("src/tests.zig", 'test { _ = @import("store/tests.zig"); }', "import src/store.zig instead"),
                 ("src/store/domain/a.zig", 'test { _ = @import("../../store.zig"); }', "import each other directly"),
                 ("src/store/schema.zig", 'const facade = @import("../store.zig");', "import each other directly"),
-                ("src/store/wire/mysql.zig", 'const s = @import("../Store.zig");', "imports only wire/")):
+                ("src/store/wire/mysql.zig", 'const s = @import("../Store.zig");', "imports only wire/"),
+                ("src/store/schema.zig", 'const h = @import("../http/Engine.zig");', "does not depend on HTTP")):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 root = self.store_tree(directory, files)
                 store_boundary(root)

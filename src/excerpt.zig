@@ -232,6 +232,32 @@ test "window agrees with MCP excerpt over chunked raw and decoded outcomes" {
     }
 }
 
+test "window keeps UTF-8 scalar boundaries and counts omitted bytes" {
+    const limit = 16;
+    var content: [limit + 32]u8 = undefined;
+    var buffer: [content.len + head_note_max]u8 = undefined;
+    for ([_][]const u8{ "é", "€", "😀" }) |scalar| {
+        for (limit - 4..limit + 2) |at| {
+            @memset(&content, 'x');
+            @memcpy(content[at..][0..scalar.len], scalar);
+            var window = Window.init(limit);
+            const fed = window.feed(&content, &buffer);
+            const visible = buffer[0 .. fed.written + window.closeRun(buffer[fed.written..]).len];
+            const kept = if (at + scalar.len > limit) @min(at, limit) else limit;
+            try std.testing.expect(std.unicode.utf8ValidateSlice(visible));
+            try std.testing.expectEqualStrings(content[0..kept], visible[0..kept]);
+            var note: [head_note_max]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&note, "\n[{d} more bytes not shown]", .{content.len - kept}), visible[kept..]);
+        }
+    }
+    var window = Window.init(limit);
+    const exact = "abcdefghijklm€";
+    const fed = window.feed(exact, &buffer);
+    const visible = buffer[0 .. fed.written + window.closeRun(buffer[fed.written..]).len];
+    try std.testing.expectEqualStrings(exact, visible);
+    try std.testing.expect(!window.omittedAny());
+}
+
 test "window shares allowance across runs and footer describes retention" {
     var window = Window.init(3);
     var buffer: [256]u8 = undefined;

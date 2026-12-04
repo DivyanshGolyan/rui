@@ -5949,15 +5949,14 @@ test "a skill tool reload under heap exhaustion runs again later without fencing
 const ReloadScript = struct {
     const Script = @import("mcp/test_server.zig");
     script: Script,
-    url: [128]u8 = undefined,
-    servers: [1]server_mcp_settings.Server = .{.{}},
+    servers: [1]server_mcp_settings.Server,
     fn start(self: *ReloadScript, startup: []const u8, later: []const []const u8) !void {
         self.script = .{ .reply = startup, .more = later };
         try self.script.start();
-        try self.servers[0].label.set("docs");
-        @memcpy(self.servers[0].transport.http.token.bytes[0..6], "secret");
-        self.servers[0].transport.http.token.len = 6;
-        try self.servers[0].transport.http.url.set(try std.fmt.bufPrint(&self.url, "http://127.0.0.1:{d}/mcp", .{self.script.port}));
+        errdefer self.script.stop();
+        var url: [128]u8 = undefined;
+        const endpoint = try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{self.script.port});
+        self.servers[0] = try .testingHttp("docs", endpoint, "secret", server_mcp_settings.default_timeout_ms);
     }
 };
 

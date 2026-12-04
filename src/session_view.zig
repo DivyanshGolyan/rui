@@ -1595,15 +1595,19 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             if (assistant.content.length != 0) try Text.writeBody(sink, "\n");
         },
         .tool_result => |result| {
-            if (fold == .open) {
-                fold.open.* = .{};
-                try content(reads, scratch, item, result.content, fold.open);
-            } else {
-                const Discard = struct {
-                    pub fn feed(_: *@This(), _: []const u8) !void {}
-                };
-                var discard: Discard = .{};
-                try content(reads, scratch, item, result.content, &discard);
+            switch (fold) {
+                .closed => {},
+                .open => |output| {
+                    output.* = .{};
+                    try content(reads, scratch, item, result.content, output);
+                },
+                .none => {
+                    const Discard = struct {
+                        pub fn feed(_: *@This(), _: []const u8) !void {}
+                    };
+                    var discard: Discard = .{};
+                    try content(reads, scratch, item, result.content, &discard);
+                },
             }
             try toolHeadingWith(result.presentation, sink, colour, fold != .none);
             if (fold == .open) try fold.open.finish(sink);

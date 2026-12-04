@@ -794,6 +794,34 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     }
 }
 
+test "a model-list render neither records nor clears a refusal, however often it is read" {
+    const io = std.testing.io;
+    const providers_module = @import("providers.zig");
+    const catalog = @import("model_catalog.zig");
+    const work = connection.Name.parse("work").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
+    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    defer lists.deinit();
+    var usage: ConnectionUsage = .init(io);
+    const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
+    const marked = "\"refused\":[\"work\"]";
+    var bytes: [8192]u8 = undefined;
+
+    usage.begin(work, 1);
+    for (0..2) |_| {
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), marked) == null);
+    }
+    usage.refuseModel(work, "gpt-6-sol", 1);
+    for (0..2) |_| {
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), marked) != null);
+    }
+}
+
 test "a refresh observation names why a connection's model list could not be read, and only then" {
     const io = std.testing.io;
     const providers_module = @import("providers.zig");
@@ -1711,6 +1739,26 @@ pub const MutationWitness = struct {
         .{ .path = &.{ "answer", "action_selection", "position" }, .value = "\"29\"" },
     };
 };
+
+test "a request naming another Host instance is refused host_instance_changed before its route runs" {
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined, .instance = @splat(0x7e) };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var request: wire_request.Request = .{ .host_info = .{} };
+    var reply: Reply = undefined;
+    reply.init(host.io, std.testing.allocator, null);
+    defer reply.deinit();
+    try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = @splat(0x01), .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null });
+    const wire = try server_reply.sentWire(host.io, std.testing.allocator, &reply);
+    defer std.testing.allocator.free(wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 409 "));
+    try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "host_instance_changed") != null);
+}
 
 test "SH-123 report scratch is sealed whole or discarded whole within the shared budget and a cleanup failure answers once with a fence" {
     var tmp = std.testing.tmpDir(.{});
