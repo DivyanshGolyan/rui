@@ -1,8 +1,5 @@
 # Diagnostic records and stderr
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Diagnostics
@@ -86,9 +83,7 @@ General diagnostic-log export is unimplemented.
 It must export recent complete records in bounded turns into charged scratch, record cutoff and rotation gaps, close source handles between turns and fail explicitly on scratch failure.
 Source-handle population derives from the writer and current bounded export reads, including rotation overlap.
 
-
 ## Required evidence
-
 
 ### Diagnostics
 

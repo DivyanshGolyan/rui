@@ -17,8 +17,14 @@ export function servedWork(work: Pick<Schemas["SessionWork"], "actions">): Serve
 			typeof work.actions.interrupt.turn !== "string" || typeof work.actions.interrupt.operation !== "string"))) {
 		throw new Error("Invalid work reply: missing served facts");
 	}
-	return { canStop: work.actions.stop,
-		decide: work.actions.decide, interruptTarget: work.actions.interrupt };
+	const retryOffer = work.actions.retry_offer;
+	if (retryOffer !== undefined && retryOffer !== null &&
+		(typeof retryOffer !== "string" || !retryOffer.length || retryOffer[0] === "0" || /[^0-9]/u.test(retryOffer) ||
+			retryOffer.length > 20 || (retryOffer.length === 20 && retryOffer > "18446744073709551615"))) {
+		throw new Error("Invalid work reply: invalid retry offer");
+	}
+	return { canStop: work.actions.stop, decide: work.actions.decide,
+		interruptTarget: work.actions.interrupt, retryOffer: retryOffer ?? null };
 }
 
 

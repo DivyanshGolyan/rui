@@ -293,7 +293,7 @@ test "Full history refuses content whose bytes no longer match their digest" {
                 const text: [2100]u8 = @splat('d');
                 try submitTestMessage(&storage, &tmp, "digest-message", "digest-message", session.slice(), &text);
                 if (fault) {
-                    try store_testing.zeroContent(&storage, "SELECT content_id FROM message_admission WHERE command_key='digest-message'");
+                    try store_testing.zeroContent(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='digest-message'");
                     try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
                 } else std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
             }
@@ -551,8 +551,11 @@ test "Full Message projection work does not multiply Messages by stops, in round
             const session = try configureTestSession(&storage, "full-scale-config");
             for (1..message_count + 1) |index| {
                 var key: [32]u8 = undefined;
-                try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,turn_id,admitted_at,admission_position,source_kind) " ++
-                    "VALUES(?1,?2,?3,1,NULL,1,?4,1)", .{ index, session.slice(), try std.fmt.bufPrint(&key, "message-{d}", .{index}), 1000 + index });
+                const command_key = try std.fmt.bufPrint(&key, "message-{d}", .{index});
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at) " ++
+                    "VALUES(?1,?2,?3,1)", .{ index, session.slice(), command_key });
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,admission_position,source_kind) " ++
+                    "VALUES(?1,?2,?3,1,1,?4,1)", .{ index, session.slice(), command_key, 1000 + index });
             }
             const last_command = try store_testing.queryU64(&storage, "SELECT coalesce(max(command_seq),0) FROM core_command", .{});
             for (1..stop_count + 1) |index| {

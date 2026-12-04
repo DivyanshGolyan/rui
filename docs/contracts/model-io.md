@@ -1,8 +1,5 @@
 # Model requests and provider context
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Model requests, continuation and compaction
@@ -115,7 +112,7 @@ The [history memo](#history-memo) never selects or certifies a base, and provide
 
 User Messages have no token-admission quota and are never silently split or truncated.
 The **Compaction Trigger** estimates pressure, anchored on provider usage where available; it is not a content ceiling.
-Compaction covers only context already applied; the next assistant-response request then includes all pending messages and instructions, including arrivals during compaction, even if the estimate stays above the threshold.
+Compaction covers only context already applied. At an ordinary input boundary the next assistant-response request includes pending Messages and instructions, including arrivals during compaction, even if the estimate stays above the threshold. A Turn started by a [Session retry](admission.md#retrying-a-failed-session) first responds from its saved Conversation. Later Messages stay queued through that response boundary.
 Overflow recovery applies only within an active Turn; a terminal Turn's overflow does not force compaction in a new Turn.
 A Session stop excludes the pending prefix, so the successor exemption never suppresses proactive checks for later work.
 Context overflow reported before accepted output or effects resolves the rejected Operation without removing its applied input, and compaction continues as a new Operation, not an equal-manifest retry.
@@ -366,7 +363,6 @@ Replay rebuilds each item from its neutral form and bags, keeping absence versus
   An empty `summary` does not justify dropping the item; absent or empty `encrypted_content` fails `continuation_unavailable` for this binding.
 - Assistant `message`: `commentary`, `partial_answer` or `final_answer` phase is kept when present and never fabricated.
 - `compaction`: exact nonempty `encrypted_content`, private.
-
 
 Legacy reasoning `text` and `compaction_summary` variants are rejected pending replay evidence rather than normalized or dropped.
 Consequential variants close before acceptance: item/content type, role, phase, status, annotation variant, Action control.

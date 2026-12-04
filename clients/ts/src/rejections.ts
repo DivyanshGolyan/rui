@@ -40,6 +40,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"preferences_on_update": "An existing Session cannot apply creation preferences.",
 	"preset_on_update": "An existing Session cannot apply a preset.",
 	"provider_tool_missing": "The selected provider cannot run a requested tool.",
+	"retry_unavailable": "This failure is no longer available for retry.",
 	"revision_exhausted": "This Session has exhausted its configuration revisions.",
 	"session_archiving": "This Session is still settling its archive request and cannot take new Messages.",
 	"settings_on_reload": "A Skills reload cannot change settings.",

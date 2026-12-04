@@ -1,6 +1,6 @@
 # turbopuffer resource and ownership evidence
 
-Inspected 2026-09-10 for [Choose content, resource and lifetime contracts across modules](https://github.com/DivyanshGolyan/rui/issues/121). This is a bounded first-party reading, not a specification, implementation measurement or qualification. Reproduce by opening the URLs and named sections/timestamps below; these are mutable web pages, not pinned source revisions. Current Rui behavior belongs in [ARCHITECTURE.md](../ARCHITECTURE.md), with proof in [VERIFICATION.md](../VERIFICATION.md).
+Inspected 2026-09-10 for [Choose content, resource and lifetime contracts across modules](https://github.com/DivyanshGolyan/rui/issues/121). This is a bounded first-party reading, not a specification, implementation measurement or qualification. Reproduce by opening the URLs and named sections/timestamps below; these are mutable web pages, not pinned source revisions. Current Rui behavior belongs in ARCHITECTURE.md, with proof in VERIFICATION.md.
 
 | Source and locator | Observed claim | Relevance and boundary |
 | --- | --- | --- |

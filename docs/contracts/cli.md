@@ -1,8 +1,5 @@
 # CLI operations and configuration
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Public operations
@@ -262,7 +259,6 @@ The Host refreshes the models.dev catalog and saves it across runs; refreshes af
 Each new model Operation freezes the selected catalog's effective context window on its own row (D238), so a refresh between admission, overflow settlement and successor admission cannot make compaction escalation disagree with the failed Operation.
 `rui host reload-tools` asks the running Host to list one or every configured MCP server again (D110) and polls [`tools_status`](inspection.md#public-session-activity) every 250 ms for up to 60 seconds.
 There is no model-list command, and clients do not read credentials for peer configuration.
-
 
 ## Required evidence
 

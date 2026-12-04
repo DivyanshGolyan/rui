@@ -425,10 +425,10 @@ test "session message writer covers message_agent start_agent and ending with wa
                     try std.testing.expect(commits.calls[0].from_peer);
                     try std.testing.expectEqualStrings(receiver.slice(), commits.calls[0].session.slice());
                 }
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN content c ON c.content_id=m.content_id WHERE m.command_key=?1 AND m.session_ref=?2 AND m.sender_session_ref=?3 AND c.digest=?4", .{ key, receiver.slice(), sender.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
-                const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE command_key=?1", .{key});
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN content c ON c.content_id=m.content_id JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1 AND m.session_ref=?2 AND m.sender_session_ref=?3 AND c.digest=?4", .{ key, receiver.slice(), sender.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
+                const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{key});
                 try expectContent(&storage, try testingContentReference(&storage, content_id), text);
-                try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session WHERE session_ref=?1", .{receiver.slice()}), try store_testing.queryU64(&storage, "SELECT admission_position FROM message_admission WHERE command_key=?1", .{key}));
+                try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session WHERE session_ref=?1", .{receiver.slice()}), try store_testing.queryU64(&storage, "SELECT m.admission_position FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{key}));
                 if (source == .message_agent) {
                     const missing = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(missing.binding, "zzzzzz", text, .{}));
@@ -828,7 +828,7 @@ test "the step to format 97 drops the sender-side record and keeps the sender of
             const start = comptime senderRecord95();
             try history.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE command_key='sent-peer' AND session_ref='d8mv7p' AND sender_session_ref='brhkcj' AND source_kind=2 AND admission_position=6", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='sent-peer' AND m.session_ref='d8mv7p' AND m.sender_session_ref='brhkcj' AND m.source_kind=2 AND m.admission_position=6", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key='sent-refused' AND accepted=0 AND code='unknown_session'", .{}));
             try std.testing.expectEqual(@as(u64, 11), try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref='brhkcj'", .{}));
         }
@@ -1010,12 +1010,12 @@ test "received Activity rejects disagreement with their accepted Message source"
                     try expectContent(&storage, try testingContentReference(&storage, id), original);
                     try std.testing.expect(!storage.isFenced());
                     switch (damage) {
-                        .kind => try store_testing.exec(&storage, "UPDATE core_command SET kind=1 WHERE command_key=(SELECT command_key FROM message_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .accepted => try store_testing.exec(&storage, "UPDATE core_command SET accepted=0 WHERE command_key=(SELECT command_key FROM message_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .target => try store_testing.exec(&storage, "UPDATE core_command SET target=?1 WHERE command_key=(SELECT command_key FROM message_admission WHERE session_ref=?2)", .{ sender.slice(), receiver.slice() }),
-                        .content => try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=(SELECT content_id FROM message_admission WHERE command_key='source-check-task') WHERE command_key=(SELECT command_key FROM message_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .missing_content => try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=NULL WHERE command_key=(SELECT command_key FROM message_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .missing_command => try store_testing.withoutForeignKeys(&storage, "DELETE FROM core_command WHERE command_key=(SELECT command_key FROM message_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .kind => try store_testing.exec(&storage, "UPDATE core_command SET kind=1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .accepted => try store_testing.exec(&storage, "UPDATE core_command SET accepted=0 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .target => try store_testing.exec(&storage, "UPDATE core_command SET target=?1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?2)", .{ sender.slice(), receiver.slice() }),
+                        .content => try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='source-check-task') WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .missing_content => try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=NULL WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .missing_command => try store_testing.withoutForeignKeys(&storage, "DELETE FROM core_command WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
                     }
                     try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
                     try std.testing.expect(storage.isFenced());
@@ -1367,7 +1367,7 @@ fn Damaged(comptime damage: CallDamage, comptime reader: CallReader) type {
             defer storage.close() catch unreachable;
             const long_session = try configureTestSession(&storage, "line-long");
             try submitTestMessage(&storage, &tmp, "line-long-input", "line-long-message", long_session.slice(), &@as([100]u8, @splat('x')));
-            const long_name = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE command_key='line-long-message'", .{});
+            const long_name = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='line-long-message'", .{});
             const operation = if (reader == .recovery) fixture.recovery_model.operation_id else fixture.model.operation_id;
             const call: u64 = if (reader == .recovery) 1 else 0;
             switch (damage) {

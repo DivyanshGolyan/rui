@@ -33,7 +33,7 @@ def main():
     command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
     reason = refusal(command)
     if reason:
-        print(f"Refused {reason}: CI runs it on the pushed head (CODING_STANDARDS.md#evidence). "
+        print(f"Refused {reason}: CI runs it on the pushed head. "
               "Run python3 tests/ci/prepush.py and focused -Dtest-filter tests instead. "
               "To diagnose a CI red, prefix the command with RUI_CI_RED=<run URL or issue>.", file=sys.stderr)
         raise SystemExit(2)

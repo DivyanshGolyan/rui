@@ -1,8 +1,5 @@
 # Reports, Activity, and local protocol
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Inspection and local protocol
@@ -204,6 +201,7 @@ Decisions that table's code does not explain:
 
 - The Host serves the state and the actions, nothing else about the work: what the state asks of the person is a pure function (`standing` in `src/session_work.zig`), so no reader holds a second copy to disagree with it. The Overview, terminal rows, the Store's roll-up count and the attention record read it there; a reader outside Zig derives it from `actions.decide`, `state.kind` and, for `bash`, `approvals`. A served `actions.decide` asks in every state.
 - `stop` is true when a stop would end work: a running or pending Turn, an owed tree obligation, a queued Message or the Session's own unresolved background Action. `interrupt` is true only for an in-flight model Operation of the current Turn, not for a completed Turn with an outstanding tree obligation.
+- `actions.retry_offer` is the opaque failed Turn ID the Host currently offers for Session retry, encoded as a decimal string. It is `null` when no retry is offered. The offer and failure come from the same work read.
 - **Attached tree obligations (D239):** a Session owes its parent until its active Turn, eligible queued Message past its stop cutoff, unpublished forwarded rows, undelivered ending Message and owed descendants have transferred into the parent's feed or eligible input. `src/store/domain/session_obligation.zig` alone reconciles that before commit in one set-based ancestor projection, and the nullable `session.obligation_since` fact with its live parent index serves Current, listing and Activity, so no reader scans attached Sessions or re-derives publication eligibility. Only otherwise settled own work becomes `working`; Turn, Operation and Action identities stay the Session's own, and standalone agents do not count. An unresolved background Action is not an obligation: its Session has settled, and its final value is later ordinary input that is owed once admitted, so the Session and its ancestors never read as `working` for it alone.
 - **Latest** and **before** follow the Session's order, never the clock. A tool group's changes follow its proposal, its resolutions follow acceptance position, and a queued admission and an outcome compare by position. An `allow_once` decision and a Bash launch claim no position: a decision is ordered against a resolution by time, and `bash` dates from the earliest launch time. Authorization under `bypass` comes with the proposal and is not a decision.
 - **`pending`** means eligible, not admitted; whether Active Capacity is why it waits is not a Store fact.
@@ -255,7 +253,6 @@ Every JSON value and diagnostic spells DEL and every non-ASCII code point as `\u
 A Message request alone carries its sender's [environment](execution.md#bash-environment) as a framed prefix of its body.
 A Message carries either `text` or an ordered `parts` array, never both; the Host validates decoded image bytes and asserted MIME before admission.
 Accepted Message replies and observations identify compound input as `type:parts` with its manifest length and digest and the admission as owner; a rejected reply carries the submitted form and identity without an owner, and a rejected observation carries no input.
-
 
 An accepted admission with complete delivery exits zero, and an accepted answer stays authoritative if later cleanup fails; nonzero never proves noncommit. A rejected, conflicting or unconfirmed one is nonzero; a delivered rejection or conflict exits 1 with its saved answer on stdout, and stderr names the replay the caller holds (`rui request recover`), which returns that same answer and never resubmits.
 A successful one-shot observation of pending, rejected, failed or cancelled work exits zero because the read succeeded; `request wait` exit 0 reports the observed condition, not successful work or permission approval.
@@ -311,12 +308,9 @@ Ingress stays connection-owned through the receiving core owner's import or reje
 Disconnect before complete capture releases it without mutation; once admission is in progress, disconnect cannot revoke it or close its source before commit or rollback and the last read.
 Complete upload alone is not admission, a lost state-changing reply recovers through its idempotency key, and restart never imports leftover ingress.
 
-
 ## Required evidence
 
-
 ### Controls, inspection and local server
-
 
 ### Inspection and waits
 
@@ -338,7 +332,6 @@ Complete upload alone is not admission, a lost state-changing reply recovers thr
 | First Message, starter and `from_person_at` | `peer_integration.py` | Configure-only Sessions report `null` |
 | [Ingress through admission](#ingress-ownership-through-admission) | `admission_integration.sh` | None |
 | Slow report readers beside controls | `server_delivery_integration.py` | Mid-capture and partial-delivery failure: none located |
-
 
 ### Server ownership and connection capacity
 

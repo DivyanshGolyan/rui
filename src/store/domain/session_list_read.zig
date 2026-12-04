@@ -416,7 +416,7 @@ fn readArchivedWindow(a: *ReadAccess, window: session_list.ArchivedWindow, gener
             .archive_seq = row.archive_seq.get(),
             .stopped_at = row.stopped_at.get(),
             .label = if (row.label) |*label| label.slice() else null,
-            .first = try report_domain.firstMessage(row, if (row.first_admission) |admission| admission.get() else 0),
+            .first = try report_domain.firstMessage(row),
             .first_prefix = firstPrefix(if (row.first_prefix) |*prefix| prefix else null),
         };
         try visitor.archivedRow(&values);
@@ -591,8 +591,8 @@ fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions
 fn clockColumnsSql(comptime session: []const u8) []const u8 {
     const latest_turn = "(SELECT turn_id FROM turn WHERE session_ref=" ++ session ++ " ORDER BY turn_id DESC LIMIT 1)";
     return "(SELECT COALESCE((SELECT e.recorded_at FROM conversation_entry e WHERE e.source_admission_id=t.first_admission_id AND e.entry_kind=1)," ++
-        "CASE WHEN m.turn_id IS NULL AND (SELECT o.purpose FROM model_operation o WHERE o.turn_id=t.turn_id ORDER BY o.operation_id DESC LIMIT 1)=1 THEN m.admitted_at END) " ++
-        "FROM turn t JOIN message_admission m ON m.admission_id=t.first_admission_id " ++
+        "CASE WHEN m.retry_turn_id IS NOT NULL OR (m.turn_id IS NULL AND (SELECT o.purpose FROM model_operation o WHERE o.turn_id=t.turn_id ORDER BY o.operation_id DESC LIMIT 1)=1) THEN m.admitted_at END) " ++
+        "FROM turn t JOIN session_admission m ON m.admission_id=t.first_admission_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ ") AS clock_started_at," ++
         "(SELECT max(o.resolved_at) FROM model_operation o JOIN turn t ON t.turn_id=o.turn_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ " " ++
@@ -855,7 +855,7 @@ fn rowValues(rows: []const ShownRow, rollups: []const Rollup, index: usize, now_
     const work = try rows[index].work.work(row.created_at.get(), now_ms);
     if ((if (row.first_awaiting_action) |id| id.get() else null) != work.first_action) return error.CorruptStore;
     const permission_mode = try configuration_domain.permissionMode(row.permission_mode);
-    const first_message = try report_domain.firstMessage(row, if (row.first_admission) |admission| admission.get() else 0);
+    const first_message = try report_domain.firstMessage(row);
     const clock = try stateChangeAt(.of(row), rows[index].work, work);
     return .{
         .archive_state = row.archive_state,

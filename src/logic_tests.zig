@@ -121,6 +121,7 @@ const cores = .{
     .{ "mcp/EventStream.zig", @import("mcp/EventStream.zig") },
     .{ "mcp/headers.zig", @import("mcp/headers.zig") },
     .{ "mcp/listen.zig", @import("mcp/listen.zig") },
+    .{ "mcp/message.zig", @import("mcp/message.zig") },
     .{ "mcp/post.zig", @import("mcp/post.zig") },
     .{ "mcp/relist.zig", @import("mcp/relist.zig") },
     .{ "mcp/reply.zig", @import("mcp/reply.zig") },

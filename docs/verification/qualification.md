@@ -1,7 +1,5 @@
 # Native qualification and demonstrations
 
-[Verification](../../VERIFICATION.md) owns shared evidence rules and the subsystem index.
-
 ## Hosted qualification
 
 [Linux qualification](../../.github/workflows/qualify-linux.yml) runs full native gates in isolated jobs on demand, including credentials, measurement checks and long witnesses.
