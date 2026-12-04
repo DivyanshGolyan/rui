@@ -1,12 +1,45 @@
-name: Compare the verified Linux caller handoff
+name: Measure the verified Linux caller artifact end to end
 'on': workflow_dispatch
 permissions:
   contents: read
   actions: read
 cache-mode: read
 jobs:
-  compare:
+  package:
     if: ${{ github.ref == 'refs/heads/codex/ci-verified-caller-replay-20261204' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stage the diagnostic driver
+        run: cp tests/ci/caller_replay_trial.py tests/ci/caller_replay_plan.zig "$RUNNER_TEMP/"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a777597ccff3835f2ae51c6ede8ac7bf9dc8e0a1
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["check-full"]'
+          compiled: 'true'
+          publish-caches: 'false'
+      - name: Package only the verified inputs named by the caller graph
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B "$RUNNER_TEMP/caller_replay_trial.py" "$RUNNER_TEMP/caller_replay_plan.zig" pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: caller-runtime
+          path: ${{ runner.temp }}/caller-replay/runtime
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+  compare:
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -14,9 +47,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Stage the diagnostic driver
-        run: |
-          cp tests/ci/caller_replay_trial.py "$RUNNER_TEMP/"
-          cp tests/ci/caller_replay_plan.zig "$RUNNER_TEMP/"
+        run: cp tests/ci/caller_replay_trial.py tests/ci/caller_replay_plan.zig "$RUNNER_TEMP/"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: a777597ccff3835f2ae51c6ede8ac7bf9dc8e0a1
@@ -27,11 +58,12 @@ jobs:
           compiled: 'true'
           publish-caches: 'false'
       - uses: ./.github/actions/darwin-tmpdir
-      - name: Compare the original and execution-only caller partitions
+      - name: Compare acquisition and execution on a fresh consumer
         env:
           GH_TOKEN: ${{ github.token }}
+          CALLER_ARTIFACT_ID: ${{ needs.package.outputs.artifact }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/caller-failures
-        run: python3 -B "$RUNNER_TEMP/caller_replay_trial.py" "$RUNNER_TEMP/caller_replay_plan.zig"
+        run: python3 -B "$RUNNER_TEMP/caller_replay_trial.py" "$RUNNER_TEMP/caller_replay_plan.zig" transfer-pair
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() }}
         with:
