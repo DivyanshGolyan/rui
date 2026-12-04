@@ -449,6 +449,27 @@ test('main keeps the newest build runner per CPU model and the newest package se
   assert.deepEqual(result.ids, [2, 3, 4, 7, 8]);
 });
 
+test('a new runner cache retires the old archive only on the matching CPU', async () => {
+  const main = 'refs/heads/main';
+  const runner = (id, version, cpu, suffix = '') => ({
+    ...cache(id, main), key: `rui-runner-v${version}-Linux-X64-0.17.1-${'a'.repeat(64)}-${cpu.repeat(16)}-${'b'.repeat(64)}${suffix}`,
+  });
+  const result = await run([runner(1, 3, 'a'), runner(2, 2, 'a'), runner(3, 2, 'a', '-partial-12-1'), runner(4, 2, 'b')]);
+  assert.ifError(result.error);
+  assert.deepEqual(result.ids, [1, 4]);
+});
+
+test('runner caches transfer only the global compiler cache', () => {
+  const action = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  const restore = action.split('    - name: Capture missing exact keys')[0].split('id: runner-cache\n')[1];
+  const save = action.match(/steps\.save-keys\.outputs\.runner-key != ''[^\n]*\n(?: {6}[^\n]+\n)+/)[0];
+  for (const step of [restore, save]) {
+    assert.match(step, /^        path: ~\/\.cache\/zig$/m);
+    assert.doesNotMatch(step, /ci-compiled|\.zig-cache/);
+  }
+  assert.match(action, /^        CPU: rui-runner-v3-/m);
+});
+
 test('an unreadable inventory deletes nothing', async () => {
   const caches = Array.from({length: 101}, (_, i) => cache(i + 1, 'refs/pull/1/merge'));
   const result = await run(caches, {inventory: true});
@@ -895,7 +916,7 @@ test('partial compilation restores by existing prefixes without claiming an exac
   const digest = 'a'.repeat(64);
   for (const [kind, key, prefix] of [
     ['build', `rui-build-v2-Linux-X64-0.17.1-${digest}-compiled.${digest}-${digest}`, `rui-build-v2-Linux-X64-0.17.1-${digest}-compiled.${digest}-`],
-    ['runner', `rui-runner-v2-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-${digest}`, `rui-runner-v2-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-`],
+    ['runner', `rui-runner-v3-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-${digest}`, `rui-runner-v3-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-`],
   ]) {
     const partial = saveKey({kind, key, setupOutcome: 'success', workOutcome: 'failure', runId: '123', runAttempt: '1'});
     assert.ok(partial.startsWith(prefix));
