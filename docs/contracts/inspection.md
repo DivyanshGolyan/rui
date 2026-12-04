@@ -42,13 +42,12 @@ Admission, stop and every terminal outcome claim the existing Session sequence i
 A Turn outcome's provenance is its terminal Turn's causing model Operation.
 Full, Current and exact Action inspection keep independent authorities.
 A frontend draws `sign` and `line` and never learns which tool wrote the row; a UI that cannot draw a link shows the peer's label or ID.
-A description's `"` shows as written, except in an exact command or field, where it is escaped.
+A description's `"` shows as written, as it does in a multiline exact command, and a one-line exact field escapes it.
 Later corruption confined to undisplayed payload bytes need not be detected by polling.
 Descriptions grant neither execution nor permission authority.
 The frontend commits the snapshot and its cursor together only after successful joined presentation.
 D219: a resolved `model_call` appears at its original admission position even within an earlier captured end, and a forward follower already past it must reread that range.
 Host wall-clock times order nothing and can repeat or step back.
-A `call` or `approval_requested` row's `description` is null for an unknown tool, for arguments no tool accepted, or for an app call.
 Core built-in tools never request permission.
 Forwarding never alters the child's row or backfills a captured ancestor feed prefix.
 `out_of_quota`'s `resets_at` is the provider's estimate, not a lock.
@@ -131,7 +130,7 @@ Intake's ownership scales with simultaneous live exchanges, not dormant Sessions
 The former connection quotas and thread-per-connection model are not constraints; any cap, buffering or isolation machinery needs demonstrated resource and progress justification.
 Demand scaling promises neither unlimited memory nor throughput; genuine resource failures preserve exact uncertainty recovery.
 One local-work stack serves ordinary capture, reply production and cleanup; the other is reserved for stateful control service, and ordinary work cannot borrow it.
-Once `kind` is known, content the kind cannot carry fails before capture; before `kind`, at most three scalar content strings are captured.
+Once `kind` is known, content the kind cannot carry fails before capture; before `kind`, at most four content fields are captured, a Message's `text` or an Action's `value` with the `instructions`, `outputSchema` and `appTools` documents.
 Control service permits admission and durable acknowledgment, not a connection held until stop or cancellation completes.
 If admission is unavailable or the reply is lost, recover core controls with the original idempotency key and inputs.
 

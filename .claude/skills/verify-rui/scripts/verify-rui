@@ -466,6 +466,8 @@ def fixture_summary(text, n, tool_count, answers="echo"):
         return ""
     if answers == "realistic" and re.search(r"relay to [0-9a-z]{6}", text):
         return "Peer message delivered."
+    if "peer exchange specimen" in text:
+        return "Sent the fixture reply."
     if answers == "realistic" and "long tool output" in text:
         return "Printed thirty-two numbered lines."
     if answers == "realistic":
@@ -615,6 +617,13 @@ def fixture_main(args):
                 kind = "relay"
                 payload = fixture.sse_tool_calls(f"r{n}", [("message_agent", f"c{n}", json.dumps(
                     {"id": relay.group(1), "text": user_text.partition(": ")[2] or "show environment"}))])
+            elif user_text and "peer exchange specimen" in user_text:
+                from peer_integration import sender_of
+                sender = sender_of(request)
+                kind = "peer-exchange"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    ("message_agent", f"c{n}", json.dumps({"id": sender, "text": "Fixture reply."})),
+                ])
             elif user_text and "start a child" in user_text:
                 kind = "start-child"
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}",
@@ -634,6 +643,10 @@ def fixture_main(args):
             elif user_text and "invalid output" in user_text:
                 kind = "invalid-output"
                 payload = b"data: {not json\n\n"
+            elif user_text and "timer consent check" in user_text:
+                kind = "timer-consent-call"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    ("timer", f"c{n}", json.dumps({"interval_minutes": 60, "message": "Check local CI."}))])
             elif user_text and "image consent check" in user_text:
                 kind = "image-consent-call"
                 payload = fixture.sse_tool_calls(f"r{n}", [

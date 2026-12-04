@@ -8,8 +8,11 @@ inputs:
     description: Use genuinely empty build, package and global compiler caches
     default: 'false'
   compiled:
-    description: A verified same-run artifact supplies emitted executables and pinned package sources
+    description: Use the lightweight runner cache for verified same-run executables
     default: 'false'
+  packages-from-artifact:
+    description: A compiled handoff also includes pinned package sources
+    default: 'true'
   publish-caches:
     description: Allow the later save-only invocation to publish these restored keys
     default: 'false'
@@ -109,6 +112,10 @@ runs:
             # old rest-only snapshot from exact-hitting the combined build.
             rui-build-v2-macOS-ARM64-*) PREFIX="rui-build-v3-${PREFIX#rui-build-v2-}" ;;
           esac
+        elif [ "$CHECK_PART" = compiled-unit ]; then
+          case "$PREFIX" in
+            rui-build-v2-Linux-X64-*) PREFIX="rui-build-v5-${PREFIX#rui-build-v2-}" ;;
+          esac
         fi
         {
           echo "key=$PREFIX$CHECK_PART.$DEPS-$SOURCES"
@@ -121,7 +128,7 @@ runs:
       if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled == 'true' }}
       shell: bash
       env:
-        CPU: rui-runner-v2-${{ runner.os }}-${{ runner.arch }}-0.17.1-${{ steps.tools.outputs.identity }}-${{ steps.tools.outputs.cpu }}-
+        CPU: rui-runner-v3-${{ runner.os }}-${{ runner.arch }}-0.17.1-${{ steps.tools.outputs.identity }}-${{ steps.tools.outputs.cpu }}-
         BUILD: ${{ hashFiles('build.zig', 'build/**', 'build.zig.zon') }}
       run: |
         {
@@ -168,7 +175,7 @@ runs:
         fi
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: packages-cache
-      if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && steps.build-packages.outputs.present != 'true' }}
+      if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && steps.build-packages.outputs.present != 'true' }}
       with:
         path: zig-pkg
         key: rui-packages-v1-${{ hashFiles('build.zig.zon') }}
@@ -177,10 +184,7 @@ runs:
       id: runner-cache
       if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled == 'true' }}
       with:
-        path: |
-          ~/.cache/zig
-          .zig-cache
-          !.zig-cache/o/ci-compiled
+        path: ~/.cache/zig
         key: ${{ steps.runner-keys.outputs.key }}
         restore-keys: ${{ steps.runner-keys.outputs.prefix-cpu }}
     - name: Capture missing exact keys for the later save
@@ -238,10 +242,8 @@ runs:
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: ${{ always() && inputs.save-only == 'true' && steps.save-keys.outputs.runner-key != '' }}
       with:
-        path: |
-          ~/.cache/zig
-          .zig-cache
-          !.zig-cache/o/ci-compiled
+        # The workspace's verified executables belong to the same-run artifact.
+        path: ~/.cache/zig
         key: ${{ steps.save-keys.outputs.runner-key }}
     - uses: ./.github/actions/setup/screen-cache
       if: ${{ inputs.save-only == 'true' && steps.save-keys.outputs.screen-key != '' }}

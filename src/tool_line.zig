@@ -21,6 +21,7 @@ pub const Call = union(enum) {
     stop_action,
     watch_github_pr,
     web_search: WebSearchCall,
+    timer,
 };
 
 pub const WebSearchCall = struct {
@@ -53,6 +54,7 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
         .start_agent => .start_agent,
         .stop_action => .stop_action,
         .watch_github_pr => .watch_github_pr,
+        .timer => .timer,
         .web_search => return tool_presentation.Line.ofSaved(facts.label.?),
     };
     var line = try lineOf(call);
@@ -68,7 +70,7 @@ fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
         .message_agent => facts.subject != null or !rejected,
         .find_tools, .read_transcript, .skill => true,
         .start_agent, .stop_action => facts.rejection != .unknown_tool,
-        .read_image, .watch_github_pr => !rejected,
+        .read_image, .watch_github_pr, .timer => !rejected,
     };
 }
 
@@ -84,6 +86,7 @@ fn lineOf(call: Call) tool_presentation.Line.Error!tool_presentation.Line {
         .stop_action => Line.plain("Stop an Action"),
         .start_agent => Line.plain("Start an agent"),
         .watch_github_pr => Line.plain("Watch a GitHub pull request"),
+        .timer => Line.plain("Set a recurring timer"),
         .web_search => |search| Line.plain(describeWebSearch(search).slice()),
     };
 }
@@ -294,4 +297,73 @@ test "TPR-4 a saved call's line is derived from its tool, label and subject, and
     try std.testing.expectError(error.InvalidLine, of(.{ .name = "message_agent", .subject = "bad\nid" }));
     try std.testing.expectError(error.InvalidLine, of(.{ .name = "message_agent", .subject = &long_subject }));
     try std.testing.expectError(error.InvalidLine, of(.{ .name = "read_transcript", .subject = &long_subject }));
+}
+
+test "TPR-4 every tool decides over its whole domain whether a saved call serves a description" {
+    const Rule = enum {
+        always,
+        unless_rejected,
+        unless_the_tool_was_unknown,
+        with_a_label,
+        with_a_label_or_no_rejection,
+        with_a_subject_or_no_rejection,
+
+        fn serves(self: @This(), rejection: ?tool_proposal.Rejection, label: ?[]const u8, subject: ?[]const u8) bool {
+            return switch (self) {
+                .always => true,
+                .unless_rejected => rejection == null,
+                .unless_the_tool_was_unknown => rejection != .unknown_tool,
+                .with_a_label => label != null,
+                .with_a_label_or_no_rejection => label != null or rejection == null,
+                .with_a_subject_or_no_rejection => subject != null or rejection == null,
+            };
+        }
+    };
+    const rules = [_]struct { name: []const u8, rule: Rule }{
+        .{ .name = "bash", .rule = .with_a_label_or_no_rejection },
+        .{ .name = "find_tools", .rule = .always },
+        .{ .name = "message_agent", .rule = .with_a_subject_or_no_rejection },
+        .{ .name = "read_image", .rule = .unless_rejected },
+        .{ .name = "read_transcript", .rule = .always },
+        .{ .name = "skill", .rule = .always },
+        .{ .name = "start_agent", .rule = .unless_the_tool_was_unknown },
+        .{ .name = "stop_action", .rule = .unless_the_tool_was_unknown },
+        .{ .name = "timer", .rule = .unless_rejected },
+        .{ .name = "watch_github_pr", .rule = .unless_rejected },
+        .{ .name = "web_search", .rule = .with_a_label },
+        .{ .name = "mcp__docs__find", .rule = .with_a_label },
+        .{ .name = "app_tool", .rule = .with_a_label },
+    };
+    comptime {
+        for (std.meta.fieldNames(std.meta.Tag(Call))) |tool| {
+            for (rules) |entry| {
+                if (std.mem.eql(u8, entry.name, tool)) break;
+            } else @compileError("no serving rule for " ++ tool);
+        }
+    }
+    for (rules) |entry| {
+        for ([_]?tool_proposal.Rejection{ null, .unknown_tool, .invalid_arguments }) |rejection| {
+            for ([_]?[]const u8{ null, "Saved words" }) |label| for ([_]?[]const u8{ null, "k7m2qx" }) |subject| {
+                const facts: Facts = .{ .name = entry.name, .rejection = rejection, .label = label, .subject = subject };
+                const expected = entry.rule.serves(rejection, label, subject);
+                errdefer std.debug.print("name={s} rejection={s} label={s} subject={s}\n", .{
+                    entry.name,
+                    if (rejection) |value| @tagName(value) else "none",
+                    label orelse "none",
+                    subject orelse "none",
+                });
+                try std.testing.expectEqual(expected, served(std.meta.stringToEnum(std.meta.Tag(Call), entry.name), facts));
+                const line = try of(facts);
+                try std.testing.expectEqual(expected, line != null);
+                if (line) |shown| try std.testing.expect(shown.valid());
+            };
+        }
+    }
+    for ([_]?tool_proposal.Rejection{ null, .unknown_tool, .invalid_arguments }) |rejection| {
+        const line = (try of(.{ .name = "mcp__docs__find", .label = "mcp__docs__find", .rejection = rejection })).?;
+        var out: [2 * max_bytes]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&out);
+        try line.writePlain(&writer);
+        try std.testing.expectEqualStrings("mcp__docs__find", writer.buffered());
+    }
 }

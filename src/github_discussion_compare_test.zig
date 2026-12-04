@@ -56,7 +56,7 @@ test "a visibility gap disarms removal only for its own scope" {
     try t.expectEqual(0, (try state.observe(changed_visibility, &out, &ids)).len);
 }
 
-test "equal reaction counts yield one identity addition and removal per parent" {
+test "reaction removals are silent and later additions report per parent" {
     var state = try c.State.init(t.allocator, 8, 8, 4096);
     defer state.deinit();
     var out: [2]c.Event = undefined;
@@ -83,10 +83,12 @@ test "equal reaction counts yield one identity addition and removal per parent" 
         const new: c.Record = .{ .reaction = .{ .id = try Id.parse("new"), .target = target, .actor = null, .emoji = .heart } };
         try t.expectEqual(0, (try state.observe(sample(scope, .complete, &.{old}), &out, &ids)).len);
         try t.expectEqual(0, (try state.observe(sample(scope, .deferred, &.{}), &out, &ids)).len);
-        try t.expectError(error.PendingOutputFull, state.observe(sample(scope, .complete, &.{new}), out[0..1], &ids));
+        try t.expectError(error.PendingOutputFull, state.observe(sample(scope, .complete, &.{new}), out[0..0], &ids));
         const swap = try state.observe(sample(scope, .complete, &.{new}), &out, &ids);
-        try expectEvents(&.{ c.Event.project(.added, new), c.Event.project(.removed, old) }, swap);
+        try expectEvents(&.{c.Event.project(.added, new)}, swap);
         try t.expectEqual(0, (try state.observe(sample(scope, .complete, &.{new}), &out, &ids)).len);
+        try expectEvents(&.{}, try state.observe(sample(scope, .complete, &.{}), out[0..0], &ids));
+        try expectEvents(&.{c.Event.project(.added, new)}, try state.observe(sample(scope, .complete, &.{new}), &out, &ids));
     }
 }
 
@@ -266,8 +268,6 @@ test "PRW-3 complete parent replacements reclaim held descendants across coverag
         try t.expectError(error.DiscussionCapacity, state.observe(sample(spare, .complete, &.{}), &out, &ids));
         try expectEvents(&.{}, try state.observe(replacement, &out, &ids));
         try expectEvents(&.{}, try state.observe(sample(spare, .complete, &.{ try comment(pull, "one"), try comment(pull, "two"), try comment(pull, "three") }), &out, &ids));
-        // A previously held reaction would emit a removal here if it survived the replacement.
-        try expectEvents(&.{}, try state.observe(sample(reactions, .complete, &.{}), &out, &ids));
     }
 }
 

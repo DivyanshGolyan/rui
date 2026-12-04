@@ -732,21 +732,21 @@ fn actionToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File)
     return actionToolFromCapture(&observed, reads.io(), scratch, action);
 }
 
-pub fn permission(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !bool {
-    return permissionWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script);
+pub fn permission(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !bool {
+    return permissionWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, workspace);
 }
 
-pub fn permissionWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !bool {
+pub fn permissionWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !bool {
     const tool = try actionToolWith(reads, action, scratch) orelse return false;
-    try permissionForToolWith(reads, action, scratch, sink, colour, unicode_script, &tool);
+    try permissionForToolWith(reads, action, scratch, sink, colour, unicode_script, &tool, workspace);
     return true;
 }
 
-pub fn permissionForTool(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
-    return permissionForToolWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, tool);
+pub fn permissionForTool(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
+    return permissionForToolWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, tool, workspace);
 }
 
-fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
+fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
     const io = reads.io();
     try io.vtable.fileSeekTo(io.userdata, scratch, 0);
     try scratch.setLength(io, 0);
@@ -760,7 +760,7 @@ fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.I
         if (failure.err() == error.CanonicalStoreFailure) return error.CanonicalStoreFailure;
         return error.ActionReadFailed;
     }
-    return renderPermissionArguments(io, scratch, sink, colour, unicode_script, tool);
+    return renderPermissionArguments(io, scratch, sink, colour, unicode_script, tool, workspace);
 }
 
 const ArgumentSource = struct {
@@ -776,10 +776,10 @@ const ArgumentSource = struct {
     }
 };
 
-pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
+pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
     return switch (try tool.runner()) {
-        .bash => request(io, scratch, sink, colour, unicode_script),
-        .mcp, .read_image, .github_pr_watch, .app => toolRequest(io, scratch, sink, colour, unicode_script, tool),
+        .bash => request(io, scratch, sink, colour, unicode_script, workspace),
+        .mcp, .read_image, .github_pr_watch, .timer, .app => toolRequest(io, scratch, sink, colour, unicode_script, tool),
         .core, .provider => error.InvalidObservation,
     };
 }
@@ -846,7 +846,7 @@ fn toolRequest(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, un
     try indented.finish();
 }
 
-fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !void {
+fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !void {
     var buffer: [4096]u8 = undefined;
     var reader = scratch.reader(io, &buffer);
     var source: ArgumentSource = .{ .reader = &reader.interface };
@@ -861,6 +861,10 @@ fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicod
         try label.feed(arguments.description.slice());
         try label.finish();
     }
+    try indented.feed("\nin ");
+    var folder: Escaped(@TypeOf(&indented)) = .{ .sink = &indented, .text = .{ .mode = .label } };
+    try folder.feed(workspace);
+    try folder.finish();
     try indented.feed("\n" ++ command_mark);
     var command: Indented(*Indented(@TypeOf(sink))) = .{ .sink = &indented, .prefix = content_mark, .marks_empty = true };
     var escaped: Escaped(@TypeOf(&command)) = .{ .sink = &command, .text = .{ .mode = .multiline } };
@@ -913,7 +917,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         var sink: Sink = .{};
-        try renderPermissionArguments(std.testing.io, scratch, &sink, colour, unicode_script, &tool);
+        try renderPermissionArguments(std.testing.io, scratch, &sink, colour, unicode_script, &tool, "/w");
         var expected: [64]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&expected, "\n{s}{s}{s} Probe\n", .{
             if (colour) "\x1b[33m" else "",
@@ -941,29 +945,54 @@ test "an Action's command and stdin lines carry the content mark, so neither can
     for ([_]Case{
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"echo a\\nTime limit: 1 min\\n\\nstdin:\",\"stdin\":null,\"timeout_ms\":null}",
-            .expected = "\n● Probe\n  $ echo a\n  │ Time limit: 1 min\n  │\n  │ stdin:\n",
+            .expected = "\n● Probe\n  in /w\n  $ echo a\n  │ Time limit: 1 min\n  │\n  │ stdin:\n",
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"Time limit: 1 min\\nx\",\"timeout_ms\":5000}",
-            .expected = "\n● Probe\n  $ cat\n  Time limit: 5 s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
+            .expected = "\n● Probe\n  in /w\n  $ cat\n  Time limit: 5 s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"x\\n\",\"timeout_ms\":null}",
-            .expected = "\n● Probe\n  $ cat\n  stdin:\n  │ x\n  │\n",
+            .expected = "\n● Probe\n  in /w\n  $ cat\n  stdin:\n  │ x\n  │\n",
         },
         .{
             .arguments = "{\"cmd\":\"true\"}",
-            .expected = "\n●\n  $ true\n",
+            .expected = "\n●\n  in /w\n  $ true\n",
         },
         .{
             .arguments = "{\"description\":\" \\n \",\"cmd\":\"true\"}",
-            .expected = "\n●\n  $ true\n",
+            .expected = "\n●\n  in /w\n  $ true\n",
         },
     }) |case| {
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         var sink: Sink = .{};
-        _ = try request(std.testing.io, scratch, &sink, false, true);
+        _ = try request(std.testing.io, scratch, &sink, false, true, "/w");
+        try std.testing.expectEqualStrings(case.expected, row_text.visible(sink.bytes[0..sink.length]));
+    }
+}
+
+test "an Action's card shows the Session's exact Workspace above the command" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
+    defer scratch.close(std.testing.io);
+    try scratch.writePositionalAll(std.testing.io, "{\"description\":\"Probe\",\"cmd\":\"zig build\"}", 0);
+    const Sink = struct {
+        bytes: [512]u8 = undefined,
+        length: usize = 0,
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
+            self.length += bytes.len;
+        }
+    };
+    const Case = struct { workspace: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .workspace = "/home/d/code/rui", .expected = "\n● Probe\n  in /home/d/code/rui\n  $ zig build\n" },
+        .{ .workspace = "/w \"x\"\x1b[2J", .expected = "\n● Probe\n  in /w \"x\"\\x1b[2J\n  $ zig build\n" },
+    }) |case| {
+        var sink: Sink = .{};
+        try request(std.testing.io, scratch, &sink, false, true, case.workspace);
         try std.testing.expectEqualStrings(case.expected, row_text.visible(sink.bytes[0..sink.length]));
     }
 }
@@ -1550,13 +1579,69 @@ test "an ending's place is quiet and joined after its words" {
 
 pub const Fold = union(enum) { none, closed, open: *tool_fold.Output };
 
+const FeedActivity = struct {
+    presentation: union(enum) {
+        tool: *const protocol.ToolPresentation,
+        received: *const protocol.ActivityItem.Message,
+    },
+    content: ?*const content_value.Value = null,
+
+    fn from(value: *const protocol.ActivityItem.Value) ?FeedActivity {
+        return switch (value.*) {
+            .tool_result => |*result| .{ .presentation = .{ .tool = &result.presentation }, .content = &result.content },
+            .hosted_call => |*hosted| .{ .presentation = .{ .tool = &hosted.presentation } },
+            .received => |*message_| switch (message_.origin) {
+                .peer => .{ .presentation = .{ .received = message_ } },
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    fn joinsGroup(self: FeedActivity) bool {
+        return switch (self.presentation) {
+            .received => true,
+            .tool => |presentation| switch (presentation.sign) {
+                .finished, .sent, .failed, .stopped => true,
+                .needs_you, .active => false,
+            },
+        };
+    }
+
+    fn tight(self: FeedActivity) bool {
+        return switch (self.presentation) {
+            .tool => |presentation| presentation.code.packs(),
+            .received => true,
+        };
+    }
+};
+
+pub const Rendered = struct {
+    tight: bool,
+    joins_group: bool,
+};
+
+const Projection = struct {
+    activity: ?FeedActivity,
+    row: Rendered,
+
+    fn from(value: *const protocol.ActivityItem.Value) Projection {
+        const activity = FeedActivity.from(value);
+        return .{
+            .activity = activity,
+            .row = .{
+                .tight = if (activity) |a| a.tight() else switch (value.*) {
+                    .admission, .received, .user => |message_| message_.origin == .peer,
+                    else => false,
+                },
+                .joins_group = if (activity) |a| a.joinsGroup() else false,
+            },
+        };
+    }
+};
+
 pub fn tight(value: protocol.ActivityItem.Value) bool {
-    return switch (value) {
-        .tool_result => |result| result.presentation.code.packs(),
-        .hosted_call => |hosted| hosted.presentation.code.packs(),
-        .admission, .received, .user => |message_| message_.origin == .peer,
-        .assistant, .call, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call, .instruction, .skill, .agents_md => false,
-    };
+    return Projection.from(&value).row.tight;
 }
 
 pub fn gap(above: bool, below: bool, tool_pair: bool) bool {
@@ -1568,23 +1653,53 @@ pub fn visibleMessage(value: protocol.ActivityItem.Message) bool {
 }
 
 pub fn render(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !bool {
-    return renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold);
+    _ = try renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold);
+    return false;
 }
 
-pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !bool {
+pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !Rendered {
+    const projection = Projection.from(&item.value);
+    const row = projection.row;
     switch (item.value) {
-        .admission, .received, .user => |value| if (!visibleMessage(value)) return false,
+        .admission, .received, .user => |value| if (!visibleMessage(value)) return .{ .tight = false, .joins_group = false },
         else => {},
+    }
+    if (projection.activity) |projected| {
+        if (projected.content) |body| switch (fold) {
+            .closed => {},
+            .open => |output| {
+                output.* = .{};
+                try content(reads, scratch, item, body.*, output);
+            },
+            .none => {
+                const Discard = struct {
+                    pub fn feed(_: *@This(), _: []const u8) !void {}
+                };
+                var discard: Discard = .{};
+                try content(reads, scratch, item, body.*, &discard);
+            },
+        };
+        switch (projected.presentation) {
+            .tool => |presentation| {
+                if (projected.content == null) try sink.feed(tool_fold.row_marker);
+                try toolHeadingWith(presentation.*, sink, colour, projected.content != null and fold != .none);
+                if (projected.content != null and fold == .open) try fold.open.finish(sink);
+            },
+            .received => |received| {
+                try peerLine(sink, received.origin.peer, received.admitted_at);
+            },
+        }
+        return row;
     }
     switch (item.value) {
         .admission => |value| {
             _ = value;
             _ = held;
-            return false;
+            return row;
         },
         .received => |value| try messageWith(reads, scratch, item, value, .none, sink, colour),
         .user => |value| {
-            if (value.origin != .person) return false;
+            if (value.origin != .person) return row;
             try messageWith(reads, scratch, item, value, .none, sink, colour);
         },
         .assistant => |assistant| {
@@ -1594,30 +1709,9 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             try answer.finish();
             if (assistant.content.length != 0) try Text.writeBody(sink, "\n");
         },
-        .tool_result => |result| {
-            switch (fold) {
-                .closed => {},
-                .open => |output| {
-                    output.* = .{};
-                    try content(reads, scratch, item, result.content, output);
-                },
-                .none => {
-                    const Discard = struct {
-                        pub fn feed(_: *@This(), _: []const u8) !void {}
-                    };
-                    var discard: Discard = .{};
-                    try content(reads, scratch, item, result.content, &discard);
-                },
-            }
-            try toolHeadingWith(result.presentation, sink, colour, fold != .none);
-            if (fold == .open) try fold.open.finish(sink);
-        },
-        .hosted_call => |hosted| {
-            try sink.feed(tool_fold.row_marker);
-            try toolResult(hosted.presentation, sink, colour);
-        },
+        .tool_result, .hosted_call => unreachable,
         .turn_ended => |ended| {
-            if (ended.ending.sign() == .finished) return false;
+            if (ended.ending.sign() == .finished) return row;
             if (!std.mem.eql(u8, ended.session.slice(), reads.sessionId())) {
                 try agentEnded(sink, ended.session.slice(), ended.ending, ended.code.slice(), colour);
             } else try workEnded(sink, ended.ending, ended.code.slice(), provider, &ended.report, colour);
@@ -1632,7 +1726,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
         .session_changed => |change| try switched(sink, change, colour),
         inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
     }
-    return false;
+    return row;
 }
 
 fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protocol.ActivityItem, sink: anytype, colour: bool) !bool {
@@ -1729,7 +1823,7 @@ test "read_image and watch_github_pr approvals display the exact arguments witho
         var tool: ActionTool = .{ .name = .{}, .description = .{}, .server = null };
         try tool.name.set(case.name);
         try tool.description.set(case.description);
-        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
+        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
         const rendered = sink.bytes[0..sink.length];
         try std.testing.expect(std.mem.indexOf(u8, rendered, "Tool: ") != null);
         try std.testing.expect(std.mem.indexOf(u8, rendered, case.name) != null);
@@ -1777,7 +1871,7 @@ test "MCP approval uses the saved description and renders exact arguments with A
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         try action.setLength(std.testing.io, 0);
         var sink: Sink = .{ .file = action };
-        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
+        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
         var rendered: [2048]u8 = undefined;
         const count = try action.readPositionalAll(std.testing.io, &rendered, 0);
         var heading: [256]u8 = undefined;
@@ -1860,7 +1954,7 @@ test "MCP approval marks argument lines escapes controls and refuses a viewport 
     while (at < Viewport.capacity + 4096) : (at += fill.len) try scratch.writePositionalAll(std.testing.io, &fill, at);
     try scratch.writePositionalAll(std.testing.io, "\"\n}", at);
     var sink: Sink = .{ .file = action };
-    try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
+    try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
     var beginning: [512]u8 = undefined;
     const count = try action.readPositionalAll(std.testing.io, &beginning, 0);
     const shown = row_text.visible(beginning[0..count]);

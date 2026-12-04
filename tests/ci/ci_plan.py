@@ -7,11 +7,10 @@ from qualification import pack_promotion_callers, shards, split_build
 
 
 _UNSET = object()
-from select_tests import PROMOTION_CORE_TARGETS, PROMOTION_EXTRA_TARGETS, live_mysql_suites, normalize
+from select_tests import ISOLATED_EXECUTION_TARGETS, PROMOTION_CORE_TARGETS, PROMOTION_EXTRA_TARGETS, live_mysql_suites, normalize
 
 # The unit producer installs only the native and Store partitions.
 MAIN_UNIT_CACHE_TARGETS = frozenset({"test", "test-native", "test-store"})
-FUSED_PR_TARGETS = ["human-cli-integration", "model-picker-integration", "overview-integration", "test-logic", "test-native"]
 
 
 @dataclass(frozen=True)
@@ -107,7 +106,8 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
     p['linux_compile_targets'] = compile_targets
-    pr_fused = (ready_pr and pr_job and p['targets'] == FUSED_PR_TARGETS and compile_targets == p['targets']
+    pr_fused = (ready_pr and pr_job and bool(p['targets']) and compile_targets == p['targets']
+                and not ISOLATED_EXECUTION_TARGETS.intersection(p['targets'])
                 and not p.get('mysql_migration', False))
     linux_matrix = shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites'])
     if promotion:
