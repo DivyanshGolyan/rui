@@ -405,7 +405,8 @@ fn cancelSelections(self: *Self, scope: enum { selection, interaction }) bool {
         .interaction => self.app_content.cancelInteraction(),
     };
     const document = self.app_document.cancelSelection();
-    return content or document;
+    const preview = self.app_preview.cancelSelection();
+    return content or document or preview;
 }
 
 fn cancelPointerSelection(raw: *anyopaque) void {
@@ -416,7 +417,7 @@ fn cancelPointerSelection(raw: *anyopaque) void {
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.app_content.retireFrame();
-    _ = self.app_content.cancelInteraction();
+    _ = self.cancelSelections(.interaction);
 }
 
 fn focusChanged(raw: *anyopaque) void {
@@ -775,11 +776,33 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .captureHandler = appCapture, .eventHandler = appEvent, .drawFn = appDraw };
 }
 
+fn bodyVisible(self: *const Self) bool {
+    const root = self.app_hooks.root;
+    return self.presence == .here and !self.info_open and !self.app_info.standaloneOpen() and
+        @import("app_input.zig").mainPane(root.input, root.session != null, root.size.width >= Root.split_at) == .session;
+}
+
 fn selectionContextActive(self: *const Self) bool {
     const root = self.app_hooks.root;
-    return self.presence == .here and self.screen.view == .feed and !self.info_open and !self.app_info.standaloneOpen() and
-        self.app_consent.request == null and root.input.layer == .main and root.input.mainFocused() and !root.input.pasting and
-        @import("app_input.zig").mainPane(root.input, root.session != null, root.size.width >= Root.split_at) == .session;
+    return self.bodyVisible() and self.screen.view == .feed and self.app_consent.request == null and
+        root.input.mainFocused() and !root.input.pasting;
+}
+
+fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
+    if (self.presence != .here) return;
+    const visible = self.bodyVisible();
+    const preview = visible and self.app_consent.request != null and self.app_input.permission != null;
+    const document = visible and self.app_consent.request == null and self.screen.view != .feed;
+    if (!preview and self.app_preview.cancelSelection()) ctx.redraw = true;
+    if (!document and self.app_document.cancelSelection()) ctx.redraw = true;
+    try self.app_content.expireReveal(ctx, now_ms);
+    if (self.selectionContextActive()) return self.app_content.advanceDrag(ctx, now_ms);
+    if (self.app_content.cancelSelection()) ctx.redraw = true;
+    if (preview) {
+        try self.app_preview.advance(ctx, now_ms, self.screen.frame().preview);
+    } else if (document) {
+        try self.app_document.advance(ctx, now_ms, self.screen.frame().page);
+    }
 }
 
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
@@ -1220,6 +1243,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
                 if (try self.expand()) |peer| try self.follow(ctx, &peer);
             }
             if (self.shown_notice.expire(self.nowMs())) ctx.redraw = true;
+            try self.advanceViews(ctx, @intCast(@max(std.Io.Clock.awake.now(ctx.io).toMilliseconds(), 0)));
         },
         .key_press, .paste_start, .paste_end => return appKey(raw, ctx, event, .{ .under = .main, .pasted = false }),
         .mouse => |mouse| switch (mouse.button) {
@@ -4572,6 +4596,64 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
         try held.frame();
         try std.testing.expect(!held.self.app_content.dragging());
     };
+}
+
+test "Session deadlines advance only the live document surface and expire hidden copy confirmation" {
+    const Probe = struct {
+        scrolls: usize = 0,
+
+        fn scroll(raw: *anyopaque, _: *vxfw.EventContext, _: bool) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.scrolls += 1;
+        }
+    };
+    const Case = enum { document, preview, settings, replacement, withdrawal, departure };
+    for (std.enums.values(Case)) |case| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        var probe: Probe = .{};
+        const view = if (case == .document) &self.app_document else &self.app_preview;
+        view.handler.?.userdata = &probe;
+        view.handler.?.on_scroll = Probe.scroll;
+        held.screen.view = if (case == .document) .inspection else .action;
+        if (case != .document) {
+            self.app_consent.adopt(41);
+            self.app_input.permission = &self.app_card;
+        }
+        try held.screen.browsing.append("first\nsecond\nthird\n");
+        try held.screen.browsing.prepare();
+        _ = try held.draw();
+        var ctx = held.context();
+        try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 1, .button = .left, .type = .press, .mods = .{} } });
+        try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .type = .drag, .mods = .{} } });
+        const due = view.selection.?.scroll_at.?;
+        self.app_content.reveal = .{ .mark = .{ .copied = .{ .key = .{ .position = 1 }, .until_ms = due } } };
+        switch (case) {
+            .document, .preview => {},
+            .settings => held.root.input.layer = .settings,
+            .replacement => held.screen.browsing.clear(),
+            .withdrawal => {
+                self.app_consent.withdraw();
+                self.app_input.permission = null;
+                held.screen.withdrawAction();
+            },
+            .departure => self.presence = .{ .leaving = .returned },
+        }
+        try self.advanceViews(&ctx, due - 1);
+        try std.testing.expectEqual(@as(usize, 0), probe.scrolls);
+        try std.testing.expect(self.app_content.reveal.done());
+        try self.advanceViews(&ctx, due);
+        try self.advanceViews(&ctx, due);
+        try std.testing.expectEqual(@as(usize, if (case == .document or case == .preview) 1 else 0), probe.scrolls);
+        try std.testing.expectEqual(case == .departure, self.app_content.reveal.done());
+        if (case == .settings) {
+            held.root.input.layer = .main;
+            try self.advanceViews(&ctx, due + 50);
+            try std.testing.expectEqual(@as(usize, 0), probe.scrolls);
+        }
+        try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
+    }
 }
 
 var bar_shown: [2048]u8 = undefined;

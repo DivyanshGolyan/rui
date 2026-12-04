@@ -1028,7 +1028,7 @@ test "App root keeps settings focus while a hidden Session ticks and retains oth
             if (input != .tick) return;
             self.ticks += 1;
             try ctx.requestFocus(self.widget());
-            try ctx.tick(7, self.widget());
+            try ctx.addCmd(.{ .copy_to_clipboard = "hidden Session" });
             ctx.redraw = true;
         }
     };
@@ -1046,8 +1046,8 @@ test "App root keeps settings focus while a hidden Session ticks and retains oth
     try std.testing.expect(ctx.redraw);
     try std.testing.expectEqual(@as(usize, 3), ctx.cmds.items.len);
     try std.testing.expect(ctx.cmds.items[0].request_focus.eql(root.settings_page.widget()));
-    try std.testing.expect(ctx.cmds.items[1] == .tick);
-    try std.testing.expect(ctx.cmds.items[2] == .tick);
+    try std.testing.expectEqualStrings("hidden Session", ctx.cmds.items[1].copy_to_clipboard);
+    try std.testing.expect(ctx.cmds.items[2].tick.widget.eql(root.widget()));
     try root.showMain(&ctx);
     try std.testing.expect(!root.input.layer.settingsOpen());
     try std.testing.expect(root.session.?.eql(hidden.widget()));
@@ -1055,6 +1055,12 @@ test "App root keeps settings focus while a hidden Session ticks and retains oth
     ctx.cmds.clearRetainingCapacity();
     try root.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(ctx.cmds.items[0].request_focus.eql(hidden.widget()));
+    var replacement: Hidden = .{};
+    root.session = replacement.widget();
+    ctx.cmds.clearRetainingCapacity();
+    try root.widget().handleEvent(&ctx, .tick);
+    try std.testing.expectEqual(@as(usize, 2), hidden.ticks);
+    try std.testing.expectEqual(@as(usize, 1), replacement.ticks);
 }
 
 test "App root relaunch departure stops child ticks and scheduling at the first quit" {
