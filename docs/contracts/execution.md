@@ -1,147 +1,46 @@
 # Tools, execution, and recovery
 
-## Accepted contract
+Code and tests own tools, execution and recovery; this file keeps only decisions, platform facts and rules no check enforces yet.
 
 ### Model output, tools and permission
 
 #### Accepting an answer or tool calls
 
-A valid model response contains assistant messages, ordered Tool Calls, or both.
-The complete provider candidate is validated before atomic admission; a malformed or contradictory envelope rejects the whole candidate, so no message, call, rejection result or Action is admitted.
-Each trustworthy call keeps its exact IDs, name, raw argument string and ordinal.
-
-One `final_answer` message selects the Operation's answer; without phased messages the last message does.
-`commentary` and `partial_answer` are visible non-final text; Rui never hides non-final text or concatenates messages into an answer.
-More than one `final_answer` is malformed, an unknown phase is unsupported, and a phased response without a final answer must carry Tool Calls.
 The `partial_answer` item shape follows a [pinned first-party Codex SSE fixture](https://github.com/openai/codex/blob/970111f6cb62cc02fe36a82ea7d71b37a2889c97/codex-rs/codex-api/src/sse/responses.rs#L759-L798), a synthetic fixture and not a live capture.
 Its `end_turn:false` does not relax the requirement for a final answer or Tool Calls.
+An empty answer without Tool Calls completes the Turn only when no queued input remains.
+Actions have no Step or group entity.
 
-A completed response without Tool Calls whose selected answer is empty or whitespace-only produces an empty result, not a failure, and completes the Turn only when no queued input remains; nonblank text is the result byte-exact.
+**Background.** Background receipts say polling is pointless because models polled a running Action in 71% of 1,132 `read_action` calls on 2026-11-24 (Divyansh, 2026-11-25).
+No model intent or per-tool option selects backgrounding.
+MCP calls are unordered against each other, limited only by call slots and Active Capacity credits; a model that needs order makes the second call after the first returns (Divyansh, 2026-11-19, #1913).
 
-A **Tool Call** is one trustworthy model-proposed invocation, classified against the proposing Operation's frozen Tool Catalog in the same admission transaction.
-An unknown tool, malformed argument JSON, wrong shape or deterministic descriptor failure gets an immutable rejection result owned by that call, with no Action, Permission Request, Attempt or custody.
-The result exposes no parser, storage or permission internals, and arguments are never repaired.
-Valid siblings stay admissible; prefix, calls, classifications, rejections and Actions commit together or not at all.
-Rejected calls stay outside Action, so every Action has a canonical executable descriptor.
-
-Each applicable call creates one child **Action Operation** linked to its model parent and call ordinal, with no Step or group entity; Actions run and settle independently, even within one Workspace.
-
-**Background.** `action background` promotes the Session's existing Action: same Action, Attempt, arguments, authorization, executor and deadline, with no permission granted and no replacement launch.
-The original call settles at once with a receipt saying the final result arrives as new input and polling is pointless, because models polled a running Action in 71% of 1,132 `read_action` calls on 2026-11-24 (Divyansh, 2026-11-25).
-The Session owns a promoted Action beyond its Turn, including approval discovery and Stop propagation.
-The Host promotes the same way when a live foreground Action has run `execution.backgroundAfterMs` (default 30 s).
-Core tools and provider-hosted `web_search` hold no live Action custody and are never promoted.
-No model intent or per-tool option selects backgrounding, promotion never resets the execution deadline, and execution is live-Host only, with no resume or automatic retry after Host death.
-A repeated matching command keeps the original selection, and an existing background or final selection wins over a later stop.
-MCP calls are unordered against each other, limited only by call slots and Active Capacity credits, and `readOnlyHint` is ignored; a model that needs order makes the second call after the first returns (Divyansh, 2026-11-19, #1913).
-Promotion keeps an attempted Action's custody credit until final Resolution and safe cleanup; an unattempted one waits for an ordinary credit.
-When background Actions hold every credit, foreground work waits as usual, and deadlines bound that starvation.
-
-**Published values.** Any live Action can publish values while it runs, whatever its tool: publication belongs to the Action, not to a tool.
-Every attempted Action holds a sender handle; the Host derives Action and Session from it.
-A runner inside the Host publishes through `src/action_publication.zig`; an Action that launches a child process (Bash today) gives it the handle, and the child publishes with `rui action publish`, which reaches the same owner.
-A foreground value is stored without delivery, even after later promotion; a background value and its sourced Session input commit in one transaction.
-A publication never finishes the Action or changes its Resolution.
-A replay returns the original receipt even after the handle retires; a stopped or resolved Action refuses new publications, and accepted values survive stop.
+**Published values.** A publication never finishes the Action or changes its Resolution.
 Ordinary stdout and stderr are not publications.
-Limits: `src/action_value_limits.zig`.
 
-**Final input.** A promoted Action's final Resolution admits one sourced Session input in the same transaction, through the admission owner that serves person and peer Messages, so restart and replay cannot admit it twice.
-The input references the Resolution's content and never copies it, and it joins a running Turn at its next input boundary without touching an in-flight request.
-A Session stop suppresses final input from its selected Actions and keeps terminal evidence readable; archive uses the same selection.
+**Stopping one Action.** Selection acknowledges durable intent, not runner cleanup.
 
-**Stopping one Action.** `stop_action` and the client stop share one owner.
-It selects an Action owned by the calling Session, records one cancelled Resolution through the existing runner, keeps the credit until cleanup, and suppresses final input even after Host restart.
-After Resolution it returns the existing Resolution.
-Selection acknowledges durable intent, not runner cleanup.
-The command source (model attempt or client request) is saved atomically with its answer, so a repeat with the same key and inputs returns that answer.
-Session Stop keeps its runner-aware cancellation and uncertainty rules; recovery records uncertainty without replaying.
-
-**Labels.** A call's label is advice for the screen: optional, never grounds to refuse a valid call, and repaired by one owner (`saved_label`) to one tidy line or none.
-Observed state and outcomes come from core facts, never from the model's description.
-Function tools are offered with `"strict": false` explicitly, since an omitted field lets the provider make the schema strict.
+**Labels.** Function tools say `"strict": false` explicitly because an omitted field lets the provider make the schema strict.
 The provider does not check a call against its schema; Rui does.
-A call failing that check settles as an `invalid_arguments` rejection whose result says what was wrong, so the model corrects it within the Turn and the Turn does not fail.
-The original argument string stays canonical.
-
-**Results.** Each rejection or Action Resolution owns its content and Conversation position, and siblings never rewrite one another.
-Once every call has exactly one outcome, the next model Operation may start without another user message.
-Its frozen historical view derives one `function_call_output` per call in original call order, ahead of other input selected at that boundary; physical completion order cannot reorder it, and no copied result is durable authority.
-Rejection, denial, failure, cancellation and uncertainty all produce results.
 
 #### Authorizing exact actions
 
 The **Tool Catalog** holds definitions, schemas and result contracts, never execution authority.
-`web_search` is provider-hosted: the provider runs it inside the response, and it never becomes an Action or needs approval.
-Fresh CLI and TUI Sessions allow and load every built-in tool, so each tool's own description teaches the model; a model known not to accept images omits `read_image`.
-`find_tools` then reaches only tools outside the built-in set, such as MCP tools.
+A model known not to accept images omits `read_image` from a fresh Session.
 The Host never supplies a tools list (D104), and existing Sessions keep their saved sets.
-
-A tool record's **owner** picks its runner through one table, `owner_runners` in `src/tool_record.zig`; Zig and the Store's SQL both derive from it, and EXR-68 checks them against each other.
-Who runs a call is derived from its name, never stored.
-An `app` tool is a client tool a Session declares.
-Its replay policy defaults to `unsafe`, never repeated; a `safe` call is offered again while claims are fewer than `restart_limit`.
-`wait_ms` ends the call whether or not it was claimed: unclaimed means it never ran, claimed means indeterminate.
-An unsafe record's digest ignores its restart limit, so every other owner's digest is unchanged.
-
-`loaded_tools` records which of a Session's `tools` are offered up front.
-Admission enforces the loaded-set rules (`loaded_tools_not_in_tools`, `loaded_tools_unreachable`).
-Changing tools alone keeps equality when the saved sets were equal; otherwise it intersects, and if that leaves a strict subset without `find_tools`, everything becomes loaded.
-The intent is a nullable `loaded_tool_set_id`, interned like `tool_set_id`, with NULL meaning equality.
-A newly loaded tool joins the next request as `additional_tools` without discarding the cache prefix, and a call to an unloaded tool still settles as `unknown_tool`.
-
-**Core tools** run as one core command with no process, so admission authorizes them at once under either Permission Mode, and a stop cancels an unattempted one.
-`find_tools` loads at most eight matches in one call-keyed command and revision committed with the call result; a no-match call writes no revision.
-SQL selects only unloaded candidates and the Host streams names through the shared `word_search.Matcher`, so every Store engine gives the same answers (D216).
-`reload` asks every MCP server to list again and settles at once, so that call searches the tools offered now (D110).
-`message_agent` and `start_agent` resolve in the same transaction that admits their Message.
-`start_agent` fails the whole call and starts nothing on any refused spec (a missing field, a named provider or Workspace, unsupported effort, or an excessive compaction threshold; D140, D165, D166, D221).
-A spec that widens the caller's tools, or asks for `bypass` under a caller that asks, fails naming the field; the Host checks when it runs the call, not at admission.
-A child narrows against its parent's configured-name intent, not the loaded intent or current offer, and saves only its own intent.
+An unsafe app record's digest ignores its restart limit.
+A stop cancels an unattempted core tool.
 The agent's Bash starts from the caller's client environment, installed as the task commits.
-`read_transcript` reads any Session's public activity feed under public visibility rules and never private provider material.
-Outline lines print every typed fact through one formatter (`src/entry_text.zig`), so no stored fact is omitted because a screen would not draw it.
-The model has no tool that reads an Action by ID: a final Resolution and each published value are transcript entries.
-A Session saved before `read_action` was removed may still name it; the Store never offers or resolves a retired built-in (`retired_names`), and a call to it settles as `unknown_tool`.
 
-`read_image` snapshots and validates PNG or JPEG bytes in charged custody and settles with an image observation; replay uses the saved Resolution without reopening the path.
-Linux pins the path and verifies the pinned object before opening it.
-macOS stats before a nonblocking open and verifies the opened handle is regular before reading, so a device substituted between the two could be opened but is never read.
-
-`watch_github_pr` is an ordinary ephemeral Host-local Action with its own runner (`github_pr_watch`) and one execution credit, with no per-Session or per-Host limit.
-The Host binds the GitHub account when the watch starts and never changes it.
-An omitted account resolves only to the sole account of the Host's noninteractive `gh` profile, with ambient `GH_TOKEN`-style variables removed; no other account is tried.
+`watch_github_pr` has no per-Session or per-Host limit.
 The watch is a signal to look, never a merge-readiness verdict.
-Its events carry typed values only: titles, bodies, review text, check output, headers, comment bodies, names, cursors and credentials never appear in them.
-The first complete read of each collection seeds it silently, so historical state is never published as new.
-One exception: when Actions discovery first becomes available after an incomplete open observation on a head, newly observed attributed workflow attempts are reported in their observed state, without inferring earlier states.
-An incomplete page keeps that collection's prior observations, and a poll whose head changes during the read is retried.
-Removal means the item left the account-visible collection, not that GitHub proved deletion; it needs two comparable complete observations under the bound account, and a visibility change, omitted scope, invalid page chain or incomplete read breaks that continuity.
-Optional GraphQL and Actions reads share the bound account, the poll deadline and the Host request bucket, with eight tokens reserved for mandatory REST reads.
-A rate limit defers optional reads and keeps the last confirmed observation.
-A poll that observes close or merge skips optional reads that would only add state.
-An empty Actions run association needs a matching PR rollup and a complete all-state source-branch lookup; an explicit link alone cannot authorize a later empty link.
+Removal means the item left the account-visible collection, not that GitHub proved deletion.
+Eight request-bucket tokens are reserved for mandatory REST reads.
 Complete Actions coverage does not claim every run can be attributed.
 
-`src/github_pr_watch.zig` owns the observations, publication order and outcomes.
-The Host stages events in RAM and publishes them as Action values in observation order; staging holds at most one observation.
-In the foreground the first event is also the result, unless that observation closes or merges the PR; then the preceding events are saved for Action reads and the call returns the terminal outcome.
-A close or merge ends the watch after it publishes preceding changes from the same observation.
-If the backlog is still full at the hard deadline, the result carries an `undelivered_events` count.
-A watch runs only while a live Host runs it; one attempted when the Host stops resolves `indeterminate` at recovery, wakes the model, and is never replayed.
-
-Classification uses the proposing Operation's frozen catalog, not the latest configuration: removing Bash mid-request changes only future requests, and a later Operation not offered Bash that still contains a Bash call saves a rejection and creates no Action.
-
-Core owns Permission Mode per Session, and it persists across client disconnect, Host restart and reuse until explicitly changed.
-Bypass allows unattended progress without a connected approver, and ask keeps requests for a later client.
+Permission Mode persists per Session across client disconnect, Host restart and reuse until explicitly changed.
 Concurrent multi-client use of one Session is not an intended V1 pattern and has no coordination guarantee or per-client grant, so authority never couples to connection lifetime.
-
-**Authorization** durably permits one exact validated Action.
-At Action admission the Host selects the saved Session Permission Mode and saves descriptor plus configuration provenance.
-`ask` creates one immutable Permission Request and `bypass` creates the Authorization directly.
-A decision allows once or denies one exact request, Operation and descriptor under Local Owner authority; server access never implies bypass.
-Later mode changes neither answer pending requests, revoke authorizations nor stop running Actions.
-Model-request settings never authorize later Actions, and recovery reuses saved permission facts, not the current mode.
+Server access never implies bypass.
 No Workspace isolation, global Action serialization or writer coordination is promised.
 An authorized Bash command runs as the user with the user's files, network and credentials; the authorization protocol is not a sandbox.
 
@@ -149,225 +48,101 @@ An authorized Bash command runs as the user with the user's files, network and c
 
 Edit is unimplemented and absent from the Tool Catalog and configuration; the contract below is for a future tool.
 
-##### Proposal and line coordinates
-
 `edit` takes one existing-file path and a nonempty list of whole-line replacements (one-based, start-inclusive, end-exclusive, with expected text), all against the same input state.
 Overlapping ranges are rejected; adjacent ones are allowed.
 There is no search, fuzzy match, replace-all, multi-file batch, create, delete, rename, mode change or whole-file freshness guard, so an insertion checks position only; include adjacent context to demand freshness.
 Replacement bytes are literal: CR stays exact and nothing is normalized.
 
-##### Preview and authorization
-
-The proposal is saved and displayed after shape validation without reading the target, so the preview is proposed text, not verified content; authorization binds exact path, ranges and text.
+The proposal is saved and shown after shape validation without reading the target, so the preview is proposed text; authorization binds exact path, ranges and text.
 Reads and file creation belong to Bash, and there are no Git, repository or Workspace containment rules.
 
-##### Checked copyback and cleanup
-
-After Attempt admission, Edit opens the existing target without create or truncate, checks every expected slice while streaming the whole edited output into charged unlinked scratch, then copies it through the same handle and sets the final length.
+After Attempt admission, Edit opens the target without create or truncate, checks every expected slice while streaming the output into charged unlinked scratch, then copies it through the same handle and sets the final length.
 Any failure before the copy leaves the target untouched; Edit never pretruncates or rename-replaces the inode.
-A failed write, truncate or flush may have changed bytes, so Edit reports actual evidence or uncertainty, never rollback or false success.
+A failed write, truncate or flush may have changed bytes, so Edit reports evidence or uncertainty, never rollback or false success.
 A buffer still used by I/O is never released on cancellation.
 Edit has no SQLite, credentials or retry policy, keeps no snapshot or backup, and leaves concurrent writers to the caller.
 After custody loss it discards scratch and returns indeterminate without inspection, replay or repair.
-
-### Transactions, execution and recovery
+Edit execution returns checked copyback, failure before mutation, or failure or uncertainty after mutation may have begun.
 
 ### Admitting an attempt
 
 An **Attempt** is one admitted physical try of an Operation, identified by that Operation and a fresh ordinal; its admission records that execution may happen, not that it did.
 **Execution Evidence** is what the local owner reports at terminal delivery: transient, not a saved Resolution, with no durable per-try history.
 
-Admission atomically checks applicability, absent Resolution and due policy, records the ordinal, consumes allowance and replaces eligibility with uncertainty.
-A final Resolution is immutable.
-Denial, stop and interruption need no invented Attempt, and a rejected Tool Call has neither Resolution nor Attempt.
-A temporary model failure settles one Attempt while the Operation stays unresolved and eligible; neither the failed try nor the retry creates a new Operation.
-
 ### Launching once and retaining cleanup ownership
 
-Only the invocation that commits fresh Attempt admission gets a **Dispatch Permit**, volatile permission to launch once.
-Recovery cannot recreate it, since the earlier process may already have launched the effect.
-
-Every live resource has exactly one cleanup owner until its last possible use ends.
-**Physical Custody** is the content-free record of that duty; a saved outcome, cancellation or rejection does not shorten it, and custody confers no permission to launch or decide a result.
-Terminal evidence is delivered at most once, with duplicate or stale delivery suppressed before custody reuse and no generic late-result arbiter.
-Host infrastructure suppression may discard unlaunched work and keep cleanup custody, but it creates no stop, interruption or Resolution.
-At the final handoff the Store revalidates the permit and control facts; **Host launch authority** then applies only local launch preconditions, and only then may the effect launch.
+There is no generic late-result arbiter.
+Host infrastructure suppression may discard unlaunched work and keep cleanup custody, but creates no stop, interruption or Resolution.
 Every later control or settlement rechecks its own canonical authority.
 
 ### Effect interfaces and evidence
 
 Effect modules own handles, bounded windows and charged scratch, never SQLite, permission or retry policy.
 After commit, adapters materialize requests into unlinked scratch, and no transaction spans request construction, provider or process execution, target mutation or delivery.
-Core reaches provider, Bash and Edit through private closed inputs and evidence; no public provider module or generic dispatch registry exists.
-Owner: `src/codec_abi.zig`.
-
-A provider's wire format is a codec, pinned per Session by name and version, behind one value contract with no calls back into the Host, no file access and no state the Host does not store, so a codec can later run outside the Host's address space.
-A built-in codec is trusted: a piece naming a handle the item lacks is a Host defect caught by assertion and tested over the codec's whole domain, not a runtime failure.
-A codec that cannot encode a request declines it, which fails the Attempt `provider_codec_failed` before anything is sent.
-An image-bearing tool result uses an actual `function_call_output.output` array under its original `call_id`, never a synthetic user Message; text-only results stay strings and old dialects keep their bytes.
+Core reaches effects through private closed inputs and evidence; no public provider module or generic dispatch registry exists.
+A codec is pinned per Session behind one value contract with no Host callbacks, file access or unstored state, so it can later run outside the Host's address space.
 MCP image results follow the [MCP result contract](model-io.md#operations-and-frozen-requests).
-
-Request headers come from two owners: the codec writes its own, which may name no field the Host or h2 writes itself, and the Host writes the rest after them in a fixed order.
-
-The shell alone decides a failure from an HTTP error body: a quota only at 429, then context overflow, then a refusal at any status; it decodes, bounds and control-strips the report itself.
-The codec only names the provider's codes as neutral `codec_abi.Refusal`s, and every narrowing is permanent, so a codec can narrow a failure but never make one retryable.
-A body the classifier cannot read names nothing, so the status rule decides.
-The shell keeps every rule across items and events (hashing, answer selection, call count, compaction base, metadata); the codec answers each event with one value and keeps a small stream state the shell stores.
-
-An execution receives its admitted binding, one-shot permit, immutable input readers and cancellation control, and cannot choose another descriptor or read current settings.
-The permit stays distinct from the read access needed for validation or preview, and the owner retains the binding before fallible preparation so failures stay attributable to that Attempt.
-
-| Consumer | Constraint |
-| --- | --- |
-| Provider preparation/transport | Returns a sealed capture with observed termination and correlation, or a typed failure; HTTP success alone is not a model candidate. |
-| Provider interpretation | Returns validated output ranges and exact call envelopes, or a typed rejection. It cannot look up the catalog, validate descriptors, admit Actions, grant permission, choose retries or finish a Turn. |
-| Bash execution | Returns termination, capture completeness and sealed readers; process exit alone establishes neither complete capture nor descendant cleanup. |
-| Edit execution | Returns checked copyback, failure before mutation, or failure or uncertainty after mutation may have begun ([Exact Edit](#exact-edit)). |
-
-Local ownership supplies Operation/Attempt provenance, so provider IDs and payload fields cannot retarget evidence.
-Valid Retry-After observations never become retry authority; HTTP dates stay absolute deadlines through body transfer, and delta-seconds count from failure settlement.
-Settlement backoff follows `src/retry_policy.zig`: the later of normal backoff and any valid Retry-After, plus bounded positive jitter, with an unrepresentable delta ignored without suppressing backoff or a valid date.
-Core checks the current unresolved Attempt and stop facts at settlement; stale delivery has no semantic effect but its owner still cleans up.
+The shell keeps every rule across items and events; the codec answers each event with one value and keeps a small stream state the shell stores.
 Transport and tools cannot resend or relaunch an Operation behind core's retry accounting.
+Planned for `app` tools (design U6, not built; today an app call settles at once as unserved): replay defaults to `unsafe`, never repeated; a `safe` call is offered again while claims are fewer than `restart_limit`.
+`wait_ms` will end an app call whether or not it was claimed: unclaimed means it never ran, claimed means indeterminate.
 
 ### Validating and importing output
 
-Sealing stops producer writes and fixes extent and integrity, establishing stability and not protocol validity or publication authority.
-One shared serial workspace parses complete sealed output sequentially, with no validation worker selected without measured need.
+Sealing fixes extent and integrity, establishing stability, not protocol validity or publication authority.
+One shared serial workspace parses sealed output, with no validation worker selected without measured need.
 Items are ranges into the sealed source plus one sequential metadata file, never resident collections or per-item files.
-Reasoning text is saved once as private parts; the neutral form and bags are the canonical replay source.
-
-Complete envelope validation and call classification precede incremental atomic import, and a late failure cannot publish partial success.
-Partial capture, a failed seal or terminal disagreement allows only typed failure handling, never promoting fragments as complete output.
-Caller content enters as a sealed source at its first semantic reference, with length, digest, type and stable bytes verified; there is no public content-publication operation or staged Content Reference, and Content References exist only at commit.
-Captures waiting for the workspace keep their execution custody without another payload queue, and interruption or rejection fences publication before cleanup.
+There is no public content-publication operation or staged Content Reference; Content References exist only at commit.
+Captures waiting for the workspace keep their custody without another payload queue, and interruption or rejection fences publication before cleanup.
 
 ### Commit boundaries and crash recovery
 
-Recovery uses committed facts only; temporary artifacts, diagnostics and caller-supplied evidence cannot establish an outcome or permission to execute.
-Only the committing owner publishes semantic consequences, and Attempt admission hands one-shot launch authority, not canonical-state ownership, to the execution owner.
-After custody loss recovery uses committed uncertainty even if launch never happened.
+Only the committing owner publishes semantic consequences; Attempt admission hands one-shot launch authority, not canonical-state ownership, to the execution owner.
 These rules cover process crashes; [Store durability](store.md#store-durability) states OS-crash and power-loss behavior, and a completed sync call promises nothing about storage hardware.
-
-| Boundary | Commit meaning and retained owner | Next consumer / recovery |
-| --- | --- | --- |
-| Validation rejects or transaction rolls back | No mutation or dispatch authority survives; committed facts stay authoritative. | Later requests proceed; storage faults follow shutdown below. |
-| Configuration or message admission commits, reply lost | Core owns the original answer and admitted work; client connection resources confer no execution ownership. | The caller repeats the exact idempotency key and inputs. |
-| Authorization commits, no Attempt | Core owns permission and eligibility; no permit or live effect exists. | Capacity selection rechecks applicability before admission. |
-| Attempt commits, launch has not occurred | Core owns consumed allowance and uncertainty; only the committing invocation holds the permit and custody. | That owner may launch once or suppress launch with a known failure. A fresh process cannot tell this from lost running custody. |
-| Post-commit preparation fails | Admission stays committed and cannot be refunded or redispatched; the owner keeps scratch and custody and reports a typed failure. | Core settles under failure and retry policy; a canonical save fault instead fences dispatch, and an unsaved failure recovers as admitted uncertainty. |
-| Output sealed but not imported | Execution and validation owners keep evidence; core has no accepted result, and import publishes everything or nothing. | Live core validates and settles once; a fresh process ignores the lost capture. |
-| Model Attempt remains uncertain | No accepted result exists, and scratch, credentials and transport status cannot change the saved meaning. | Core may admit a policy-authorized replacement with conserved allowance; duplicate cost is possible. |
-| Bash/Edit Attempt remains uncertain | No durable fact proves the external outcome, including whether launch or mutation began. | Core saves an indeterminate result without replay or required inspection; the agent may investigate with fresh calls. |
-| Outcome commits, resources remain live | Core's result is authoritative; local custody still owns what safe release needs. | Observers use the saved result; stop completion follows its semantic obligations, not provider or billing termination. |
-| Required canonical read/save fails | The owner cannot establish new facts and there is no degraded mode; the Host fences dispatch and keeps cleanup ownership. | Effect-aware shutdown, then explicit restart after repair. Never fabricate durable failure, stop completion or occupancy release. |
-
+After Authorization commits without an Attempt, capacity selection rechecks applicability before admission.
+A policy-authorized replacement of an uncertain model Attempt may duplicate cost.
+Stop completion follows its semantic obligations, not provider or billing termination.
 Uncertainty alone requires neither User intervention nor Turn termination, and SQLite cannot transact external effects.
 
 ### Retries and timeouts
 
-Sealed SSE `error` and `response.failed` events classify exact provider codes.
-Overload, rate limits and unknown codes are temporary.
-Known quota, plan, policy and model failures are permanent refusals, whether in an event or an HTTP error body at any status; the codec names each as a neutral refusal saved as `provider_quota`, `provider_plan`, `provider_policy` or `provider_model_unavailable`, with the provider's own code kept in the report.
-Exact context overflow keeps its compaction path.
-A clean framed close without `response.completed` is a temporary connection failure.
-Malformed JSON or framing, explicit incomplete generation and contradictory completion are permanent output failures, and no failed prefix becomes accepted output.
-Scheduled retries save no rejection content; exhaustion keeps only the settling Attempt's diagnostic and correlation.
-
-An HTTP 429 whose refusal is a quota or plan code is a permanent quota refusal, not a rate limit; other 429s stay temporary.
-The Responses codec reads the refusal from `error.code`, or `error.type` when there is no string code (ChatGPT's usage-limit shape); a present code always wins, even an unreadable one.
-Codes and fixtures: `src/testing/fixtures/provider-errors/`.
-A refusal keeps its neutral code and an optional integer `resets_at`; bad reset metadata stays absent without making the refusal retryable, and provider prose is never copied into the diagnostic.
-A Turn saved before refusal and sign-in codes became neutral keeps its old code, which now reads as an unknown failure: it shows its code, no trouble band and no reset time, and the Store does not fence it.
-
-A terminal model failure, an overflow compaction cannot help and retry exhaustion also keep the settling Attempt's **report**, the provider's own `code: message`.
-The report is bounded display text, shown beside a reason and next step from `failure_class`; classification, retries and continuation never read it.
-It is the failed Turn's own columns, a code and a message each cut at 256 bytes on a scalar with its own cut flag and no cut mark saved; a Turn's content is only a completed Turn's answer.
-
-Temporary failures retry within the frozen-request allowance; permanent errors, unfixable authentication (including a model 401 after the Operation's one forced refresh), canonical storage and deterministic continuation failures never blind-retry.
-Overflow never compacts repeatedly when that cannot fit the input.
+A present `error.code` always wins over `error.type`, even an unreadable one.
+A Turn saved before refusal and sign-in codes became neutral keeps its old code, which reads as an unknown failure with no trouble band or reset time, and the Store does not fence it.
+Classification, retries and continuation never read the failure report.
 Local admission and preparation time is not provider inactivity, but waiting for a connection or the peer's stream limit consumes it.
-Used allowance is persisted as the Attempt ordinal with eligibility and the Unix second the state began, and restart, configuration and compaction cannot reset it or rewrite saved results.
 Provider timeout ends local waiting, not remote processing, and Host policies load at startup with no live reload.
 
 ### Bash lifecycle and capture
 
-The lifecycle is monotone across preparation, natural exit, timeout, stop, shutdown and capture failure.
-Its physical facts stay independent of each other and of semantic settlement: process exit never abbreviates reaping, group absence, pipe capture, custody release or result commit.
-
 #### Preparing a command
 
-After Attempt admission, a shared preparation workspace creates the output captures and decodes the arguments into an in-memory command of at most 122,880 bytes (120 KiB), run as `bash -c <command> bash`.
-A longer command settles before launch as `spawn_failed` and is never truncated or put in a file.
+A command is at most 122,880 bytes (120 KiB); a longer one settles before launch as `spawn_failed` and is never truncated or put in a file.
 The bound stays under Linux's 128 KiB per-argument limit (NUL included) and leaves 8 KiB for path, environment and pointers.
-If the OS still refuses with `E2BIG`, the Action settles as `spawn_failed` naming the command and environment sizes and the variable count.
-Launch uses `posix_spawn` with the child leading a new session and process group with no controlling terminal, an empty signal mask and default signal actions, so a prompt opening `/dev/tty` fails at once instead of stopping in a terminal's background and inherited ignored signals never reach the tool.
-Whether Bash execs the final command in place depends on the installed Bash and is never required, since the direct child, its group and every lifecycle fact are the same; when it does, a final command ended by a signal reports `Signal: N` instead of exit 128+N.
+Whether Bash execs the final command in place depends on the installed Bash and is never required.
 Permission and capacity waits consume no Bash execution time.
-
-Optional `stdin` is a string or null, empty unless set.
-A string supplies its exact decoded bytes through a private unlinked scratch file opened read-only as fd 0, so there is no stdin pipe, feeder or EPIPE handling; invalid UTF-8 and other types reject without coercion.
-Input is never inserted into `cmd`, argv or the environment, is bounded by the same 122,880 bytes (oversize settles `spawn_failed` before launch), is ordinary private Action content rather than a credential transport, and never reaches diagnostics.
-The execution keeps the writer and its scratch charge until original-group retirement, and reclamation truncates before releasing the charge, so a descendant outside the group cannot hold uncharged storage.
-
-A saved `timed_out` result reports the effective budget, keeps its output excerpt and directs the model to inspect partial effects before retrying, because an interrupted search cannot establish absence.
-This guidance changes neither deadline policy nor automatic-replay rules.
+`stdin` is ordinary private Action content, not a credential transport, and never reaches diagnostics.
+The `timed_out` guidance changes neither deadline policy nor automatic-replay rules.
 
 ##### Bash environment
 
-Bash runs in the environment of the `rui` client that last brought the Session work, never the Host's.
-Every Message exchange carries the sender's environment ahead of its record ([wire framing](inspection.md)), minus `RUI_` names, which the Host also strips.
-An environment over 64 KiB is refused before connecting and the capture stays recoverable; the Host refuses a missing or malformed one before admission.
-A creation with `parent`, like `start_agent`, snapshots the parent's Host-memory environment through `child_environment.zig` and installs it only after the real creation COMMIT and before the Store releases its lock (D169, D176, D178); replays and refusals install nothing.
-The environment never enters the Store, caller request records, digests, logs or diagnostics, and `rui request recover` sends the recovering process's environment.
-
-The Host keeps one environment per Session in a [capped register](resources.md#resident-memory-invariant) (`src/SessionEnvironments.zig`).
-The Store calls the intake back after a fresh Message commits and before it releases its lock, so the later Store admission wins and replays install nothing.
-Every Message a client sends is offered as a person's, including one an agent sends from its Bash with `rui session send`; `message_agent` and `start_agent` deliveries carry none, never displace one and fill none.
-The register keeps the highest rank, so its value depends only on what the Store admitted, not on which intake worker ran first.
+A creation with `parent`, like `start_agent`, snapshots the parent's Host-memory environment and installs it only after the real creation COMMIT and before the Store releases its lock (D169, D176, D178); replays and refusals install nothing.
+The environment never enters the Store, logs or diagnostics.
+The Store calls the intake back after a fresh Message commits and before it releases its lock, so the later admission wins and replays install nothing.
+`message_agent` and `start_agent` deliveries carry no environment, never displace one and fill none.
 Lock order is the Store lock, then the register's leaf mutex; execution takes only the register's, and the register neither allocates nor frees under it.
-Launch copies the environment before launch authority, and failure to allocate settles `spawn_failed` before launch.
-
-`environment.childBlock` puts this `rui`'s directory first on `PATH` once and sets `RUI_ADDRESS`, `RUI_STORE` and `RUI_SENDER_HANDLE`; a directory containing `:` cannot be one entry, so Bash then finds only the environment's own commands.
-
-With no environment for the Session, after a Host restart or after the register replaced it, Bash gets the OS system `PATH` and the Host's `HOME` when absolute, both read once at Host start (`path_helper` order on macOS, a fixed list on Linux or when unreadable).
-The next Message from a person or peer fills the Session again.
-No login shell runs and no rc file is read.
+Failure to allocate the launch copy of the environment settles `spawn_failed` before launch.
 
 #### Facts tracked independently
 
-Terminal child status, signaling authority, original-group absence, each pipe's terminal reason and semantic Resolution are independent facts, and none proves another.
-A signaling failure does not retain custody or fence admission once group absence is established.
 The anchored original process group is the cancellation scope; descendants that make another group or session are outside it.
-Expiry begins retirement, but `timed_out` is saved only after trustworthy retirement and capture, and custody loss before settlement recovers as indeterminate, not timeout.
-
-On macOS a group of only exited, unreaped processes can return `EPERM` from group signaling, indistinguishable from permission denial at that syscall.
-A Tool Result exists only after the child is reaped and a read-only probe sees the group absent (`ESRCH`), and a probe `EPERM` keeps the group present until the cleanup watchdog fences.
-So a group-signal `EPERM` behind a saved result had no live targets and the result carries no retirement note; other signal failures remain a visible warning, and unconfirmed retirement never produces a result.
-macOS `waitid` can expose a wider exit value than `waitpid` retains, so its low byte is taken at the native boundary before the two observations are compared.
-
-The first termination transition fixes the 100 ms grace and cleanup watchdog, and repeated stop, failure or shutdown requests never extend either.
-Pipe I/O reports intent and never chooses termination time or grace.
+A group-signal `EPERM` behind a saved result had no live targets and the result carries no retirement note; other signal failures remain a visible warning.
 
 #### Retiring the original process group
 
-Observe the direct child without reaping, TERM the original group, wait 100 ms, KILL that group and any live direct child, retire signaling authority, reap the child exactly once, then establish group absence with read-only probes.
-When the direct child has exited and one listing finds no other group member, the grace ends early and KILL follows ([#2085](https://github.com/DivyanshGolyan/rui/issues/2085)); a listing that misses a forking member only shortens the grace, and a failed listing keeps it.
+A group listing that misses a forking member only shortens the grace, and a failed listing keeps it ([#2085](https://github.com/DivyanshGolyan/rui/issues/2085)).
 
 #### Finishing output capture
 
-After group absence, snapshot each open pipe's queued bytes once, drain exactly that finite tail through the shared scratch budget, then verify EOF or record incomplete capture.
-If the watchdog expires before absence is confirmed, make the same finite-tail transition regardless of reap or probe progress.
-This stops an escaped productive writer from consuming scratch forever, but capture cutoff is not proof of retirement, and the original group remains the portable containment boundary.
-
-#### Releasing custody
-
-Release custody only after the child is reaped, signaling is retired, group absence is established and each pipe is closed with a recorded terminal reason (EOF, finite-tail incomplete or capture failure), with delivery references gone and scratch released or transferred.
-Unconfirmed state stays ineligible for release and slot reuse, and a committed Resolution stays usable meanwhile.
-
-#### When cleanup cannot finish
-
-If retirement cannot be established before the watchdog, fence Bash admission and retain unreusable custody rather than fabricate completion.
-A failed cleanup pass is not progress: retry at low frequency while retaining the Store lease and custody until the same owner establishes release.
+The finite tail stops an escaped productive writer from consuming scratch forever, but capture cutoff is not proof of retirement, and the original group remains the portable containment boundary.
 
 Timeout and retry values live in the [resource table](resources.md#resources-storage-and-diagnostics).
