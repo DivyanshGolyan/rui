@@ -112,6 +112,10 @@ runs:
             # old rest-only snapshot from exact-hitting the combined build.
             rui-build-v2-macOS-ARM64-*) PREFIX="rui-build-v3-${PREFIX#rui-build-v2-}" ;;
           esac
+        elif [ "$CHECK_PART" = compiled-unit ]; then
+          case "$PREFIX" in
+            rui-build-v2-Linux-X64-*) PREFIX="rui-build-v5-${PREFIX#rui-build-v2-}" ;;
+          esac
         fi
         {
           echo "key=$PREFIX$CHECK_PART.$DEPS-$SOURCES"

@@ -92,10 +92,11 @@ test('build layouts share partition groups across repins without crossing parts'
     reordered(6, 'compiled', 'macOS-ARM64'),
     {...reordered(7, 'compiled'), key: reordered(7, 'compiled').key + '-extra'},
     cache(8, main, 'Linux-X64', 'compiled-unit'), reordered(9, 'compiled-unit'),
+    {...reordered(10, 'compiled-unit'), key: reordered(10, 'compiled-unit').key.replace('v2', 'v5')},
   ];
   const result = await run(entries);
   assert.ifError(result.error);
-  assert.deepEqual(result.ids, [3, 5, 6, 7, 9]);
+  assert.deepEqual(result.ids, [3, 5, 6, 7, 10]);
 });
 
 function buildKeyPolicy() {
@@ -171,7 +172,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(unitWorker, /^ +packages-from-artifact: 'false'$/m);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
   const v4 = v2.replace('v2', 'v4');
-  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2]]) {
+  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2.replace('v2', 'v5')]]) {
     const keys = nameKeys(part, 'd'.repeat(64), 'b'.repeat(64));
     assert.deepEqual(order.map(output => keys[output]).filter(key => key !== ''), [
       `${prefix}${part}.${'d'.repeat(64)}-`,
@@ -331,7 +332,8 @@ test('compiled restores its v4 snapshot, then seeds from the v2 baseline', () =>
     for (const part of ['all', 'compiled', 'compiled-unit', 'compiled-other', 'codegen', 'baseline']) {
       if (platform === 'Linux-X64' && part === 'compiled') continue;
       const ordinary = keys(part, deps, sources, platform);
-      const version = platform === 'macOS-ARM64' && part === 'compiled' ? 'v3' : 'v2';
+      const version = platform === 'macOS-ARM64' && part === 'compiled' ? 'v3'
+        : platform === 'Linux-X64' && part === 'compiled-unit' ? 'v5' : 'v2';
       const prefix = `rui-build-${version}-${platform}-0.17.1-${'a'.repeat(64)}-`;
       assert.equal(ordinary.key, `${prefix}${part}.${deps}-${sources}`);
       const restoreKeys = order.map(field => ordinary[field]).filter(Boolean);
