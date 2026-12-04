@@ -52,8 +52,6 @@ jobs:
     name: macOS ${{ inputs.witness }} diagnostic replay
     runs-on: macos-15
     timeout-minutes: 25
-    env:
-      RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/native-witness-failures
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ inputs.promotion_run != '' }}
@@ -71,6 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -s)/$(uname -m)" = Darwin/arm64
+          echo "RUI_FAILURE_ARTIFACTS=$RUNNER_TEMP/native-witness-failures" >> "$GITHUB_ENV"
           printf 'Named native diagnostic on %s, image %s %s\n' \
             "$(git rev-parse HEAD)" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Restore the exact Promote actor and screen observer
