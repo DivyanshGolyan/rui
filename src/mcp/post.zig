@@ -3,26 +3,17 @@ const http1 = @import("http1").request;
 const document = @import("../codecs/json_document.zig");
 const headers = @import("headers.zig");
 
-pub const protocol_version = "2026-07-28";
+const message = @import("message.zig");
 
+pub const protocol_version = message.protocol_version;
 pub const Error = headers.Error;
+pub const Client = message.Client;
+pub const Caller = message.Caller;
 
 pub const Server = struct {
     target: http1.Target,
     bearer_token: []const u8,
     label: []const u8 = "",
-};
-
-pub const Client = struct {
-    name: []const u8,
-    version: []const u8,
-};
-
-pub const Caller = struct {
-    session_id: []const u8,
-    parent_session_id: ?[]const u8,
-    root_session_id: []const u8,
-    turn_id: []const u8,
 };
 
 pub const Call = struct {
@@ -33,19 +24,19 @@ pub const Call = struct {
 };
 
 pub fn writeList(writer: *std.Io.Writer, server: Server, client: Client, id: u64, cursor: ?[]const u8) Error!void {
-    const body: ListBody = .{ .client = client, .id = id, .cursor = cursor };
+    const body: message.List = .{ .client = client, .id = id, .cursor = cursor };
     try writeHead(writer, server, "tools/list", null, null, body.length());
     try body.write(writer);
 }
 
 pub fn writeListen(writer: *std.Io.Writer, server: Server, client: Client, id: u64) Error!void {
-    const body: ListenBody = .{ .client = client, .id = id };
+    const body: message.Listen = .{ .client = client, .id = id };
     try writeHead(writer, server, "subscriptions/listen", null, null, body.length());
     try body.write(writer);
 }
 
 pub fn writeCall(writer: *std.Io.Writer, server: Server, client: Client, id: u64, call: Call) Error!void {
-    const body: CallBody = .{ .client = client, .id = id, .call = call };
+    const body: message.Call = .{ .client = client, .id = id, .name = call.name, .arguments = call.arguments, .caller = call.caller };
     try writeHead(writer, server, "tools/call", call.name, call, body.length());
     try body.write(writer);
 }
@@ -75,87 +66,6 @@ fn writeBearer(writer: *std.Io.Writer, token: []const u8) Error!void {
     @memcpy(value[7..][0..token.len], token);
     try http1.writeField(writer, .{ .name = "Authorization", .value = value[0 .. 7 + token.len] });
 }
-
-fn writeMeta(writer: *std.Io.Writer, client: Client) std.Io.Writer.Error!void {
-    try writer.writeAll("\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"" ++ protocol_version ++ "\"," ++
-        "\"io.modelcontextprotocol/clientCapabilities\":{}," ++
-        "\"io.modelcontextprotocol/clientInfo\":{\"name\":");
-    try document.writeString(writer, client.name);
-    try writer.writeAll(",\"version\":");
-    try document.writeString(writer, client.version);
-    try writer.writeByte('}');
-}
-
-const ListBody = struct {
-    client: Client,
-    id: u64,
-    cursor: ?[]const u8,
-
-    fn write(self: ListBody, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/list\",\"params\":{{", .{self.id});
-        try writeMeta(writer, self.client);
-        try writer.writeByte('}');
-        if (self.cursor) |cursor| try writer.print(",\"cursor\":\"{s}\"", .{cursor});
-        try writer.writeAll("}}");
-    }
-
-    fn length(self: ListBody) usize {
-        var counter: std.Io.Writer.Discarding = .init(&.{});
-        self.write(&counter.writer) catch unreachable;
-        return @intCast(counter.fullCount());
-    }
-};
-
-const ListenBody = struct {
-    client: Client,
-    id: u64,
-
-    fn write(self: ListenBody, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"subscriptions/listen\",\"params\":{{", .{self.id});
-        try writeMeta(writer, self.client);
-        try writer.writeByte('}');
-        try writer.writeAll(",\"notifications\":{\"toolsListChanged\":true}}}");
-    }
-
-    fn length(self: ListenBody) usize {
-        var counter: std.Io.Writer.Discarding = .init(&.{});
-        self.write(&counter.writer) catch unreachable;
-        return @intCast(counter.fullCount());
-    }
-};
-
-const CallBody = struct {
-    client: Client,
-    id: u64,
-    call: Call,
-
-    fn write(self: CallBody, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const caller = self.call.caller;
-        try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{", .{self.id});
-        try writeMeta(writer, self.client);
-        try writer.writeAll(",\"dev.rui/sessionId\":");
-        try document.writeString(writer, caller.session_id);
-        if (caller.parent_session_id) |parent| {
-            try writer.writeAll(",\"dev.rui/parentSessionId\":");
-            try document.writeString(writer, parent);
-        }
-        try writer.writeAll(",\"dev.rui/rootSessionId\":");
-        try document.writeString(writer, caller.root_session_id);
-        try writer.writeAll(",\"dev.rui/turnId\":");
-        try document.writeString(writer, caller.turn_id);
-        try writer.writeAll("},\"name\":");
-        try document.writeString(writer, self.call.name);
-        try writer.writeAll(",\"arguments\":");
-        try writer.writeAll(self.call.arguments);
-        try writer.writeAll("}}");
-    }
-
-    fn length(self: CallBody) usize {
-        var counter: std.Io.Writer.Discarding = .init(&.{});
-        self.write(&counter.writer) catch unreachable;
-        return @intCast(counter.fullCount());
-    }
-};
 
 const test_server: Server = .{
     .target = .{ .family = .ipv4, .address = .{ 127, 0, 0, 1 } ++ @as([12]u8, @splat(0)), .port = 3000, .authority = "127.0.0.1:3000", .path = "/api/mcp" },
