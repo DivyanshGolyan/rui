@@ -286,6 +286,49 @@ class CauseTest(unittest.TestCase):
                          ["tests/integration/canonical_failure_integration.py: wait_for(bound, 'binding') raised AssertionError",
                           "tests/integration/canonical_failure_integration.py: wait_for(fenced, 'fence') raised AssertionError"])
 
+    def test_a_failed_step_is_named_by_its_own_output_not_by_a_passing_steps_traceback(self):
+        passing_peer = (
+            "peer-integration",
+            "+- run python3 stderr",
+            "Traceback (most recent call last):",
+            '  File "/w/rui/tests/integration/host_process.py", line 844, in _check_open',
+            '    raise BrokenPipeError(errno.EPIPE, "stream reset or connection closed")',
+            "BrokenPipeError: [Errno 32] stream reset or connection closed",
+            "peer round trip passed",
+            "failed command: python3 ./tests/integration/peer_integration.py ./rui",
+        )
+        node_suite = (
+            "ts-client",
+            "+- run python3 failure",
+            "# Subtest: store-failed",
+            "    # Subtest: a Store fence closes pending exchanges",
+            "    not ok 3 - a Store fence closes pending exchanges",
+            "      ---",
+            "      duration_ms: 5072.6",
+            "      location: '/w/rui/clients/ts/test/store-failed.test.ts:42:10'",
+            "      failureType: 'testCodeFailure'",
+            "      ...",
+            "not ok 1 - store-failed",
+            "  ---",
+            "  location: '/w/rui/clients/ts/test/store-failed.test.ts:1:1'",
+            "  failureType: 'subtestsFailed'",
+            "  ...",
+            "error: process exited with code 1 (expected exited with code 0)",
+            "failed command: cd clients/ts && python3 ./../../tests/integration/host_process.py exec-mysql node --test",
+        )
+        fixture_step = (
+            "dispatch-debug-integration",
+            "+- run python3 failure",
+            "error: process exited with code 1 (expected exited with code 0)",
+            "failed command: python3 ./tests/integration/dispatch_integration.py ./rui failure-correlation",
+        )
+        causes = report_issue.failure_causes(logged(*passing_peer, *node_suite, *fixture_step), self.cases)
+        self.assertEqual([(cause.signature, cause.paths) for cause in causes], [
+            ("tests/integration/dispatch_integration.py: exit without a parsed traceback",
+             ["tests/integration/dispatch_integration.py"]),
+            ("node test 'a Store fence closes pending exchanges' failed", ["clients/ts/test/store-failed.test.ts"]),
+        ])
+
     def test_a_standalone_gate_is_named_by_its_script_and_raising_line(self):
         def gate(statement):
             return logged("Traceback (most recent call last):",

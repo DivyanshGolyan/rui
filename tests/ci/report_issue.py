@@ -64,6 +64,11 @@ RECORD = re.compile(r"^([a-z0-9-]+) (passed|failed): exit=\d+.*$", re.M)
 COMMAND = re.compile(r"^error: process (?:exited with code \d+|terminated with signal \w+)(?: \(expected exited with code 0\))?\n"
                      r"failed command: (.+)$", re.M)
 SCRIPT = re.compile(r"tests/integration/[\w./-]+\.py")
+# host_process.py also launches non-Python suites (`host_process.py exec-mysql node --test ...`); it names no fixture.
+LAUNCHER = "tests/integration/host_process.py"
+# A node:test leaf failure; its parent suites report subtestsFailed and carry no location of their own.
+NODE_FAIL = re.compile(r"^( *)not ok \d+ - (.+)\n(?:\1  .*\n)*?\1  location: '[^']*?((?:clients|tests)/[\w./-]+?):\d+:\d+'\n"
+                       r"(?:\1  .*\n)*?\1  failureType: 'testCodeFailure'", re.M)
 FAILED_COMMAND = re.compile(r"^failed command: (.+)$", re.M)
 ZIG_CRASH = re.compile(r"^error: '(.+)' (terminated with signal \w+|failed(?: \([\w.]+\))?)", re.M)
 # A failing assertion can print its diagnostics between the test's name and its
@@ -153,13 +158,18 @@ def zig_paths(test):
     return [str(matches[0])] if len(matches) == 1 else []
 
 
+def step_start(log, end):
+    """Where the step whose output ends at `end` began: after the last step Zig closed before it."""
+    closed = [match.end() for match in FAILED_COMMAND.finditer(log, 0, end)]
+    closed += [match.end() for match in RECORD.finditer(log, 0, end)]
+    return max(closed, default=0)
+
+
 def zig_binary(log, start):
     command = FAILED_COMMAND.search(log, start)
     if command is None or RECORD.search(log, start, command.start()):
         return ""
-    previous = [match.end() for match in FAILED_COMMAND.finditer(log, 0, start)]
-    previous += [match.end() for match in RECORD.finditer(log, 0, start)]
-    lower = max(previous, default=0)
+    lower = step_start(log, start)
     diagnostics = list(ZIG_CRASH.finditer(log, lower, command.start()))
     diagnostics += list(ZIG_FAIL.finditer(log, lower, command.start()))
     if len(diagnostics) != 1:
@@ -214,11 +224,15 @@ def failure_causes(log, cases, keep_unexplained=False):
             found.append(cause)
         else:
             unparsed.append(Cause(f"{path or name}: exit without a parsed traceback", [path] if path else []))
-    for command in COMMAND.findall(log):
-        if "check.sh" in command or not (script := SCRIPT.search(command)):
+    for command in COMMAND.finditer(log):
+        scripts = [script for script in SCRIPT.findall(command[1]) if fixture_path(script) != LAUNCHER]
+        if "check.sh" in command[1] or not scripts:
             continue
-        if path := fixture_path(script[0]):
-            found.append(fixture_cause(path, (log,)) or Cause(f"{path}: exit without a parsed traceback", [path]))
+        if path := fixture_path(scripts[0]):
+            output = log[step_start(log, command.start()):command.start()]
+            found.append(fixture_cause(path, (output,)) or Cause(f"{path}: exit without a parsed traceback", [path]))
+    for failure in NODE_FAIL.finditer(log):
+        found.append(Cause(f"node test '{failure[2]}' failed", [failure[3]]))
     for crash in ZIG_CRASH.finditer(log):
         test, how = crash.groups()
         following = log[crash.end():].split("\n")[1:4]
