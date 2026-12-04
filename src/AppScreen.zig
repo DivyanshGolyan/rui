@@ -1,7 +1,6 @@
 const std = @import("std");
 const vxfw = @import("vaxis").vxfw;
 const InputArea = @import("InputArea.zig");
-const Stack = @import("widgets/Stack.zig");
 const Layer = @import("widgets/Layer.zig");
 
 pub const Overview = Screen(@import("GroupedList.zig"));
@@ -62,39 +61,39 @@ fn Screen(comptime Body: type) type {
             };
             const size = ctx.max.size();
             if (size.width == 0 or size.height == 0) return .empty(own);
-            const lower = try ctx.arena.create(Stack);
-            const lower_children = try ctx.arena.alloc(Stack.Child, 3);
-            var count: usize = 1;
-            lower_children[0] = .{ .widget = self.content.widget(), .sizing = .fill };
-            if (part == .whole) if (self.tail) |tail| {
-                lower_children[count] = .{ .widget = tail };
-                count += 1;
+            const lower = try ctx.arena.create(vxfw.BoundedColumn);
+            var trailing: [2]vxfw.Widget = undefined;
+            var count: usize = 0;
+            if (part == .whole) {
+                if (self.tail) |tail| {
+                    trailing[count] = tail;
+                    count += 1;
+                }
+                if (self.host) |host| {
+                    trailing[count] = host;
+                    count += 1;
+                }
+            }
+            lower.* = .{
+                .fill = self.content.widget(),
+                .after = try ctx.arena.dupe(vxfw.Widget, trailing[0..count]),
             };
-            if (part == .whole) if (self.host) |host| {
-                lower_children[count] = .{ .widget = host };
-                count += 1;
-            };
-            lower.* = .{ .children = lower_children[0..count] };
             const feed: vxfw.Widget = if (self.column) |span| column: {
                 const left = @min(span.x, size.width);
                 const padding = try ctx.arena.create(vxfw.Padding);
                 padding.* = .{ .child = lower.widget(), .padding = .{ .left = left, .right = size.width - left - @min(span.width, size.width - left) } };
                 break :column padding.widget();
             } else lower.widget();
-            const upper = try ctx.arena.create(Stack);
-            const upper_children = try ctx.arena.alloc(Stack.Child, 2);
-            count = 0;
-            if (self.header) |header| {
-                upper_children[count] = .{ .widget = header };
-                count += 1;
-            }
-            upper_children[count] = .{ .widget = feed, .sizing = .fill };
-            upper.* = .{ .children = upper_children[0 .. count + 1] };
-            const column = try ctx.arena.create(Stack);
-            const column_children = try ctx.arena.alloc(Stack.Child, if (part == .list) 1 else 2);
-            column_children[0] = .{ .widget = upper.widget(), .sizing = .fill };
-            if (part != .list) column_children[1] = .{ .widget = self.input };
-            column.* = .{ .children = column_children };
+            const upper = try ctx.arena.create(vxfw.BoundedColumn);
+            upper.* = .{
+                .before = if (self.header) |header| try ctx.arena.dupe(vxfw.Widget, &.{header}) else &.{},
+                .fill = feed,
+            };
+            const column = try ctx.arena.create(vxfw.BoundedColumn);
+            column.* = .{
+                .fill = upper.widget(),
+                .after = if (part == .whole) try ctx.arena.dupe(vxfw.Widget, &.{self.input}) else &.{},
+            };
             var base = try column.widget().draw(ctx);
             try groundBase(ctx, &base, self.style, null);
             const layer = try ctx.arena.create(Layer);
