@@ -613,6 +613,53 @@ test "an unserved connection name rejects mixed configuration atomically and rep
     }.run);
 }
 
+test "an omitted tool list offers skill with no skills, and an explicit list stays without it" {
+    try store_testing.forEachEngine(struct {
+        fn offersTool(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, name: []const u8) !bool {
+            const bytes = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            for (parsed.value.object.get("session").?.object.get("tools").?.array.items) |tool| {
+                if (std.mem.eql(u8, tool.string, name)) return true;
+            }
+            return false;
+        }
+
+        fn expectOfferedExactly(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, names: []const []const u8) !void {
+            const bytes = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            const offered = parsed.value.object.get("session").?.object.get("tools").?.array.items;
+            try std.testing.expectEqual(names.len, offered.len);
+            for (names, offered) |name, tool| try std.testing.expectEqualStrings(name, tool.string);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+
+            var defaulted = try completeConfiguration("skill-default", "", workspace, "model-a");
+            defaulted.configuration.tools.state = .omitted;
+            const defaulted_reply = try storage.configure(&defaulted, .{});
+            try std.testing.expect(defaulted_reply == .accepted);
+            try std.testing.expect(try offersTool(&storage, &tmp, defaulted_reply.accepted.session.slice(), "skill"));
+
+            var restricted = try completeConfiguration("skill-restricted", "", workspace, "model-a");
+            restricted.configuration.tools = try .of(&.{"bash"});
+            const restricted_reply = try storage.configure(&restricted, .{});
+            try std.testing.expect(restricted_reply == .accepted);
+            try expectOfferedExactly(&storage, &tmp, restricted_reply.accepted.session.slice(), &.{"bash"});
+        }
+    }.run);
+}
+
 test "creation accepts omitted Host settings and preserves its supplied Workspace without Bash" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1509,6 +1556,61 @@ test "a Label is configured, replayed, cleared and validated like any setting" {
                 try std.testing.expectEqual(protocol.ConfigurationRejection.invalid_label, reply.rejected.code);
             }
             try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+fn expectNoLabel(view: *store_testing.TestingPage, content: @import("../domain/historical.zig").HistoricalContent, label: []const u8) !void {
+    var reader: store_testing.TestingReader = undefined;
+    try view.openContent(content, &reader);
+    defer reader.close();
+    var offset: usize = 0;
+    var bytes: [256]u8 = undefined;
+    while (offset < content.length) {
+        const count = try reader.read(offset, &bytes);
+        try std.testing.expect(count > 0);
+        try std.testing.expect(std.mem.indexOf(u8, bytes[0..count], label) == null);
+        offset += count;
+    }
+}
+
+test "a Label is never a model input and two Sessions may share one" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            const label = "Shared label marker";
+            var sessions: [2]protocol.Bounded(protocol.session_id_bytes) = .{ .{}, .{} };
+            for (&sessions, [_][]const u8{ "label-share-a", "label-share-b" }) |*session, key| {
+                var create = try completeConfiguration(key, "", workspace, "model-a");
+                create.configuration.label.state = .value;
+                try create.configuration.label.value.set(label);
+                const created = try storage.configure(&create, .{});
+                try std.testing.expect(created == .accepted);
+                try session.set(created.accepted.session.slice());
+            }
+            try std.testing.expect(!std.mem.eql(u8, sessions[0].slice(), sessions[1].slice()));
+            try std.testing.expect(!(try storage.inspectSessionForTesting(label)).found);
+            try store_testing.submitTestMessage(&storage, &tmp, "label-share-msg", "label-share-msg", sessions[0].slice(), "continue");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var view: store_testing.TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var position: u64 = 0;
+            while (try view.nextEntry(position)) |entry| {
+                position = entry.position;
+                if (entry.content) |content| try expectNoLabel(&view, content, label);
+                if (entry.input) |input| {
+                    if (input.value.reference != .parts) continue;
+                    try view.page.openMessage(input);
+                    while (try view.nextMessagePart()) |part| try expectNoLabel(&view, part.content, label);
+                }
+            }
         }
     }.run);
 }
