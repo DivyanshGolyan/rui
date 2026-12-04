@@ -1942,7 +1942,7 @@ fn openOverview(init: std.process.Init, options: Overview.Options) !void {
     defer init.gpa.destroy(directory_buffer);
     var with_directory = options;
     with_directory.directory = requestDirectory(init, directory_buffer) catch |err| return Overview.printFailure(err, options.store, options.open, null);
-    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .captured = captureGate, .activate = activateOverview, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
+    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .activate = activateOverview, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
         defer request.deinit(init.gpa);
         finishRelaunch(init, with_directory, request, .{});
     }
@@ -2091,10 +2091,6 @@ test "relaunch replacement failure retains departure and deletes the handoff wit
     try std.testing.expect(std.mem.endsWith(u8, text, "rui: The new Rui could not be started.\n"));
 }
 
-fn captureGate(io: std.Io) !void {
-    return testGate(io, "RUI_TEST_CAPTURE_GATE");
-}
-
 const OverviewEntry = struct {
     store: protocol.Bounded(protocol.max_store_bytes) = .{},
     workspace_buffer: [protocol.max_workspace_bytes]u8,
@@ -2122,7 +2118,9 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     const destination = try snapshot.destination(home, &fallback);
     try preflightNewSession(init.io, destination.path, destination.saved);
     const served = storeReadiness(init, destination.path, localReadiness(init)).readiness;
-    entry.binding = try snapshot.resolve(&served);
+    const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
+    const remembered = if (paths) |*selected| snapshot.rememberedBinding(selected.store_identity.slice()) else null;
+    entry.binding = remembered orelse try snapshot.resolve(&served);
     if (entry.binding == null) _ = try host_start.inspectConnection(init, destination.path);
     entry.login_at = null;
     try entry.store.set(destination.path);
@@ -2133,10 +2131,14 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
         var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer memory.deinit();
         const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
-        startSelectedOverviewHost(init, destination.path, binding, &served, assignments, ops, &entry.launch.?);
+        if (remembered != null and options.provider == null) {
+            startHost(init, destination.path, assignments, &served, ops, null, &entry.launch.?);
+        } else {
+            startSelectedOverviewHost(init, destination.path, binding, &served, assignments, ops, &entry.launch.?);
+        }
         if (entry.launch.?.outcome == .ready) {
             const connections = &entry.launch.?.outcome.ready.facts.capabilities.connections;
-            entry.binding = snapshot.startupBinding(binding, connections.route(binding.provider.slice()));
+            entry.binding = remembered orelse snapshot.startupBinding(binding, connections.route(binding.provider.slice()));
             var canonical: [protocol.max_store_bytes]u8 = undefined;
             const selection = platform.resolveClientSelection(destination.path);
             try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
@@ -2591,7 +2593,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     if (observed) |outcome| {
         const key: [36]u8 = saved.key.slice()[0..36].*;
         outcome.* = if (reply.answer) |answer| switch (answer.result) {
-            .accepted => .accepted,
+            .accepted => |admission| .{ .accepted = admission.configure.revision },
             .rejected => .rejected,
             .conflict => .{ .unconfirmed = .{ .key = key, .store = saved.store } },
         } else |_| .{ .unconfirmed = .{ .key = key, .store = saved.store } };
@@ -2867,6 +2869,9 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     const home = init.environ_map.get("HOME");
     const binding: ?new_session_selection.Binding = blk: {
         const snapshot: new_session_selection.Snapshot = .{ .intent = selectors, .defaults = if (selectors.needsPreferences()) preferences.load(home orelse break :blk null) catch break :blk null else .{} };
+        if (platform.resolveClientPaths(init.io, destination)) |paths| {
+            if (snapshot.rememberedBinding(paths.store_identity.slice())) |remembered| break :blk remembered;
+        } else |_| {}
         var usable = selectableReadiness(init, destination);
         break :blk snapshot.resolveUnprompted(&usable) catch null;
     };
@@ -2938,7 +2943,6 @@ fn infoConfiguration(store: []const u8, session: []const u8, edit: *const ChatIn
             try admitModel(model);
             input.model = .{ .present = true, .value = model };
         },
-        .connection => |name| input.provider = .{ .present = true, .value = name },
         .label => |label| input.label = try labelArgument(label),
     }
     return input;
@@ -5647,9 +5651,6 @@ test "chat info edits produce sparse typed Session configuration without slash p
     const model = try infoConfiguration("/store", "k7m2qx", &.{ .model = "future-chat" }, &tools_buffer);
     try std.testing.expect(model.model.present and !model.provider.present);
     try std.testing.expectEqualStrings("future-chat", model.model.value);
-    const moved = try infoConfiguration("/store", "k7m2qx", &.{ .connection = "work" }, &tools_buffer);
-    try std.testing.expect(moved.provider.present and !moved.model.present and !moved.label.present);
-    try std.testing.expectEqualStrings("work", moved.provider.value);
     const label = try infoConfiguration("/store", "k7m2qx", &.{ .label = "lane \"four\"" }, &tools_buffer);
     try std.testing.expect(label.label.present);
     try std.testing.expectEqualStrings("lane \"four\"", label.label.value.?);

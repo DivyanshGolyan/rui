@@ -5,10 +5,10 @@ pub const Original = struct {
     store: @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes),
 };
 
-pub const Resolved = struct { original: Original, accepted: bool };
+pub const Resolved = struct { original: Original, accepted: bool, revision: ?u64 = null };
 
 pub const Outcome = union(enum) {
-    accepted,
+    accepted: ?u64,
     rejected,
     not_sent,
     unconfirmed: Original,

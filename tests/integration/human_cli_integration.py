@@ -1787,6 +1787,7 @@ def provider_line_cases():
 def main(selected="all"):
     import canonical_failure_cases
     import canonical_fixture
+    import composer_first_send_cases
     import fresh_tool_profile_cases
     import session_chrome_cases
     import session_retry_cases
@@ -1798,6 +1799,7 @@ def main(selected="all"):
     assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "session-retry", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
     if selected in ("all", "callers", "caller-core", "start-receipt"):
         start_receipt_cases.main()
+        composer_first_send_cases.main()
     if selected == "start-receipt":
         return
     if selected in ("all", "callers", "caller-core", "tool-intent"):

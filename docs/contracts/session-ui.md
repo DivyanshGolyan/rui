@@ -13,10 +13,10 @@ Catalog availability and remote key acceptance of a custom service are not promi
 The API binding applies only to prospective Sessions in this terminal.
 The API save's supersession check protects settings pairing, not external edits to a user-owned key file.
 Old immutable key files and their locks stay for lockless startup readers; each attempt keeps at most one max-key-size file plus its lock, with no eager garbage collection.
-A ready API or named connection uses the invocation's Model ID, then a saved Model ID for that connection.
+A ready API or named connection uses the invocation's Model ID, then a remembered or saved Model ID for that connection.
 When neither supplies a Model ID, Rui starts or attaches the Host and opens the Model picker for the selected connection.
 The Model picker accepts a typed ID even if the Host lists no models.
-Choosing an ID binds new Sessions in this terminal and admits the current empty chat through the existing Configure path.
+Choosing an ID opens a local composer on that connection.
 No Session is created while the picker waits for a choice.
 A Settings save changes the terminal binding only if the edit changes the connection or Model ID.
 A refused replacement is reported but does not fail an otherwise successful login.
@@ -45,7 +45,7 @@ Low-level configuration without that capability condition stays available for of
 
 The footer's model choice waits for the model-list answer before it opens.
 A failed default save shows on the Model field and is not retried.
-The prospective binding comes from the launch selectors and saved defaults, with no per-start override.
+A new composer uses explicit launch selectors, then the last confirmed connection, model and effort for this Store, then saved defaults. If the remembered connection is unavailable, the composer requires a replacement before it can send.
 Usage is shown only for device-code sign-ins: a browser sign-in's route sends no usage headers, and an API key or plain endpoint bills per use.
 Scripts use `session start` with stdin.
 
@@ -87,8 +87,10 @@ Leaving clears Rui's records although the spec lets `done` and `error` outlive t
 
 `rui session resume` has no compatibility alias.
 Fresh Sessions use Bash; existing Sessions keep their saved bindings and permission modes.
-A launch naming `--connection` or `--model` reopens only an empty Session with the provider and model it resolves, else creates one.
-Two clients may reopen the same empty Session; that is accepted so launches do not accumulate empty Sessions.
+A launch naming `--connection` or `--model` uses the resolved binding for a new composer. A bare wide launch can reopen the newest active empty Session left by an earlier client.
+A new composer stays local until the Host accepts its first Message. The capture carries the selected connection, model and effort, workspace, saved creation preferences, and the original text or parts. It requires model admission.
+While the result is uncertain, the composer holds its choices and input. Recovery sends the original capture again and takes the Session ID and original configuration from the receipt. A definite refusal returns the input to the editor.
+The admitted chat keeps its connection in the TUI. Its model and effort remain editable on that connection. Rui remembers the tuple after first Message admission or an acknowledged model or effort edit. An explicit Settings change to chat defaults supersedes the remembered tuple.
 On detach the caller restores the terminal, then the frontend joins its borrowers and writes guidance, then the notice prints.
 Stopping the frontend never cancels Host work: a received Message, Decision or command keeps running.
 No borrower is joined while the terminal is raw, except a returned conversation's reader, which waits at most for the transport's cancellation poll.

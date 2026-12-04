@@ -82,11 +82,14 @@ const Inspection = reads.Inspection;
 const ReadPhase = departure.ReadPhase;
 const ReadEnd = departure.ReadEnd;
 const AdmissionEnd = Submission.End;
+pub const FirstCreation = Submission.FirstCreation;
+pub const Created = Submission.Created;
 const Settled = departure.Settled;
 init: std.process.Init,
 home: []const u8 = "",
 store: []const u8,
 session: []const u8,
+prospective: ?FirstCreation = null,
 directory: []const u8,
 files: Files,
 command: Command,
@@ -164,6 +167,7 @@ expansion: struct {
 } = .{},
 presence: departure.Presence = .here,
 notice: ?Say = null,
+remember_edit: ?RememberEdit = null,
 notice_buffer: [notice_capacity]u8 = undefined,
 shown_notice: session_chrome.Notice(notice_capacity) = .{},
 failure: ?struct { key: [36]u8, state: Submission.State, bar: session_notice.Failure, page: ?[]const u8 = null } = null,
@@ -192,7 +196,7 @@ test "a read freezes its viewport width method for live and historical answers" 
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
-    self.submission = .{ .io = std.testing.io, .store = "unused", .session = "unused", .directory = "unused", .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = &self.input, .environment = .empty };
     for (std.enums.values(@import("ConversationViewport.zig").Method)) |method| {
         screen.setWidth(method);
         for ([_]ReadPhase{ .activity, .message }) |phase| {
@@ -250,7 +254,7 @@ test "reader freezes borrowed HOME independently of process initialization" {
             self.app_hooks.caps = &caps;
             self.init.io = std.testing.io;
             self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
-            self.submission = .{ .io = std.testing.io, .store = "unused", .session = "unused", .directory = "unused", .input = &self.input, .environment = .empty };
+            self.submission = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = &self.input, .environment = .empty };
             const job = self.freeze(phase);
             self.home = "/changed-after-freeze";
             try std.testing.expectEqualStrings(home, job.home);
@@ -364,12 +368,30 @@ pub const Outcome = departure.Outcome;
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
     self.startInput();
-    self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
+    self.submission = .{ .io = init.io, .store = store, .destination = if (session.len == 0) .prospective else .{ .existing = session }, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = &self.input.editors[self.input.active] } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
+}
+
+pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts.Draft) void {
+    std.debug.assert(self.session.len == 0);
+    self.prospective = creation;
+    self.reading.opening = false;
+    if (retained) |draft| {
+        defer self.init.gpa.free(draft.snapshot.bytes);
+        self.input.restoreWithImage(draft.snapshot, draft.image);
+    }
+}
+
+pub fn isDraft(self: *const Self) bool {
+    return self.prospective != null;
+}
+
+pub fn draftCreation(self: *const Self) ?FirstCreation {
+    return self.prospective;
 }
 
 pub const HostAccess = struct {
@@ -391,6 +413,14 @@ pub const AppHooks = struct {
     leave: *const fn (*anyopaque, *vxfw.EventContext, Outcome) anyerror!void,
     copy: *const fn (*anyopaque, std.Io.File, u64, u64) anyerror!void,
     on_open: *const fn (*anyopaque, *vxfw.EventContext, *const [session_id.bytes]u8) anyerror!void,
+    created: ?*const fn (*anyopaque, Created) anyerror!void = null,
+    preferences: ?struct {
+        revision: *const fn (*anyopaque) anyerror!u64,
+        remember: *const fn (*anyopaque, u64, ?[]const u8, Submission.Choice) anyerror!void,
+    } = null,
+    connections: ?*const fn (*anyopaque) @import("connection_names.zig").NameSet = null,
+    keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, ?Input.Image) anyerror!void = null,
+    parked_image_bytes: ?*const fn (*anyopaque) usize = null,
     notice: ?Say = null,
 };
 
@@ -443,6 +473,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
     const candidates = [_]Root.Candidate{
         .{ .target = .input, .widget = self.app_input.composer.widget() },
         .{ .target = .back, .widget = self.chrome.focusWidget(.back).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .connection, .widget = self.chrome.focusWidget(.connection).?, .activate = @import("Chip.zig").activate },
         .{ .target = .model, .widget = self.chrome.focusWidget(.model).?, .activate = @import("Chip.zig").activate },
         .{ .target = .effort, .widget = self.chrome.focusWidget(.effort).?, .activate = @import("Chip.zig").activate },
         .{ .target = .info, .widget = self.chrome.focusWidget(.info).?, .activate = @import("Chip.zig").activate },
@@ -461,7 +492,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_input.bottom = &hooks.root.bottom;
     hooks.root.session_focus = .{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } };
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
-    if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
+    if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
         self.input.restoreWithImage(draft.snapshot, draft.image);
     };
@@ -469,12 +500,12 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
-    self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
+    self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
 }
 
 fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.info_open) return;
+    if (self.info_open or self.prospective != null) return;
     self.closePresentation();
     self.info_open = true;
     self.app_hooks.root.input.invalidateClipboardDestination();
@@ -494,15 +525,19 @@ fn footerClick(self: *Self, ctx: *vxfw.EventContext, field: ?session_chrome.Foot
 }
 
 fn footerKeyFacts(self: *const Self) session_keys.FooterFacts {
-    return .{ .has_effort = self.hasEffort(), .opens = !self.info_open and self.app_info.pending == null };
+    return .{ .has_effort = self.hasEffort(), .opens = !self.info_open and self.app_info.pending == null and !self.firstPending() };
 }
 
 fn hasEffort(self: *const Self) bool {
-    return if (self.footerFacts()) |value| value.effort != null else false;
+    return if (self.footerFacts()) |value| value.effort != null or value.show_default_effort else false;
 }
 
 fn prepareFooterChoice(self: *Self) void {
     self.app_info.closeStandaloneChoice();
+    if (self.prospective != null) {
+        if (self.footer.pending == .model) if (self.lender.ask_models) |ask| ask(self.lender.context);
+        return;
+    }
     if (self.inspection.status != null) self.app_info.refresh();
     self.inspection.status_requested = true;
     self.poll_at = 0;
@@ -527,21 +562,63 @@ fn closeStandaloneChoice(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
     const field = self.footer.pending orelse return;
-    if (!self.app_info.ready) return;
+    if (self.prospective == null and !self.app_info.ready) return;
+    if (self.firstPending()) {
+        self.footer.pending = null;
+        return;
+    }
     if (field == .model) if (self.lender.models) |snapshot| {
         if (!snapshot(self.lender.context).ready) return;
     };
     const choice_was_open = self.app_info.standaloneOpen();
     defer if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
     try self.app_info.openStandaloneChoice(ctx, switch (field) {
+        .connection => .connection,
         .model => .model,
         .effort => .effort,
     });
     self.footer.pending = null;
 }
 
+fn servedConnections(self: *const Self) @import("connection_names.zig").NameSet {
+    return if (self.app_hooks.connections) |served| served(self.app_hooks.context) else .{};
+}
+
+fn draftRouteServed(self: *const Self, connection: @import("connection.zig").Name) bool {
+    const served = self.app_hooks.connections orelse return true;
+    return served(self.app_hooks.context).contains(connection);
+}
+
+fn firstReady(self: *const Self) bool {
+    const draft = self.prospective orelse return true;
+    return draft.route.model.len != 0 and self.draftRouteServed(draft.route.connection);
+}
+
 fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
-    var facts = self.line.facts(self.home) orelse return null;
+    const served = self.servedConnections();
+    if (self.prospective) |*draft| {
+        const pending = self.firstPending();
+        const ready = pending or self.firstReady();
+        const show_connection = served.len > 1 or (served.len != 0 and !served.contains(draft.route.connection));
+        const capability = @import("model_catalog.zig").find(@import("model_catalog.zig").shipped, draft.route.model.slice());
+        return .{
+            .connection = if (show_connection) draft.route.connection.slice() else null,
+            .choose_connection = show_connection and !pending,
+            .choose_settings = !pending,
+            .model = if (draft.route.model.len == 0) "Choose model" else draft.route.model.slice(),
+            .effort = if (ready) draft.route.effort orelse @import("model_capability.zig").startEffort(@import("model_catalog.zig").shipped, draft.preferences.reasoning_effort, draft.route.model.slice()) else null,
+            .show_default_effort = ready and (capability == null or capability.?.efforts.count() != 0),
+            .folder = draft.workspace.slice(),
+            .home = self.home,
+        };
+    }
+    var facts = self.line.facts(self.home) orelse if (self.line.provider != null)
+        @as(@import("session_line.zig").Facts, .{ .model = self.line.model.slice(), .effort = self.line.effort })
+    else
+        return null;
+    if (self.line.provider) |*provider| {
+        if (served.len > 1 or (served.len != 0 and !served.contains(provider.*))) facts.connection = provider.slice();
+    }
     if (info_save.currentUnknown(self.info_effect)) {
         facts.model = "Updating…";
         facts.effort = null;
@@ -554,7 +631,7 @@ fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
     const value: []const u8 = switch (edit) {
         .effort => |effort| if (effort) |value| @tagName(value) else "model default",
         .permission => |permission| @tagName(permission),
-        .model, .connection, .label => |text| text,
+        .model, .label => |text| text,
         .tools => return "tools (see the saved request)",
     };
     out.print("{s}: ", .{@tagName(edit)}) catch return "configuration (see the saved request)";
@@ -568,12 +645,39 @@ fn reserveConfigure(self: *Self, intent: []const u8) !overview_view.IntentAdmiss
     return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = intent } });
 }
 
+const RememberEdit = struct {
+    connection: @import("connection.zig").Name,
+    defaults_revision: ?u64,
+    acknowledgement: union(enum) {
+        awaiting,
+        uncertain: @import("configure_outcome.zig").Original,
+        confirmed: u64,
+    } = .awaiting,
+};
+
+fn beginRememberEdit(self: *Self, affects_defaults: bool) void {
+    if (!affects_defaults or self.app_hooks.preferences == null) return;
+    const connection = self.line.provider orelse return;
+    self.remember_edit = .{ .connection = connection, .defaults_revision = self.preferencesRevision() };
+}
+
+fn acknowledgeRememberEdit(self: *Self, outcome: @import("configure_outcome.zig").Outcome) void {
+    const edit = if (self.remember_edit) |*pending| pending else return;
+    switch (outcome) {
+        .accepted => |revision| if (revision) |value| {
+            edit.acknowledgement = .{ .confirmed = value };
+        } else {
+            self.remember_edit = null;
+        },
+        .unconfirmed => |original| edit.acknowledgement = .{ .uncertain = original },
+        .rejected, .not_sent => self.remember_edit = null,
+    }
+}
+
 fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcome) !void {
     if (self.info_effect != .configure) return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = outcome, .connection = if (self.job.info_edit) |edit| switch (edit) {
-        .connection => |value| @import("connection.zig").Name.parse(value),
-        else => null,
-    } else null } } });
+    if (self.remember_edit) |edit| if (edit.acknowledgement == .awaiting) self.acknowledgeRememberEdit(outcome);
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = outcome } } });
     self.info_effect = info_save.step(self.info_effect, .{ .edit_done = switch (outcome) {
         .accepted => .saved,
         .rejected, .not_sent => .failed,
@@ -616,8 +720,42 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const held = try edit.copiedInto(&frontend.info_bytes);
             var intent_buffer: [1024]u8 = undefined;
             if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held)) != .admitted) return error.Busy;
+            frontend.beginRememberEdit(held == .model or held == .effort);
             frontend.info_edit = held;
             frontend.info_effect = info_save.step(frontend.info_effect, .{ .started = .edit });
+        }
+        fn draft(raw: *anyopaque) ?ChatInfo.DraftChoice {
+            const frontend = owner(raw);
+            const creation = if (frontend.prospective) |*value| value else return null;
+            const facts = frontend.footerFacts().?;
+            return .{ .connection = creation.route.connection, .model = creation.route.model.slice(), .effort = facts.effort, .served = frontend.servedConnections() };
+        }
+        fn chooseDraft(raw: *anyopaque, edit: ChatInfo.DraftEdit) !void {
+            const frontend = owner(raw);
+            if (frontend.firstPending() or frontend.upgradeHeld()) return error.Busy;
+            const creation = if (frontend.prospective) |*value| value else return error.DraftClosed;
+            switch (edit) {
+                .connection => |connection| {
+                    if (!frontend.draftRouteServed(connection)) return error.ConnectionUnavailable;
+                    if (!creation.route.connection.eql(connection)) {
+                        creation.route = .{ .connection = connection, .model = .{} };
+                        frontend.requestFooterChoice(.model);
+                    }
+                },
+                .model => |model| {
+                    if (!frontend.draftRouteServed(creation.route.connection)) return error.ConnectionUnavailable;
+                    if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
+                    if (!creation.route.model.eql(model)) {
+                        try creation.route.model.set(model);
+                        creation.route.effort = null;
+                    }
+                },
+                .effort => |effort| {
+                    if (!frontend.firstReady()) return error.ModelRequired;
+                    creation.route.effort = effort;
+                    if (effort == null) creation.preferences.reasoning_effort = null;
+                },
+            }
         }
         fn archive(raw: *anyopaque) !overview_view.IntentAdmission {
             const frontend = owner(raw);
@@ -668,7 +806,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             return owner(raw).viewCaps();
         }
     };
-    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .caps = Backend.caps, .copied = Backend.copied };
+    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .caps = Backend.caps, .copied = Backend.copied, .draft = Backend.draft, .choose_draft = Backend.chooseDraft };
 }
 
 pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
@@ -751,7 +889,7 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .saving = self.info_edit != null,
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
-        .opening = self.reading.opening,
+        .opening = self.reading.opening or !self.firstReady(),
         .preparing = self.reading.phase == .permission,
         .submitting = self.submission.intent != null or self.submission.messageHeld(),
     };
@@ -763,11 +901,16 @@ fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
         self.refreshAcceptedMessage();
         return;
     }
+    if (refusal == .opening and !self.firstReady()) {
+        self.notice = Say.attention(if (self.draftRouteServed(self.prospective.?.route.connection)) "Choose a model first." else "Choose an available connection.");
+        return;
+    }
     if (refusal == .host) _ = self.hostFailure();
     self.notice = if (refusal == .upgrade) session_upgrade.refusal(self.upgradePhase()) else session_notice.busy(.{ .refusal = refusal, .held = self.heldOriginal(), .action = action, .letter = letter });
 }
 
 pub fn titleName(self: *const Self) []const u8 {
+    if (self.prospective != null) return "New chat";
     return self.line.title(&self.hint, self.session);
 }
 
@@ -888,7 +1031,7 @@ fn leaveFacts(self: *const Self) departure.Presence.Facts {
     const action = self.screen.action_view != null or self.live.work.first_action != null or self.reading.prepared_action != null;
     return .{
         .held = if (self.submission.view()) |submission| submission.state else null,
-        .published = self.submission.published(),
+        .published = !self.firstPending() and self.submission.published(),
         .draft_empty = self.draftSafeToLeave(),
         .action = action,
         .command = self.commandActive(),
@@ -1028,6 +1171,18 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     }
     self.shown_notice.dismiss();
     const input: session_keys.Input = .{ .key = sessionKey(event), .pasted = delivery.pasted };
+    if (self.firstPending() and input.key != .details) switch (input.action() orelse {
+        self.sayBusy(null, false);
+        ctx.consumeAndRedraw();
+        try self.afterInput(ctx);
+        return;
+    }) {
+        .recover, .close, .detach => {},
+        else => {
+            ctx.consumeEvent();
+            return;
+        },
+    };
     const tab = input.key == .named and input.key.named == .tab;
     const how: ?slash_menu.How = if (input.pasted)
         null
@@ -1137,7 +1292,7 @@ fn imagePasteKey(key: vaxis.Key) bool {
 
 fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.presence != .here or self.app_consent.request != null or modalFocus(self)) return null;
+    if (self.presence != .here or self.app_consent.request != null or modalFocus(self) or self.firstPending()) return null;
     return self.input.insertionTarget();
 }
 
@@ -1180,8 +1335,9 @@ fn pasteLocalImage(self: *Self) !void {
 }
 
 fn attachImage(self: *Self, bytes: []u8) void {
-    const inactive = if (self.app_hooks.drafts) |drafts| drafts.imageBytes() else 0;
-    if (bytes.len > Input.image_budget -| (inactive + self.input.submittedImageBytes())) {
+    const retained = if (self.app_hooks.drafts) |drafts| drafts.imageBytes() else 0;
+    const parked = if (self.app_hooks.parked_image_bytes) |count| count(self.app_hooks.context) else 0;
+    if (bytes.len > Input.image_budget -| (retained + parked + self.input.submittedImageBytes())) {
         std.heap.page_allocator.free(bytes);
         self.notice = Say.attention("Clipboard image exceeds the draft storage limit");
         return;
@@ -1292,7 +1448,7 @@ fn presentState(self: *Self, ctx: *vxfw.EventContext) void {
 
 fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     self.presentState(ctx);
-    if (self.presence == .here) {
+    if (self.presence == .here and self.prospective == null) {
         if (try self.serviceSkills()) ctx.redraw = true;
     }
     try self.screen.prepare();
@@ -1304,6 +1460,10 @@ pub fn deinit(self: *Self) void {
 }
 
 pub fn keepDraft(self: *Self) !void {
+    if (self.prospective) |*draft| {
+        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, self.input.snapshot(), self.input.image());
+        return;
+    }
     if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.image());
 }
 
@@ -1365,7 +1525,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .image_attached = self.input.image() != null,
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
-        .placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "",
+        .placeholder = if (self.prospective != null or (self.line.read != null and self.line.folder != null)) "What shall we work on?" else "",
         .editor = &self.input.editors[self.input.active],
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
     });
@@ -1386,7 +1546,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     } else null;
     self.app_content.present(.{
         .caps = caps,
-        .welcome = self.line.read != null and self.line.folder != null and self.line.first == null and self.submission.messageText() == null,
+        .welcome = (self.prospective != null or (self.line.read != null and self.line.folder != null and self.line.first == null)) and self.submission.messageText() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
         .tail = chrome.activityWidget(),
         .retry = if (self.canSubmitRetry()) retry: {
@@ -1871,7 +2031,12 @@ test "App Session link click leaves for the peer only where Esc would leave" {
 }
 
 fn draftSafeToLeave(self: *const Self) bool {
-    return self.input.draftEmpty() or self.app_hooks.drafts != null;
+    if (self.firstPending()) return false;
+    return self.input.draftEmpty() or if (self.prospective != null) self.app_hooks.keep_prospect != null else self.app_hooks.drafts != null;
+}
+
+fn firstPending(self: *const Self) bool {
+    return self.prospective != null and self.submission.view() != null;
 }
 
 fn startInput(self: *Self) void {
@@ -2130,7 +2295,7 @@ test "frontend exit guidance preserves accepted identity and never substitutes i
     inline for (cases) |case| {
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .accepted = .{ .kind = case[0], .key = key.* } };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .accepted = .{ .kind = case[0], .key = key.* } };
         self.submission.close();
         var bytes: [512]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
@@ -2187,6 +2352,13 @@ fn slashCommand(self: *Self, text: []const u8) !void {
         self.notice = session_upgrade.refusal(self.upgradePhase());
         return;
     }
+    if (self.prospective != null) switch (parsed) {
+        .inspection => {
+            self.notice = Say.quiet("Available after the first message is sent.");
+            return;
+        },
+        else => {},
+    };
     switch (parsed) {
         .new_session => try self.newChat(),
         .model => self.requestFooterChoice(.model),
@@ -2234,7 +2406,7 @@ fn unknownCommand(self: *Self, text: []const u8) void {
 test "frontend answers local and unknown commands in place and keeps Host commands for inspection" {
     var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
     self.input.init();
-    self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     const cases = .{
         .{ "/foo bar", "! Unknown command /foo" },
         .{ "/\x1b[2J", "! Unknown command" },
@@ -2582,7 +2754,7 @@ test "frontend consumed canonical reader and admission failures survive external
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
         self.init.io = std.testing.io;
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
         const failure: anyerror = blk: {
             if (admission) {
                 self.submission.intent = .{ .message = self.input.submitText("original B") };
@@ -2608,7 +2780,7 @@ test "a skills read's canonical failure survives leaving the Session" {
     self.init.io = std.testing.io;
     self.init.gpa = std.testing.allocator;
     self.input.init();
-    self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try self.skill_task.start(std.testing.io, &self.skill_job, Worker.fail);
     while (!self.skill_task.completed()) std.Thread.yield() catch {};
     self.stop();
@@ -2633,7 +2805,7 @@ test "Esc goes back to the overview only when the joined reader leaves nothing t
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
         try self.reader.start(std.testing.io, &self, case[0]);
         self.stop();
         const failure: ?anyerror = switch (self.back(true)) {
@@ -2656,7 +2828,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .state = case.state, .publication = .published, .key = key };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .state = case.state, .publication = .published, .key = key };
         const went = self.back(case.room);
         if (case.state == .rejected) {
             try std.testing.expectEqual(original_state.Recovery.none, went.overview);
@@ -2769,12 +2941,13 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 };
                 self.withdrawDecided();
             }
-            if (self.upgradePhase() == .reobserving and self.reader.thread == null) try self.launch(self.freeze(.activity), reads.scan);
+            if (self.prospective == null and self.upgradePhase() == .reobserving and self.reader.thread == null) try self.launch(self.freeze(.activity), reads.scan);
         },
         .active => {},
     }
     if (phase != .active) return .{ .phase = .waiting, .changed = changed };
     if (try self.admit()) changed = true;
+    if (self.prospective != null) return .{ .phase = .active, .changed = changed };
     if (self.inspectionQueued() and self.reader.thread != null and !self.reader.completed()) {
         self.reader.cancel();
     }
@@ -2978,13 +3151,25 @@ fn withdrawDecided(self: *Self) void {
     self.screen.withdrawAction();
 }
 
-fn beginMessage(self: *Self, intent: Submission.Intent) !void {
+fn beginMessage(self: *Self, message: Submission.Intent) !void {
+    const intent: Submission.Intent = if (self.prospective) |draft| first: {
+        var creation = draft;
+        creation.defaults_revision = self.preferencesRevision();
+        break :first .{ .first_message = .{ .ticket = message.ticket().?, .creation = creation } };
+    } else message;
     const begun = self.beginSubmission(intent) catch |err| {
+        if (intent == .first_message) {
+            self.sayFirstFailure(err);
+            return;
+        }
         try self.jumpToEnd();
         self.screen.anchor.follow();
         return err;
     };
-    if (!begun) return;
+    if (!begun) {
+        if (intent == .first_message) try self.input.restoreSubmitted(intent.first_message.ticket);
+        return;
+    }
     self.admission.sent += 1;
     if (!info_save.awaitingCurrent(self.info_effect)) self.inspection.status_requested = false;
     self.dropMessageRequest();
@@ -3053,7 +3238,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
 }
 
 fn archive(self: *Self) !overview_view.IntentAdmission {
-    if (self.reading.opening) {
+    if (self.reading.opening or self.prospective != null) {
         self.notice = Say.quiet("Archive is available once the Session opens.");
         return .refused;
     }
@@ -3069,6 +3254,7 @@ fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overv
         .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
         .stop, .archive, .unarchive, .pin => true,
     };
+    if (host_intent and self.prospective != null) return .refused;
     if (host_intent and self.hostHeld()) return .refused;
     if (host_intent and self.upgradeHeld()) {
         self.notice = session_upgrade.refusal(self.upgradePhase());
@@ -3261,6 +3447,7 @@ fn runLine(self: *Self) !void {
             self.notice = Say.attention("Configure not admitted; use /requests or exit for details.");
             return;
         }
+        self.beginRememberEdit(slash_commands.parse(text).command.name == .effort);
         self.info_effect = info_save.step(self.info_effect, .{ .started = .edit });
     }
     const held = self.upgradeHeld();
@@ -3337,10 +3524,17 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
     self.failure = null;
     switch (end) {
         .accepted => |accepted| {
+            if (accepted.created) |created| try self.attachCreated(created);
             self.poll_at = 0;
             if (accepted.confirmed and accepted.kind == .decision) self.notice = Say.quiet("  • Decision confirmed.");
         },
         .rejected => |rejected| {
+            if (rejected.first_key) |key| {
+                var writer = std.Io.Writer.fixed(&self.notice_buffer);
+                try writer.print("Input rejected: {s} · request {s}", .{ rejected.code.slice(), &key });
+                self.notice = Say.attention(writer.buffered());
+                return;
+            }
             if (rejected.kind == .session_retry and std.mem.eql(u8, rejected.code.slice(), "retry_unavailable")) {
                 try self.submission.discardRejected();
                 self.poll_at = 0;
@@ -3363,7 +3557,9 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
             try writer.writeAll(rejection_suffix);
             self.holdFailure(.{ .say = .attention(writer.buffered()), .key = .discard }, null);
         },
-        .failed => |failed| if (failed.err == error.EnvironmentTooLarge) {
+        .failed => |failed| if (failed.first_not_sent) {
+            self.sayFirstFailure(failed.err);
+        } else if (failed.err == error.EnvironmentTooLarge) {
             var writer = std.Io.Writer.fixed(&self.failure_buffer);
             try writer.writeAll("! ");
             try self.submission.environment.describeTooLarge(&writer);
@@ -3372,6 +3568,38 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
         },
         .absent => {},
     }
+}
+
+fn preferencesRevision(self: *Self) ?u64 {
+    const hooks = self.app_hooks.preferences orelse return null;
+    return hooks.revision(self.app_hooks.context) catch null;
+}
+
+fn rememberConfirmed(self: *Self, revision: ?u64, store: ?[]const u8, choice: Submission.Choice) void {
+    const hooks = self.app_hooks.preferences orelse return;
+    if (revision) |value| {
+        hooks.remember(self.app_hooks.context, value, store, choice) catch {
+            self.notice = Say.attention("Chat settings confirmed · Could not remember them for New chat");
+        };
+    } else self.notice = Say.attention("Chat settings confirmed · Could not read New chat preferences");
+}
+
+fn attachCreated(self: *Self, created: Created) !void {
+    std.debug.assert(self.prospective != null and self.session.len == 0 and self.reader.thread == null);
+    self.session = self.submission.sessionReference();
+    self.prospective = null;
+    self.reading.opening = true;
+    self.line.provider = created.route.connection;
+    self.line.model = created.route.model;
+    self.line.effort = created.route.effort;
+    if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
+    self.rememberConfirmed(created.defaults_revision, created.store.slice(), created.route);
+}
+
+fn sayFirstFailure(self: *Self, err: anyerror) void {
+    var writer = std.Io.Writer.fixed(&self.notice_buffer);
+    writer.print("Message could not be saved: {s}", .{@errorName(err)}) catch unreachable;
+    self.notice = Say.attention(writer.buffered());
 }
 
 fn holdFailure(self: *Self, bar: session_notice.Failure, page: ?[]const u8) void {
@@ -3692,7 +3920,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
     try self.reader.start(std.testing.io, &self, Worker.idle);
     try self.reader.join();
     self.input.init();
-    self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     self.stop();
     const settled = self.settle({});
     for ([_]anyerror{ error.WriteFailed, error.SystemResources }) |cause|
@@ -3760,6 +3988,12 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
             self.poll_at = 0;
         }
         for (self.job.result.configure_resolved[0..self.job.result.configure_resolved_count]) |resolved| {
+            if (self.remember_edit) |pending| if (pending.acknowledgement == .uncertain) {
+                const original = pending.acknowledgement.uncertain;
+                if (std.mem.eql(u8, &original.key, &resolved.original.key) and original.store.eql(resolved.original.store.slice())) {
+                    self.acknowledgeRememberEdit(if (resolved.accepted) .{ .accepted = resolved.revision } else .rejected);
+                }
+            };
             _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = resolved } });
             self.app_info.clearUnconfirmed(resolved.original);
         }
@@ -3870,7 +4104,7 @@ fn queuedProjection() !void {
             .files = undefined,
             .command = undefined,
             .colour = false,
-            .submission = .{ .io = undefined, .store = "unused", .session = "unused", .directory = "unused", .input = undefined, .environment = .empty },
+            .submission = .{ .io = undefined, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = undefined, .environment = .empty },
             .live = .{ .queued = case.queued, .work = .{ .state = case.state }, .queued_line = if (case.line) |admission| .{ .admission = admission, .line = line } else null },
         };
         const row = self.queuedRow() orelse {
@@ -3927,7 +4161,19 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
 
 fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.inspection.status == null) return;
-    if (self.job.result.status) self.inspection.status = @intFromBool(self.job.status_taken == &self.inspection.sessions[1]);
+    if (self.job.result.status) {
+        self.inspection.status = @intFromBool(self.job.status_taken == &self.inspection.sessions[1]);
+        if (self.remember_edit) |edit| if (edit.acknowledgement == .confirmed) {
+            const status = &self.inspection.sessions[self.inspection.status.?];
+            const revision = edit.acknowledgement.confirmed;
+            if (status.revision >= revision) self.remember_edit = null;
+            if (status.revision == revision and status.provider.eql(edit.connection)) self.rememberConfirmed(edit.defaults_revision, null, .{
+                .connection = status.provider,
+                .model = status.model,
+                .effort = status.effort,
+            });
+        };
+    }
     if (self.job.open_status) {
         self.inspection.status_requested = false;
         self.info_effect = info_save.step(self.info_effect, .status_refreshed);
@@ -7784,8 +8030,8 @@ fn optimisticInputRows() !void {
         const self = fixture.self;
         const idle = try fixture.rowsAtWidth(width);
         const original = self.input.submitText("original model input");
-        self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .submitting, .key = @splat('K') };
-        defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .submitting, .key = @splat('K') };
+        defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
         const pending = try fixture.rowsAtWidth(width);
         try std.testing.expect(ChromeFixture.find(&pending, "(faded) original model input") != null);
         var messages: usize = 0;
@@ -8043,8 +8289,8 @@ test "App Session retains Permission Decision state past a key and five seconds"
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .state = .submitting, .key = @splat('K') };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .state = .submitting, .key = @splat('K') };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
     self.submission.state = .unconfirmed;
     self.shown_notice.show(Say.quiet("Copied 3 lines"), ChromeFixture.now() - 6_000);
@@ -8061,8 +8307,8 @@ test "SessionFrontend names the unserved provider when the Host refuses a chat M
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     self.line.provider = @import("connection.zig").Name.parse("openai");
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("model_capability_unavailable");
@@ -8079,8 +8325,8 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("message_too_long");
     try self.presentAdmission(.{ .rejected = .{ .kind = .message, .code = code } });
@@ -8354,8 +8600,8 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqualStrings("/effort low", self.input.composition().bytes);
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "! Command still running. ─╯") != null);
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
-    defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
     try std.testing.expectEqual(Submission.State.rejected, self.submission.view().?.state);
@@ -9853,7 +10099,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     self.submission.cancel();
     _ = self.submission.join();
     self.submission.close();
-    self.submission = .{ .io = io, .store = "unused", .session = "unused", .directory = self.directory, .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = io, .store = "unused", .destination = .{ .existing = "unused" }, .directory = self.directory, .input = &self.input, .environment = .empty };
     self.input.init();
     try FakeHost.respond(&listener, "/v1/activity-page", "application/json", "", row.buffered());
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", saved_extra, saved);
@@ -10594,7 +10840,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             return null;
         }
     };
-    const edits: []const ChatInfo.Edit = &.{ .{ .effort = .low }, .{ .permission = .ask }, .{ .tools = .{ .allowed = try .of(&.{ "bash", "none" }), .loaded = try .of(&.{"none"}) } }, .{ .model = "gpt-6-luna" }, .{ .connection = "work" }, .{ .label = "Renamed" } };
+    const edits: []const ChatInfo.Edit = &.{ .{ .effort = .low }, .{ .permission = .ask }, .{ .tools = .{ .allowed = try .of(&.{ "bash", "none" }), .loaded = try .of(&.{"none"}) } }, .{ .model = "gpt-6-luna" }, .{ .label = "Renamed" } };
     for (std.enums.values(Hold)) |hold| for (0..edits.len + 1) |effect| {
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -10702,7 +10948,7 @@ test "chat info typed configure completion never parses a slash line and retains
         fn run(init: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
             try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, attempt.edit);
             if (!accepted) try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Configuration not confirmed; inspect the saved request before retrying.\n");
-            return if (accepted) .accepted else .rejected;
+            return if (accepted) .{ .accepted = null } else .rejected;
         }
     };
     for ([_]bool{ true, false }) |accepted| {
@@ -11741,39 +11987,49 @@ test "chat footer deferred model choice is cancelled by text paste tab or backgr
 }
 
 test "clipboard read drops when focus leaves for a drawn model choice and returns before synchronization" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    const self = &held.self;
-    try captureInfo(held, "Chat");
-    self.line.read = .{ .revision = 1, .end = 1 };
-    try self.line.model.set("gpt-5.5");
-    try held.keys("kept draft");
-    const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
-    const button = std.mem.indexOfScalar(@import("app_input.zig").Target, held.root.focus_frame.slice(), .model) orelse return error.TestExpectedModelButton;
-    const rect = held.root.focus_rects[button] orelse return error.TestExpectedModelButton;
-    var ctx = held.context();
-    const root = held.root.widget();
-    try root.handleEvent(&ctx, .{ .clipboard_protocol = true });
-    for ([_][]const u8{
-        "type=read:status=OK:pw=dG9rZW4=",
-        "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
-        "type=read:status=DONE",
-        "type=read:status=OK:id=1",
-        "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==",
-    }) |packet| try root.handleEvent(&ctx, .{ .osc_5522 = packet });
+    for ([_]bool{ false, true }) |prospective| {
+        const held = try HeldFrontend.createWithDrafts(if (prospective) "" else "unused", null);
+        defer held.destroy();
+        const self = &held.self;
+        if (prospective) {
+            self.openDraft(.{
+                .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5") },
+                .workspace = try .from("/workspace"),
+                .preferences = .{},
+            }, null);
+        } else {
+            try captureInfo(held, "Chat");
+            self.line.read = .{ .revision = 1, .end = 1 };
+            try self.line.model.set("gpt-5.5");
+        }
+        try held.keys("kept draft");
+        const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
+        const button = std.mem.indexOfScalar(@import("app_input.zig").Target, held.root.focus_frame.slice(), .model) orelse return error.TestExpectedModelButton;
+        const rect = held.root.focus_rects[button] orelse return error.TestExpectedModelButton;
+        var ctx = held.context();
+        const root = held.root.widget();
+        try root.handleEvent(&ctx, .{ .clipboard_protocol = true });
+        for ([_][]const u8{
+            "type=read:status=OK:pw=dG9rZW4=",
+            "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
+            "type=read:status=DONE",
+            "type=read:status=OK:id=1",
+            "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==",
+        }) |packet| try root.handleEvent(&ctx, .{ .osc_5522 = packet });
 
-    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{
-        .row = @intCast(rect.row),
-        .col = @intCast(rect.col),
-        .button = .left,
-        .type = kind,
-        .mods = .{},
-    });
-    try std.testing.expect(self.app_info.standaloneOpen());
-    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(!self.app_info.standaloneOpen());
-    try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE:id=1" });
-    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{
+            .row = @intCast(rect.row),
+            .col = @intCast(rect.col),
+            .button = .left,
+            .type = kind,
+            .mods = .{},
+        });
+        try std.testing.expect(self.app_info.standaloneOpen());
+        try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+        try std.testing.expect(!self.app_info.standaloneOpen());
+        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE:id=1" });
+        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+    }
 }
 
 test "chat footer permission transitions follow the current line with absent current or stale inspection" {

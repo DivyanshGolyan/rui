@@ -1,0 +1,130 @@
+"""Exercise the composer on a plain PTY with a lost first admission reply."""
+import json
+import os
+from pathlib import Path
+import select
+import subprocess
+import tempfile
+import threading
+import time
+
+from canonical_fixture import ReplyProxy
+from host_process import start_ready_process, stop_process
+from model_fixture import RUI
+from terminal_process import close_pty, open_pty, spawn
+
+
+def connection(name):
+    return dict(
+        name=name, label=name, base_url="http://127.0.0.1:1/v1",
+        credential={"kind": "none"}, headers=[], refusals=[], assign=[],
+        formats=[{"family": "responses", "dialect": "openai-responses/2", "web_search": False}],
+        models={"list": "openai"},
+    )
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="rui-composer-", dir=Path("/tmp").resolve()) as tmp:
+        root = Path(tmp)
+        home, store, workspace = (root / name for name in ("home", "store", "workspace"))
+        for directory in (home, store, workspace):
+            directory.mkdir(mode=0o700)
+        settings = store / "host.json"
+        settings.write_text(json.dumps({"providers": {}, "connections": [connection("alpha"), connection("beta")]}))
+        settings.chmod(0o600)
+        env = dict(HOME=str(home), TERM="xterm-256color", PATH=os.environ["PATH"], LANG="en_US.UTF-8")
+
+        def call(*args):
+            result = subprocess.run([str(RUI), *args, "--store", str(store)], env=env, cwd=workspace, capture_output=True, timeout=20)
+            assert result.returncode == 0, (args, result.stdout, result.stderr)
+            return json.loads(result.stdout)
+
+        def roster():
+            return call("session", "list", "--all")["sessions"]
+
+        host, _ = start_ready_process([str(RUI), "host", "serve", "--store", str(store), "--settings", str(settings)], env=env, isolate_settings=False)
+        preferences = home / ".config" / "rui" / "preferences"
+        accepted = threading.Event()
+        receipts = []
+        process = proxy = master = None
+        raw = bytearray()
+
+        def lose_first_reply(response):
+            receipt = json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]
+            assert receipt["status"] == "accepted", receipt
+            receipts.append(receipt)
+            accepted.set()
+            return None if len(receipts) == 1 else response
+
+        def pump_until(check, label, timeout=12):
+            deadline = time.monotonic() + timeout
+            while not check():
+                assert time.monotonic() < deadline, (label, bytes(raw[-2500:]))
+                if select.select([master], [], [], 0.05)[0]:
+                    raw.extend(os.read(master, 65536))
+
+        try:
+            proxy = ReplyProxy(host, "/v1/message", lose_first_reply, match_record={"session": ""})
+            master, slave = open_pty(columns=140, rows=28)
+            try:
+                process = spawn([str(RUI), "--store", str(store), "--connection", "alpha", "--model", "first-model"],
+                                env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+            finally:
+                close_pty(slave)
+            pump_until(lambda: b"What shall we work on?" in raw and "alpha · first-model".encode() in raw, "new chat with explicit model")
+            assert roster() == [], "opening a draft created durable history"
+            assert not preferences.exists(), "opening a draft saved tentative defaults"
+            os.write(master, b"first message from the plain PTY\r")
+            pump_until(accepted.is_set, "Host admission of a creating Message")
+            pump_until(lambda: b"ctrl+r" in raw.lower(), "recovery affordance")
+            assert not preferences.exists(), "an unconfirmed reply saved defaults"
+            session = receipts[0]["session"]
+            call("session", "configure", "--session", session, "--model", "external-edit")
+            os.write(master, b"must not become a second input\r")
+            os.write(master, b"\x12")
+            pump_until(lambda: len(receipts) == 2, "recovery of the original creating Message")
+            pump_until(lambda: session.encode() in raw and b"external-" in raw, "same Session opened and its live model observed")
+            requests = [body for route, body in proxy.mutations if route == "/v1/message"]
+            assert len(requests) == 2 and requests[0] == requests[1], requests
+            saved = json.loads(requests[0])
+            assert saved["session"] == "" and saved["require_model"] is True, saved
+            assert saved["configuration"]["connection"] == "alpha", saved
+            assert saved["configuration"]["model"] == "first-model", saved
+            assert saved["text"] == {"state": "value", "value": "first message from the plain PTY"}, saved
+            assert receipts[1]["replayed"] and receipts[1]["session"] == session, receipts
+            assert receipts[0]["configuration"] == receipts[1]["configuration"], receipts
+            current = call("session", "inspect", "--session", session)["session"]
+            assert current["model"] == "external-edit", current
+            assert len(roster()) == 1, "recovery created another Session"
+            remembered = dict(line.split("=", 1) for line in preferences.read_text().splitlines())
+            assert remembered["last_chat_store"] == str(store.resolve()), remembered
+            assert remembered["last_chat_connection"] == "alpha", remembered
+            assert remembered["last_chat_model"] == "first-model", remembered
+            assert remembered["connection"] == remembered["model"] == "", remembered
+            stop_process(process, timeout=5)
+            process = None
+            close_pty(master)
+            master = None
+            raw.clear()
+            master, slave = open_pty(columns=140, rows=28)
+            try:
+                process = spawn([str(RUI), "--store", str(store)], env=env, cwd=workspace,
+                                stdin=slave, stdout=slave, stderr=slave)
+            finally:
+                close_pty(slave)
+            pump_until(lambda: b"What shall we work on?" in raw and "alpha · first-model".encode() in raw,
+                       "a later terminal uses the confirmed first Message settings")
+            assert len(roster()) == 1, "opening a remembered draft created durable history"
+            print("Plain PTY preserved one Session and replayed the exact original after a concurrent model edit")
+        finally:
+            if process is not None:
+                stop_process(process, timeout=5)
+            if master is not None:
+                close_pty(master)
+            if proxy is not None:
+                proxy.close()
+            stop_process(host)
+
+
+if __name__ == "__main__":
+    main()

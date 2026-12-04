@@ -2078,7 +2078,12 @@ pub const CaptureTarget = union(enum) {
     explicit: struct { record: []const u8, key: []const u8 },
     reserved: Location,
 
-    pub const Location = struct { record: []const u8, key: []const u8, replay: Replay };
+    pub const Location = struct {
+        record: []const u8,
+        key: []const u8,
+        replay: Replay,
+        seal: ?*?CaptureSeal = null,
+    };
 
     pub fn resolve(self: CaptureTarget, io: std.Io, path: []u8, key: *[36]u8) !Location {
         return switch (self) {
@@ -2160,6 +2165,36 @@ const CaptureRouting = struct {
         result.host_directory.set(value.host_directory) catch return error.InvalidRequestRecord;
         result.runtime_hint.set(value.runtime_hint) catch return error.InvalidRequestRecord;
         return result;
+    }
+};
+
+/// Evidence for a caller that must reopen the exact capture, including fields
+/// omitted from MutationTarget and the separately saved Host placement.
+pub const CaptureSeal = struct {
+    digest: [32]u8,
+    length: u64,
+    placement: [2][32]u8,
+
+    fn read(io: std.Io, file: std.Io.File, length: u64, routing: *const CaptureRouting) !CaptureSeal {
+        var hash = protocol.contentHasher();
+        var buffer: [protocol.content_window_bytes]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < length) {
+            const bytes = buffer[0..@min(buffer.len, length - offset)];
+            if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.InvalidRequestRecord;
+            hash.update(bytes);
+            offset += bytes.len;
+        }
+        return .{
+            .digest = hash.finalResult(),
+            .length = length,
+            .placement = .{ protocol.contentDigest(routing.host_directory.slice()), protocol.contentDigest(routing.runtime_hint.slice()) },
+        };
+    }
+
+    pub fn matches(self: *const CaptureSeal, io: std.Io, record: *const CapturedRecord) !bool {
+        if (try record.file.length(io) != self.length) return false;
+        return std.meta.eql(self.*, try read(io, record.file, self.length, &record.routing));
     }
 };
 
@@ -2673,6 +2708,13 @@ pub fn captureActionStop(io: std.Io, input: ActionStopInput, target: CaptureTarg
 fn finishCapture(io: std.Io, capture: *Capture, location: *const CaptureTarget.Location, routing: CaptureRouting, store: []const u8, session: []const u8, kind: protocol.CommandKind) !CapturedRecord {
     var file = try capture.parent.openFile(io, capture.temporary_name.slice(), .{});
     errdefer file.close(io);
+    if (location.seal) |seal| {
+        try capture.writer.flush();
+        seal.* = try CaptureSeal.read(io, file, try file.length(io), &routing);
+    }
+    errdefer if (!capture.published) {
+        if (location.seal) |seal| seal.* = null;
+    };
     try capture.commit();
     const length = try file.length(io);
     const binding = try readCapturedBinding(io, &file);

@@ -73,6 +73,7 @@ pub const Status = *const fn (std.Io, *const protocol_reply.Current, std.Io.File
 pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Current) !void {
     const settings = &current.settings;
     taken.archive_state = current.archive_state;
+    taken.revision = settings.revision.value;
     try taken.session.set(settings.reference.slice());
     taken.label.len = 0;
     if (settings.label) |label| try taken.label.set(label.slice());
@@ -1086,7 +1087,7 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
         if (response == .failure and response.failure.err() == error.CanonicalStoreFailure) return task.requests().failRead(response.failure);
         switch (configureObservation(response, original, selected.store_identity.slice(), job.session)) {
             .accepted, .rejected => |verdict| {
-                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted };
+                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted, .revision = if (verdict == .accepted) response.observation.facts.revision else null };
                 job.result.configure_resolved_count += 1;
             },
             .absent => {},
@@ -2623,10 +2624,6 @@ test "chat info worker owns typed model and label bytes until completion" {
     try job.setInfoEdit(.{ .model = &model });
     @memset(&model, 'x');
     try std.testing.expectEqualStrings("future-chat", job.info_edit.?.model);
-    var named = "work".*;
-    try job.setInfoEdit(.{ .connection = &named });
-    @memset(&named, 'x');
-    try std.testing.expectEqualStrings("work", job.info_edit.?.connection);
     try job.setInfoEdit(.{ .permission = .ask });
     try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, job.info_edit.?);
 }

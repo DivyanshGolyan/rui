@@ -109,7 +109,7 @@ A one-shot observation of pending, rejected, failed or cancelled work exits zero
 Conversation entry is quiet: no configuration banners or routine IDs.
 Existing Sessions keep their saved permission mode.
 User submissions are `›` blocks with their admission time, assistant prose has no role labels, and the live line ends the conversation only while work is under way.
-If opening a Session from the overview fails after its empty-Session Configure was confirmed, best-effort stderr guidance keeps the request handle and an executable resume command.
+If terminal attachment fails after first Message admission, best-effort departure guidance retains the accepted Session ID and an executable resume command.
 
 ### Connection capacity and control headroom
 

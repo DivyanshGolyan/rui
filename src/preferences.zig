@@ -7,7 +7,7 @@ const protocol = @import("protocol.zig");
 const provider_selection = @import("provider_selection.zig");
 
 const io = std.Io.Threaded.global_single_threaded.io();
-const max_file_bytes = 1024;
+const max_file_bytes = document.max_file_bytes;
 
 pub const Values = @import("preference_values.zig").Values;
 pub const directoryPath = @import("preference_values.zig").directoryPath;
@@ -17,6 +17,7 @@ pub const defaultStore = @import("preference_values.zig").defaultStore;
 const document = @import("preference_document.zig");
 pub const Change = document.Change;
 pub const Edit = document.Edit;
+pub const LastChat = document.LastChat;
 pub const validate = document.validate;
 const validateSaved = document.validateSaved;
 const PermissionMode = @import("cli_value.zig").PermissionMode;
@@ -76,6 +77,16 @@ pub fn update(home: []const u8, edit: Edit, readiness: *const Readinesses) !Valu
     return (try save(home, edit, readiness, null)).values;
 }
 
+pub fn updateSettings(home: []const u8, edit: Edit, readiness: *const Readinesses) !Values {
+    return (try saveWithSync(home, edit, readiness, .settings, NativeDirectorySync{})).values;
+}
+
+pub fn rememberChat(home: []const u8, revision: u64, choice: LastChat) !bool {
+    const readiness: Readinesses = .initFill(.configured);
+    const published = try saveWithSync(home, .{}, &readiness, .{ .chat = .{ .revision = revision, .choice = choice } }, NativeDirectorySync{});
+    return published.values.defaults_revision == revision;
+}
+
 pub const LoginDefault = enum {
     filled,
     replaced,
@@ -123,7 +134,7 @@ fn apply(saved: Values, edit: Edit, readiness: *const Readinesses) !Values {
 const Saved = struct { values: Values, login: ?LoginDefault };
 
 fn save(home: []const u8, edit: Edit, readiness: *const Readinesses, login: ?protocol.Provider) !Saved {
-    return saveWithSync(home, edit, readiness, login, NativeDirectorySync{});
+    return saveWithSync(home, edit, readiness, if (login) |provider| .{ .login = provider } else .ordinary, NativeDirectorySync{});
 }
 
 const NativeDirectorySync = struct {
@@ -132,7 +143,15 @@ const NativeDirectorySync = struct {
     }
 };
 
-fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, login: ?protocol.Provider, directory_sync: anytype) !Saved {
+const Publication = union(enum) {
+    ordinary,
+    login: protocol.Provider,
+    settings,
+    chat: struct { revision: u64, choice: LastChat },
+};
+
+fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, publication: Publication, directory_sync: anytype) !Saved {
+    const login = if (publication == .login) publication.login else null;
     try validateDirectoryPath(home);
     try document.validateEdit(edit);
     if (edit.store == .set) _ = try resolveStore(edit.store.set);
@@ -184,7 +203,18 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, log
     if (login) |provider| {
         if (!loginMayReplace(saved.provider.slice(), provider)) return .{ .values = saved, .login = loginOutcome(&saved, false, provider) };
     }
-    const values = try apply(saved, edit, readiness);
+    var values = try apply(saved, edit, readiness);
+    switch (publication) {
+        .settings => if (document.changesChatDefaults(edit)) {
+            values.defaults_revision +%= 1;
+            values.last_chat = null;
+        },
+        .chat => |chat| {
+            if (saved.defaults_revision != chat.revision) return .{ .values = saved, .login = null };
+            values.last_chat = chat.choice;
+        },
+        .ordinary, .login => {},
+    }
     try validate(&values);
 
     if (openPreferenceFile(dir, "preferences.tmp")) |stale| {
@@ -254,6 +284,37 @@ fn codexOnly(state: provider_selection.Readiness) Readinesses {
     return readiness;
 }
 
+test "confirmed chat settings belong to one Store and cannot overwrite a newer Settings edit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    const ready: Readinesses = .initFill(.configured);
+    const old = try update(home, .{ .provider = .{ .set = "codex" }, .model = .{ .set = "old-default" } }, &ready);
+    try std.testing.expect(old.last_chat == null);
+    const choice: LastChat = .{
+        .store = try protocol.Bounded(protocol.max_store_bytes).from("/store-a"),
+        .connection = @import("connection.zig").Name.parse("work").?,
+        .model = try protocol.Bounded(protocol.max_model_bytes).from("confirmed-model"),
+        .effort = .high,
+    };
+    try std.testing.expect(try rememberChat(home, old.defaults_revision, choice));
+    const readback = try load(home);
+    try std.testing.expect(readback.lastChat("/store-b") == null);
+    const remembered = readback.lastChat("/store-a").?;
+    try std.testing.expect(remembered.connection.eql(choice.connection) and remembered.model.eql(choice.model.slice()) and remembered.effort == .high);
+    try std.testing.expect(readback.provider.eql("codex") and readback.model.eql("old-default"));
+    const unrelated = try updateSettings(home, .{ .notifications = false }, &ready);
+    try std.testing.expect(unrelated.lastChat("/store-a") != null and unrelated.defaults_revision == old.defaults_revision);
+    const changed = try updateSettings(home, .{ .model = .{ .set = "new-default" } }, &ready);
+    try std.testing.expect(changed.last_chat == null and changed.defaults_revision > old.defaults_revision);
+    try std.testing.expect(!try rememberChat(home, old.defaults_revision, choice));
+    const after = try load(home);
+    try std.testing.expect(after.last_chat == null and after.model.eql("new-default"));
+    try std.testing.expect(try rememberChat(home, after.defaults_revision, choice));
+    try std.testing.expect((try load(home)).lastChat("/store-a") != null);
+}
+
 test "native directory sync forwards descriptor failures" {
     const native: NativeDirectorySync = .{};
     var fds: [2]std.posix.fd_t = undefined;
@@ -303,7 +364,7 @@ test "directory sync failures preserve complete preference publication" {
             defer dir.close(io);
             try std.testing.expectEqual(@as(c_int, 0), c.fstat(dir.handle, &fault.expected[index]));
         }
-        const result = saveWithSync(home, .{ .model = .{ .set = "new-pin" } }, &codexOnly(.missing), null, &fault);
+        const result = saveWithSync(home, .{ .model = .{ .set = "new-pin" } }, &codexOnly(.missing), .ordinary, &fault);
         if (cut == 0) {
             _ = try result;
         } else try std.testing.expectError(error.PreferenceDirectorySyncFailed, result);
