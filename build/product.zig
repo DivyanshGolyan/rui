@@ -229,8 +229,13 @@ const ActorLink = struct {
             configureHostLaunch(b, final);
             for ([_][]const u8{ "lib/libssl.a", "lib/libcrypto.a", "lib/libnghttp2.a" }) |archive|
                 final.root_module.addObjectFile(host.transport.output.path(b, archive));
-            final.root_module.linkSystemLibrary("pthread", .{});
-            final.root_module.linkSystemLibrary("dl", .{});
+            if (target.result.os.tag == .macos) {
+                darwin.configureClipboard(b, final.root_module, target, host.transport.output);
+                darwin.linkTrust(final.root_module);
+            } else {
+                final.root_module.linkSystemLibrary("pthread", .{});
+                final.root_module.linkSystemLibrary("dl", .{});
+            }
         }
         return withX86Backend(final, self.fast_backend);
     }
@@ -286,7 +291,8 @@ fn configureRui(
         configureHostLaunch(b, executable);
     }
     configureTerminalEditor(b, executable);
-    darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
+    if (link_native)
+        darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
     const transport = if (pinned_transport) |pinned| PinnedTransport{
         .output = pinned.output,
         .link_objects = link_native,
@@ -505,7 +511,7 @@ pub fn addHttp(
     };
     addPinnedPaths(b, target, pinned, module, bindings);
     if (pinned.link_objects) module.addObjectFile(pinned.output.path(b, "lib/libnghttp2.a"));
-    if (target.result.os.tag == .macos) {
+    if (target.result.os.tag == .macos and pinned.link_objects) {
         darwin.linkTrust(module);
     }
     return module;
