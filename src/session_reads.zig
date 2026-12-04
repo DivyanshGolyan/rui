@@ -486,7 +486,7 @@ fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
     if (prepare_permission) if (job.result.work.work.first_action) |action| {
         try job.files.action.setLength(task.io, 0);
         var output: DisplayCapture = .{ .task = task, .file = job.files.action };
-        if (!try View.permissionWith(reads, action, job.files.scratch, &output, job.colour, job.unicode_script)) return;
+        if (!try View.permissionWith(reads, action, job.files.scratch, &output, job.colour, job.unicode_script, job.result.work.workspace.slice())) return;
         job.result.action = action;
     };
 }
@@ -1745,6 +1745,9 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
                 try std.testing.expectEqual(@as(usize, 1), host.content_count);
             } else {
                 try std.testing.expectEqual(@as(?u64, 2), job.result.action);
+                var card: [128]u8 = undefined;
+                const drawn = try files[2].readPositionalAll(io, &card, 0);
+                try std.testing.expect(std.mem.indexOf(u8, card[0..drawn], "\n  in /w\n") != null);
                 try std.testing.expectEqual(@as(usize, 1), host.current_count);
                 try std.testing.expectEqual(@as(usize, 0), host.content_count);
                 try std.testing.expectEqual(@as(usize, 1), host.arguments_count);

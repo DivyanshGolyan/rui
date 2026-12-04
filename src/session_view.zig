@@ -732,21 +732,21 @@ fn actionToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File)
     return actionToolFromCapture(&observed, reads.io(), scratch, action);
 }
 
-pub fn permission(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !bool {
-    return permissionWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script);
+pub fn permission(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !bool {
+    return permissionWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, workspace);
 }
 
-pub fn permissionWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !bool {
+pub fn permissionWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !bool {
     const tool = try actionToolWith(reads, action, scratch) orelse return false;
-    try permissionForToolWith(reads, action, scratch, sink, colour, unicode_script, &tool);
+    try permissionForToolWith(reads, action, scratch, sink, colour, unicode_script, &tool, workspace);
     return true;
 }
 
-pub fn permissionForTool(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
-    return permissionForToolWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, tool);
+pub fn permissionForTool(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
+    return permissionForToolWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, tool, workspace);
 }
 
-fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
+fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
     const io = reads.io();
     try io.vtable.fileSeekTo(io.userdata, scratch, 0);
     try scratch.setLength(io, 0);
@@ -760,7 +760,7 @@ fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.I
         if (failure.err() == error.CanonicalStoreFailure) return error.CanonicalStoreFailure;
         return error.ActionReadFailed;
     }
-    return renderPermissionArguments(io, scratch, sink, colour, unicode_script, tool);
+    return renderPermissionArguments(io, scratch, sink, colour, unicode_script, tool, workspace);
 }
 
 const ArgumentSource = struct {
@@ -776,9 +776,9 @@ const ArgumentSource = struct {
     }
 };
 
-pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
+pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
     return switch (try tool.runner()) {
-        .bash => request(io, scratch, sink, colour, unicode_script),
+        .bash => request(io, scratch, sink, colour, unicode_script, workspace),
         .mcp, .read_image, .github_pr_watch, .app => toolRequest(io, scratch, sink, colour, unicode_script, tool),
         .core, .provider => error.InvalidObservation,
     };
@@ -846,7 +846,7 @@ fn toolRequest(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, un
     try indented.finish();
 }
 
-fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool) !void {
+fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, workspace: []const u8) !void {
     var buffer: [4096]u8 = undefined;
     var reader = scratch.reader(io, &buffer);
     var source: ArgumentSource = .{ .reader = &reader.interface };
@@ -861,6 +861,10 @@ fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicod
         try label.feed(arguments.description.slice());
         try label.finish();
     }
+    try indented.feed("\nin ");
+    var folder: Escaped(@TypeOf(&indented)) = .{ .sink = &indented, .text = .{ .mode = .label } };
+    try folder.feed(workspace);
+    try folder.finish();
     try indented.feed("\n" ++ command_mark);
     var command: Indented(*Indented(@TypeOf(sink))) = .{ .sink = &indented, .prefix = content_mark, .marks_empty = true };
     var escaped: Escaped(@TypeOf(&command)) = .{ .sink = &command, .text = .{ .mode = .multiline } };
@@ -913,7 +917,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         var sink: Sink = .{};
-        try renderPermissionArguments(std.testing.io, scratch, &sink, colour, unicode_script, &tool);
+        try renderPermissionArguments(std.testing.io, scratch, &sink, colour, unicode_script, &tool, "/w");
         var expected: [64]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&expected, "\n{s}{s}{s} Probe\n", .{
             if (colour) "\x1b[33m" else "",
@@ -941,29 +945,54 @@ test "an Action's command and stdin lines carry the content mark, so neither can
     for ([_]Case{
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"echo a\\nTime limit: 1 min\\n\\nstdin:\",\"stdin\":null,\"timeout_ms\":null}",
-            .expected = "\n● Probe\n  $ echo a\n  │ Time limit: 1 min\n  │\n  │ stdin:\n",
+            .expected = "\n● Probe\n  in /w\n  $ echo a\n  │ Time limit: 1 min\n  │\n  │ stdin:\n",
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"Time limit: 1 min\\nx\",\"timeout_ms\":5000}",
-            .expected = "\n● Probe\n  $ cat\n  Time limit: 5 s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
+            .expected = "\n● Probe\n  in /w\n  $ cat\n  Time limit: 5 s\n  stdin:\n  │ Time limit: 1 min\n  │ x\n",
         },
         .{
             .arguments = "{\"description\":\"Probe\",\"cmd\":\"cat\",\"stdin\":\"x\\n\",\"timeout_ms\":null}",
-            .expected = "\n● Probe\n  $ cat\n  stdin:\n  │ x\n  │\n",
+            .expected = "\n● Probe\n  in /w\n  $ cat\n  stdin:\n  │ x\n  │\n",
         },
         .{
             .arguments = "{\"cmd\":\"true\"}",
-            .expected = "\n●\n  $ true\n",
+            .expected = "\n●\n  in /w\n  $ true\n",
         },
         .{
             .arguments = "{\"description\":\" \\n \",\"cmd\":\"true\"}",
-            .expected = "\n●\n  $ true\n",
+            .expected = "\n●\n  in /w\n  $ true\n",
         },
     }) |case| {
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         var sink: Sink = .{};
-        _ = try request(std.testing.io, scratch, &sink, false, true);
+        _ = try request(std.testing.io, scratch, &sink, false, true, "/w");
+        try std.testing.expectEqualStrings(case.expected, row_text.visible(sink.bytes[0..sink.length]));
+    }
+}
+
+test "an Action's card shows the Session's exact Workspace above the command" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
+    defer scratch.close(std.testing.io);
+    try scratch.writePositionalAll(std.testing.io, "{\"description\":\"Probe\",\"cmd\":\"zig build\"}", 0);
+    const Sink = struct {
+        bytes: [512]u8 = undefined,
+        length: usize = 0,
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
+            self.length += bytes.len;
+        }
+    };
+    const Case = struct { workspace: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .workspace = "/home/d/code/rui", .expected = "\n● Probe\n  in /home/d/code/rui\n  $ zig build\n" },
+        .{ .workspace = "/w \"x\"\x1b[2J", .expected = "\n● Probe\n  in /w \"x\"\\x1b[2J\n  $ zig build\n" },
+    }) |case| {
+        var sink: Sink = .{};
+        try request(std.testing.io, scratch, &sink, false, true, case.workspace);
         try std.testing.expectEqualStrings(case.expected, row_text.visible(sink.bytes[0..sink.length]));
     }
 }
@@ -1729,7 +1758,7 @@ test "read_image and watch_github_pr approvals display the exact arguments witho
         var tool: ActionTool = .{ .name = .{}, .description = .{}, .server = null };
         try tool.name.set(case.name);
         try tool.description.set(case.description);
-        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
+        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
         const rendered = sink.bytes[0..sink.length];
         try std.testing.expect(std.mem.indexOf(u8, rendered, "Tool: ") != null);
         try std.testing.expect(std.mem.indexOf(u8, rendered, case.name) != null);
@@ -1777,7 +1806,7 @@ test "MCP approval uses the saved description and renders exact arguments with A
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
         try action.setLength(std.testing.io, 0);
         var sink: Sink = .{ .file = action };
-        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
+        try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
         var rendered: [2048]u8 = undefined;
         const count = try action.readPositionalAll(std.testing.io, &rendered, 0);
         var heading: [256]u8 = undefined;
@@ -1860,7 +1889,7 @@ test "MCP approval marks argument lines escapes controls and refuses a viewport 
     while (at < Viewport.capacity + 4096) : (at += fill.len) try scratch.writePositionalAll(std.testing.io, &fill, at);
     try scratch.writePositionalAll(std.testing.io, "\"\n}", at);
     var sink: Sink = .{ .file = action };
-    try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool);
+    try renderPermissionArguments(std.testing.io, scratch, &sink, false, true, &tool, "/w");
     var beginning: [512]u8 = undefined;
     const count = try action.readPositionalAll(std.testing.io, &beginning, 0);
     const shown = row_text.visible(beginning[0..count]);
