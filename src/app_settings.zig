@@ -520,7 +520,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .style = keys.style,
             .strong = keys.strong,
         } else .{
-            .fields = &unavailable_rows,
+            .fields = self.connection_rows.withHost(self.connection_rows.placeholder(&unavailable_rows), self.hostLine(), caps.unicode),
+            .blocks = self.connection_rows.blocks(),
             .single_column = true,
             .style = keys.style,
             .strong = keys.strong,
@@ -1536,7 +1537,10 @@ test "SUI-255 r restarts the Host from the open Connections reference, shows the
         .{ .view = .{ .done = .restarted }, .words = "restarted", .line = "Host: restarted" },
         .{ .view = .{ .done = .failed }, .words = "stop failed", .line = "Host: stop failed" },
     };
-    for (shown) |case| {
+    // The Host line shows whether or not the Host's facts could be read, so a restart that left no readable Host still says why.
+    for ([_]bool{ true, false }) |readable| for (shown) |case| {
+        fixture.snapshot = if (readable) snapshot else null;
+        page.connection_facts = fixture.snapshot;
         fixture.restart_shown = .{ .view = case.view, .words = case.words };
         // A tick sees the change and redraws; the next draws it and a second tick sees nothing new.
         ctx.redraw = false;
@@ -1549,10 +1553,11 @@ test "SUI-255 r restarts the Host from the open Connections reference, shows the
             try text.writer.writeByte('\n');
         }
         try std.testing.expect(std.mem.indexOf(u8, text.written(), case.line) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), "the Host cannot be read") != null or readable);
         ctx.redraw = false;
         try page.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(!ctx.redraw);
-    }
+    };
 }
 
 test "SUI-183 App settings Connections opens a read-only reference of each served connection and its usage" {

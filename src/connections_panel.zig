@@ -57,6 +57,18 @@ pub const Rows = struct {
         return rows.fields[0..rows.len];
     }
 
+    /// Starts the rows from fixed text with no connection blocks, so the Host line can follow it when the Host cannot be read.
+    pub fn placeholder(rows: *Rows, fixed: []const Panel.Field) []const Panel.Field {
+        std.debug.assert(fixed.len <= max_lines);
+        rows.len = 0;
+        rows.span_count = 0;
+        for (fixed) |field| {
+            rows.fields[rows.len] = field;
+            rows.len += 1;
+        }
+        return rows.fields[0..rows.len];
+    }
+
     /// Adds the Host's own line under the blocks, after a blank row; it belongs to no connection.
     pub fn withHost(rows: *Rows, shown: []const Panel.Field, host: Host, unicode: bool) []const Panel.Field {
         std.debug.assert(shown.len == rows.len);
