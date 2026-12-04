@@ -1,0 +1,72 @@
+name: Compare macOS dispatch fixture phases
+on:
+  push:
+    branches: [codex/ci-dispatch-phases-native-proof-20261204]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  dispatch:
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stage the fixture to compare
+        run: cp tests/integration/dispatch_integration.py "$RUNNER_TEMP/dispatch-phases.py"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9bf984c4b0d7c50f557c06f96bf85b65aa7708aa
+          persist-credentials: false
+      - name: Restore the exact pause-enabled fixture from the earlier Promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fixture-python"
+          "$RUNNER_TEMP/fixture-python/bin/pip" install -r tests/integration/requirements.txt
+          GITHUB_RUN_ID=47419680358 PYTHONPATH=tests/ci "$RUNNER_TEMP/fixture-python/bin/python" -B - <<'PY'
+          import os
+          from pathlib import Path
+          import build_artifact
+
+          build_artifact.restore_compiled_executable(
+              '15886511065', 'compiled-macos-1', 1, 'binaries/rui-pause-check',
+              Path(os.environ['RUNNER_TEMP']) / 'rui-pause-check')
+          PY
+          cp "$RUNNER_TEMP/dispatch-phases.py" tests/integration/dispatch_integration.py
+      - name: Run the same cases serially and in two concurrent groups
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/fixture-python/bin/python" -B - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import time
+
+          root = Path(os.environ['RUNNER_TEMP'])
+          actor = root / 'rui-pause-check'
+          subprocess.run([actor, '--version'], check=True)
+          failed = False
+          for label, modes in (('split', ('independent', 'core')), ('serial', ('all',))):
+              before = time.monotonic()
+
+              def run(mode):
+                  path = root / f'{label}-{mode}.log'
+                  with path.open('w') as log:
+                      started = time.monotonic()
+                      result = subprocess.run([sys.executable, '-B', 'tests/integration/dispatch_integration.py', actor, mode],
+                                              stdout=log, stderr=subprocess.STDOUT)
+                  return mode, round(time.monotonic() - started, 3), result.returncode, path
+
+              with ThreadPoolExecutor(max_workers=len(modes)) as pool:
+                  results = list(pool.map(run, modes))
+              print(f'{label} dispatch wall {time.monotonic() - before:.3f}s')
+              for mode, elapsed, status, path in results:
+                  print(f'{mode} {elapsed}s exit {status}:\n{path.read_text()}')
+                  failed |= status != 0
+          raise SystemExit(failed)
+          PY
