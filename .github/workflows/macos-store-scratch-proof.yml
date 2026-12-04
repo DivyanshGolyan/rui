@@ -36,6 +36,10 @@ jobs:
       - name: Compare the same unit roots on APFS disk and APFS RAM
         run: |
           set -euo pipefail
+          # Keep Zig's compilation temporary files on its cache filesystem.
+          # The test executables use .zig-cache/tmp relative to their workspace.
+          export ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/zig-compiler-cache"
+          mkdir -p "$ZIG_LOCAL_CACHE_DIR/tmp"
           scratch=.zig-cache/tmp
           backup="$RUNNER_TEMP/original-zig-tmp"
           volume="rui-ci-${GITHUB_RUN_ID:?}"
