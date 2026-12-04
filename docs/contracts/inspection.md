@@ -83,6 +83,7 @@ Each hit carries the Session reference, exact decimal-string `position` and `ord
 Open the hit through the existing public Activity reader for its Session. A tool call's exact content is its original arguments. The Activity row has its description.
 
 The Host returns the newest matching publications first. A continuation resumes below the last examined publication and excludes newer publications. A bounded search page can carry a continuation even when it has no hits.
+A call that names a linked Session uses that Session’s current label, or its reference if it has no label. The index marks such calls and each candidate uses one exact Activity read at its existing publication address. A call-inclusive page can examine up to 128 candidates, including linked calls whose current description does not match. Label changes affect calls reached on later pages without moving the cursor’s publication ceiling.
 `building` means the Host is indexing the initial history. `catching_up` on a ready page means newer Activity is still being indexed. `restart` asks the caller to start the query again after an index generation change. `unsupported` is the result on a MySQL Store.
 
 ### Work state and wait conditions

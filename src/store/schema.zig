@@ -79,7 +79,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 104, .digest = 0x232cede0e4d3ed62 },
     .{ .schema_version = 105, .digest = 0x6bece6b59c54fab7 },
     .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
-    .{ .schema_version = 107, .digest = 0x6f730a504b77bb79 },
+    .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1603,7 +1603,7 @@ pub const migrations = [_]Migration{
         .sqlite = &.{
             "CREATE TABLE corpus_publication(key INTEGER PRIMARY KEY, session_ref TEXT NOT NULL, position INTEGER NOT NULL, kind INTEGER NOT NULL, UNIQUE(session_ref,position)) STRICT",
             "CREATE TABLE corpus_checkpoint(slot INTEGER PRIMARY KEY CHECK(slot=1), generation TEXT NOT NULL, indexed INTEGER NOT NULL, initial INTEGER NOT NULL, field INTEGER NOT NULL, byte_offset INTEGER NOT NULL, chunk INTEGER NOT NULL, skipping INTEGER NOT NULL) STRICT",
-            "CREATE VIRTUAL TABLE corpus_fts USING fts5(body, field UNINDEXED, part UNINDEXED, byte_offset UNINDEXED, tokenize='ascii')",
+            "CREATE VIRTUAL TABLE corpus_fts USING fts5(body, field UNINDEXED, part UNINDEXED, byte_offset UNINDEXED, linked, tokenize='ascii')",
             "INSERT INTO corpus_checkpoint VALUES(1,lower(hex(randomblob(16))),0,0,0,0,0,0)",
             "INSERT INTO corpus_publication(session_ref,position,kind) SELECT session_ref,position,kind FROM (SELECT m.session_ref,m.admission_position AS position,1 AS kind,a.admitted_at AS time FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id AND a.session_ref=m.session_ref WHERE m.source_kind=1 AND m.admission_position IS NOT NULL UNION ALL SELECT session_ref,session_position,2,recorded_at FROM conversation_entry WHERE entry_kind=3 UNION ALL SELECT item.session_ref,item.session_position,3,op.resolved_at FROM model_output_item item JOIN model_operation op USING(operation_id) WHERE item.item_kind IN (3,5)) ORDER BY time,session_ref,position",
             "UPDATE corpus_checkpoint SET initial=coalesce((SELECT max(key) FROM corpus_publication),0)",

@@ -675,6 +675,11 @@ pub fn call_subject_join(comptime call: []const u8, comptime subject: []const u8
 pub const CallTool = activity_read.CallText.Tool;
 pub const CallSubject = Bounded(session_id.bytes);
 
+const CallDescription = struct {
+    text: ?activity_read.CallText.Description = null,
+    linked: bool = false,
+};
+
 pub const StoredCall = struct {
     tool: ?CallTool = null,
     rejection: ?tool_proposal.Rejection = null,
@@ -694,8 +699,12 @@ pub const StoredCall = struct {
     }
 
     pub fn text(self: *const StoredCall) error{CorruptStore}!?Bounded(tool_presentation.max_description_bytes) {
-        const shown = try self.line() orelse return null;
-        return shown.description() orelse error.CorruptStore;
+        return (try self.describe()).text;
+    }
+
+    fn describe(self: *const StoredCall) error{CorruptStore}!CallDescription {
+        const shown = try self.line() orelse return .{};
+        return .{ .text = shown.description() orelse return error.CorruptStore, .linked = shown.link != null };
     }
 };
 
@@ -1010,8 +1019,8 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
         const count = @min(rows.len, 16);
         for (rows.slice()[0..count], 0..) |row, index| {
             const at: ItemAt = .{ .position = row.position.get(), .ordinal = row.ordinal };
-            var located: ?Located = null;
-            try readItems(1, a, session_ref, end, &.{at}, (&scratch.item)[0..1], null, &located);
+            var projection: ItemProjection = undefined;
+            try readItems(1, a, session_ref, end, &.{at}, (&scratch.item)[0..1], null, &projection);
             scratch.hit_count = 0;
             scratch.matcher.init(request.query.slice());
             switch (scratch.item.body()) {
@@ -1031,7 +1040,7 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
                     budget -= searched.len;
                     collectHits(scratch, null);
                 },
-                .value => if (located) |content| switch (content.value) {
+                .value => if (projection.content) |content| switch (content.value) {
                     .text => |reference| {
                         try searchContent(a, scratch, .{ .store = a.store, .content_id = content.id, .reference = reference }, &budget);
                         collectHits(scratch, null);
@@ -1366,10 +1375,10 @@ const call_details = rsql.Read(.{
     .cardinality = .optional,
 });
 
-fn callDetailsText(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!?activity_read.CallText.Description {
+fn callDetailsDescription(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!CallDescription {
     try checkCallDetails(details, metadata);
     const stored: StoredCall = .{ .tool = details.tool.*, .rejection = details.rejection, .label = details.label.*, .subject = details.subject, .subject_label = details.subject_label };
-    return stored.text();
+    return stored.describe();
 }
 
 fn checkCallDetails(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!void {
@@ -1536,12 +1545,12 @@ pub const ItemRead = struct {
         const mapped = try pages.Mapped(CorpusScratch).map();
         defer mapped.unmap();
         const scratch = mapped.value;
-        var public_value: ?Located = null;
-        try readItems(1, a, session, std.math.maxInt(i64), &.{.{ .position = position, .ordinal = 0 }}, (&scratch.item)[0..1], null, &public_value);
+        var projection: ItemProjection = undefined;
+        try readItems(1, a, session, std.math.maxInt(i64), &.{.{ .position = position, .ordinal = 0 }}, (&scratch.item)[0..1], null, &projection);
         switch (scratch.item.value) {
             .admission, .assistant => {
                 if (kind != if (scratch.item.value == .admission) @as(@TypeOf(kind), .user) else .assistant) return error.CorruptStore;
-                const found = public_value orelse return error.CorruptStore;
+                const found = projection.content orelse return error.CorruptStore;
                 switch (found.value) {
                     .text => |reference| try content_domain.ContentReader.visitCorpus(a, visitor, .text, null, .{ .store = a.store, .content_id = found.id, .reference = reference }),
                     .parts => |value| {
@@ -1554,6 +1563,11 @@ pub const ItemRead = struct {
             },
             .call => |*call| {
                 if (kind != .call) return error.CorruptStore;
+                if (projection.linked_description) {
+                    const name = call.tool orelse return error.CorruptStore;
+                    const description = call.description orelse return error.CorruptStore;
+                    return visitor.linkedCall(name.slice(), description.slice());
+                }
                 const reference = fieldReference(call.fields[@backingInt(tool_proposal.Field.name)]);
                 const id = try content_domain.contentIdOf(a, reference, false);
                 try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .store = a.store, .content_id = id, .reference = reference });
@@ -1576,6 +1590,7 @@ pub const ItemRead = struct {
     ordinal: u64,
     item: *activity_facts.Item,
     content: ?struct { id: u64, value: content_value.Value } = null,
+    linked_description: bool = false,
     round: u8 = 0,
     done: bool = false,
     kind: u8 = 0,
@@ -1742,7 +1757,9 @@ pub const ItemRead = struct {
                     return;
                 }
                 if (!call.found.get()) return error.CorruptStore;
-                item.value.call.description = try callDetailsText(&call.resolved, &item.value.call);
+                const description = try callDetailsDescription(&call.resolved, &item.value.call);
+                item.value.call.description = description.text;
+                read.linked_description = description.linked;
                 item.at = call.resolved.resolved_at.get();
             },
             10 => {
@@ -1786,7 +1803,7 @@ pub const ItemRead = struct {
                     return;
                 }
                 if (!approval.found.get()) return error.CorruptStore;
-                request.description = try callDetailsText(&approval.details, &approval.metadata);
+                request.description = (try callDetailsDescription(&approval.details, &approval.metadata)).text;
             },
             13 => {
                 const change = &read.state.change;
@@ -1878,20 +1895,23 @@ pub const ItemRead = struct {
         read.content = .{ .id = id, .value = value };
     }
 
-    fn located(read: *const ItemRead) ?Located {
-        const content = read.content orelse return null;
-        return .{ .id = @intCast(content.id), .value = content.value };
+    fn projected(read: *const ItemRead) ItemProjection {
+        return .{
+            .content = if (read.content) |content| .{ .id = @intCast(content.id), .value = content.value } else null,
+            .linked_description = read.linked_description,
+        };
     }
 };
 
 const Located = struct { id: i64, value: content_value.Value };
+const ItemProjection = struct { content: ?Located, linked_description: bool };
 
 const ActivityItemReads = struct {
     items: [activity_read.ActivityPage.items]ItemRead = undefined,
     model_call: model_call_row.Row = undefined,
 };
 
-noinline fn readItems(comptime max: usize, a: *ReadAccess, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows, located: ?*?Located) !void {
+noinline fn readItems(comptime max: usize, a: *ReadAccess, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows, projection: ?*ItemProjection) !void {
     std.debug.assert(at.len <= max and max <= activity_read.ActivityPage.items);
     const reads = &a.store.reportScratch(ActivityItemReads).items;
     for (at, items, reads[0..at.len]) |place, *item, *read| read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
@@ -1911,7 +1931,7 @@ noinline fn readItems(comptime max: usize, a: *ReadAccess, session: []const u8, 
         for (reads[0..at.len]) |*read| if (!read.done) try read.take();
         if (calls) |activity| try activity.take(round);
     }
-    if (located) |first| first.* = reads[0].located();
+    if (projection) |first| first.* = reads[0].projected();
 }
 
 pub fn openActivityContent(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ContentLocation {
@@ -1920,13 +1940,13 @@ pub fn openActivityContent(a: *ReadAccess, request: *const activity_read.ReadAct
     a.run() catch |err| return store_core.fence(a.store, if (err == error.StatementFailed) error.CorruptStore else err);
     if (guard != null) return store_core.fence(a.store, error.CorruptStore);
     var item: activity_facts.Item = undefined;
-    var located: ?Located = null;
-    readItems(1, a, request.session.slice(), std.math.maxInt(i64), &.{.{ .position = request.position, .ordinal = request.ordinal, .field = request.field }}, (&item)[0..1], null, &located) catch |err| switch (err) {
+    var projection: ItemProjection = undefined;
+    readItems(1, a, request.session.slice(), std.math.maxInt(i64), &.{.{ .position = request.position, .ordinal = request.ordinal, .field = request.field }}, (&item)[0..1], null, &projection) catch |err| switch (err) {
         error.ContentNotFound => return err,
         else => return store_core.fence(a.store, err),
     };
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
-    const content = located orelse return error.ContentNotFound;
+    const content = projection.content orelse return error.ContentNotFound;
     return .{ .store = a.store, .content_id = content.id, .reference = switch (content.value) {
         .text => |reference| reference,
         .parts => return error.ContentIsParts,
