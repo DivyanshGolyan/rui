@@ -96,8 +96,12 @@ pub fn widget(self: *Self) vxfw.Widget {
 pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = "esc" };
 
 /// The Connections reference adds its one key to the Settings box's bottom edge.
+fn startupModelOpen(self: *const Self) bool {
+    return self.model_choice.active and self.model_choice.accept_typed;
+}
+
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
-    if (self.model_choice.active and self.model_choice.accept_typed) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
+    if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
 }
 
@@ -220,7 +224,7 @@ fn tail(self: *Self, row: Row) ?[]const u8 {
 fn bind(self: *Self) void {
     _ = self.model_choice.validate();
     const custom_choice = if (self.model_choice.active) self.model_choice.field(@backingInt(Row.model)) else null;
-    const startup_choice = custom_choice != null and self.model_choice.accept_typed;
+    const startup_choice = self.startupModelOpen();
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -551,7 +555,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const memory = if (self.backend) |backend| (if (backend.memory) |read| read(backend.context) else null) else null;
     const text = try @import("memory_text.zig").fit(ctx.arena, memory, self.panel.props.unicode, Panel.valueWidth(size.width));
     self.fields[@backingInt(Row.memory)].value = text;
-    self.fields[@backingInt(Row.memory)].visible = text.len != 0;
+    self.fields[@backingInt(Row.memory)].visible = text.len != 0 and !self.startupModelOpen();
     const surface = try self.panel.widget().draw(ctx);
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };

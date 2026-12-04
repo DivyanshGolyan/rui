@@ -558,11 +558,11 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
+            if (self.options.open == null) if (self.state.default) |binding| if (binding.needsModel()) {
+                return self.appNext(ctx, .{ .choose_startup_model = binding.provider });
+            };
             if (!self.signInIsFirstRun()) _ = try self.event(.{ .presentation_start = self.animationMs() });
             if (self.options.open) |reference| try self.appNext(ctx, try self.event(.{ .open = reference }));
-            if (self.state.default) |binding| if (binding.needsModel()) {
-                try self.appNext(ctx, .{ .choose_startup_model = binding.provider });
-            };
         },
         .focus_in => try ctx.requestFocus(self.widget()),
         .color_report => |report| if (report.kind == .bg) {
@@ -2760,6 +2760,38 @@ const Rig = struct {
         return error.TestUnexpectedResult;
     }
 };
+
+test "startup model picker owns focus on its first frame and accepts a typed ID" {
+    for ([_]u16{ 46, 140 }) |width| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
+        defer rig.close();
+        const root = &rig.overview.root;
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try root.widget().handleEvent(&ctx, .init);
+        var focused: ?vxfw.Widget = null;
+        for (ctx.cmds.items) |command| if (command == .request_focus) {
+            focused = command.request_focus;
+        };
+        const page = focused orelse return error.TestUnexpectedResult;
+        try std.testing.expect(page.eql(root.settings_page.widget()));
+
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const draw: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} };
+        const surface = try root.widget().draw(draw);
+        var screen: vaxis.Screen = try .init(allocator, .{ .rows = 30, .cols = width, .x_pixel = 0, .y_pixel = 0 });
+        try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 30, .screen = &screen }, page);
+        try std.testing.expect(screen.cursor_vis);
+        try std.testing.expect(!rig.overview.state.creating());
+
+        try app_events.send(&ctx, "loopback-model\r", root.widget(), page);
+        try std.testing.expect(!root.input.layer.settingsOpen());
+        try std.testing.expect(rig.overview.state.creating());
+    }
+}
 
 test "the first tick dials the live line, and without one the roster is read once a Host read names the Host" {
     var cancellation: client.Cancellation = .{};
