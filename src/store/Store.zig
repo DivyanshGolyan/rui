@@ -86,6 +86,7 @@ const SessionObservation = reads_domain.SessionObservation;
 const SessionStopReply = command_domain.SessionStopReply;
 const SessionArchiveReply = command_domain.SessionArchiveReply;
 const SessionPinReply = command_domain.SessionPinReply;
+const SessionRetryReply = @import("../command_reply.zig").SessionRetryReply;
 const SupersedingControl = action_domain.SupersedingControl;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
@@ -868,12 +869,20 @@ pub const Store = struct {
         return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, false), faults) catch .infrastructure_failure);
     }
 
+    pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
+        return self.queue().write(retrySessionHeld, .{ self, command, faults });
+    }
+
+    fn retrySessionHeld(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
+        return transition.apply(self, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch .infrastructure_failure;
+    }
+
     pub fn pinSession(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
         return self.queue().write(pinSessionHeld, .{ self, command, faults });
     }
 
     fn pinSessionHeld(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return transition.apply(self, command_domain.PinSession, .{ .command = command }, faults) catch .infrastructure_failure;
+        return transition.apply(self, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch .infrastructure_failure;
     }
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
@@ -2594,7 +2603,7 @@ fn IdentityCeiling(comptime column: Identity) type {
         .content_id => "content",
         .created_seq => "session",
         .command_seq => "core_command",
-        .admission_id => "message_admission",
+        .admission_id => "session_admission",
         .tool_record_id => "tool_record",
         .tool_set_id => "tool_set",
         .forward_id => "session_forward",

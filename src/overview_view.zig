@@ -845,7 +845,7 @@ const Models = struct {
             },
             .refreshed => |result| {
                 var reply = result.reply;
-                const effect = self.refresh.complete(result.work, result.at_ns, result.host, if (reply) |value| .{ .received = .{ .ticket = value.ticket, .status = value.status } } else .failed);
+                const effect = self.refresh.complete(result.work, result.at_ns, result.host, if (reply) |value| .{ .received = .{ .ticket = value.ticket, .status = value.status, .cause = value.cause } } else .failed);
                 if (reply) |*value| {
                     if (effect == .install and !result.left) {
                         self.revision += 1;
@@ -1098,6 +1098,7 @@ const Walk = struct {
 pub const ModelRefreshAnswer = struct {
     ticket: Refresh.Ticket,
     status: @import("protocol.zig").ModelRefreshStatus,
+    cause: @import("protocol.zig").ModelRefreshCause,
     menu: model_picker.Menu,
 };
 
@@ -2602,6 +2603,16 @@ fn supersedeOlderConfigure(state: *State, reference: Reference, before: usize) v
 
 fn settleConfigureModels(state: *State, _: *Effects, destination: ?@import("connection.zig").Name) void {
     if (!state.left) if (destination) |name| state.models.refresh.move(name);
+}
+
+/// Settings' Check access asks the same refresh the model picker uses, so one admission serves both and the connection's
+/// answer is read back from it.
+pub fn checkConnection(state: *State, name: @import("connection.zig").Name) void {
+    if (!state.left) state.models.refresh.move(name);
+}
+
+pub fn connectionCheck(state: *const State, name: @import("connection.zig").Name) Refresh.Check {
+    return state.models.refresh.check(name);
 }
 
 pub fn admitsDefaultsEdit(state: *const State) bool {
@@ -4251,26 +4262,22 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const inset: usize = 1;
     const row_width: usize = width;
     const folded = isFolded(state, row.reference) and node.descendants != 0;
-    const normal_hidden = if (folded) try std.fmt.allocPrint(arena, " {s} {d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else "";
-    const normal_attention = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ if (caps.unicode) "·" else ".", node.attention }) else "";
+    const hidden = if (folded) try std.fmt.allocPrint(arena, " {s} {d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else "";
+    const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ if (caps.unicode) "·" else ".", node.attention }) else "";
     const archived = if (row.archive_state == .archived and state.archive != .archived)
         if (caps.unicode) " · archived" else " . archived"
     else
         "";
-    const normal_badge_cells = built.measure(normal_hidden) + built.measure(normal_attention);
-    const archived_cells = built.measure(archived);
-    const normal_suffix_cells = normal_badge_cells + archived_cells;
-    const depth_budget = (row_width -| (2 * inset + mark_and_gap + title_floor + normal_suffix_cells)) / 2;
-    const depth: usize = @min(node.depth, depth_budget);
-
-    const compact = folded and row_width < mark_and_gap + title_floor + normal_badge_cells + 4;
-    const hidden = if (compact) try std.fmt.allocPrint(arena, "{s}{d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else normal_hidden;
-    const attention_badge = if (compact and node.attention != 0) try std.fmt.allocPrint(arena, "{s}{d}?", .{ if (caps.unicode) "·" else ".", node.attention }) else normal_attention;
     const hidden_cells = built.measure(hidden);
     const attention_cells = built.measure(attention_badge);
-    const tight = folded and row_width < 2 * inset + mark_and_gap + title_floor + archived_cells + hidden_cells + attention_cells + 5;
+    const archived_cells = built.measure(archived);
+    const badge_cells = archived_cells + hidden_cells + attention_cells;
+    const depth_budget = (row_width -| (2 * inset + mark_and_gap + title_floor + badge_cells)) / 2;
+    const depth: usize = @min(node.depth, depth_budget);
+
+    const tight = folded and row_width < 2 * inset + mark_and_gap + title_floor + badge_cells + 5;
     const end = row_width -| (if (tight) @as(usize, 0) else inset);
-    const origin = if (tight and end < inset + mark_and_gap + title_floor + normal_suffix_cells) 0 else inset;
+    const origin = if (tight and end < inset + mark_and_gap + title_floor + badge_cells) 0 else inset;
     const mark_at = origin + depth * 2;
     const mark = marks.get(rowMark(state, row));
     const glyph = switch (activity) {
@@ -5044,9 +5051,9 @@ test "SUI-103 creator tree attention representatives" {
 }
 
 test "SUI-104 creator tree width and badges" {
+    try creatorSidebarCase();
     try creatorWidthCase();
     try creatorActivityWidthCase();
-    try creatorSidebarCase();
 }
 
 fn creatorFilteredCase() !void {
@@ -5298,7 +5305,7 @@ fn creatorAttentionCase() !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]struct { width: u16, title_end: []const u8, badges: []const u8, working: bool }{
-        .{ .width = 35, .title_end = "0…", .badges = "▸2·1?", .working = false },
+        .{ .width = 35, .title_end = "V…", .badges = " ▸ 2 · 1 ?", .working = false },
         .{ .width = 45, .title_end = "3…", .badges = " ▸ 2 · 1 ?", .working = false },
         .{ .width = 46, .title_end = "W…", .badges = " ▸ 2 · 1 ?", .working = true },
     }) |case| {
@@ -11013,7 +11020,7 @@ fn creatorWidthCase() !void {
         .{ .seconds = 60, .text = "1m" },
         .{ .seconds = 18 * 3600, .text = "18h" },
         .{ .seconds = 24 * 3600, .text = "1d" },
-    }) |age| for ([_]bool{ false, true }) |use_unicode| for ([_]u16{ 5, 8, 30, 32, 36, 40, 46, 140 }) |width| {
+    }) |age| for ([_]bool{ false, true }) |use_unicode| for ([_]u16{ 5, 8, 9, 30, 32, 36, 40, 46, 140 }) |width| {
         var state = try opened(&.{
             session("a1b2c3", .{ .working = ago(age.seconds) }, .{ .label = "Ancestor" }),
             session("b4n8wd", .{ .finished = ago(age.seconds) }, .{ .label = name, .creator = "a1b2c3".*, .descendant_count = 2, .descendant_needs_you_count = 1 }),
@@ -11029,23 +11036,24 @@ fn creatorWidthCase() !void {
         try std.testing.expectEqualStrings("b4n8wd", &row.target.?.open);
         const text = try segmentText(arena.allocator(), row.segments);
         const expected_badges = switch (width) {
-            5 => "",
-            8 => if (use_unicode) "▸2" else ">2",
-            30, 32, 36 => if (use_unicode) "▸2·1?" else ">2.1?",
+            5, 8 => "",
+            9 => if (use_unicode) "▸ 2" else "> 2",
             else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 . 1 ?",
         };
         const badge_at = std.mem.indexOf(u8, text, if (use_unicode) "▸" else ">");
         if (expected_badges.len == 0) {
             try std.testing.expectEqual(@as(?usize, null), badge_at);
         } else {
-            try std.testing.expect(std.mem.startsWith(u8, text[badge_at.?..], expected_badges));
+            const at = badge_at orelse return error.TestUnexpectedResult;
+            try std.testing.expect(at > 0 and text[at - 1] == ' ');
+            try std.testing.expect(std.mem.startsWith(u8, text[at..], expected_badges));
         }
-        if (width <= 8) try std.testing.expect(std.mem.indexOfScalar(u8, text, '?') == null);
-        try std.testing.expectEqual(width == 36 or width >= 46, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), age.text));
+        if (width <= 9) try std.testing.expect(std.mem.indexOfScalar(u8, text, '?') == null);
+        try std.testing.expectEqual(width >= 46, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), age.text));
         const minimum_title: usize = switch (width) {
-            5, 8 => 2,
-            30 => 18,
-            32, 40 => 20,
+            5, 8, 9 => 2,
+            30 => 17,
+            32 => 19,
             else => 23,
         };
         try std.testing.expect(std.mem.indexOf(u8, text, name[0..minimum_title]) != null);
@@ -11134,19 +11142,31 @@ fn creatorActivityWidthCase() !void {
 
 fn creatorSidebarCase() !void {
     const name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    for ([_]bool{ false, true }) |use_unicode| for ([_]u16{ 35, 36, 37, 38 }) |width| {
-        var state = try opened(&.{session("a1b2c3", .{ .finished = ago(999 * 86400) }, .{ .label = name, .descendant_count = 2, .descendant_needs_you_count = 1 })});
+    const cases = [_]struct { width: u16, count: u64, attention: u64, last_letter: u8 }{
+        .{ .width = 34, .count = 1, .attention = 0, .last_letter = 'Z' },
+        .{ .width = 34, .count = 15, .attention = 0, .last_letter = 'Y' },
+        .{ .width = 35, .count = 2, .attention = 1, .last_letter = 'V' },
+        .{ .width = 36, .count = 2, .attention = 1, .last_letter = 'W' },
+        .{ .width = 37, .count = 2, .attention = 1, .last_letter = 'W' },
+        .{ .width = 38, .count = 2, .attention = 1, .last_letter = 'X' },
+    };
+    for ([_]bool{ false, true }) |use_unicode| for (cases) |case| {
+        var state = try opened(&.{session("a1b2c3", .{ .finished = ago(999 * 86400) }, .{ .label = name, .descendant_count = case.count, .descendant_needs_you_count = case.attention })});
         defer state.deinit();
         state.cursor.selected = .{ .session = "a1b2c3".* };
         _ = try press(&state, .collapse_tree);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const line = (try Lines.at(arena.allocator(), &state, 0, width, .{ .unicode = use_unicode }, 0)).?;
+        const line = (try Lines.at(arena.allocator(), &state, 0, case.width, .{ .unicode = use_unicode }, 0)).?;
         const text = try segmentText(arena.allocator(), line.segments);
-        const truncation = if (width == 35) (if (use_unicode) "0…▸2·1?" else "0.>2.1?") else (if (use_unicode) "W…▸2·1?" else "W.>2.1?");
-        try std.testing.expect(std.mem.indexOf(u8, text, name[0..23]) != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, truncation) != null);
-        try std.testing.expectEqual(width != 35, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), " 999d"));
+        const truncation = try std.fmt.allocPrint(arena.allocator(), "{c}{s} {s} {d}{s}", .{
+            case.last_letter,
+            if (use_unicode) "…" else ".",
+            if (use_unicode) "▸" else ">",
+            case.count,
+            if (case.attention == 0) "" else if (use_unicode) " · 1 ?" else " . 1 ?",
+        });
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), truncation));
     };
 }
 
@@ -12069,7 +12089,7 @@ test "refresh completion retains the last menu for stale host, move, and timeout
             _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "new edit" } } } });
             _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = connection.Name.parse("other").? } } } } });
         }
-        _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
+        _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
         try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
         if (scenario == .timeout) try std.testing.expect(state.modelRefreshOpportunity(21 * 1_000_000_000, false) == null);
     }

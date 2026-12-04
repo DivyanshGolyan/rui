@@ -1,8 +1,5 @@
 # Model requests and provider context
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Model requests, continuation and compaction
@@ -115,7 +112,7 @@ The [history memo](#history-memo) never selects or certifies a base, and provide
 
 User Messages have no token-admission quota and are never silently split or truncated.
 The **Compaction Trigger** estimates pressure, anchored on provider usage where available; it is not a content ceiling.
-Compaction covers only context already applied; the next assistant-response request then includes all pending messages and instructions, including arrivals during compaction, even if the estimate stays above the threshold.
+Compaction covers only context already applied. At an ordinary input boundary the next assistant-response request includes pending Messages and instructions, including arrivals during compaction, even if the estimate stays above the threshold. A Turn started by a [Session retry](admission.md#retrying-a-failed-session) first responds from its saved Conversation. Later Messages stay queued through that response boundary.
 Overflow recovery applies only within an active Turn; a terminal Turn's overflow does not force compaction in a new Turn.
 A Session stop excludes the pending prefix, so the successor exemption never suppresses proactive checks for later work.
 Context overflow reported before accepted output or effects resolves the rejected Operation without removing its applied input, and compaction continues as a new Operation, not an equal-manifest retry.
@@ -367,7 +364,6 @@ Replay rebuilds each item from its neutral form and bags, keeping absence versus
 - Assistant `message`: `commentary`, `partial_answer` or `final_answer` phase is kept when present and never fabricated.
 - `compaction`: exact nonempty `encrypted_content`, private.
 
-
 Legacy reasoning `text` and `compaction_summary` variants are rejected pending replay evidence rather than normalized or dropped.
 Consequential variants close before acceptance: item/content type, role, phase, status, annotation variant, Action control.
 V1 accepts only its text/function catalog and one provider-hosted tool, web search; `caller:program`, asynchronous execution, a nonempty namespace or encrypted arguments reject as `unsupported_provider_output`, and preserving an unknown open field never authorizes an effect.
@@ -392,6 +388,9 @@ Missing, malformed or conflicting fields stay unavailable without refusing the s
 The Host keeps the latest readable observation per served connection name in memory only (`ConnectionUsage`, `host_info` `usage`).
 A reading belongs to the owner epoch its request started under, so another account's first request drops it and a late reply of an older epoch is never kept, even if that account returns (CM-71).
 A signed-out connection keeps its reading until another request starts, since `host_info` reads no credentials.
+Headers arrive only with a model call, so a reading would outlive a window ChatGPT reset or another client used since; a `host_info` read therefore asks, at most once a minute, for a fresh reading of each device-code connection whose reading is missing or a minute old (`usage_fetch.zig`, `UsageAsks.zig`, USG-1 to USG-7).
+The execution thread sends `GET …/backend-api/wham/usage` (the source the Codex app reads) on that connection's listing slot, which a device-code sign-in leaves free because it lists no models, with the same credential and owner binding a Turn uses; its main limit becomes the same two windows, admitted by the same epoch rule. A failed read leaves the last reading and its age.
+Each ChatGPT connection also names its signed-in account: the email in the ID token of the credential its request or usage read leased, carried on that request's usage observation and kept with the reading under the same epoch rule (`ConnectionUsage.fact`, `host_info` `account`, ACC-1 and ACC-2). A reading and its account are one fact, so a new owner shows neither until its own observation and Settings never shows one account's usage under another's email. A token naming no email, or one with a space, quote, backslash or non-ASCII byte, leaves `account` null; nothing reads a credential file to answer `host_info`.
 
 Token claims decoded from a trusted-TLS-peer token are routing metadata, not verified identity, and refresh preserves the account binding.
 Access tokens may be opaque or compact (a compact one needs a valid consumed `exp`): the pinned first-party login tests accept opaque tokens without `exp`, so mandatory `exp` would reject supported exchanges.

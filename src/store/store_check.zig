@@ -25,6 +25,9 @@ pub fn checks(comptime dialect: rsql.Dialect) []const Check {
             for (schema.tableRuleSql(dialect, table.name), 0..) |rule, position| {
                 result = result ++ .{violators(.table_rule, table.name, std.fmt.comptimePrint("{s}#{d}", .{ table.name, position }), "NOT (" ++ rule ++ ")")};
             }
+            for (table.relation_checks) |check| {
+                result = result ++ .{violators(.table_rule, table.name, table.name ++ "." ++ check.name, "NOT (" ++ @import("rules/rule.zig").render(check.rule) ++ ")")};
+            }
             for (table.foreign_keys) |key| {
                 if (!parentOn(dialect, key.references)) continue;
                 result = result ++ .{reference(table.name, key)};

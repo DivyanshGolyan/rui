@@ -5,13 +5,14 @@ const connection_names = @import("connection_names.zig");
 
 pub const Readiness = enum {
     configured,
+    deferred_command,
     renewal_due,
     missing,
     refresh_required,
     credential_error,
 
     pub fn usable(self: Readiness) bool {
-        return self == .configured or self == .renewal_due;
+        return self == .configured or self == .deferred_command or self == .renewal_due;
     }
 };
 

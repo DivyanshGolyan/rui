@@ -68,7 +68,7 @@ export function activityPage(end: string, items: Page["items"], { more = false, 
 		aggregates: null,
 		work: {
 			creator: null, read_version: "1", revision: "1", workspace: "/work", turn: null, operation: null, first_action: null,
-			actions: { stop: false, interrupt: null, decide: null }, state: { kind: "idle", since: "1" },
+			actions: { stop: false, interrupt: null, decide: null, retry_offer: null }, state: { kind: "idle", since: "1" },
 		},
 	};
 }

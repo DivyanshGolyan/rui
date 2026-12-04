@@ -67,10 +67,45 @@ pub const Served = provider_route.Served;
 pub const servedBuiltIns = provider_route.builtIns;
 pub const servedEntry = provider_route.builtIn;
 
+/// The longest account email a connection fact carries (RFC 5321's path limit, as the sign-in records it).
+pub const max_account_bytes = 320;
+pub const AccountEmail = Bounded(max_account_bytes);
+
+/// Whether an account email can travel: printable ASCII without a quote or backslash, so it needs no JSON escaping and
+/// cannot draw control sequences or spoof layout in a client. Both the Host and the client hold an email to this.
+pub fn plainAccount(text: []const u8) bool {
+    if (text.len == 0 or text.len > max_account_bytes) return false;
+    for (text) |byte| if (byte <= ' ' or byte >= 0x7f or byte == '"' or byte == '\\') return false;
+    return true;
+}
+
+/// A connection's usage reading and the account it was read for, as one snapshot; an empty account names none.
+pub const UsageFact = struct {
+    reading: ?UsageReading = null,
+    account: AccountEmail = .{},
+};
+
+/// An account email on the wire, written unescaped because `plainAccount` admits nothing JSON escapes.
+pub const AccountEmailJson = struct {
+    value: []const u8,
+
+    pub const openapi_name = "AccountEmail";
+    pub const json_shape = .{ "\"", Hole{ .text = max_account_bytes }, "\"" };
+    pub const max_json_bytes = shapeBytes(json_shape);
+
+    pub fn writeJson(self: *const AccountEmailJson, out: *std.Io.Writer) !void {
+        std.debug.assert(plainAccount(self.value));
+        try writeShape(out, json_shape, .{self.value});
+    }
+};
+
 pub const ConnectionFact = struct {
     name: connection.Name,
     label: provider_route.Label,
     route: Route,
+    /// The signed-in account's email, as named by the credential its latest request used; null before one, or for a
+    /// key or a token that names none.
+    account: ?AccountEmail = null,
     usage: ?UsageReading = null,
 };
 
@@ -185,6 +220,7 @@ pub const Kind = enum {
     session_stop,
     session_archive,
     session_pin,
+    session_retry,
     model_interruption,
     permission_decision,
     action_background,
@@ -218,6 +254,7 @@ pub const SkillRequest = struct {
 pub const SessionStopCommand = command_input.SessionStopCommand;
 pub const SessionArchiveCommand = command_input.SessionArchiveCommand;
 pub const SessionPinCommand = command_input.SessionPinCommand;
+pub const SessionRetryCommand = command_input.SessionRetryCommand;
 pub const ModelInterruptionCommand = command_input.ModelInterruptionCommand;
 
 pub const PermissionDecision = mutation_answer.PermissionDecision;
@@ -235,6 +272,7 @@ pub const TurnEnding = turn_ending.TurnEnding;
 pub const SessionStopRejection = mutation_answer.SessionStopRejection;
 pub const SessionArchiveRejection = mutation_answer.SessionArchiveRejection;
 pub const SessionPinRejection = mutation_answer.SessionPinRejection;
+pub const SessionRetryRejection = mutation_answer.SessionRetryRejection;
 pub const ModelInterruptionRejection = mutation_answer.ModelInterruptionRejection;
 pub const PermissionDecisionRejection = mutation_answer.PermissionDecisionRejection;
 pub const MessageProgressStatus = WorkState.Progress;
@@ -323,6 +361,7 @@ pub const HostInfo = struct {
             name: []const u8,
             label: []const u8,
             route: Route,
+            account: ?[]const u8 = null,
             usage: ?struct {
                 observed_at: []const u8,
                 primary: ?UsageWindowWire = null,
@@ -537,11 +576,11 @@ pub const WorkInterruptJson = struct {
 
 pub const WorkActionsJson = struct {
     value: session_work.Actions,
-    pub const json_shape = .{ "{\"stop\":", Hole.boolean, ",\"interrupt\":", Hole{ .optional_json = WorkInterruptJson }, ",\"decide\":", Hole.optional_id, "}" };
+    pub const json_shape = .{ "{\"stop\":", Hole.boolean, ",\"interrupt\":", Hole{ .optional_json = WorkInterruptJson }, ",\"decide\":", Hole.optional_id, ",\"retry_offer\":", Hole.optional_id, "}" };
     pub const max_json_bytes = shapeBytes(json_shape);
     pub fn writeJson(self: *const WorkActionsJson, out: *std.Io.Writer) !void {
         const target: ?WorkInterruptJson = if (self.value.interrupt) |v| .{ .turn = v.turn, .operation = v.operation } else null;
-        try writeShape(out, json_shape, .{ self.value.stop, target, self.value.decide });
+        try writeShape(out, json_shape, .{ self.value.stop, target, self.value.decide, self.value.retry_offer });
     }
 };
 
@@ -782,6 +821,7 @@ fn RequestOf(comptime Custody: type) type {
         session_stop: SessionStopCommand,
         session_archive: SessionArchiveCommand,
         session_pin: SessionPinCommand,
+        session_retry: SessionRetryCommand,
         model_interruption: ModelInterruptionCommand,
         permission_decision: PermissionDecisionCommand,
         action_background: command_input.ActionBackgroundCommand,
@@ -815,7 +855,7 @@ fn RequestOf(comptime Custody: type) type {
                 .configure => |*command| try command.removeTemporaryContent(io),
                 .message => |*command| try command.removeTemporaryContent(io),
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
-                .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
+                .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
             }
         }
 
@@ -929,6 +969,10 @@ fn ParserOf(comptime Custody: type) type {
                 .session_pin => {
                     out.* = .{ .session_pin = .{ .store = store } };
                     try self.parseSessionPin(&out.session_pin, &members);
+                },
+                .session_retry => {
+                    out.* = .{ .session_retry = .{ .store = store } };
+                    try self.parseSessionRetry(&out.session_retry, &members);
                 },
                 .model_interruption => {
                     out.* = .{ .model_interruption = .{ .store = store } };
@@ -1496,6 +1540,17 @@ fn ParserOf(comptime Custody: type) type {
                 .pinned => out.pinned = try self.readBoolean(),
             };
             try require(Field, seen, &.{ .key, .session, .pinned });
+        }
+        fn parseSessionRetry(self: *Parser, out: *SessionRetryCommand, members: *Members) !void {
+            const Field = enum { key, session, retry_offer };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .key => try self.readCommandKey(&out.key),
+                .session => try self.readSmallString(&out.session),
+                .retry_offer => out.retry_offer = try self.readCanonicalU64(),
+            };
+            try require(Field, seen, &.{ .key, .session, .retry_offer });
+            if (out.retry_offer == 0) return error.InvalidIdentity;
         }
 
         fn parseModelInterruption(self: *Parser, out: *ModelInterruptionCommand, members: *Members) !void {
@@ -2270,6 +2325,7 @@ pub const session_archive_request = struct {
     pub const tail = .{"}"};
     pub const all = head ++ archived ++ tail;
 };
+pub const session_retry_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"session_retry\",\"store\":", store_hole, ",\"key\":", key_hole, ",\"session\":", session_hole, ",\"retry_offer\":\"", Hole.decimal, "\"}" };
 pub const session_pin_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"session_pin\",\"store\":", store_hole, ",\"key\":", key_hole, ",\"session\":", session_hole };
     pub const pinned = .{ ",\"pinned\":", Hole.boolean };
@@ -2516,6 +2572,7 @@ pub const message_request = struct {
 pub const max_session_stop_request_bytes = command_spec.spec(.session_stop).Request.maxBytes(Protocol).?;
 pub const max_session_archive_request_bytes = command_spec.spec(.session_archive).Request.maxBytes(Protocol).?;
 pub const max_session_pin_request_bytes = command_spec.spec(.session_pin).Request.maxBytes(Protocol).?;
+pub const max_session_retry_request_bytes = command_spec.spec(.session_retry).Request.maxBytes(Protocol).?;
 pub const max_model_interruption_request_bytes = command_spec.spec(.model_interruption).Request.maxBytes(Protocol).?;
 pub const max_permission_decision_request_bytes = command_spec.spec(.permission_decision).Request.maxBytes(Protocol).?;
 pub const max_action_background_request_bytes = command_spec.spec(.action_background).Request.maxBytes(Protocol).?;
@@ -2607,6 +2664,14 @@ pub const session_pin_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.session_pin).reply_type ++ "\",\"answer\":{\"status\":";
     pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"pinned\":", Hole.boolean, "}}" };
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = SessionPinRejection }, "\"}}" };
+    pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"}}" };
+    pub const max_bytes = maxShapeBytes(.{ accepted, rejected, conflict });
+};
+
+pub const session_retry_reply = struct {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.session_retry).reply_type ++ "\",\"answer\":{\"status\":";
+    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"retry_offer\":\"", Hole.decimal, "\"}}" };
+    pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = SessionRetryRejection }, "\"}}" };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"}}" };
     pub const max_bytes = maxShapeBytes(.{ accepted, rejected, conflict });
 };
@@ -2732,6 +2797,7 @@ pub const command_observation_reply = struct {
     };
     pub const session_stop = .{ ",\"selection\":{\"turn\":", Hole.optional_id, ",\"admission_cutoff\":\"", Hole.decimal, "\"},\"completion\":{\"status\":\"", Hole{ .tag = SessionStopCompletion }, "\"}" };
     pub const session_pin = .{ ",\"pinned\":", Hole.boolean };
+    pub const session_retry = .{ ",\"retry_offer\":\"", Hole.decimal, "\"" };
     pub const session_archive = .{ ",\"archived\":", Hole.boolean, ",\"completion\":{\"status\":\"", Hole{ .tag = SessionStopCompletion }, "\"}" };
     pub const model_interruption = .{",\"interruption_target\":"} ++ model_interruption_target_shape;
     pub const permission_decision = .{ ",\"permission_target\":{\"action\":\"", Hole.decimal, "\",\"decision\":\"", Hole{ .tag = PermissionDecision }, "\"}" };
@@ -2814,7 +2880,7 @@ pub const host_info_reply = struct {
     pub const doublewrite = .{ ",\"innodb_doublewrite\":", Hole{ .string = 32 } };
     pub const settings_digest = .{ ",\"settings_digest\":\"", Hole{ .hex = 32 }, "\"" };
     pub const connections_head = ",\"capabilities\":{\"bash\":true,\"connections\":[";
-    pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
+    pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"account\":", Hole{ .optional_json = AccountEmailJson }, ",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
     pub const connections_tail = "]}}";
     pub const max_bytes = shapeBytes(head) + shapeBytes(doublewrite) + shapeBytes(settings_digest) + shapeBytes(.{connections_head}) +
         provider_route.max_served * shapeBytes(connection_entry) + (provider_route.max_served - 1) + shapeBytes(.{connections_tail});
@@ -2830,10 +2896,13 @@ pub const model_list_reply = struct {
         return head.len + model_list.providersBytes(facts) + tail.len;
     }
 };
-pub const ModelRefreshStatus = enum { accepted, pending, succeeded, failed, superseded, unknown, stale_instance };
+/// `unlisted`: the connection has no live model list to read, so there was nothing to check.
+pub const ModelRefreshStatus = enum { accepted, pending, succeeded, unlisted, failed, superseded, unknown, stale_instance };
+/// Why a connection's model list could not be read; `none` unless the status is `failed`.
+pub const ModelRefreshCause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
 pub const model_refresh_reply = struct {
     pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":";
-    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\"}" };
+    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\",\"cause\":\"", Hole{ .tag = ModelRefreshCause }, "\"}" };
     pub fn maxBytes(facts: []const @import("model_catalog.zig").Entry) usize {
         return head.len + model_list.providersBytes(facts) + shapeBytes(tail);
     }
@@ -3831,6 +3900,21 @@ test "session pin parser requires an explicit desired value and binds semantic r
     var archive: SessionArchiveCommand = .{};
     try archive.session.set("k7m2qx");
     try std.testing.expect(!std.mem.eql(u8, &digest, &archive.semanticDigest()));
+}
+
+test "Session retry requires a positive canonical offer from the displayed failure" {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"session_retry\",\"store\":\"s\",\"key\":\"key\",\"session\":\"k7m2qx\"";
+    inline for (.{ "1", "9007199254740993", "18446744073709551615" }) |id| {
+        var source: MetadataSource = .{ .input = head ++ ",\"retry_offer\":\"" ++ id ++ "\"}" };
+        var parser = Tested.Parser{ .source = &source };
+        const request = (try parseForTest(&parser)).session_retry;
+        try std.testing.expectEqual(try std.fmt.parseInt(u64, id, 10), request.retry_offer);
+    }
+    inline for (.{ "}", ",\"retry_offer\":0}", ",\"retry_offer\":\"0\"}", ",\"retry_offer\":\"01\"}", ",\"retry_offer\":\"18446744073709551616\"}", ",\"retry_offer\":\"1\",\"retry_offer\":\"2\"}" }) |tail| {
+        var source: MetadataSource = .{ .input = head ++ tail };
+        var parser = Tested.Parser{ .source = &source };
+        try std.testing.expect(std.meta.isError(parseForTest(&parser)));
+    }
 }
 
 test "Action read request preserves canonical identity and optional cursor" {

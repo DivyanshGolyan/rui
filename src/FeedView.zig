@@ -24,8 +24,7 @@ pub const Props = struct {
     welcome: bool = false,
     message_note: ?resident.MessageNote = null,
     tail: ?vxfw.Widget = null,
-    latest_ending: ?resident.LatestEnding = null,
-    retry_actionable: bool = false,
+    retry: ?resident.RetryOffer = null,
 };
 
 const Look = struct {
@@ -57,10 +56,8 @@ colour: bool = true,
 size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
-retry_press: ?struct { cell: Cell, ending: resident.Key } = null,
-reveal: Reveal.State = .hidden,
-/// When the tick FeedView last asked for fires; `onTick` and `schedule` alone change it.
-wake: ?u64 = null,
+retry_press: ?struct { cell: Cell, offer: u64 } = null,
+reveal: Reveal.State = .{},
 drawn: Drawn = .{},
 
 pub const Handler = struct {
@@ -71,7 +68,7 @@ pub const Handler = struct {
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
     on_click: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
     on_fold: ?*const fn (*anyopaque, *vxfw.EventContext, resident.FoldHit) anyerror!void = null,
-    on_retry: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
+    on_retry: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
     quote: ?struct {
         begin: *const fn (*anyopaque) ?SessionInput.Insertion,
         insert: *const fn (*anyopaque, *vxfw.EventContext, SessionInput.Insertion, []const u8) anyerror!void,
@@ -94,6 +91,7 @@ const LinkFrame = struct { quote: QuoteFrame, visible: Feed.Visible };
 const LinkClick = @import("answer_link_click.zig").Click(resident.Point, Cell, LinkFrame);
 const Selection = struct {
     purpose: Purpose = .copy,
+    plain: bool = false,
     link: LinkClick = .{},
     press: Cell,
     size: vxfw.Size = .{},
@@ -115,10 +113,13 @@ const Drawn = struct {
     height: u16 = 0,
     visible: Feed.Visible = .{ .first = 0 },
     links: []const LinkRegion = &.{},
+    retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
 };
 /// The reveal as last drawn: its row, and the copy mark's cells when the window holds the message's whole text.
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
+const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
+const RetryHit = union(enum) { link: u64, padding };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -130,10 +131,17 @@ pub fn present(self: *Self, props: Props) void {
     self.props = props;
     self.look = .of(props.caps);
     self.size = .{};
+    self.retireFrame();
+}
+
+/// Drawn targets borrow the frame arena. Only a subsequent feed draw can publish them again.
+pub fn retireFrame(self: *Self) void {
+    self.drawn = .{};
+    self.hover.targets = &.{};
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
+    return .{ .retry = self.props.retry, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
 }
 
 fn layout(self: *const Self) viewport.Layout {
@@ -150,6 +158,7 @@ pub fn need(self: *Self) Feed.Need {
 }
 
 pub fn scroll(self: *Self, rows: i32) void {
+    self.reveal.interrupt();
     self.anchor.scroll(self.laidEntries(), self.size.height, rows, self.window.edges());
 }
 
@@ -165,11 +174,17 @@ pub fn capturesSelection(self: *const Self) bool {
     return self.selection != null;
 }
 
+pub fn cancelInteraction(self: *Self) bool {
+    self.reveal.interrupt();
+    return self.cancelSelection();
+}
+
 pub fn cancelSelection(self: *Self) bool {
     const held = self.selection orelse {
         self.retry_press = null;
         return false;
     };
+    self.reveal.interrupt();
     self.retry_press = null;
     if (held.purpose != .copy) {
         self.selection = null;
@@ -251,6 +266,7 @@ fn retireForNewPress(self: *Self) bool {
 pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) bool {
     switch (value.type) {
         .press => {
+            if (value.button != .left or !plainMouse(value)) self.reveal.interrupt();
             if (self.retireForNewPress()) ctx.redraw = true;
             return false;
         },
@@ -258,7 +274,10 @@ pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxi
             if (self.retireCopyOnMotion()) ctx.redraw = true;
             return false;
         },
-        .drag, .release => return self.consumeCancelledPointer(ctx, value.type),
+        .drag, .release => {
+            if (value.type == .release and (!plainMouse(value) or (value.button != .left and value.button != .none))) self.reveal.interrupt();
+            return self.consumeCancelledPointer(ctx, value.type);
+        },
     }
 }
 
@@ -413,12 +432,42 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
     self.drawn.links = links.items;
 }
 
-fn retryAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?resident.RetryHit {
-    if (!self.props.retry_actionable or at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
-    const position = self.rowPosition(@intCast(at.row)) orelse return null;
-    const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
-    defer gpa.free(cells);
-    return self.window.retryAt(position, cells, @intCast(at.col), self.presentation());
+/// Save the visible cells belonging to the rendered hint before the resident feed can change.
+fn drawnRetry(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void {
+    if (self.drawn.quote.presentation.retry == null) return;
+    var regions: std.ArrayList(RetryRegion) = .empty;
+    const width = surface.size.width;
+    for (0..surface.size.height) |row| {
+        const cells = surface.buffer[row * width ..][0..width];
+        var decorated = false;
+        var col: usize = 0;
+        while (col < width) {
+            const start = col;
+            col += 1;
+            const part = resident.retryCell(cells[start]) orelse continue;
+            decorated = true;
+            if (part == .separator) continue;
+            while (col < width and resident.retryCell(cells[col]) == .hint) col += 1;
+            try regions.append(arena, .{ .rect = .{ .row = @intCast(row), .col = @intCast(start), .width = @intCast(col - start) } });
+        }
+        if (decorated) for (cells) |cell| {
+            if (self.window.document.cellOffset(cell) != null) break;
+        } else try regions.append(arena, .{ .rect = .{ .row = @intCast(row), .width = width }, .padding = true });
+    }
+    self.drawn.retry_regions = regions.items;
+}
+
+pub fn drawnRetryOffer(self: *const Self) ?u64 {
+    for (self.drawn.retry_regions) |region| if (!region.padding) return self.drawn.quote.presentation.retry.?.offer;
+    return null;
+}
+
+fn retryAt(self: *const Self, at: Cell) ?RetryHit {
+    if (at.row < 0 or at.col < 0 or at.col >= self.drawn.width or at.row >= self.drawn.height) return null;
+    for (self.drawn.retry_regions) |region| if (region.rect.contains(@intCast(at.col), @intCast(at.row))) {
+        return if (region.padding) .padding else .{ .link = self.drawn.quote.presentation.retry.?.offer };
+    };
+    return null;
 }
 
 fn heldKind(purpose: Purpose) interruption.Held {
@@ -435,18 +484,22 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!v
         .mouse => |value| try self.mouse(ctx, value),
         .focus_out => {
             const ends = if (self.selection) |held| interruption.cancels(.focus_lost, heldKind(held.purpose)) else true;
-            if (ends and self.cancelSelection()) ctx.redraw = true;
+            if (ends and self.cancelInteraction()) ctx.redraw = true;
         },
         .mouse_leave => {
+            self.reveal.interrupt();
             self.retry_press = null;
             if (self.selection) |held| if (interruption.cancels(.pointer_left, heldKind(held.purpose))) {
                 self.selection = null;
                 ctx.redraw = true;
             };
         },
-        .tick => try self.onTick(ctx, nowMs(ctx.io)),
         else => {},
     }
+}
+
+fn plainMouse(value: vaxis.Mouse) bool {
+    return !value.mods.alt and !value.mods.ctrl and !value.mods.shift;
 }
 
 fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
@@ -469,9 +522,9 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             self.retry_press = null;
             ctx.consumeEvent();
             if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return;
-            const hit = try self.retryAt(ctx.alloc, at) orelse return;
-            if (hit != .link or hit.link.order(pressed.ending) != .eq) return;
-            if (handler.on_retry) |retry| try retry(handler.userdata, ctx);
+            const hit = self.retryAt(at) orelse return;
+            if (hit != .link or hit.link != pressed.offer) return;
+            if (handler.on_retry) |retry| try retry(handler.userdata, ctx, hit.link);
             return;
         },
         .press => self.retry_press = null,
@@ -496,27 +549,34 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 }
                 purpose = .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
             }
-            if (purpose == .copy and handler.on_retry != null) if (try self.retryAt(ctx.alloc, at)) |hit| {
-                if (hit == .link) self.retry_press = .{ .cell = at, .ending = hit.link };
+            if (purpose == .copy and handler.on_retry != null) if (self.retryAt(at)) |hit| {
+                self.reveal.interrupt();
+                if (hit == .link) self.retry_press = .{ .cell = at, .offer = hit.link };
                 ctx.consumeEvent();
                 return;
             };
-            const spot = try self.spotAt(ctx.alloc, at) orelse return;
+            const spot = try self.spotAt(ctx.alloc, at) orelse {
+                self.reveal.interrupt();
+                return;
+            };
             const started = copy_gesture.step(.idle, .press);
-            var selection: Selection = .{ .purpose = purpose, .press = at, .size = self.size, .anchor = spot, .head = spot, .phase = started.phase };
-            const plain = purpose == .copy and !value.mods.alt and !value.mods.ctrl and !value.mods.shift;
+            const plain = plainMouse(value);
+            var selection: Selection = .{ .purpose = purpose, .plain = plain and std.meta.eql(self.drawn.quote, self.quoteFrame()), .press = at, .size = self.size, .anchor = spot, .head = spot, .phase = started.phase };
             _ = selection.link.step(.{ .press = .{ .plain = plain, .cell = at, .hit = if (plain) self.linkHit(at) else null } });
             self.selection = selection;
             ctx.consumeEvent();
         },
         .drag => {
             const held = if (self.selection) |*selection| selection else return;
-            _ = held.link.step(.drag);
             const transition = copy_gesture.step(held.phase, .{ .drag = !std.meta.eql(at, held.press) });
             held.phase = transition.phase;
             switch (transition.effect) {
                 .none => return,
-                .start_drag, .update_drag => {},
+                .start_drag => {
+                    _ = held.link.step(.drag);
+                    self.reveal.interrupt();
+                },
+                .update_drag => {},
                 .consume_drag => {
                     ctx.consumeEvent();
                     return;
@@ -528,8 +588,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             held.row = self.drawn.row;
             held.edge = if (at.row <= 0) .up else if (at.row >= self.drawn.height - 1) .down else .none;
             const now_ms = nowMs(ctx.io);
-            if (held.edge == .none) held.scroll_at = null else if (held.scroll_at == null) held.scroll_at = now_ms + edge_scroll_ms;
-            try self.schedule(ctx, now_ms);
+            if (held.edge == .none) held.scroll_at = null else if (held.scroll_at == null) held.scroll_at = now_ms + selecting.edge_scroll_ms;
             ctx.consumeAndRedraw();
         },
         .release => {
@@ -547,9 +606,16 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             if (held.purpose == .quote and
                 (!was_dragging or (value.button != .left and value.button != .none))) return;
             if (transition.effect == .finish_copy) held.head = try self.spotAt(ctx.alloc, at) orelse held.head;
-            const anchor = self.resolved(held.anchor) orelse return;
-            const head = self.resolved(held.head) orelse return;
+            const anchor = self.resolved(held.anchor) orelse {
+                self.reveal.interrupt();
+                return;
+            };
+            const head = self.resolved(held.head) orelse {
+                self.reveal.interrupt();
+                return;
+            };
             if (transition.effect == .finish_copy) {
+                self.reveal.interrupt();
                 const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
                 if (held.purpose == .quote) {
                     switch (result) {
@@ -567,8 +633,9 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
                 return;
             }
+            const plain = (value.button == .left or value.button == .none) and plainMouse(value);
             if (held.link.pending()) {
-                const plain = (value.button == .left or value.button == .none) and !value.mods.alt and !value.mods.ctrl and !value.mods.shift;
+                self.reveal.interrupt();
                 const point = held.link.step(.{ .release = .{ .plain = plain, .cell = at, .hit = if (plain) self.linkHit(at) else null } }) orelse return;
                 const offset = self.window.offsetOf(point) orelse return;
                 const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
@@ -576,9 +643,9 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 return;
             }
             if (!std.meta.eql(at, held.press)) return;
-            const reveal = self.revealAt(at);
-            _ = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
-            if (reveal == .copy) return;
+            const reveal = self.revealAt(at, if (held.plain and plain) held.anchor.start.key else null);
+            const copied = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
+            if (reveal == .copy or copied) return;
             if (selecting.opens(&self.window.document, anchor)) |peer| {
                 if (handler.on_open) |open| try open(handler.userdata, ctx, peer);
                 return;
@@ -642,6 +709,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     try self.drawnLinks(ctx.arena, surface);
+    try self.drawnRetry(ctx.arena, surface);
     try self.drawHover(ctx, surface);
     if (self.selection) |*held| {
         if (held.phase == .cancelled) return surface;
@@ -679,37 +747,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// Milliseconds between a drag's edge scrolls.
-const edge_scroll_ms = 50;
-
-/// FeedView's one tick owner. Each tick does only the work due at `now_ms`, so a tick that arrives early or twice
-/// changes nothing: the reveal's confirmation ends at its deadline, and the drag scrolls one step per interval.
-fn onTick(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
-    if (self.wake) |wake| if (wake <= now_ms) {
-        self.wake = null;
-    };
+pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     _ = try self.revealEvent(ctx, .tick, now_ms);
-    if (self.selection) |*held| if (held.scroll_at) |due| {
-        if (held.phase != .dragging or held.edge == .none) {
-            held.scroll_at = null;
-        } else if (due <= now_ms) {
-            held.scroll_at = now_ms + edge_scroll_ms;
-            if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
-            ctx.redraw = true;
-        }
-    };
-    try self.schedule(ctx, now_ms);
 }
 
-/// Asks for a tick at the earlier of the drag's next edge scroll and the reveal's deadline, unless the tick already
-/// asked for comes first. One wake is counted on at a time, so no event can start a second chain of ticks.
-fn schedule(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
-    const scroll_at = if (self.selection) |held| held.scroll_at else null;
-    const reveal_at = Reveal.deadline(self.reveal);
-    const due = if (scroll_at) |step| (if (reveal_at) |ends| @min(step, ends) else step) else reveal_at orelse return;
-    if (self.wake) |wake| if (wake <= due) return;
-    self.wake = due;
-    try ctx.tick(@intCast(@min(due -| now_ms, std.math.maxInt(u32))), self.widget());
+pub fn advanceDrag(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
+    const held = if (self.selection) |*value| value else return;
+    const due = held.scroll_at orelse return;
+    if (now_ms < due) return;
+    held.scroll_at = selecting.nextEdgeScroll(due, now_ms);
+    if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
+    ctx.redraw = true;
 }
 
 fn nowMs(io: std.Io) u64 {
@@ -718,34 +766,41 @@ fn nowMs(io: std.Io) u64 {
 
 /// What a plain click at `at` means to the reveal: the drawn copy mark, a message's row, or anywhere else.
 /// A collapsed message's summary row opens the message instead, so it counts as elsewhere.
-fn revealAt(self: *const Self, at: Cell) Reveal.Event {
+fn revealAt(self: *const Self, at: Cell, pressed: ?resident.Key) Reveal.Event {
     if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return .elsewhere;
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(@intCast(at.col), @intCast(at.row)) and std.meta.eql(self.drawn.quote, self.quoteFrame()))
         return .{ .copy = shown.key };
     const position = self.rowPosition(@intCast(at.row)) orelse return .elsewhere;
     const point = self.window.pointAt(position.offset) orelse return .elsewhere;
-    if (self.window.messageAt(point) != null or self.window.said(point.key) == null) return .elsewhere;
-    return .{ .message = point.key };
+    if (self.window.messageAt(point) != null) return .elsewhere;
+    const said = self.window.said(point.key) orelse return .elsewhere;
+    const copyable = said.whole and std.meta.eql(self.drawn.quote, self.quoteFrame()) and
+        (if (pressed) |key| key.order(point.key) == .eq else false);
+    return .{ .message = .{ .key = point.key, .copyable = copyable } };
 }
 
-/// Runs one reveal event and returns whether it changed the reveal: the machine decides, and this shell copies the
-/// message's text and asks for the tick that ends a copy's confirmation.
+/// Runs the copy effect and shows confirmation once the clipboard command is queued.
 fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now_ms: u64) !bool {
     const step = Reveal.update(self.reveal, happened, now_ms);
     const before = self.reveal;
-    self.reveal = step.state;
     switch (step.effect) {
-        .none => {},
-        .copy => |key| if (self.window.said(key)) |said| switch (try selecting.copy(ctx.alloc, &self.window.document, .{ .from = said.from, .to = said.to })) {
-            .text => |text| try ctx.addCmd(.{ .copy_to_clipboard = text.bytes }),
-            .too_large => if (self.handler) |handler| try handler.on_notice(handler.userdata, ctx, PendingText.clipboard_too_large),
-            .nothing => {},
+        .none => self.reveal = step.state,
+        .copy => |key| {
+            self.reveal.interrupt();
+            const said = self.window.said(key) orelse return true;
+            if (!said.whole) return true;
+            switch (try selecting.copy(ctx.alloc, &self.window.document, .{ .from = said.from, .to = said.to })) {
+                .text => |text| {
+                    try ctx.addCmd(.{ .copy_to_clipboard = text.bytes });
+                    self.reveal = step.state;
+                },
+                .too_large => if (self.handler) |handler| try handler.on_notice(handler.userdata, ctx, PendingText.clipboard_too_large),
+                .nothing => {},
+            }
         },
     }
-    try self.schedule(ctx, now_ms);
-    const changed = !std.meta.eql(before, step.state);
-    if (changed) ctx.redraw = true;
-    return changed;
+    if (!std.meta.eql(before.mark, self.reveal.mark)) ctx.redraw = true;
+    return step.effect == .copy;
 }
 
 /// Draws the revealed message's time and copy mark, quiet, in the blank row below it: right-aligned under a sent
@@ -799,7 +854,6 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     if (surface.size.width == 0) return;
     var peer_hover: selecting.PeerHover = .{};
     var targets: std.ArrayList(Hover.Rect) = .empty;
-    const scratch = try ctx.cell_arena.alloc(vaxis.Cell, surface.size.width);
     // A clickable line is one target however many rows it wraps onto, so hovering any of its rows lights all of them.
     const Line = struct { offset: usize, fold: ?resident.FoldHit, target: usize, lit: bool };
     var lines: std.ArrayList(Line) = .empty;
@@ -809,7 +863,6 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         const point = self.window.pointAt(position.offset);
         const fold = if (handler.on_fold != null) self.foldHit(position) else null;
         const open_row = fold != null or (handler.on_click != null and (self.window.document.toolHeading(position.offset) or (if (point) |p| self.messageAt(p) != null else false)));
-        const retry = if (handler.on_retry != null) self.window.retryColumns(position, scratch, self.presentation()) else null;
         const cells = surface.buffer[row * surface.size.width ..][0..surface.size.width];
         if (open_row) {
             const last: ?*Line = if (lines.items.len == 0) null else &lines.items[lines.items.len - 1];
@@ -825,15 +878,17 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         // A sent message's rows are clickable, but keep their tint: a click reveals the message's time.
         if (!open_row and handler.on_click != null and self.window.document.saidAt(position.offset) == .sent)
             try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
-        if (retry) |columns| {
-            const rect: Hover.Rect = .{ .row = @intCast(row), .col = columns.start, .width = columns.end - columns.start };
-            try targets.append(arena, rect);
-            if (self.hover.contains(rect)) for (cells[columns.start..columns.end]) |*cell| {
-                cell.style = Hover.underlined(cell.style);
-            };
-        }
         if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &targets, arena);
     }
+    if (handler.on_retry != null) for (self.drawn.retry_regions) |region| {
+        if (region.padding) continue;
+        const rect = region.rect;
+        try targets.append(arena, rect);
+        const start = @as(usize, @intCast(rect.row)) * surface.size.width + @as(usize, @intCast(rect.col));
+        if (self.hover.contains(rect)) for (surface.buffer[start..][0..rect.width]) |*cell| {
+            cell.style = Hover.underlined(cell.style);
+        };
+    };
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| {
         try targets.append(arena, mark);
         if (self.hover.contains(mark)) for (surface.buffer[@as(usize, @intCast(mark.row)) * surface.size.width ..][@intCast(mark.col)..][0..mark.width]) |*cell| {
@@ -968,13 +1023,13 @@ test "FeedView multiple collapsed targets and lowest visible peer use keyed byte
     try std.testing.expectEqualStrings("k7m2qx", &(try view.openable(arena.allocator())).?.session);
 }
 
-test "FeedView retry tail is frame-local, latest-key-only and gated by cause and actionability at every width" {
+test "a drawn retry offer appears only on its Turn ending at every width" {
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
     const words = "× Provider unreachable\n";
     try window.append(&.{
-        .{ .key = .{ .position = 10 }, .text = .{ .bytes = words } },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = words } },
+        .{ .key = .{ .position = 10 }, .ended_turn = 7, .text = .{ .bytes = words } },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = words } },
         .{ .key = .{ .position = 20, .ordinal = 1 }, .text = .{ .bytes = words } },
     });
     var anchor: Feed = .{};
@@ -983,20 +1038,12 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
     defer arena.deinit();
     const original = try std.testing.allocator.dupe(u8, window.document.text());
     defer std.testing.allocator.free(original);
-    const marks = @import("marks.zig");
-    for ([_]?resident.LatestEnding{
-        null,
-        .{ .key = .{ .position = 10 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 20 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 20, .ordinal = 1 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 30 }, .cause = marks.cause("provider_http_500", null) },
-        .{ .key = .{ .position = 20 }, .cause = marks.cause("provider_quota", null) },
-    }) |latest| for ([_]bool{ false, true }) |actionable| {
-        view.present(.{ .caps = .{ .width = .unicode }, .latest_ending = latest, .retry_actionable = actionable });
+    for ([_]?u64{ null, 7, 8, 9 }) |turn| {
+        view.present(.{ .caps = .{ .width = .unicode }, .retry = if (turn) |id| .{ .turn = id, .offer = 91 } else null });
         for (1..141) |width| {
             const surface = try testFrame(&view, arena.allocator(), @intCast(width), 180);
             for (window.entries[0..window.count], 0..) |entry, index| {
-                const expected_hint = actionable and latest != null and latest.?.cause.retry and std.meta.eql(entry.key, latest.?.key);
+                const expected_hint = turn != null and entry.ended_turn == turn;
                 var expected: viewport.Sized(128, true) = .{ .quotes = true };
                 try expected.append(if (expected_hint) "× Provider unreachable · ctrl+r retries\n" else words);
                 try expected.prepare();
@@ -1017,12 +1064,13 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
             try std.testing.expectEqualStrings(original, window.document.text());
             _ = arena.reset(.retain_capacity);
         }
-    };
+    }
 }
 
 const RetryClicks = struct {
     count: usize = 0,
-    fn retry(raw: *anyopaque, _: *vxfw.EventContext) !void {
+    fn retry(raw: *anyopaque, _: *vxfw.EventContext, offer: u64) !void {
+        try std.testing.expectEqual(@as(u64, 91), offer);
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.count += 1;
     }
@@ -1039,6 +1087,88 @@ fn retryMouse(view: *Self, ctx: *vxfw.EventContext, at: Cell, kind: vaxis.Mouse.
     try view.widget().handleEvent(ctx, .{ .mouse = .{ .col = @intCast(at.col), .row = @intCast(at.row), .button = .left, .mods = .{}, .type = kind } });
 }
 
+test "retry frame exposes a keyboard offer only while hint cells are visible" {
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "older text\n" } },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× Provider unreachable\n" } },
+    });
+    var anchor: Feed = .{};
+    var clicks: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    view.present(.{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u64{ 10, 20 }) |position| {
+        anchor.apply(.{ .pin = .{ .key = .{ .position = position } } });
+        const surface = try testFrame(&view, arena.allocator(), 8, 1);
+        try std.testing.expectEqualStrings(if (position == 10) "o" else "×", testCell(surface, 0, 0));
+        try std.testing.expectEqual(@as(?u64, null), view.drawnRetryOffer());
+    }
+    anchor.follow();
+    _ = try testFrame(&view, arena.allocator(), 8, 2);
+    try std.testing.expectEqual(@as(?u64, 91), view.drawnRetryOffer());
+}
+
+test "retry frame keeps a painted press and release across an unrelated resident fill" {
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
+    var anchor: Feed = .{};
+    var clicks: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(std.testing.allocator);
+    const at: Cell = .{ .row = 3, .col = 42 };
+    try retryMouse(&view, &ctx, at, .press);
+    try window.prepend(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = "earlier conversation\n" } }});
+    try retryMouse(&view, &ctx, at, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+}
+
+test "retry frame paints the largest escaped stored failure report with its hint" {
+    const protocol = @import("protocol.zig");
+    const failure = @import("failure_report.zig");
+    var message: [failure.max_stored_bytes]u8 = undefined;
+    for (0..message.len / 2) |i| message[i * 2 ..][0..2].* = "\xc2\x85".*;
+    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
+    try code.set("retry_exhausted");
+    const item: protocol.ActivityItem = .{ .position = 20, .at = 1, .value = .{ .turn_ended = .{
+        .session = .{ .bytes = "k7m2qx".*, .len = 6 },
+        .turn = 8,
+        .operation = 1,
+        .ending = .provider_unavailable,
+        .code = code,
+        .content = null,
+        .report = try failure.Report.restore(null, false, &message, false),
+    } } };
+    const Sink = struct {
+        doc: viewport.Sized(4096, true) = .{},
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            try self.doc.append(bytes);
+        }
+        pub fn excluding(_: *@This(), _: u64) void {}
+    };
+    var sink: Sink = .{};
+    _ = try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, true, "", .{ .viewport = .unicode }, .none);
+    try sink.doc.prepare();
+    try std.testing.expectEqual(message.len / 2, std.mem.count(u8, sink.doc.text(), "\\u0085"));
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = resident.Text.fromDocument(&sink.doc) }});
+    var anchor: Feed = .{};
+    var clicks: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
+    try std.testing.expectEqual(@as(?u64, 91), view.drawnRetryOffer());
+}
+
 test "FeedView retry click hits only painted suffix cells including wrapped tails at every width" {
     const gpa = std.testing.allocator;
     const window = try testWindow();
@@ -1047,12 +1177,12 @@ test "FeedView retry click hits only painted suffix cells including wrapped tail
     const older = "ctrl+r retries elsewhere\n";
     try window.append(&.{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = older }, .tight = true },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = words }, .tight = true },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = words }, .tight = true },
     });
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
-    view.present(.{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } });
+    view.present(.{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
@@ -1096,10 +1226,10 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
     const gpa = std.testing.allocator;
     const window = try testWindow();
     defer gpa.destroy(window);
-    try window.append(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
-    const latest: resident.LatestEnding = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) };
+    const latest: resident.RetryOffer = .{ .turn = 8, .offer = 91 };
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1108,10 +1238,10 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
     const at: Cell = .{ .row = 3, .col = 42 };
     const Cases = enum { drag_same, drag_away_back, release_elsewhere, leave, held, unkeyed, other_ending, hidden_press, disabled, no_press };
     for (std.enums.values(Cases)) |case| {
-        var props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry_actionable = case != .disabled, .latest_ending = latest };
+        var props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry = if (case != .disabled) latest else null };
         try presentFrame(&view, arena.allocator(), props);
         if (case == .hidden_press) {
-            props.retry_actionable = false;
+            props.retry = null;
             try presentFrame(&view, arena.allocator(), props);
         }
         if (case != .no_press) try retryMouse(&view, &ctx, at, .press);
@@ -1123,21 +1253,21 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
             },
             .leave => try view.widget().handleEvent(&ctx, .mouse_leave),
             .held => {
-                props.retry_actionable = false;
+                props.retry = null;
                 try presentFrame(&view, arena.allocator(), props);
             },
             .unkeyed => {
-                props.latest_ending.?.cause = @import("marks.zig").cause("provider_quota", null);
+                props.retry.?.offer += 1;
                 try presentFrame(&view, arena.allocator(), props);
             },
             .other_ending => {
-                props.latest_ending.?.key.ordinal += 1;
+                props.retry.?.turn += 1;
                 try presentFrame(&view, arena.allocator(), props);
             },
             .release_elsewhere, .hidden_press, .disabled, .no_press => {},
         }
         if (case == .hidden_press) {
-            props.retry_actionable = true;
+            props.retry = latest;
             try presentFrame(&view, arena.allocator(), props);
         }
         try retryMouse(&view, &ctx, if (case == .release_elsewhere) .{ .row = 3, .col = 0 } else at, .release);
@@ -1150,7 +1280,7 @@ test "FeedView retry click accepts left and legacy no-button release only" {
     const gpa = std.testing.allocator;
     const window = try testWindow();
     defer gpa.destroy(window);
-    try window.append(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
+    try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
@@ -1158,7 +1288,7 @@ test "FeedView retry click accepts left and legacy no-button release only" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
     defer ctx.cmds.deinit(gpa);
-    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } });
+    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } });
     for (std.enums.values(vaxis.Mouse.Button)) |button| {
         clicks.count = 0;
         try retryMouse(&view, &ctx, .{ .row = 3, .col = 42 }, .press);
@@ -1202,7 +1332,8 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.tools += 1;
         }
-        fn retry(raw: *anyopaque, _: *vxfw.EventContext) !void {
+        fn retry(raw: *anyopaque, _: *vxfw.EventContext, offer: u64) !void {
+            try std.testing.expectEqual(@as(u64, 91), offer);
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.retries += 1;
         }
@@ -1214,7 +1345,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
     try heading.prepare();
     try window.append(&.{
         .{ .key = .{ .position = 10 }, .text = resident.Text.fromDocument(&heading), .tight = true },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = "× The model's reply didn't come through\n" }, .tight = true },
+        .{ .key = .{ .position = 20 }, .ended_turn = 8, .text = .{ .bytes = "× The model's reply didn't come through\n" }, .tight = true },
     });
     var anchor: Feed = .{};
     var actions: Actions = .{};
@@ -1224,7 +1355,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         .handler = .{ .userdata = &actions, .on_click = Actions.tool, .on_retry = Actions.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     // Night, direct caps: the hover background is the midpoint of the night selvedge and selection.
-    const props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } };
+    const props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } };
     view.present(props);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1262,7 +1393,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         try retryMouse(&view, &ctx, .{ .row = retry.row, .col = retry.col }, .release);
         try std.testing.expectEqual(before_retries + 1, actions.retries);
         var hidden = props;
-        hidden.retry_actionable = false;
+        hidden.retry = null;
         view.present(hidden);
         _ = try testFrame(&view, arena.allocator(), width, 8);
         for (view.hover.targets) |target| try std.testing.expectEqual(@as(u16, 0), @as(u16, @intCast(target.col)));
@@ -1988,6 +2119,16 @@ fn clickCell(view: *Self, ctx: *vxfw.EventContext, buffer: *[32]u8, col: u16, ro
 
 test "FeedView reveals a clicked message's time and copy mark in the blank row below it without moving any row" {
     const T = @import("TerminalText.zig");
+    const Clock = struct {
+        threadlocal var ms: u64 = 0;
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    var io = std.testing.io;
+    io.vtable = &vtable;
     // Hand-computed from ConversationViewport.box: "hello there" is 11 cells, so its bubble's text ends 2 cells inside the
     // view's right edge, and "14:20  ⧉" (8 cells) right-aligns there. An answer's text starts at column 0.
     const stamp: u64 = 1_800_000_000;
@@ -2033,7 +2174,7 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         const answer_gap = answer_row.? + 1;
         try std.testing.expectEqual(bubble_gap + 1, answer_row.?);
         try std.testing.expectEqual(answer_gap + 1, next_row.?);
-        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        var ctx: vxfw.EventContext = .{ .io = io, .alloc = alloc, .cmds = .empty };
         var report: [32]u8 = undefined;
 
         // A click on the bubble reveals its time and copy mark under it.
@@ -2046,16 +2187,12 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try clickCell(&view, &ctx, &report, mark_col, bubble_gap);
         try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
         for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("hello there", command.copy_to_clipboard);
-        var ticks: usize = 0;
-        for (ctx.cmds.items) |command| if (command == .tick) {
-            ticks += 1;
-        };
-        try std.testing.expectEqual(@as(usize, 1), ticks);
+        for (ctx.cmds.items) |command| try std.testing.expect(command != .tick);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ✓" }, view.look.quiet);
         const due = Reveal.deadline(view.reveal).?;
-        try std.testing.expect(!try view.revealEvent(&ctx, .tick, due - 1));
+        try view.expireReveal(&ctx, due - 1);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ✓" }, view.look.quiet);
-        try std.testing.expect(try view.revealEvent(&ctx, .tick, due));
+        try view.expireReveal(&ctx, due);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
 
         // A click on the same message hides the reveal.
@@ -2079,6 +2216,30 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try clickCell(&view, &ctx, &report, 2, answer_row.?);
         try clickCell(&view, &ctx, &report, 2, answer_gap);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
+
+        for ([_]struct { col: u16, row: u16, gap: u16, confirm_col: u16, confirmation: []const u8, text: []const u8 }{
+            .{ .col = text_x, .row = bubble_row.?, .gap = bubble_gap, .confirm_col = text_end - 8, .confirmation = "14:20  ✓", .text = "hello there" },
+            .{ .col = 2, .row = answer_row.?, .gap = answer_gap, .confirm_col = 0, .confirmation = try std.fmt.allocPrint(alloc, "{s}  ✓", .{answer_time}), .text = "answer words" },
+        }) |message| {
+            ctx.cmds.clearRetainingCapacity();
+            Clock.ms += 2000;
+            try clickCell(&view, &ctx, &report, message.col, message.row);
+            try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
+            _ = try testFrame(&view, alloc, width, 12);
+            if (message.row == bubble_row.?) try window.replace(.{ .position = 3 }, .{ .bytes = "more\n" });
+            view.present(view.props);
+            const updated = try testFrame(&view, alloc, width, 12);
+            Clock.ms += 300;
+            const at: Cell = .{ .row = message.row, .col = message.col };
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, at, .drag);
+            try retryMouse(&view, &ctx, at, .release);
+            try Check.frame(updated, try testFrame(&view, alloc, width, 12), .{ .row = message.gap, .col = message.confirm_col, .text = message.confirmation }, view.look.quiet);
+            Clock.ms += 1;
+            try clickCell(&view, &ctx, &report, message.col, message.row);
+            try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+            for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings(message.text, command.copy_to_clipboard);
+        }
     };
 }
 
@@ -2106,7 +2267,7 @@ test "FeedView reveal draws in the blank row under the last message, with or wit
         while (!std.mem.eql(u8, testCell(initial, row, 39), "h")) row += 1;
         var report: [32]u8 = undefined;
         try clickCell(&view, &ctx, &report, 39, row);
-        try std.testing.expect(view.reveal == .shown);
+        try std.testing.expect(view.reveal.revealed() != null and !view.reveal.done());
         const frame = try testFrame(&view, alloc, 46, 8);
         // The blank row under the lower cap is the gap the feed ends with; the reveal draws there and nothing else changes.
         // With a tail, the tail starts one row below that gap.
@@ -2223,12 +2384,10 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         // "hello" ends 2 cells inside the right edge, at column 44; its row is followed by the lower cap and the gap.
         var row: u16 = 0;
         while (!std.mem.eql(u8, testCell(frame, row, 39), "h")) row += 1;
-        var deadlines: [2]u64 = .{ 0, 0 };
         if (copied_twice) {
-            for ([_][2]u16{ .{ 40, row }, .{ 43, row + 2 }, .{ 43, row + 2 } }, 0..) |cell, index| {
+            for ([_][2]u16{ .{ 40, row }, .{ 43, row + 2 }, .{ 43, row + 2 } }) |cell| {
                 try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}M", .{ cell[0] + 1, cell[1] + 1 }));
                 try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ cell[0] + 1, cell[1] + 1 }));
-                if (index != 0) deadlines[index - 1] = Reveal.deadline(view.reveal).?;
                 _ = try testFrame(&view, alloc, 46, 8);
             }
             try std.testing.expectEqual(@as(usize, 2), clipboardCommands(&ctx));
@@ -2237,25 +2396,16 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;1;{d}M", .{row + 4}));
         try quoteReport(&view, &ctx, "\x1b[<32;1;1M");
         const first = view.selection.?.scroll_at.?;
-        try std.testing.expectEqual(@as(?u64, if (copied_twice) @min(first, deadlines[0]) else first), view.wake);
-        // Deliver every tick FeedView asked for, each twice, and stray ticks at both copies' deadlines and between steps.
-        const strays = [_]u64{ deadlines[0], deadlines[1], first + 25, first + 475 };
         const end = first + span_ms;
-        var now: u64 = 0;
-        while (true) {
-            var at = view.wake orelse end + 1;
-            for (strays) |stray| if (stray > now and stray < at) {
-                at = stray;
-            };
-            if (at > end) break;
-            now = at;
-            try view.onTick(&ctx, now);
-            try view.onTick(&ctx, now);
+        var now = first - 16;
+        while (now <= end + 15) : (now += 16) {
+            try view.expireReveal(&ctx, now);
+            try view.advanceDrag(&ctx, now);
+            try view.advanceDrag(&ctx, now);
         }
-        try std.testing.expectEqual(@as(usize, span_ms / edge_scroll_ms + 1), scrolls.count);
-        // The confirmation ended at its last deadline, and the drag still asks for exactly its next step.
+        try std.testing.expectEqual(@as(usize, span_ms / selecting.edge_scroll_ms + 1), scrolls.count);
         try std.testing.expect(!view.reveal.done());
-        try std.testing.expectEqual(view.selection.?.scroll_at, view.wake);
+        for (ctx.cmds.items) |command| try std.testing.expect(command != .tick);
     }
 }
 
@@ -2610,20 +2760,24 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
         if (std.mem.eql(u8, cell.link.uri, "file:///tmp/file")) other = at;
     }
     const at = web orelse return error.MissingWebLink;
-    try retryMouse(&view, &ctx, at, .press);
-    try retryMouse(&view, &ctx, at, .release);
-    try std.testing.expectEqual(@as(usize, 1), actions.count);
-    try std.testing.expectEqualStrings(url, actions.uri[0..actions.len]);
+    for ([_]bool{ false, true }, 1..) |same_cell_motion, opened| {
+        try retryMouse(&view, &ctx, at, .press);
+        if (same_cell_motion) try retryMouse(&view, &ctx, at, .drag);
+        try retryMouse(&view, &ctx, at, .release);
+        try std.testing.expectEqual(opened, actions.count);
+        try std.testing.expectEqualStrings(url, actions.uri[0..actions.len]);
+        try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
+    }
     for ([_]Cell{ adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal, user orelse return error.MissingUser }) |inert| {
         try retryMouse(&view, &ctx, inert, .press);
         try retryMouse(&view, &ctx, inert, .release);
-        try std.testing.expectEqual(@as(usize, 1), actions.count);
+        try std.testing.expectEqual(@as(usize, 2), actions.count);
     }
     try std.testing.expect(actions.clicks > 0);
     try retryMouse(&view, &ctx, at, .press);
     try retryMouse(&view, &ctx, .{ .row = at.row, .col = at.col + 1 }, .drag);
     try retryMouse(&view, &ctx, at, .release);
-    try std.testing.expectEqual(@as(usize, 1), actions.count);
+    try std.testing.expectEqual(@as(usize, 2), actions.count);
     var copied: ?[]const u8 = null;
     for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
         copied = command.copy_to_clipboard;
@@ -2631,19 +2785,19 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     try std.testing.expectEqualStrings("w", copied orelse return error.MissingClipboardCopy);
     try retryMouse(&view, &ctx, at, .press);
     try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .mods = .{ .ctrl = true }, .type = .release } });
-    try std.testing.expectEqual(@as(usize, 1), actions.count);
+    try std.testing.expectEqual(@as(usize, 2), actions.count);
     try retryMouse(&view, &ctx, at, .press);
     window.revision += 1;
     try retryMouse(&view, &ctx, at, .release);
-    try std.testing.expectEqual(@as(usize, 1), actions.count);
+    try std.testing.expectEqual(@as(usize, 2), actions.count);
     _ = try testFrame(&view, arena.allocator(), 60, 5);
     try retryMouse(&view, &ctx, at, .press);
     try retryMouse(&view, &ctx, .{ .row = at.row, .col = at.col + 1 }, .release);
-    try std.testing.expectEqual(@as(usize, 1), actions.count);
+    try std.testing.expectEqual(@as(usize, 2), actions.count);
     try retryMouse(&view, &ctx, at, .press);
     _ = try testFrame(&view, arena.allocator(), 59, 5);
     try retryMouse(&view, &ctx, at, .release);
-    try std.testing.expectEqual(@as(usize, 1), actions.count);
+    try std.testing.expectEqual(@as(usize, 2), actions.count);
     try wideWrappedLinks();
     try decoratedRows();
 }

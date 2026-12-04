@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,6 +23,8 @@ export const dispatched = JSON.stringify({ version: WIRE_VERSION, type: "host_un
 export const emptyPage = JSON.stringify({ version: WIRE_VERSION, type: "activity_page", delta: "full", since: "t0", items: [], more: false, end: "0", aggregates: { as_of: "0", call_activity: { total: "0", entries: [] }, queued: { count: "0" } }, work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: "idle", since: "1" } } });
 export const unrelatedInvocation = JSON.stringify({ version: WIRE_VERSION, type: "invocation_error", code: "invalid_arguments" });
 export const unrelatedBusy = JSON.stringify({ version: WIRE_VERSION, type: "busy", code: "ordinary_capacity_exhausted" });
+// Short, so the receipt socket fits Darwin's 104-byte sun_path beneath macOS's long temp root.
+const RECEIPTS = "r.sock";
 export const fenceLine = JSON.stringify({ rui_start_error: { code: "store_fenced", message: "the MySQL Store lost ownership or its connection; restart the Host" } }) + "\n";
 
 function hostScript(plans: Step[][], attemptFile: string, lineFrames: object[][] = []): string {
@@ -42,7 +45,7 @@ const pump = (socket) => {
     if (value.wait) return;
     queue.shift();
     if (value.drop) return socket.end();
-    if (value.exit) return setTimeout(() => process.exit(1), 20);
+    if (value.exit) return setTimeout(() => exit(1), 20);
     if (value.silent || value.refuse) continue;
     socket.write(frameOf(value));
   }
@@ -59,8 +62,14 @@ const store = ${JSON.stringify(STORE)};
 const fenceLine = ${JSON.stringify(fenceLine)};
 let bytes = Buffer.alloc(0), server;
 const sockets = new Set();
-const record = (name, state) => fs.writeFileSync(path.join(path.dirname(attemptFile), name + "." + state), "");
-const fenceAndExit = () => process.stdout.write(fenceLine, () => process.exit(1));
+// Receipts travel over the test's own socket, as events it reads in order; exit flushes them first.
+let receipts;
+const record = (name, state) => {
+  receipts ??= net.createConnection(path.join(path.dirname(attemptFile), ${JSON.stringify(RECEIPTS)}));
+  receipts.write(name + "." + state + "\n");
+};
+const exit = (code) => receipts ? receipts.end(() => process.exit(code)) : process.exit(code);
+const fenceAndExit = () => process.stdout.write(fenceLine, () => exit(1));
 const head = (status, body) => {
   const reason = status === 200 ? "OK" : status === 500 ? "Internal Server Error" : "Service Unavailable";
   return "HTTP/1.1 " + status + " " + reason + "\r\nContent-Length: " + Buffer.byteLength(body) + "\r\nConnection: close\r\n\r\n";
@@ -143,7 +152,7 @@ process.stdin.on("data", chunk => {
       }
       const step = steps.shift() ?? { kind: "reply", status: 200, body: "{}" };
       if (step.kind === "fence") return fenceAndExit();
-      if (step.kind === "exit") return process.exit(1);
+      if (step.kind === "exit") return exit(1);
       if (step.kind === "late_fence") { socket.destroy(); server.close(); return setTimeout(fenceAndExit, 3000); }
       if (step.kind === "echo") {
         const sentInstance = /x-rui-host-instance: ([a-f0-9]+)/i.exec(input.slice(0, end))?.[1];
@@ -156,7 +165,7 @@ process.stdin.on("data", chunk => {
         else reportHeld();
         return;
       }
-      if (step.kind === "reply_then_exit") return respond(socket, step.status, step.body, () => process.exit(1));
+      if (step.kind === "reply_then_exit") return respond(socket, step.status, step.body, () => exit(1));
       if (step.kind === "reply_then_fence") return respond(socket, step.status, step.body, fenceAndExit);
       return respond(socket, step.status, step.body);
     });
@@ -164,7 +173,7 @@ process.stdin.on("data", chunk => {
     process.stdout.write("ready instance=" + instance + " store=" + store + "\n");
   });
 });
-process.stdin.on("end", () => { if (!server) return process.exit(0); for (const socket of sockets) socket.destroy(); server.close(() => process.exit(0)); });
+process.stdin.on("end", () => { if (!server) return exit(0); for (const socket of sockets) socket.destroy(); server.close(() => exit(0)); });
 `;
 }
 
@@ -184,28 +193,60 @@ export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-store-failed-")));
 	const executable = join(directory, "host.cjs");
 	writeFileSync(executable, hostScript(plans, join(directory, "attempts"), lineFrames), { mode: 0o700 });
-	const rui = await Rui.connect(settings(directory), { binary: executable });
-	const alive = setInterval(() => {}, 100);
+	// The scripted Host reports each receipt as a line on this socket. A file-system watch would be a second
+	// channel that can lose the event: a macOS FSEvents stream starts after fs.watch returns (#2831).
+	const received = new Set<string>();
+	const wakes = new Set<() => void>();
+	const reporters = new Set<Socket>();
+	const receipts = createServer((socket) => {
+		reporters.add(socket);
+		socket.on("close", () => reporters.delete(socket));
+		socket.setEncoding("utf8");
+		let pending = "";
+		socket.on("data", (chunk: string) => {
+			const lines = (pending + chunk).split("\n");
+			pending = lines.pop() ?? "";
+			for (const line of lines) received.add(line);
+			for (const wake of wakes) wake();
+		});
+	});
+	await new Promise<void>((resolve, reject) => {
+		receipts.once("error", reject);
+		receipts.listen(join(directory, RECEIPTS), resolve);
+	});
+	const stopReceipts = () => new Promise<void>((resolve) => {
+		for (const socket of reporters) socket.destroy();
+		receipts.close(() => resolve());
+	});
+	let rui: Rui;
+	try {
+		rui = await Rui.connect(settings(directory), { binary: executable });
+	} catch (error) {
+		await stopReceipts();
+		rmSync(directory, { recursive: true, force: true });
+		throw error;
+	}
 	return {
 		rui,
 		receipt(name: string, state: "held" | "closed" | "accepted", signal: AbortSignal): Promise<void> {
-			const file = join(directory, `${name}.${state}`);
+			const key = `${name}.${state}`;
 			return new Promise((resolve, reject) => {
-				signal.throwIfAborted();
-				const watcher = watch(directory, { signal }, check);
-				watcher.once("error", reject);
-				watcher.once("close", () => { if (signal.aborted) reject(signal.reason); });
-				function check() {
-					if (!existsSync(file)) return;
-					resolve();
-					watcher.close();
-				}
-				check();
+				const settle = (outcome: () => void) => {
+					wakes.delete(wake);
+					signal.removeEventListener("abort", abort);
+					outcome();
+				};
+				const wake = () => { if (received.has(key)) settle(resolve); };
+				const abort = () => settle(() => reject(signal.reason));
+				if (signal.aborted) return abort();
+				wakes.add(wake);
+				signal.addEventListener("abort", abort, { once: true });
+				wake();
 			});
 		},
 		close: async () => {
-			clearInterval(alive);
 			await rui.close();
+			await stopReceipts();
 			rmSync(directory, { recursive: true, force: true });
 		},
 	};

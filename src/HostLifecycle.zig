@@ -24,6 +24,7 @@ pub const Progress = struct {
     }
 };
 pub const Limitation = activation.Limitation;
+pub const Unsupported = activation.Unsupported;
 pub const TargetStep = activation.TargetStep;
 
 pub const ActivationOutcome = activation.Outcome;
@@ -59,7 +60,7 @@ pub const Plan = struct {
 pub const Observation = union(enum) {
     absent,
     managed: Plan,
-    unsupported: Limitation,
+    unsupported: Unsupported,
     pub fn deinit(self: *Observation, allocator: std.mem.Allocator) void {
         if (self.* == .managed) {
             self.managed.sources.deinit(allocator);
@@ -86,6 +87,9 @@ fn installedVersion(allocator: std.mem.Allocator, io: std.Io, home: []const u8, 
 pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, directory: []const u8, cancellation: ?*const client.Cancellation) !Observation {
     try process.check(cancellation);
     var seen: activation.Seen = .{};
+    // The error name or differing identity fact of the read that refused, so a
+    // Host left running says which check held it back.
+    var cause: []const u8 = "";
     var observed: client.HostControlObservation = undefined;
     var snapshot: ?identity.Snapshot = null;
     defer if (snapshot) |*value| value.deinit(allocator);
@@ -104,11 +108,11 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
             .observe => seen.observed = if (client.observeHostForUpgrade(allocator, io, directory, null)) |value| observed: {
                 observed = value;
                 break :observed true;
-            } else |err| if (err == error.OutOfMemory) return err else false,
+            } else |err| if (err == error.OutOfMemory) return err else refused(&cause, err),
             .snapshot => seen.snapshot = if (identity.snapshot(allocator, observed.pid)) |value| taken: {
                 snapshot = value;
                 break :taken true;
-            } else |err| if (err == error.OutOfMemory) return err else false,
+            } else |err| if (err == error.OutOfMemory) return err else refused(&cause, err),
             .version => seen.managed = if (try installedVersion(allocator, io, home, snapshot.?.executable, cancellation)) |value| managed: {
                 version = value;
                 break :managed true;
@@ -117,11 +121,12 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
             .sources => seen.sources = if (Sources.init(allocator, snapshot.?.argv)) |value| reconstructed: {
                 sources = value;
                 break :reconstructed true;
-            } else |err| if (err == error.OutOfMemory) return err else false,
+            } else |err| if (err == error.OutOfMemory) return err else refused(&cause, err),
             .directory => {
                 var directory_buffer: [protocol.max_store_bytes]u8 = undefined;
                 const request = &sources.?.request;
-                const canonical = platform.canonicalStoreDestination(io, request.dir, &directory_buffer) catch {
+                const canonical = platform.canonicalStoreDestination(io, request.dir, &directory_buffer) catch |err| {
+                    cause = @errorName(err);
                     seen.directory = .unavailable;
                     continue;
                 };
@@ -132,18 +137,62 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
                 request.dir = try sources.?.arena.allocator().dupe(u8, canonical);
                 seen.directory = .same;
             },
-            .confirm => seen.confirmed = if (client.observeHostForUpgrade(allocator, io, directory, null)) |confirmed|
-                observed.isSameHost(confirmed) and (identity.generation(observed.pid) catch 0) == snapshot.?.started
-            else |err| if (err == error.OutOfMemory) return err else false,
+            .confirm => {
+                const confirmed = client.observeHostForUpgrade(allocator, io, directory, null);
+                if (confirmed) |_| {} else |err| if (err == error.OutOfMemory) return err;
+                const unconfirmed = confirmation(observed, confirmed, identity.generation(observed.pid), snapshot.?.started);
+                seen.confirmed = unconfirmed == null;
+                if (unconfirmed) |text| cause = text;
+            },
         },
         .absent => return .absent,
-        .unsupported => |reason| return .{ .unsupported = reason },
+        .unsupported => |limitation| return .{ .unsupported = .because(limitation, cause) },
         .managed => {
             defer snapshot = null;
             defer sources = null;
             return .{ .managed = .{ .observed = observed, .snapshot = snapshot.?, .sources = sources.?, .version = version } };
         },
     };
+}
+
+/// Why the last read does not confirm the observed Host, or null when the same
+/// process, instance, Store and start time still answer.
+fn confirmation(observed: client.HostControlObservation, confirmed: anyerror!client.HostControlObservation, started: anyerror!u64, snapshot_started: u64) ?[]const u8 {
+    const current = confirmed catch |err| return @errorName(err);
+    if (observed.difference(current)) |fact| return @tagName(fact);
+    const now = started catch |err| return @errorName(err);
+    return if (now == snapshot_started) null else "start_changed";
+}
+
+test "a Host is confirmed only by the same identity and start time, and a refusal names its cause" {
+    var observed: client.HostControlObservation = .{ .foreign = true, .pid = 7, .facts = .{ .instance = @splat(1), .active_capacity = 1 } };
+    try observed.facts.store.set("/store");
+    var other_pid = observed;
+    other_pid.pid = 8;
+    var other_instance = observed;
+    other_instance.facts.instance = @splat(2);
+    var other_store = observed;
+    try other_store.facts.store.set("/other");
+    const Row = struct { confirmed: anyerror!client.HostControlObservation, started: anyerror!u64, cause: ?[]const u8 };
+    for ([_]Row{
+        .{ .confirmed = observed, .started = 42, .cause = null },
+        .{ .confirmed = error.ForeignHostStatusFailed, .started = 42, .cause = "ForeignHostStatusFailed" },
+        .{ .confirmed = error.TransferInactive, .started = error.HostProcessSnapshotUnavailable, .cause = "TransferInactive" },
+        .{ .confirmed = other_pid, .started = 42, .cause = "pid_changed" },
+        .{ .confirmed = other_instance, .started = 42, .cause = "instance_changed" },
+        .{ .confirmed = other_store, .started = 42, .cause = "store_changed" },
+        .{ .confirmed = other_store, .started = 41, .cause = "store_changed" },
+        .{ .confirmed = observed, .started = error.HostProcessSnapshotUnavailable, .cause = "HostProcessSnapshotUnavailable" },
+        .{ .confirmed = observed, .started = 41, .cause = "start_changed" },
+    }) |row| {
+        const actual = confirmation(observed, row.confirmed, row.started, 42);
+        if (row.cause) |cause| try std.testing.expectEqualStrings(cause, actual.?) else try std.testing.expectEqual(null, actual);
+    }
+}
+
+fn refused(cause: *[]const u8, err: anyerror) bool {
+    cause.* = @errorName(err);
+    return false;
 }
 
 fn sameSnapshot(a: *const identity.Snapshot, b: *const identity.Snapshot) bool {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const attempt = @import("attempt.zig");
 const model_timing = @import("model_timing.zig");
+const failure_class = @import("failure_class.zig");
 const transport_policy = @import("transport_policy.zig");
 
 const CaptureFailure = transport_policy.CaptureFailure;
@@ -8,7 +9,10 @@ const TransferOutcome = transport_policy.TransferOutcome;
 
 pub const FailureKind = enum { permanent, temporary, context_overflow, effort_change_refused };
 
-pub const ErrorResponse = union(enum) { ordinary, context_overflow, effort_change_refused, quota: transport_policy.Quota, refusal: transport_policy.Refusal, unreadable: anyerror };
+/// What a connection's own refusal rule says a rejected request means about the credential.
+pub const CredentialRefusal = enum { key_rejected, sign_in_required };
+
+pub const ErrorResponse = union(enum) { ordinary, context_overflow, effort_change_refused, quota: transport_policy.Quota, refusal: transport_policy.Refusal, credential: CredentialRefusal, unreadable: anyerror };
 
 pub const TransferFailure = struct {
     code: union(enum) { named: []const u8, http: u16, temporary_http: u16 },
@@ -62,6 +66,13 @@ pub fn transferDecision(
         } },
         .refusal => |refusal| return .{ .fail = .{
             .code = .{ .named = transport_policy.refusalCode(refusal) },
+            .answered = true,
+        } },
+        .credential => |refused| return .{ .fail = .{
+            .code = .{ .named = switch (refused) {
+                .key_rejected => failure_class.api_key_rejected,
+                .sign_in_required => failure_class.sign_in_required,
+            } },
             .answered = true,
         } },
         .unreadable => return .{ .fail = .{

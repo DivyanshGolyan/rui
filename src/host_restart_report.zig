@@ -33,20 +33,28 @@ pub fn writeOutcome(writer: *std.Io.Writer, store: []const u8, outcome: activati
         .not_needed => {
             try writer.writeAll("no longer running; no Host started");
         },
-        .unsupported => |limitation| {
-            try writer.print("left running: {s}", .{switch (limitation) {
-                .inaccessible => "Store or Host is inaccessible; check access with its owning client",
-                .incompatible => "Host protocol is unsupported; use its owning client",
-                .ownership_status => "ownership is unconfirmed; do not stop a guessed Host (Host status unavailable while owned)",
-                .ownership_observation => "ownership is unconfirmed; do not stop a guessed Host (initial Host observation failed)",
-                .ownership_directory_unavailable => "ownership is unconfirmed; do not stop a guessed Host (Host directory could not be canonicalized)",
-                .ownership_directory_mismatch => "ownership is unconfirmed; do not stop a guessed Host (Host directories differ)",
-                .ownership_confirmation => "ownership is unconfirmed; do not stop a guessed Host (Host identity confirmation failed)",
-                .application_owned => "application-owned Host (including MySQL); restart through its application",
-                .configuration_unavailable => "launch configuration cannot be safely reconstructed; restart through its owner",
-                .target_capability => "target build cannot safely check a detached restart; Host left running",
-                .not_start_eligible => "not eligible for an ordinary start on this build; Host left running",
-            }});
+        .unsupported => |held| {
+            const guarded = "ownership is unconfirmed; do not stop a guessed Host";
+            const message: struct { text: []const u8, detail: ?[]const u8 = null } = switch (held.limitation) {
+                .inaccessible => .{ .text = "Store or Host is inaccessible; check access with its owning client" },
+                .incompatible => .{ .text = "Host protocol is unsupported; use its owning client" },
+                .ownership_status => .{ .text = guarded, .detail = "Host status unavailable while owned" },
+                .ownership_observation => .{ .text = guarded, .detail = "initial Host observation failed" },
+                .ownership_directory_unavailable => .{ .text = guarded, .detail = "Host directory could not be canonicalized" },
+                .ownership_directory_mismatch => .{ .text = guarded, .detail = "Host directories differ" },
+                .ownership_confirmation => .{ .text = guarded, .detail = "Host identity confirmation failed" },
+                .application_owned => .{ .text = "application-owned Host (including MySQL); restart through its application" },
+                .configuration_unavailable => .{ .text = "launch configuration cannot be safely reconstructed; restart through its owner" },
+                .target_capability => .{ .text = "target build cannot safely check a detached restart; Host left running" },
+                .not_start_eligible => .{ .text = "not eligible for an ordinary start on this build; Host left running" },
+            };
+            try writer.print("left running: {s}", .{message.text});
+            const cause = held.cause.slice();
+            if (message.detail) |reason| {
+                try writer.print(" ({s}", .{reason});
+                if (cause.len != 0) try writer.print(": {s}", .{cause});
+                try writer.writeByte(')');
+            } else if (cause.len != 0) try writer.print(" ({s})", .{cause});
         },
         .replacement_observed => {
             try writer.writeAll("failed at verifying: a replacement Host was observed; inspect with its owning client, then retry");
@@ -142,7 +150,7 @@ pub const Batch = struct {
 
     pub fn hasGuidance(self: *const Batch) bool {
         self.assertSettled();
-        return self.summary(null).guidance;
+        return self.summary(null).guidance != .none;
     }
 
     pub fn totals(self: *const Batch) Totals {
@@ -153,10 +161,15 @@ pub const Batch = struct {
     pub fn summary(self: *const Batch, store: ?[]const u8) activation.Summary {
         var tally: activation.Tally = .{};
         for (self.entries) |entry| tally.add(.{
-            .place = if (entry.directory orelse entry.store) |path|
-                (if (store != null and std.mem.eql(u8, path, store.?)) .own else .other)
-            else
-                .unlocated,
+            .place = place: {
+                const path = entry.directory orelse entry.store orelse break :place .unlocated;
+                if (store) |selected_store| {
+                    if (std.mem.eql(u8, path, selected_store)) break :place .own;
+                }
+                // Process discovery fills in the socket only after resolving its Store path.
+                if (entry.state == .failed and entry.state.failed.stage == .discovery and entry.socket == null and entry.store == null) break :place .unverified_store;
+                break :place .other;
+            },
             .state = switch (entry.state) {
                 .outcome => |outcome| .{ .outcome = outcome },
                 .failed => |failure| .{ .failed = failure },
@@ -317,8 +330,20 @@ test "SH-50 restart all reports every activation outcome and limitation with exi
     inline for (std.meta.tags(activation.Limitation), limitations) |limitation, text| {
         var bytes: [1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&bytes);
-        try std.testing.expectEqual(Result.skipped, try writeOutcome(&writer, "/store", .{ .unsupported = limitation }, .{ .schema = 1, .patch = 2 }));
+        try std.testing.expectEqual(Result.skipped, try writeOutcome(&writer, "/store", .{ .unsupported = .of(limitation) }, .{ .schema = 1, .patch = 2 }));
         try std.testing.expectEqualStrings("/store: left running: " ++ text ++ "\n", writer.buffered());
+    }
+    const caused = [_]struct { held: activation.Unsupported, text: []const u8 }{
+        .{ .held = .because(.ownership_confirmation, "ForeignHostStatusFailed"), .text = "ownership is unconfirmed; do not stop a guessed Host (Host identity confirmation failed: ForeignHostStatusFailed)" },
+        .{ .held = .because(.ownership_confirmation, "start_changed"), .text = "ownership is unconfirmed; do not stop a guessed Host (Host identity confirmation failed: start_changed)" },
+        .{ .held = .because(.configuration_unavailable, "UnsupportedHostConfiguration"), .text = "launch configuration cannot be safely reconstructed; restart through its owner (UnsupportedHostConfiguration)" },
+    };
+    for (caused) |case| {
+        var bytes: [1024]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        try std.testing.expectEqual(Result.skipped, try writeOutcome(&writer, "/store", .{ .unsupported = case.held }, null));
+        var expected: [1024]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "/store: left running: {s}\n", .{case.text}), writer.buffered());
     }
     covered.insert(.unsupported);
     inline for (.{ .checking, .starting }) |stage| {

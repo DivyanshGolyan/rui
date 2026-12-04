@@ -99,6 +99,7 @@ pub fn MutationResult(comptime kind: command_spec.CommandKind) type {
         .session_stop => command_reply.SessionStopReply,
         .session_archive => command_reply.SessionArchiveReply,
         .session_pin => command_reply.SessionPinReply,
+        .session_retry => command_reply.SessionRetryReply,
         .model_interruption => command_reply.ModelInterruptionReply,
         .permission_decision => command_reply.PermissionDecisionReply,
         .action_background => @import("action_control.zig").Reply,
@@ -124,7 +125,7 @@ fn ControlRenderer(comptime kind: command_spec.CommandKind) type {
         fn render(response: protocol.JsonOut, subject: MutationSubject(kind), result: MutationResult(kind)) !void {
             const shapes = facts.Reply(protocol);
             const target = switch (kind) {
-                .session_stop, .session_archive, .session_pin => .{subject},
+                .session_stop, .session_archive, .session_pin, .session_retry => .{subject},
                 .model_interruption => .{ subject.session.slice(), subject.turn_id, subject.operation_id },
                 .permission_decision => .{ subject.session.slice(), subject.action_id, subject.decision },
                 .action_background, .action_stop => .{ subject.session.slice(), subject.action_id },
@@ -135,6 +136,7 @@ fn ControlRenderer(comptime kind: command_spec.CommandKind) type {
                     .session_stop => .{ value.selection.selected_turn_id, value.selection.admission_cutoff, value.completion },
                     .session_archive => .{ value.archived, value.completion },
                     .session_pin => .{value.pinned},
+                    .session_retry => .{value.retry_offer},
                     .model_interruption, .permission_decision => .{},
                     .action_background => .{ value.selection.kind, value.selection.position },
                     .action_stop => .{value.resolution},
@@ -230,6 +232,7 @@ pub fn renderFullCommandObservation(
         },
         .session_stop => |maybe_stop| if (maybe_stop) |stop| try response.appendShape(shapes.session_stop, .{ stop.selection.selected_turn_id, stop.selection.admission_cutoff, stop.completion }),
         .session_pin => |pin| if (pin) |value| try response.appendShape(shapes.session_pin, .{value.pinned}),
+        .session_retry => |retry| if (retry) |value| try response.appendShape(shapes.session_retry, .{value.retry_offer}),
         .session_archive => |archive| if (archive) |value| try response.appendShape(shapes.session_archive, .{ value.archived, value.completion }),
         .model_interruption => |target| try response.appendShape(shapes.model_interruption, .{ target.session.slice(), target.turn_id, target.operation_id }),
         .permission_decision => |permission| try response.appendShape(shapes.permission_decision, .{ permission.action_id, permission.decision }),
@@ -255,7 +258,8 @@ pub const HostInfo = struct {
     custody_occupied: u64,
     paused: bool,
     connections: []const @import("provider_route.zig").Entry,
-    usage: []const ?protocol.UsageReading = &.{},
+    /// Each connection's usage and account, in `connections` order; a missing entry reports neither.
+    facts: []const protocol.UsageFact = &.{},
     doublewrite: ?[]const u8,
     settings_digest: ?@import("host_settings_handoff.zig").Digest,
 };
@@ -270,8 +274,10 @@ pub fn renderHostInfo(response: protocol.JsonOut, info: HostInfo) !void {
     try response.append(shape.connections_head);
     for (info.connections, 0..) |*entry, index| {
         if (index != 0) try response.append(",");
-        const reading: ?protocol.UsageReadingJson = if (index < info.usage.len) if (info.usage[index]) |value| .{ .value = value } else null else null;
-        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, reading });
+        const fact: ?*const protocol.UsageFact = if (index < info.facts.len) &info.facts[index] else null;
+        const reading: ?protocol.UsageReadingJson = if (fact) |known| if (known.reading) |value| .{ .value = value } else null else null;
+        const account: ?protocol.AccountEmailJson = if (fact) |known| if (known.account.slice().len != 0) .{ .value = known.account.slice() } else null else null;
+        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, account, reading });
     }
     try response.append(shape.connections_tail);
 }
@@ -499,8 +505,10 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     try std.testing.expect(host_info.len <= protocol.max_host_info_response_bytes);
     const widest: protocol.UsageWindow = .{ .used_percent = protocol.max_usage_percent * 2, .minutes = max, .reset_at = max };
     const worst_reading: ?protocol.UsageReading = .{ .observed_at = max, .primary = widest, .secondary = widest };
-    const worst_readings: [provider_route.max_served]?protocol.UsageReading = @splat(worst_reading);
-    with_connections.usage = &worst_readings;
+    var worst_account: protocol.AccountEmail = .{};
+    worst_account.set(&(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*)) catch unreachable;
+    const worst_facts: [provider_route.max_served]protocol.UsageFact = @splat(.{ .reading = worst_reading, .account = worst_account });
+    with_connections.facts = &worst_facts;
     host_info.len = 0;
     try host_info.render(renderHostInfo, .{with_connections});
     try std.testing.expect(host_info.len <= protocol.max_host_info_response_bytes);
@@ -636,7 +644,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     facts.work = .{
         .creator = .{ .bytes = @splat(1), .len = protocol.session_id_bytes },
         .read_version = .{ .instance = @splat(255), .generation = std.math.maxInt(u64) },
-        .work = .{ .state = longest_state, .turn = max, .operation = max, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max } },
+        .work = .{ .state = longest_state, .turn = max, .operation = max, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
         .revision = max,
     };
     @memset(facts.work.workspace.bytes[0..protocol.max_workspace_bytes], 0x01);

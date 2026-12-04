@@ -2,7 +2,7 @@
 
 Use this index to find experiments and the sources behind design decisions. For maintained production checks and results, see [qualification evidence](../tests/qualification/README.md).
 
-Research is not release certification. [Architecture](../ARCHITECTURE.md) defines accepted behavior; [Verification](../VERIFICATION.md) defines required proof. Each record's platform, source revision, assumptions and limitations apply only to that experiment. Historical schemas, binaries and fixture limits are not the current runtime contract.
+Research is not release certification. Architecture defines accepted behavior; Verification defines required proof. Each record's platform, source revision, assumptions and limitations apply only to that experiment. Historical schemas, binaries and fixture limits are not the current runtime contract.
 
 Run commands below from the repository root, sequentially in a disposable checkout. Some runners overwrite results. Check each runner's dependencies first; many native probes require macOS, Apple Clang, Python 3, Zig 0.16 and pinned SQLite. Keep source, tool versions, raw results and counterexamples together, and record your own machine and build for new measurements. Live-provider probes require explicit opt-in.
 

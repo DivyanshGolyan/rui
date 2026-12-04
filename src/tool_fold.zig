@@ -106,7 +106,6 @@ pub const Group = struct {
     first: usize,
     last: usize,
     count: u32,
-    failed: u32,
     seconds: u64,
 };
 
@@ -178,16 +177,14 @@ pub fn groupAround(entries: Rows, index: usize) ?Group {
         last = forward;
     }
     var count: u32 = 0;
-    var failed: u32 = 0;
     for (first..last + 1) |i| {
         const member = entries.row(i);
         if (member.length == 0) continue;
         count += 1;
-        if (member.step == .failed) failed += 1;
     }
     if (count < 2) return null;
     const base = if (shownBefore(entries, first)) |before| entries.row(before).at else entries.row(first).at;
-    return .{ .first = first, .last = last, .count = count, .failed = failed, .seconds = entries.row(last).at -| base };
+    return .{ .first = first, .last = last, .count = count, .seconds = entries.row(last).at -| base };
 }
 
 /// "48s", "4m" or "2h": one unit, truncated. Hours are clamped so the text fits the buffer.
@@ -243,7 +240,6 @@ test "tool fold groups finished steps and splits on rows that are not steps" {
     try std.testing.expectEqual(@as(usize, 1), group.first);
     try std.testing.expectEqual(@as(usize, 4), group.last);
     try std.testing.expectEqual(@as(u32, 4), group.count);
-    try std.testing.expectEqual(@as(u32, 1), group.failed);
     try std.testing.expectEqual(@as(u64, 40), group.seconds);
     try std.testing.expectEqual(@as(?Group, null), groupAround(Rows.of(run[0..]), 0));
 
@@ -270,19 +266,17 @@ test "tool fold groups finished steps and splits on rows that are not steps" {
     try std.testing.expectEqual(@as(u64, 10), stepSeconds(Rows.of(top[0..]), 1));
 }
 
-test "tool fold counts every finished step and never counts a stopped one as failed" {
+test "tool fold counts every finished step including stopped ones" {
     const many = [_]Row{ .{ .at = 0, .step = .ok }, .{ .at = 5, .step = .ok }, .{ .at = 9, .step = .ok }, .{ .at = 30, .step = .ok }, .{ .at = 31, .step = null } };
     const group = groupAround(Rows.of(many[0..]), 2).?;
     try std.testing.expectEqual(@as(usize, 0), group.first);
     try std.testing.expectEqual(@as(usize, 3), group.last);
     try std.testing.expectEqual(@as(u32, 4), group.count);
-    try std.testing.expectEqual(@as(u32, 0), group.failed);
     try std.testing.expectEqual(@as(u64, 30), group.seconds);
 
     const stopped = [_]Row{ .{ .at = 0, .step = .ok }, .{ .at = 4, .step = .other }, .{ .at = 8, .step = .other } };
     const halted = groupAround(Rows.of(stopped[0..]), 1).?;
     try std.testing.expectEqual(@as(u32, 3), halted.count);
-    try std.testing.expectEqual(@as(u32, 0), halted.failed);
 }
 
 test "tool fold skips placeholder rows inside a run and measures a top-edge group from its first step" {
@@ -292,7 +286,6 @@ test "tool fold skips placeholder rows inside a run and measures a top-edge grou
     try std.testing.expectEqual(@as(usize, 0), group.first);
     try std.testing.expectEqual(@as(usize, 3), group.last);
     try std.testing.expectEqual(@as(u32, 3), group.count);
-    try std.testing.expectEqual(@as(u32, 1), group.failed);
     try std.testing.expectEqual(@as(u64, 40), group.seconds);
 }
 

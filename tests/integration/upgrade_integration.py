@@ -698,8 +698,9 @@ def lifecycle_cases(root, binary, releases):
 
 class TerminalScreen:
 
-    def __init__(self, master, process):
+    def __init__(self, master, process, *, record=False):
         self.master, self.process = master, process
+        self.recorded = bytearray() if record else None
         self.columns = TERMINAL_COLUMNS
         self.capture = ScreenCapture(self.columns, ROWS, reply=answers_to(master))
         self.tail = bytearray()
@@ -717,6 +718,8 @@ class TerminalScreen:
                 raise
             data = b""
         if data:
+            if self.recorded is not None:
+                self.recorded.extend(data)
             transitions = self.transition_tail + data
             self.entries += transitions.count(b"\x1b[?1049h")
             self.restorations += transitions.count(b"\x1b[?1049l")
@@ -1473,9 +1476,12 @@ def terminal_cases(root, binary, releases, artifacts):
 
 
 def conversation_case(root, binary, releases, artifacts):
-    with case(root, binary, releases, "terminal-conversation") as c:
+    with case(root, binary, releases, "terminal-conversation") as c, \
+            case(root, binary, releases, "terminal-conversation-other") as other:
+        other.home, other.env, other.link = c.home, c.env, c.link
         c.old_selection()
         old_host, previous = c.start_host()
+        other_host, other_previous = other.start_host("conversation-application-owned", managed=False)
         session, credential = terminal_setup(c)
         before = c.json("session", "inspect", "--store", c.store, "--session", session)
         gate = releases.gate_archive()
@@ -1500,7 +1506,7 @@ def conversation_case(root, binary, releases, artifacts):
             assert b"Upgrade cancelled; nothing changed." in receipt and b"Upgrade installation failed" not in receipt, receipt.decode()
             assert screen.entries == screen.restorations == 1, "cancelled Upgrade relaunched"
         with terminal_process([str(binary), "session", "resume", "--store", str(c.store), session], env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
-            screen = TerminalScreen(master, process)
+            screen = TerminalScreen(master, process, record=True)
             screen.empty_chat(c, session)
             screen.start_upgrade()
             screen.contains(" · publishing")
@@ -1515,6 +1521,7 @@ def conversation_case(root, binary, releases, artifacts):
             screen.draft("conversation β draft", 3)
             screen.save(artifacts, "conversation-installed")
             proof_ready(c, previous, old_host)
+            assert other_host.poll() is None and other.status()["instance"] == other_previous["instance"]
             screen.send("X")
             screen.draft("conXversation β draft", 4)
             screen.send("\x1bi")
@@ -1527,6 +1534,10 @@ def conversation_case(root, binary, releases, artifacts):
             screen.save(artifacts, "conversation-returned")
             screen.leave_empty_chat(c, session)
             screen.save(artifacts, "conversation-left-empty-hidden")
+            exit_on_sigint(screen, process, "conversation exit after Upgrade")
+            assert b"application-owned Host" not in screen.recorded, bytes(screen.recorded)
+            assert os.fsencode(other_previous["store"]) not in screen.recorded, bytes(screen.recorded)
+            assert other_host.poll() is None and other.status()["instance"] == other_previous["instance"]
         after = c.json("session", "inspect", "--store", c.store, "--session", session)
         assert after["session"] == before["session"], "Upgrade submitted work or changed the open Session"
         assert (c.home / ".config/rui/codex.json").read_bytes() == credential

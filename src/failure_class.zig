@@ -23,6 +23,8 @@ pub const sign_in_prefix = "provider_sign_in_";
 
 pub const api_key_rejected = "provider_api_key_rejected";
 
+pub const sign_in_required = "provider_sign_in_required";
+
 pub fn of(code: []const u8) Class {
     if (transport_policy.refusalOfCode(code)) |refusal| return switch (refusal) {
         .quota => .quota,

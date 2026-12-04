@@ -96,6 +96,88 @@ fn notice(bytes: []const u8, method: Value) Invalid!listen.Event {
     return .ignored;
 }
 
+pub const StdioMessage = union(enum) {
+    response: struct { id: u64, content: Message },
+    acknowledged: struct { id: u64, tools: bool },
+    tools_changed: u64,
+    cancelled: u64,
+    ignored,
+};
+
+pub fn readStdio(bytes: []const u8) (document.Error || Invalid)!StdioMessage {
+    const checked = std.mem.trim(u8, bytes, " \t\r\n");
+    var fields: AnswerFields = .{ .bytes = checked };
+    var reader: json.Reader = undefined;
+    try reader.read(checked, &fields);
+    if (document.kind(checked) != .object or fields.id_repeated) return error.NotJsonRpc;
+    const object = fields.envelope;
+    const version = object.get(.jsonrpc) orelse return error.NotJsonRpc;
+    if (!version.stringIs("2.0")) return error.NotJsonRpc;
+    const id_field = object.get(.id);
+    if (object.get(.method)) |method| {
+        if (id_field != null) return error.ServerRequest;
+        if (method.kind() != .string or object.get(.result) != null or object.get(.@"error") != null) return error.NotJsonRpc;
+        if (method.stringIs("notifications/cancelled")) {
+            const params = (try paramsOf(checked)) orelse return .ignored;
+            const id = numericId(document.member(params, "requestId") orelse return .ignored) orelse return .ignored;
+            return .{ .cancelled = id };
+        }
+        return switch (try notice(checked, method)) {
+            .acknowledged => |ack| .{ .acknowledged = .{ .id = ack.subscription orelse return .ignored, .tools = ack.tools } },
+            .tools_changed => |id| .{ .tools_changed = id orelse return .ignored },
+            else => .ignored,
+        };
+    }
+    const raw_id = (id_field orelse return error.NotJsonRpc).bytes;
+    const id = numericId(raw_id) orelse return switch (document.kind(raw_id)) {
+        .number, .string, .null_value => .ignored,
+        else => error.NotJsonRpc,
+    };
+    return .{ .response = .{ .id = id, .content = try readEnvelope(object, fields.failure, id) } };
+}
+
+fn numericId(bytes: []const u8) ?u64 {
+    if (document.kind(bytes) != .number) return null;
+    return std.fmt.parseInt(u64, bytes, 10) catch null;
+}
+
+pub const Discovery = enum { supported, unsupported };
+
+pub fn discovery(result: []const u8, version: []const u8) Invalid!Discovery {
+    try checkComplete(.whole(result));
+    const versions = document.member(result, "supportedVersions") orelse return error.InvalidResult;
+    if (document.kind(versions) != .array) return error.InvalidResult;
+    const capabilities = document.member(result, "capabilities") orelse return error.InvalidResult;
+    if (document.kind(capabilities) != .object) return error.InvalidResult;
+    var items: document.Items = .init(versions);
+    var supported = false;
+    while (items.next()) |item| {
+        if (document.kind(item) != .string) return error.InvalidResult;
+        supported = supported or document.keyIs(document.contents(item), version);
+    }
+    return if (supported) .supported else .unsupported;
+}
+
+pub fn subscriptionEnded(result: []const u8, id: u64) bool {
+    return isComplete(result) and (subscriptionIn(result) catch return false) == id;
+}
+
+/// Match only an established top-level response ID. Incomplete numbers and
+/// responses without a result or error prefix carry no routable evidence.
+pub fn stdioPrefixId(bytes: []const u8) ?u64 {
+    var fields: AnswerFields = .{ .bytes = bytes };
+    var reader: json.Reader = undefined;
+    reader.read(bytes, &fields) catch |err| {
+        if (err != error.UnexpectedJsonEnd) return null;
+    };
+    if (fields.id_repeated) return null;
+    const value = fields.envelope.get(.id) orelse return null;
+    if (!value.complete or value.bytes.ptr + value.bytes.len == bytes.ptr + bytes.len) return null;
+    const id = numericId(value.bytes) orelse return null;
+    const envelope = readEnvelope(fields.envelope, fields.failure, id) catch return null;
+    return if (envelope == .notification) null else id;
+}
+
 fn isComplete(result: []const u8) bool {
     const kind_value = document.member(result, "resultType") orelse return false;
     return document.kind(kind_value) == .string and document.keyIs(document.contents(kind_value), "complete");
@@ -261,6 +343,7 @@ const AnswerFields = struct {
     failure: Object = .{},
     active: [2]?Field = @splat(null),
     starts: [2]usize = @splat(0),
+    id_repeated: bool = false,
 
     fn object(self: *AnswerFields, depth: u8) ?*Object {
         if (depth == 1) return &self.envelope;
@@ -275,6 +358,7 @@ const AnswerFields = struct {
     pub fn key(self: *AnswerFields, reader: *const json.Reader, depth: u8) void {
         const target = self.object(depth) orelse return;
         const field = std.meta.stringToEnum(Field, reader.text() orelse "");
+        if (depth == 1 and field == .id and target.get(.id) != null) self.id_repeated = true;
         self.active[depth - 1] = if (field != null and target.get(field.?) == null) field else null;
     }
 

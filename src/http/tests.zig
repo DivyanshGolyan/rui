@@ -802,6 +802,27 @@ test "a read cap defers expiry only for streams on that connection" {
     try harness.client.drive(&harness.receiver);
     try std.testing.expectEqual(@as(usize, 1), harness.client.finishedCount());
     try std.testing.expectEqual(http.End{ .cause = .inactive, .request_sent = true }, try harness.collect(&silent));
+    // The peer sends one 16 KiB frame per stream in turn, so a 64 KiB read reaches four of the five: the fifth is overdue,
+    // got no bytes, and outlived that read only because the read was capped.
+    const starved = for (&busy) |*stream| {
+        if (stream.responseLength() == 0) break stream;
+    } else return error.TestUnexpectedResult;
+    // Its first frame follows the fourth frame's tail in the socket. With the frozen clock it is still overdue, so the next
+    // read must carry that frame: wait until a frame's worth is queued instead of leaving it to socket scheduling.
+    const Frame = struct {
+        harness: *Harness,
+        socket: std.posix.fd_t,
+
+        fn queued(self: @This()) !bool {
+            try self.harness.peer.pump();
+            const bytes = os.socket.unreadBytes(self.socket) orelse return error.Unexpected;
+            return bytes >= 17 * 1024;
+        }
+    };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), Frame{ .harness = harness, .socket = busy_socket }, Frame.queued);
+    try harness.client.drive(&harness.receiver);
+    try std.testing.expect(starved.responseLength() > 0);
+    try std.testing.expectEqual(@as(usize, 0), harness.client.finishedCount());
 
     try harness.runUntilFinished(5);
     while (harness.client.nextFinished()) |stream| {

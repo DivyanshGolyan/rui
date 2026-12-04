@@ -4,6 +4,7 @@ const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
 const model_list = @import("model_list.zig");
 const providers_module = @import("providers.zig");
+const protocol = @import("protocol.zig");
 const stderr = @import("stderr.zig");
 const Self = @This();
 
@@ -19,8 +20,20 @@ refreshes: connection_names.NameArray(Refresh) = .{},
 
 pub const Refresh = struct {
     generation: u64 = 0,
-    phase: enum { idle, queued, running, succeeded, failed } = .idle,
+    phase: enum { idle, queued, running, succeeded, unlisted, failed } = .idle,
+    cause: protocol.ModelRefreshCause = .none,
 };
+
+/// The one place a failed listing's error becomes what the person is told.
+fn causeOf(err: anyerror) protocol.ModelRefreshCause {
+    return switch (err) {
+        error.ListingTransportFailed, error.ListingUnavailable => .no_answer,
+        error.ListingUnauthorized => .unauthorized,
+        error.ListingNotFound => .not_found,
+        error.ListingRefused => .refused,
+        else => .unreadable,
+    };
+}
 
 /// Coalesce requests while a connection's discovery is queued or running.
 pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
@@ -31,10 +44,11 @@ pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
             if (self.live.find(each) == null) continue;
             switch (refresh.phase) {
                 .queued, .running => {},
-                .idle, .succeeded, .failed => {
+                .idle, .succeeded, .unlisted, .failed => {
                     refresh.generation +%= 1;
                     if (refresh.generation == 0) refresh.generation = 1;
                     refresh.phase = .queued;
+                    refresh.cause = .none;
                 },
             }
         }
@@ -48,15 +62,16 @@ pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
     if (self.live.find(name) == null) {
         refresh.generation +%= 1;
         if (refresh.generation == 0) refresh.generation = 1;
-        refresh.phase = .succeeded;
+        refresh.phase = .unlisted;
         return refresh.generation;
     }
     switch (refresh.phase) {
         .queued, .running => {},
-        .idle, .succeeded, .failed => {
+        .idle, .succeeded, .unlisted, .failed => {
             refresh.generation +%= 1;
             if (refresh.generation == 0) refresh.generation = 1;
             refresh.phase = .queued;
+            refresh.cause = .none;
         },
     }
     self.asked.store(true, .release);
@@ -102,6 +117,7 @@ pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, b
         };
         if (self.refreshes.findMut(name)) |refresh| if (refresh.phase == .running) {
             refresh.phase = .failed;
+            refresh.cause = causeOf(err);
         };
         return;
     };
@@ -118,6 +134,7 @@ pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, b
     self.live.set(name, .{ .live = .{ .bytes = bytes } }) catch unreachable;
     if (self.refreshes.findMut(name)) |refresh| if (refresh.phase == .running) {
         refresh.phase = .succeeded;
+        refresh.cause = .none;
     };
 }
 
@@ -127,7 +144,7 @@ fn matches(self: *Self, name: connection.Name, generation: ?u64) bool {
     return refresh.phase == .idle;
 }
 
-pub const Observation = enum { pending, succeeded, failed, superseded, unknown };
+pub const Observation = union(enum) { pending, succeeded, unlisted, failed: protocol.ModelRefreshCause, superseded, unknown };
 
 /// The status and menu are rendered under one lock so the list belongs to the observed generation.
 pub const Selector = struct { name: connection.Name, generation: u64 };
@@ -144,9 +161,10 @@ pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_ca
         .idle => .unknown,
         .queued, .running => .pending,
         .succeeded => .succeeded,
-        .failed => .failed,
+        .unlisted => .unlisted,
+        .failed => .{ .failed = refresh.cause },
     };
-    if (result == .succeeded or result == .failed) try self.renderLocked(out, facts, refusals);
+    if (result != .pending and result != .superseded and result != .unknown) try self.renderLocked(out, facts, refusals);
     return result;
 }
 
@@ -248,7 +266,11 @@ test "refresh requests coalesce per connection without affecting another" {
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
     defer lists.deinit();
     try std.testing.expectEqual(@as(?u64, 1), lists.request(catalog_only));
-    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .succeeded), lists.refreshes.get(catalog_only).?.phase);
+    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .unlisted), lists.refreshes.get(catalog_only).?.phase);
+    var unlisted_bytes: [512]u8 = undefined;
+    var unlisted_out = std.Io.Writer.fixed(&unlisted_bytes);
+    try std.testing.expectEqual(Observation.unlisted, try lists.render(&unlisted_out, &.{}, model_list.unrefused, .{ .name = catalog_only, .generation = 1 }));
+    try std.testing.expect(std.mem.indexOf(u8, unlisted_out.buffered(), "\"catalog-only\"") != null);
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
@@ -316,4 +338,36 @@ test "each connection filters every list source and observed refresh by its own 
     out = std.Io.Writer.fixed(&buffer);
     try std.testing.expectEqual(Observation.succeeded, try lists.render(&out, facts, model_list.unrefused, .{ .name = beta, .generation = generation }));
     try std.testing.expectEqualStrings("[{\"connection\":\"alpha\",\"source\":\"catalog\",\"models\":[{\"id\":\"shared\",\"known\":true,\"refused\":[]}]},{\"connection\":\"beta\",\"source\":\"live\",\"models\":[{\"id\":\"unknown-model\",\"known\":false,\"refused\":[]},{\"id\":\"shared\",\"known\":true,\"refused\":[]}]}]", out.buffered());
+}
+
+test "a failed listing tells the person why, one cause per failure and none after success" {
+    const a = connection.Name.parse("alpha").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(a, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
+    defer lists.deinit();
+    const Case = struct { err: anyerror, cause: protocol.ModelRefreshCause };
+    const cases = [_]Case{
+        .{ .err = error.ListingTransportFailed, .cause = .no_answer },
+        .{ .err = error.ListingUnavailable, .cause = .no_answer },
+        .{ .err = error.ListingUnauthorized, .cause = .unauthorized },
+        .{ .err = error.ListingNotFound, .cause = .not_found },
+        .{ .err = error.ListingRefused, .cause = .refused },
+        .{ .err = error.InvalidModelList, .cause = .unreadable },
+    };
+    var generation: u64 = 0;
+    var bytes: [256]u8 = undefined;
+    for (cases) |case| {
+        generation = lists.request(a).?;
+        try std.testing.expectEqual(generation, lists.startRefresh(a).?);
+        lists.publishGeneration(a, generation, case.err);
+        var out = std.Io.Writer.fixed(&bytes);
+        const seen = try lists.render(&out, &.{}, model_list.unrefused, .{ .name = a, .generation = generation });
+        try std.testing.expectEqual(Observation{ .failed = case.cause }, seen);
+    }
+    generation = lists.request(a).?;
+    try std.testing.expectEqual(generation, lists.startRefresh(a).?);
+    lists.publishGeneration(a, generation, "{\"data\":[{\"id\":\"m\"}]}");
+    var out = std.Io.Writer.fixed(&bytes);
+    try std.testing.expectEqual(Observation.succeeded, try lists.render(&out, &.{}, model_list.unrefused, .{ .name = a, .generation = generation }));
 }

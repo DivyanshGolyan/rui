@@ -106,7 +106,7 @@ const LockResult = union(enum) {
     unusable: anyerror,
 };
 
-const Stage = enum { created, opened, checked };
+const Stage = enum { created, opened, checked, refused };
 fn noPauseHook(_: Stage) void {}
 var pause_hook: if (builtin.is_test) *const fn (Stage) void else void = if (builtin.is_test) noPauseHook else {};
 inline fn pauseAt(stage: Stage) void {
@@ -237,14 +237,21 @@ pub const Endpoint = struct {
     }
 };
 
-const claim_wait_ns = 100 * std.time.ns_per_ms;
+/// How long a claim waits out a holder of D's lock whose socket does not
+/// answer. A census, a starting Host's neighbour sweep and an occupancy probe
+/// each hold the lock for a few system calls; this covers a loaded machine
+/// descheduling one of them, and a starting Host reaching its bind.
+const silent_holder_patience_ns = 2 * std.time.ns_per_s;
 
 pub fn claim(io: std.Io, interface: Interface) error{ RuntimeDirectoryInUse, RuntimeDirectoryUnusable }!Endpoint {
-    const until = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + claim_wait_ns;
+    return claimUntil(io, interface, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + silent_holder_patience_ns);
+}
+
+fn claimUntil(io: std.Io, interface: Interface, until: i96) error{ RuntimeDirectoryInUse, RuntimeDirectoryUnusable }!Endpoint {
     while (true) {
         createDirectory(io, &interface) catch return error.RuntimeDirectoryUnusable;
         pauseAt(.created);
-        switch (lockVerified(io, interface.path())) {
+        const serving = switch (lockVerified(io, interface.path())) {
             .held => |value| {
                 var held = value;
                 if (c.futimens(held.dir.handle, null) != 0) {
@@ -254,12 +261,39 @@ pub fn claim(io: std.Io, interface: Interface) error{ RuntimeDirectoryInUse, Run
                 return .{ .io = io, .interface = interface, .held = held };
             },
             .unusable => return error.RuntimeDirectoryUnusable,
-            .busy, .absent => {
-                if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= until) return error.RuntimeDirectoryInUse;
-                std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch return error.RuntimeDirectoryInUse;
-            },
+            .busy => answers(&interface),
+            .absent => false,
+        };
+        pauseAt(.refused);
+        switch (afterRefusal(serving, std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, until)) {
+            .in_use => return error.RuntimeDirectoryInUse,
+            .retry => std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch return error.RuntimeDirectoryInUse,
         }
     }
+}
+
+/// A held lock proves only that something holds it (docs/contracts/host.md):
+/// only a socket that answers proves another Host serves D, so any other
+/// holder, or a D a sweep just removed, is retried until `until`.
+fn afterRefusal(serving: bool, now: i96, until: i96) enum { in_use, retry } {
+    return if (serving or now >= until) .in_use else .retry;
+}
+
+/// Nonblocking, as Linux blocks a connect to a full accept queue, and a full
+/// queue has a Host listening behind it all the same.
+fn answers(interface: *const Interface) bool {
+    var address: std.c.sockaddr.un = .{ .path = @splat(0) };
+    const named = std.fmt.bufPrint(&address.path, "{s}/{s}", .{ interface.path(), socket_name }) catch return false;
+    if (named.len == address.path.len) return false;
+    const fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+    if (c.fcntl(fd, c.F_SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return false;
+    if (c.fcntl(fd, c.F_SETFL, @as(c_int, c.O_NONBLOCK)) != 0) return false;
+    return switch (std.posix.errno(std.c.connect(fd, @ptrCast(&address), @sizeOf(std.c.sockaddr.un)))) {
+        .SUCCESS, .AGAIN, .INPROGRESS => true,
+        else => false,
+    };
 }
 
 fn createDirectory(io: std.Io, interface: *const Interface) !void {
@@ -488,7 +522,8 @@ fn ownershipRow(io: std.Io, derived: *const Interface, row: OwnershipRow, actor:
         try testing.expect(again == row.sighting or (row.sighting == .reclaimed and again == .vanished));
         return;
     }
-    var endpoint = claim(io, derived.*) catch |err| {
+    // Its patience spent, a claim refuses every holder it cannot outwait.
+    var endpoint = claimUntil(io, derived.*, 0) catch |err| {
         try testing.expectEqual(row.serves, .in_use);
         try testing.expectEqual(error.RuntimeDirectoryInUse, err);
         try testing.expectEqual(row.after, try leftIn(io, directory));
@@ -695,7 +730,10 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
 
     {
         var first = try claim(io, derived);
+        try testing.expectError(error.RuntimeDirectoryInUse, claimUntil(io, derived, 0));
+        var serving = try first.listen(.{});
         try testing.expectError(error.RuntimeDirectoryInUse, claim(io, derived));
+        serving.deinit(io);
         try first.retire();
         var configured_buffer: [Path.max_bytes]u8 = undefined;
         const configured = try Interface.within(root, try std.fmt.bufPrint(&configured_buffer, "{s}/configured", .{root}));
@@ -857,6 +895,59 @@ fn backdatePath(path: []const u8) !void {
     buffer[path.len] = 0;
     const epoch = [2]c.timespec{ .{ .tv_sec = 0, .tv_nsec = 0 }, .{ .tv_sec = 0, .tv_nsec = 0 } };
     if (c.utimensat(c.AT_FDCWD, buffer[0..path.len :0].ptr, &epoch, c.AT_SYMLINK_NOFOLLOW) != 0) return error.BackdateFailed;
+}
+
+test "SH-11 a claim waits out a lock holder that serves nothing and refuses one that serves" {
+    // #2831: a starting Host's neighbour sweep held a dead Host's directory
+    // lock past the claim's old 100 ms, and the Host that reopened its Store
+    // was refused as if another Host owned it.
+    for ([_]struct { serving: bool, now: i96, until: i96, after: @TypeOf(afterRefusal(false, 0, 0)) }{
+        .{ .serving = false, .now = 0, .until = 2, .after = .retry },
+        .{ .serving = false, .now = 1, .until = 2, .after = .retry },
+        .{ .serving = false, .now = 2, .until = 2, .after = .in_use },
+        .{ .serving = true, .now = 0, .until = 2, .after = .in_use },
+        .{ .serving = true, .now = 2, .until = 2, .after = .in_use },
+    }) |row| try testing.expectEqual(row.after, afterRefusal(row.serving, row.now, row.until));
+
+    const io = testing.io;
+    var runtime = try socket_fixture.Directory.init();
+    defer runtime.cleanup();
+    const root = runtime.root[0..runtime.root_len];
+    var directory_buffer: [Path.max_bytes]u8 = undefined;
+    const derived = try Interface.within(root, try std.fmt.bufPrint(&directory_buffer, "{s}/{s}", .{ root, "0123456789abcdef0123456789abcdef" }));
+    const Script = struct {
+        var holder: ?Holders = null;
+        var refusals: usize = 0;
+        fn hook(stage: Stage) void {
+            if (stage != .refused) return;
+            refusals += 1;
+            // The sweep finishes only after the claim has seen its lock, as a
+            // descheduled sweep does: it dissolves the dead endpoint.
+            var held = holder orelse return;
+            holder = null;
+            held.release(testing.io);
+            std.Io.Dir.cwd().deleteTree(testing.io, derived_path) catch unreachable;
+        }
+        var derived_path: []const u8 = "";
+    };
+    Script.derived_path = derived.path();
+    Script.holder = try arrange(io, derived.path(), .held_elsewhere, .absent, .socket, false);
+    pause_hook = Script.hook;
+    defer pause_hook = noPauseHook;
+    var endpoint = try claim(io, derived);
+    try testing.expect(Script.refusals >= 1);
+    var listener = try endpoint.listen(.{});
+    listener.deinit(io);
+    try endpoint.retire();
+    try testing.expectEqual(Left{ .directory = false }, try leftIn(io, derived.path()));
+
+    // Probes nobody accepts fill a small queue; a full queue never blocks the claim.
+    var first = try claim(io, derived);
+    defer first.retire() catch {};
+    var full = try first.listen(.{ .kernel_backlog = 1 });
+    defer full.deinit(io);
+    for (0..8) |_| _ = answers(&derived);
+    try testing.expectError(error.RuntimeDirectoryInUse, claimUntil(io, derived, 0));
 }
 
 test "SH-121 no OS temp cleaner's rules remove a node of a live endpoint" {

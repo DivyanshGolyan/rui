@@ -20,6 +20,8 @@ pub const Lease = struct {
     owner: Owner,
     lock: std.Io.File,
     record: Record,
+    /// The signed-in account's email from the ID token, empty when the token names none.
+    email: policy.Email = .{},
 
     pub fn release(self: *Lease) void {
         self.record.wipe();
@@ -33,6 +35,18 @@ pub const Lease = struct {
         hash.update(&.{@intFromBool(self.record.fedramp)});
         hash.update(self.record.account_id.slice());
         return hash.finalResult();
+    }
+
+    /// The signed-in account's email, empty when the ID token names none.
+    pub fn accountEmail(self: *const Lease) []const u8 {
+        return self.email.slice();
+    }
+
+    // Read at acquisition, where the claim scratch is, so a lease names its account without a second decode.
+    fn readAccount(self: *Lease, admission: Admission) void {
+        policy.emailOf(self.record.id_token.slice(), admission.claims, &self.email) catch {
+            self.email = .{};
+        };
     }
 
     fn select(self: *const Lease, admission: Admission) !policy.Selection {
@@ -86,6 +100,7 @@ pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, adm
     }
     errdefer destination.release();
     try destination.launchCheck(admission);
+    destination.readAccount(admission);
 }
 
 pub fn loadInto(path: []const u8, destination: *Record, scratch: *Scratch) !void {

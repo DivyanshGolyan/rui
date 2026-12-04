@@ -25,11 +25,11 @@ Each is an invariant in `MysqlOwnership.tla`. The harm is what a user would see 
 python3 tests/formal/check.py --trace
 ```
 
-It needs Java 11 or later and downloads TLC 1.7.4 once (SHA-256 pinned, cached in `~/.cache/rui`; set `TLA2TOOLS` to a local jar offline). It takes about ten seconds. CI runs the same check in the policy job (`tests/ci/test_formal_models.py`) whenever `tests/formal/` changes.
+It needs Java 11 or later and fetches TLC 1.7.4 once (SHA-256 pinned, cached in `~/.cache/rui`; set `TLA2TOOLS` to a local jar offline). CI runs it on changes under `tests/formal/` (see `tests/ci/test_formal_models.py`).
 
-It checks two configs. `ExactLock.cfg` assumes `GET_LOCK` excludes every other live session, as on one MySQL server; all five rules must hold. `AdvisoryLock.cfg` lets the lock stop excluding a live session (a proxy or cluster route that reaches a server without it), because the contract says `GET_LOCK` "only refuses early" and the epoch fence owns the Store; there `SavedOnce`, `SavedMeansSaved` and `OnlyLatestOwnerWrites` must still hold, and `RerunOnlyUnsaved` is a known finding (below). Three mutation switches (`BreakFenceEpoch`, `BreakLockWait`, `BreakSettleEpoch`) each remove one guard the code has and must make a named rule fail, so the rules are known to be able to fail.
+It checks two configs. `ExactLock.cfg` assumes `GET_LOCK` excludes every other live session, as on one MySQL server; all five rules must hold. `AdvisoryLock.cfg` lets the lock stop excluding a live session (a proxy or cluster route), because the contract says `GET_LOCK` "only refuses early" and the epoch fence owns the Store; there `SavedOnce`, `SavedMeansSaved` and `OnlyLatestOwnerWrites` must still hold, and `RerunOnlyUnsaved` is a known finding (below). The mutation switches `BreakFenceEpoch`, `BreakLockWait` and `BreakSettleEpoch` each remove one guard; `MUTATIONS` in `tests/formal/check.py` lists which rule each must break.
 
-Read every result, passing or failing, with the pstack `/statechart` skill: give it the spec, one of the configs and `tests/formal/mysql_ownership/view.mjs` as the view. It prints each broken rule's shortest path in plain words and, when the model is small enough, draws the chart.
+Read every result, passing or failing, with the pstack `/statechart` skill: give it the spec, one of the configs and `tests/formal/mysql_ownership/view.mjs` as the view.
 
 ## Does my change touch it?
 
@@ -49,7 +49,7 @@ Sync commit: `bc45dd3` (main, 2026-11-16).
 
 Run `git diff bc45dd3 -- src/store/engine/Mysql.zig src/store/engine/mysql_open.zig src/store/Store.zig` and look for changes to the functions above. A change that leaves what each action does and what it treats as one step unchanged needs no model edit. Otherwise change the model first, run the check, then the code.
 
-Modelling choices to keep in mind: one batch is one message (fence, writes, COMMIT), so a loss before COMMIT has no server effect; a message the server holds runs whole or stops at the fence's guard; reconnect retries are folded into `MaxLosses`; reads after COMMIT, ids and the dispatch survey are left out. Bounds: two Hosts, three batches, at most two connection losses and six server sessions.
+Modelling choices: one batch is one message (fence, writes, COMMIT), so a loss before COMMIT has no server effect; a message the server holds runs whole or stops at the fence's guard; reconnect retries are folded into `MaxLosses`; reads after COMMIT, ids and the dispatch survey are left out. Bounds: two Hosts, three batches, at most two connection losses and six server sessions.
 
 ## A violation: bug or modelling error?
 
@@ -57,7 +57,7 @@ Turn the path into the code's steps, one action per step, and replay it against 
 
 ## Changing the model on purpose
 
-Keep each action pointing at code a reviewer can open, and one indivisible step per action. A new guard gets a `Break...` switch and a row in `MUTATIONS` in `tests/formal/check.py`. When a known finding is fixed, the check fails asking you to move that rule into the config's holding list. Move the sync commit forward only after confirming the table above describes the code at the new commit.
+Keep each action pointing at code a reviewer can open, and one indivisible step per action. A new guard gets a `Break...` switch and a row in `MUTATIONS`. When a known finding is fixed, the check fails asking you to move that rule into the config's holding list. Move the sync commit forward only after confirming the table above describes the code at the new commit.
 
 ## Known finding
 

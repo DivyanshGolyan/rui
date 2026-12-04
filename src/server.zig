@@ -138,6 +138,86 @@ const StopSignals = struct {
     }
 };
 
+fn armShutdownAlarm() void {
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.ALRM, &default, null);
+    _ = std.c.alarm(product_defaults.host_shutdown_seconds);
+}
+
+pub const StartupLifetime = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    closed: std.atomic.Value(bool) = .init(false),
+    deadline_armed: std.atomic.Value(bool) = .init(false),
+    lifetime: host_settings.Interface.Lifetime = .detached,
+    thread: ?std.Thread = null,
+
+    pub fn start(self: *StartupLifetime, lifetime: host_settings.Interface.Lifetime) !void {
+        self.* = .{ .lifetime = lifetime };
+        child_exit_wake.install();
+        StopSignals.install();
+        errdefer {
+            StopSignals.restore();
+            child_exit_wake.restore();
+        }
+        if (lifetime == .stdin) {
+            self.observe(0);
+            if (!self.closed.load(.acquire)) self.thread = try std.Thread.spawn(.{}, watch, .{self});
+        }
+    }
+
+    pub fn cancellation(_: *StartupLifetime) *const std.atomic.Value(bool) {
+        return &StopSignals.asked;
+    }
+
+    fn watch(self: *StartupLifetime) void {
+        while (!self.stop.load(.acquire) and !self.closed.load(.acquire)) self.observe(25);
+    }
+
+    fn observe(self: *StartupLifetime, timeout: c_int) void {
+        var pollfd: std.c.pollfd = .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 };
+        if (std.c.poll(@as(*[1]std.c.pollfd, &pollfd), 1, timeout) <= 0 or pollfd.revents == 0) return;
+        var bytes: [256]u8 = undefined;
+        const count = std.c.read(0, &bytes, bytes.len);
+        if (count > 0 or (count < 0 and std.posix.errno(count) == .INTR)) return;
+        self.closed.store(true, .release);
+        self.armShutdownDeadline();
+        StopSignals.handle(.HUP);
+    }
+
+    fn armShutdownDeadline(self: *StartupLifetime) void {
+        if (self.lifetime != .stdin or self.deadline_armed.swap(true, .acq_rel)) return;
+        armShutdownAlarm();
+    }
+
+    pub fn deinit(self: *StartupLifetime) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| thread.join();
+        StopSignals.restore();
+        child_exit_wake.restore();
+    }
+};
+
+test "stdin lifetime arms one deadline across repeated stop requests" {
+    const pid = std.c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        var detached: StartupLifetime = .{};
+        detached.armShutdownDeadline();
+        if (std.c.alarm(0) != 0) std.c._exit(1);
+        var lifetime: StartupLifetime = .{ .lifetime = .stdin };
+        lifetime.armShutdownDeadline();
+        const first = std.c.alarm(3);
+        if (first == 0 or first > product_defaults.host_shutdown_seconds) std.c._exit(2);
+        lifetime.armShutdownDeadline();
+        const remaining = std.c.alarm(0);
+        if (remaining == 0 or remaining > 3) std.c._exit(3);
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    try std.testing.expectEqual(@as(c_int, 0), status);
+}
+
 const Intake = struct {
     facts: Facts,
     replies: *Replies,
@@ -151,9 +231,7 @@ const Intake = struct {
     workers: [2]Worker = undefined,
     threads: [2]std.Thread = undefined,
     started: usize = 0,
-    stdin: ?std.posix.fd_t = null,
-    lifetime: host_settings.Interface.Lifetime = .detached,
-    deadline_armed: bool = false,
+    lifetime: ?*StartupLifetime = null,
     lines: line_intake.Pool = .{},
 
     const Facts = struct {
@@ -706,25 +784,6 @@ const Intake = struct {
         }
     }
 
-    fn readStdin(self: *Intake) void {
-        var bytes: [256]u8 = undefined;
-        const count = std.c.read(self.stdin.?, &bytes, bytes.len);
-        if (count > 0) return;
-        if (count < 0 and std.posix.errno(count) == .INTR) return;
-        self.stdin = null;
-        self.probes.traceSubject("launch_stdin_closed", "host", "launch");
-        self.armShutdownDeadline();
-        _ = self.lifecycle.stopAsked();
-    }
-
-    fn armShutdownDeadline(self: *Intake) void {
-        if (self.lifetime != .stdin or self.deadline_armed) return;
-        self.deadline_armed = true;
-        const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        std.posix.sigaction(.ALRM, &default, null);
-        _ = std.c.alarm(product_defaults.host_shutdown_seconds);
-    }
-
     fn serveLineWake(self: *Intake) void {
         var bytes: [256]u8 = undefined;
         var woke = false;
@@ -750,7 +809,7 @@ const Intake = struct {
             self.serveLineWake();
             StopSignals.apply(self.lifecycle);
             if (self.lifecycle.stopping()) {
-                self.armShutdownDeadline();
+                if (self.lifetime) |lifetime| lifetime.armShutdownDeadline();
                 for (self.exchanges.items) |exchange| exchange.retireUnhanded();
             }
             self.serviceWorkers();
@@ -813,7 +872,6 @@ const Intake = struct {
             const lines_base = self.polls.items.len;
             try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
             const lines_end = self.polls.items.len;
-            try self.polls.append(self.facts.allocator, .{ .fd = self.stdin orelse -1, .events = std.posix.POLL.IN, .revents = 0 });
             self.serviceWorkers();
             for (self.exchanges.items) |exchange| {
                 if (exchange.state == .working) continue;
@@ -826,7 +884,6 @@ const Intake = struct {
             const count = std.c.poll(self.polls.items.ptr, @intCast(self.polls.items.len), wait_ms);
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
             self.lines.service(self.polls.items[lines_base..lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
-            if (self.polls.items[self.polls.items.len - 1].revents != 0) self.readStdin();
             for (self.exchanges.items, self.polls.items[2..][0..self.exchanges.items.len]) |exchange, poll| {
                 if (poll.revents == 0) continue;
                 switch (exchange.state) {
@@ -969,7 +1026,7 @@ fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement) !void {
     requirement.total = try std.math.add(usize, requirement.total, sockets);
 }
 
-noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?std.posix.fd_t) !void {
+noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
     var arena: std.heap.ArenaAllocator = .init(scratch);
     defer arena.deinit();
     var saved = try storage.readHostToolSet(arena.allocator());
@@ -988,6 +1045,7 @@ pub noinline fn serve(
     connected: *const providers.Connected,
     tuning: Tuning,
     failure: *?start_report.Failure,
+    startup_lifetime: *StartupLifetime,
 ) !void {
     failure.* = null;
     const settings = prepared.get();
@@ -999,10 +1057,6 @@ pub noinline fn serve(
     var connections = try server_mcp_settings.Connections.init(allocator, settings);
     defer connections.deinit();
     const mcp_servers = connections.servers;
-    child_exit_wake.install();
-    defer child_exit_wake.restore();
-    StopSignals.install();
-    defer StopSignals.restore();
     var descriptor_observation = try descriptor_limit.observe(io);
     var descriptor_requirement = try descriptor_capacity.calculate(
         descriptor_observation.open_descriptors,
@@ -1127,6 +1181,7 @@ pub noinline fn serve(
         &diagnostics,
         diagnostic_open_error,
         &readiness_owned,
+        startup_lifetime,
     ));
 }
 
@@ -1201,8 +1256,9 @@ fn serveOpened(
     diagnostics: *?HostDiagnostics,
     diagnostic_open_error: ?anyerror,
     readiness_owned: *bool,
+    startup_lifetime: *StartupLifetime,
 ) !void {
-    if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, if (settings.interface.lifetime.value == .stdin) 0 else null);
+    if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, startup_lifetime.cancellation());
     try storage.validateRetryWaits(limits.retry_waits_ms);
     try lease.prepareForServing(hooks.fails(.startup_cleanup));
     host_endpoint.sweepNeighbors(allocator, endpoint);
@@ -1275,6 +1331,7 @@ fn serveOpened(
     var model_lists: ModelLists = .init(io, allocator, served, settings.connections.entries);
     defer model_lists.deinit();
     var usage: ConnectionUsage = .init(io);
+    var usage_asks: @import("UsageAsks.zig") = .{};
     const replies_shared: server_replies.Shared = .{
         .io = io,
         .allocator = allocator,
@@ -1285,6 +1342,7 @@ fn serveOpened(
         .retention = &retention,
         .model_lists = &model_lists,
         .usage = &usage,
+        .usage_asks = &usage_asks,
         .scratch_used = &scratch_used,
         .environments = environments,
     };
@@ -1306,8 +1364,7 @@ fn serveOpened(
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
-    intake.lifetime = settings.interface.lifetime.value;
-    if (intake.lifetime == .stdin) intake.stdin = 0;
+    intake.lifetime = startup_lifetime;
     StopSignals.attach(intake.wake[1]);
     defer StopSignals.detach();
     if (comptime test_pause.enabled) if (pause_adapter) |adapter| try adapter.waitStart();
@@ -1321,6 +1378,7 @@ fn serveOpened(
         .retention = &retention,
         .model_lists = &model_lists,
         .usage = &usage,
+        .usage_asks = &usage_asks,
         .environments = environments,
         .allowance_diagnostic = &allowance_diagnostic,
         .github_environment = github_environment,
@@ -1579,6 +1637,7 @@ const Route = enum {
     session_stop,
     session_archive,
     session_pin,
+    session_retry,
     model_interruption,
     permission_decision,
     action_background,
@@ -1641,6 +1700,7 @@ test "command route projection preserves control classification" {
             .session_stop => .session_stop,
             .session_archive => .session_archive,
             .session_pin => .session_pin,
+            .session_retry => .session_retry,
             .model_interruption => .model_interruption,
             .permission_decision => .permission_decision,
             .action_background => .action_background,
@@ -1649,7 +1709,7 @@ test "command route projection preserves control classification" {
         };
         try std.testing.expectEqual(expected, comptime route.commandKind());
         const expected_control = switch (route) {
-            .host_stop, .host_pause, .tools_reload, .unsupported_control, .session_stop, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop => true,
+            .host_stop, .host_pause, .tools_reload, .unsupported_control, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => true,
             else => false,
         };
         try std.testing.expectEqual(expected_control, route.isControl());
@@ -2356,14 +2416,14 @@ test "message observation renders Host state binding live work and persistent re
     } } };
     try observation.target.set("s");
     const message = &observation.kind.message.?;
-    try Expect.rendered(&observation, accepted ++ "queued\"" ++ input ++ queue ++ ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"10\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null}}}}");
+    try Expect.rendered(&observation, accepted ++ "queued\"" ++ input ++ queue ++ ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"10\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}");
     message.work = .{ .state = .{ .approval = .{ .since = 10 } }, .first_action = 7 };
-    try Expect.rendered(&observation, accepted ++ "waiting_for_permission\"" ++ input ++ queue ++ ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"10\"},\"first_action\":\"7\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null}}}}");
+    try Expect.rendered(&observation, accepted ++ "waiting_for_permission\"" ++ input ++ queue ++ ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"10\"},\"first_action\":\"7\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}");
     message.queue.?.state = .{ .processing = bound };
     message.work = .{ .state = .{ .working = .{ .since = 10 } } };
     message.recovery.count = 1;
     message.recovery.calls[0] = .{ .action_id = 8, .operation_id = 3, .call = 1, .at = 12 };
-    try Expect.rendered(&observation, accepted ++ "processing\"" ++ input ++ queue ++ binding ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"10\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null}}" ++ recovery ++ "}}");
+    try Expect.rendered(&observation, accepted ++ "processing\"" ++ input ++ queue ++ binding ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"10\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" ++ recovery ++ "}}");
     message.queue.?.state = .{ .completed = .{ .binding = bound, .answer = .{ .length = 6, .digest = @splat(0xff) } } };
     try Expect.rendered(&observation, accepted ++ "completed\"" ++ input ++ queue ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"text\",\"bytes\":\"6\",\"sha256\":\"" ++ full_digest ++ "\"}}" ++ recovery ++ "}}");
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
@@ -2493,7 +2553,7 @@ test "Message observation work and recovery fit their exchange-owned response bo
         } },
         .queue = .{ .admission_id = max, .state = .{ .processing = .{ .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
         .admitted_at = max,
-        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max } },
+        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
     } } };
     try observation.target.set(&escaped_session);
     observation.kind.message.?.recovery.count = protocol.message_recovery_limit;
@@ -2729,6 +2789,7 @@ test "retired reserved exchanges cannot block their successors while workers are
                 .session_stop => "control/session-stop",
                 .session_archive => "control/session-archive",
                 .session_pin => "control/session-pin",
+                .session_retry => "control/session-retry",
                 .model_interruption => "control/model-interruption",
                 .permission_decision => "control/permission-decision",
                 .action_background => "control/action-background",
@@ -3163,17 +3224,12 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     _ = host.lifecycle.advance(.stopping);
                     var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
                     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
-                    intake.lifetime = lifetime;
-                    intake.deadline_armed = true;
+                    var startup_lifetime: StartupLifetime = .{ .lifetime = lifetime, .deadline_armed = .init(true) };
+                    intake.lifetime = &startup_lifetime;
                     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
                     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &intake.wake));
                     try setNonblocking(intake.wake[0]);
                     defer intake.deinit();
-                    var stdin: [2]c_int = undefined;
-                    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stdin));
-                    defer _ = std.c.close(stdin[0]);
-                    _ = std.c.close(stdin[1]);
-                    intake.stdin = stdin[0];
                     var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
                     var open = true;
                     defer if (open) listener.deinit(io);
@@ -4611,7 +4667,7 @@ test "mutation decoder preserves base bytes and the entire command domain" {
     try std.testing.expectEqualSlices(u8, &frozen_probe.finalResult(), &version_probe.finalResult());
     var covered: u16 = 0;
     inline for (comptime std.meta.tags(command_spec.CommandKind)) |kind| {
-        if (comptime kind == .action_stop) continue;
+        if (comptime kind == .action_stop or kind == .session_retry) continue;
         covered |= @as(u16, 1) << @backingInt(kind);
         const render = host_reply.renderMutationReply(kind);
         const Result = @typeInfo(@TypeOf(render)).@"fn".param_types[2].?;
@@ -4706,7 +4762,7 @@ test "mutation decoder preserves base bytes and the entire command domain" {
             try MutationWitness.observe(&hash, response.slice(), 200, "", binding);
         }
         const expected = switch (kind) {
-            .action_stop => continue,
+            .action_stop, .session_retry => continue,
             .configure => "8da0e11a8f7ba497ce790c1d875353fa426913b507bdfaf3168f1b928519b3fb",
             .message => "28e8bdbb373d38e429aac2b7d3b92ff519585f7f3fcb0ed0df1706197fa38c2b",
             .session_stop => "a98107ee7efe29d5c2480097568daa514649c76e9c7c1cc740ed5fbc697cbc90",
@@ -4941,7 +4997,7 @@ const ReplyDomainWitness = struct {
         @setEvalBranchQuota(20_000);
         var lines = std.mem.splitScalar(u8, fixture, '\n');
         inline for (comptime std.meta.tags(command_spec.CommandKind)) |kind| {
-            if (comptime kind == .action_stop) continue;
+            if (comptime kind == .action_stop or kind == .session_retry) continue;
             const render = host_reply.renderMutationReply(kind);
             const Result = @typeInfo(@TypeOf(render)).@"fn".param_types[2].?;
             const rejected: Result = if (kind == .message)
@@ -4985,7 +5041,7 @@ const ReplyDomainWitness = struct {
                     .model_interruption => ",\"interruption_target\":{\"session\":\"k7m2qx\",\"turn\":\"3\",\"operation\":\"7\"}",
                     .permission_decision => ",\"permission_target\":{\"action\":\"29\",\"decision\":\"allow_once\"}",
                     .action_background => ",\"action_target\":{\"action\":\"29\"},\"action_selection\":{\"kind\":\"background\",\"position\":\"31\"}",
-                    .action_stop => ",\"action_target\":{\"action\":\"29\"},\"resolution_position\":\"31\"",
+                    .action_stop, .session_retry => unreachable,
                 } else switch (kind) {
                     .message => ",\"state\":\"rejected\"",
                     .model_interruption => ",\"interruption_target\":{\"session\":\"k7m2qx\",\"turn\":\"0\",\"operation\":\"0\"}",
@@ -5032,6 +5088,32 @@ test "reply decoder requires the served work fields and closed enums" {
         const changed = try std.mem.replaceOwned(u8, std.testing.allocator, body, edit.before, edit.after);
         defer std.testing.allocator.free(changed);
         try std.testing.expect(ReplyDomainWitness.observation(changed) != 'a');
+    }
+}
+
+test "Session retry receipt confirms the offered failure and distinguishes replay" {
+    const reply = @import("protocol_reply.zig");
+    const offer: u64 = 9007199254740993;
+    const target: reply.MutationTarget = .{ .session_retry = .{ .retry_offer = offer } };
+    const session = MutationWitness.session;
+    for ([_]bool{ false, true }) |replayed| {
+        const results = [_]host_reply.MutationResult(.session_retry){
+            .{ .accepted = .{ .replayed = replayed, .retry_offer = offer } },
+            .{ .rejected = .{ .replayed = replayed, .code = .retry_unavailable } },
+        };
+        for (results) |result| {
+            var bytes: protocol.ResponseBuffer = .{};
+            try bytes.render(host_reply.renderMutationReply(.session_retry), .{ @as([]const u8, session), result });
+            const wire: reply.CommandReply = .{ .status = 200, .body = bytes.slice() };
+            const answer = try reply.decodeMutationReply(wire, session, target).answer;
+            try std.testing.expectEqual(replayed, answer.replayed);
+            if (result == .accepted) {
+                try std.testing.expectEqual(offer, answer.result.accepted.session_retry.retry_offer);
+                const other: reply.MutationTarget = .{ .session_retry = .{ .retry_offer = offer + 1 } };
+                try std.testing.expectError(error.RequestBindingMismatch, reply.decodeMutationReply(wire, session, other).answer);
+            } else try std.testing.expectEqualStrings("retry_unavailable", answer.result.rejected.slice());
+            try std.testing.expectError(error.RequestBindingMismatch, reply.decodeMutationReply(wire, "p9q8rs", target).answer);
+        }
     }
 }
 

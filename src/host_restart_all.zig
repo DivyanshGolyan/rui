@@ -221,7 +221,7 @@ fn storeState(init: std.process.Init, allocator: std.mem.Allocator, options: Opt
     defer allocator.free(actual);
     const selected_is_self = std.mem.eql(u8, actual, try @import("self_executable.zig").path(init.io));
     if (!activation.startHandoverEligible(observation.managed.observed.foreign, observation.managed.version.order(target.version), selected_is_self)) {
-        return .{ .outcome = .{ .unsupported = .not_start_eligible } };
+        return .{ .outcome = .{ .unsupported = .of(.not_start_eligible) } };
     }
     return .{ .outcome = HostLifecycle.activate(init, allocator, &observation, .same, target.build, target.version, options.cancellation, options.progress) };
 }
