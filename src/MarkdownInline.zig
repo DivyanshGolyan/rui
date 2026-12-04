@@ -1,0 +1,308 @@
+const std = @import("std");
+const Backticks = @import("MarkdownCode.zig");
+const Inline = @This();
+
+pub const limit = 256;
+
+const Emphasis = struct {
+    marker: u8,
+    left: u8,
+    width: u3 = 1,
+    closer: u3 = 0,
+    opening: bool = true,
+
+    fn closes(self: Emphasis, following: u8) bool {
+        if (self.closer != self.width) return false;
+        if (self.marker == '*') return self.width != 3 or leftFlanking(following, self.left);
+        return !std.ascii.isWhitespace(self.left) and underscoreBoundary(following);
+    }
+};
+
+run: union(enum) { prose, emphasis: Emphasis, code } = .prose,
+retention: enum { candidate, literal } = .candidate,
+ticks: Backticks = .{},
+code_start: usize = 0,
+previous: u8 = ' ',
+escape_next: bool = false,
+literal_run: ?u8 = null,
+
+pub const Input = union(enum) {
+    byte: Byte,
+    literal_byte: u8,
+    reset_context: u8,
+    label_neighbor: LabelNeighbor,
+    span_end: Boundary,
+};
+
+const Boundary = enum { prose, label };
+const LabelNeighbor = enum(u8) { bang = '!', bracket = '[', alt_end = ']' };
+const Byte = struct { value: u8, literal_ticks: bool };
+const Code = struct { start: usize, width: usize };
+const Replay = struct { end_of_opener: usize, emit_prefix: bool };
+
+pub const Effect = union(enum) {
+    done,
+    prose,
+    label_opener,
+    text,
+    append,
+    overflow,
+    reject_run,
+    emit_literal,
+    emit_unmatched_emphasis,
+    render_emphasis: u3,
+    render_code: usize,
+    mark_code: Code,
+    replay_code: Replay,
+    replay_links: u3,
+};
+
+pub const Step = struct {
+    effect: Effect,
+    again: bool = false,
+};
+
+/// Consume only the idle transition that hands an ordinary byte back to prose.
+pub inline fn plainByte(self: *Inline, byte: u8) bool {
+    if (self.run != .prose or self.escape_next or self.literal_run != null) return false;
+    switch (byte) {
+        '\\', '*', '_', '`' => return false,
+        else => {
+            self.previous = byte;
+            return true;
+        },
+    }
+}
+
+/// A retry settles retained bytes before the same input is observed again.
+pub inline fn step(self: *Inline, input: Input, span: []const u8) Step {
+    switch (input) {
+        .byte => |byte| return self.push(byte, span.len),
+        .literal_byte => |byte| self.previous = byte,
+        .reset_context => |previous| {
+            self.previous = previous;
+            self.escape_next = false;
+            self.literal_run = null;
+        },
+        .label_neighbor => |neighbor| {
+            if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
+            if (neighbor != .alt_end and (self.escape_next or self.ticks.active())) return .{ .effect = .done };
+            if (self.closeEmphasisBefore(@backingInt(neighbor))) |effect| return .{ .effect = effect, .again = true };
+            if (neighbor != .alt_end) return .{ .effect = .label_opener };
+            if (self.run == .emphasis) self.run.emphasis.closer = 0;
+        },
+        .span_end => |boundary| return self.endSpan(boundary, span),
+    }
+    return .{ .effect = .done };
+}
+
+fn push(self: *Inline, input: Byte, retained: usize) Step {
+    const byte = input.value;
+    if (byte != '`') {
+        if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
+    }
+    if (self.closeEmphasisBefore(byte)) |effect| return .{ .effect = effect, .again = true };
+    if (self.run == .emphasis and byte != self.run.emphasis.marker) {
+        const emphasis = &self.run.emphasis;
+        emphasis.closer = 0;
+        if (emphasis.opening and (emphasis.marker == '_' or emphasis.width == 3) and !leftFlanking(emphasis.left, byte)) {
+            self.clearRun();
+            return .{ .effect = .emit_literal, .again = true };
+        }
+    }
+
+    const previous = self.previous;
+    self.previous = byte;
+    if (self.literal_run) |marker| {
+        if (byte == marker) return .{ .effect = .text };
+        self.literal_run = null;
+    }
+
+    const escaped = self.escapedBy(byte);
+    const tick = byte == '`' and !input.literal_ticks;
+    if (self.run == .prose) {
+        if (escaped or byte == '\\') return .{ .effect = .text };
+        if (byte == '_' and !underscoreBoundary(previous)) {
+            self.literal_run = '_';
+            return .{ .effect = .text };
+        }
+        if (byte == '*' or byte == '_') {
+            self.run = .{ .emphasis = .{ .marker = byte, .left = previous } };
+        } else if (tick) {
+            self.run = .code;
+            self.ticks.tick();
+        } else return .{ .effect = .prose };
+        return .{ .effect = .append };
+    }
+
+    if (self.run == .emphasis) {
+        const emphasis = &self.run.emphasis;
+        if (escaped) emphasis.closer = 0;
+        if (emphasis.opening and byte == emphasis.marker) {
+            if (emphasis.width == 3) return .{ .effect = self.rejectRun(byte) };
+            emphasis.width += 1;
+            return .{ .effect = .append };
+        }
+        emphasis.opening = false;
+        if (!escaped and !self.ticks.active() and byte == emphasis.marker) {
+            if (emphasis.closer == 0) emphasis.left = previous;
+            emphasis.closer = @min(emphasis.closer + 1, 4);
+            if (emphasis.marker == '*' and emphasis.closer > emphasis.width) return .{ .effect = self.rejectRun(byte) };
+        }
+    }
+    if (!escaped and tick) {
+        if (!self.ticks.active()) self.code_start = retained;
+        self.ticks.tick();
+    }
+    if (self.retention == .literal) return .{ .effect = .text };
+    if (retained < limit) return .{ .effect = .append };
+    self.retention = .literal;
+    return .{ .effect = .overflow };
+}
+
+fn escapedBy(self: *Inline, byte: u8) bool {
+    const active = self.run != .code and !self.ticks.active();
+    const escaped = active and self.escape_next;
+    self.escape_next = active and !escaped and byte == '\\';
+    return escaped;
+}
+
+fn endTicks(self: *Inline) ?Effect {
+    if (self.run == .code and self.ticks.width == 0 and self.ticks.run > limit) {
+        self.clearRun();
+        return .emit_literal;
+    }
+    if (!self.ticks.endRun()) return null;
+    if (self.run == .code) return self.complete(.{ .render_code = self.ticks.width });
+    const code: Code = .{ .start = self.code_start, .width = self.ticks.width };
+    self.ticks = .{};
+    return if (self.retention == .candidate) .{ .mark_code = code } else null;
+}
+
+fn closeEmphasisBefore(self: *Inline, following: u8) ?Effect {
+    if (self.run != .emphasis) return null;
+    const emphasis = self.run.emphasis;
+    if (following == emphasis.marker or !emphasis.closes(following)) return null;
+    return self.complete(.{ .render_emphasis = emphasis.width });
+}
+
+fn recoverLinks(self: *Inline, span: []const u8) ?Effect {
+    if (self.run == .emphasis and self.retention == .candidate) {
+        const width = self.run.emphasis.width;
+        if (span.len > width and std.mem.indexOfAny(u8, span[width..], "[<") != null) {
+            self.clearRun();
+            self.previous = span[width - 1];
+            return .{ .replay_links = width };
+        }
+    }
+    return null;
+}
+
+fn endSpan(self: *Inline, boundary: Boundary, span: []const u8) Step {
+    if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
+    if (self.ticks.active() and self.retention == .candidate) {
+        const replay: Replay = .{ .end_of_opener = self.code_start + self.ticks.width, .emit_prefix = self.run == .code };
+        if (replay.emit_prefix) self.clearRun() else self.ticks = .{};
+        self.previous = '`';
+        return .{ .effect = .{ .replay_code = replay }, .again = true };
+    }
+    if (self.closeEmphasisBefore(' ')) |effect| return .{ .effect = effect };
+    if (boundary == .prose) {
+        if (self.recoverLinks(span)) |effect| return .{ .effect = effect, .again = true };
+    }
+    const effect: Effect = if (self.run == .emphasis and self.retention == .candidate) .emit_unmatched_emphasis else .emit_literal;
+    self.clearRun();
+    return .{ .effect = effect };
+}
+
+/// An unmatched tick run in retained replay is consumed whole as prose.
+pub fn literalTicks(self: Inline, suffix: []const u8) usize {
+    if (suffix[0] != '`' or self.escape_next or self.ticks.active() or Backticks.matchingEnd(suffix) != null) return 0;
+    return Backticks.runWidth(suffix);
+}
+
+fn complete(self: *Inline, effect: Effect) Effect {
+    const retained = self.retention == .candidate;
+    self.clearRun();
+    return if (retained) effect else .emit_literal;
+}
+
+fn rejectRun(self: *Inline, marker: u8) Effect {
+    self.clearRun();
+    self.literal_run = marker;
+    return .reject_run;
+}
+
+fn clearRun(self: *Inline) void {
+    self.* = .{ .previous = self.previous, .literal_run = self.literal_run };
+}
+
+// The bounded renderer classifies ASCII neighbors and treats UTF-8 as text.
+fn leftFlanking(previous: u8, following: u8) bool {
+    return !std.ascii.isWhitespace(following) and
+        (!std.ascii.isPunctuation(following) or underscoreBoundary(previous));
+}
+
+fn underscoreBoundary(byte: u8) bool {
+    return std.ascii.isWhitespace(byte) or std.ascii.isPunctuation(byte);
+}
+
+fn expectBytes(self: *Inline, bytes: []const u8, expected: Effect) !void {
+    for (bytes, 0..) |byte, index| {
+        const input: Input = .{ .byte = .{ .value = byte, .literal_ticks = false } };
+        try std.testing.expectEqual(Step{ .effect = expected }, self.step(input, bytes[0..index]));
+    }
+}
+
+test "matching widths settle at the retained bound and stream beyond it" {
+    for ("*_`") |marker| {
+        const widest: usize = if (marker == '`') (limit - 1) / 2 else 3;
+        for (1..widest + 1) |width| {
+            for ([_]bool{ false, true }) |overflow| {
+                var source: [limit + 1]u8 = @splat('a');
+                const bytes = source[0..if (overflow) limit + 1 else limit];
+                @memset(bytes[0..width], marker);
+                @memset(bytes[bytes.len - width ..], marker);
+                var state: Inline = .{};
+                try expectBytes(&state, bytes[0..limit], .append);
+                if (overflow) {
+                    const input: Input = .{ .byte = .{ .value = marker, .literal_ticks = false } };
+                    try std.testing.expectEqualDeep(Step{ .effect = .overflow }, state.step(input, bytes[0..limit]));
+                }
+                const retained = if (overflow) "" else bytes;
+                const effect: Effect = if (overflow) .emit_literal else if (marker == '`')
+                    .{ .render_code = width }
+                else
+                    .{ .render_emphasis = @intCast(width) };
+                try std.testing.expectEqualDeep(Step{ .effect = effect, .again = marker == '`' }, state.step(.{ .span_end = .prose }, retained));
+                const next: Input = .{ .byte = .{ .value = '[', .literal_ticks = false } };
+                try std.testing.expectEqualDeep(Step{ .effect = .prose }, state.step(next, ""));
+            }
+        }
+    }
+}
+
+test "the byte following a delimiter can render a span before link or image parsing" {
+    var state: Inline = .{};
+    try expectBytes(&state, "_a\\_b_", .append);
+    try std.testing.expectEqualDeep(Step{ .effect = .{ .render_emphasis = 1 }, .again = true }, state.step(.{ .label_neighbor = .bang }, "_a\\_b_"));
+    try std.testing.expectEqualDeep(Step{ .effect = .label_opener }, state.step(.{ .label_neighbor = .bang }, ""));
+
+    const slash: Input = .{ .byte = .{ .value = '\\', .literal_ticks = false } };
+    try std.testing.expectEqualDeep(Step{ .effect = .text }, state.step(slash, ""));
+    try std.testing.expectEqualDeep(Step{ .effect = .done }, state.step(.{ .label_neighbor = .bang }, ""));
+    const bang: Input = .{ .byte = .{ .value = '!', .literal_ticks = false } };
+    try std.testing.expectEqualDeep(Step{ .effect = .text }, state.step(bang, ""));
+}
+
+test "end of prose retries link recovery after replay exposes a candidate" {
+    const bytes = "` _x [ok](/p)";
+    const end: Input = .{ .span_end = .prose };
+    var state: Inline = .{};
+    try expectBytes(&state, bytes, .append);
+    try std.testing.expectEqualDeep(Step{ .effect = .{ .replay_code = .{ .end_of_opener = 1, .emit_prefix = true } }, .again = true }, state.step(end, bytes));
+    const space: Input = .{ .byte = .{ .value = ' ', .literal_ticks = false } };
+    try std.testing.expectEqualDeep(Step{ .effect = .prose }, state.step(space, ""));
+    try expectBytes(&state, bytes[2..], .append);
+    try std.testing.expectEqualDeep(Step{ .effect = .{ .replay_links = 1 }, .again = true }, state.step(end, bytes[2..]));
+}

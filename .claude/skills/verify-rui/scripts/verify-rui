@@ -358,6 +358,13 @@ def fixture_answer(text, n, answers="echo"):
 - Backoff stays within time left.
 - The retry draft is ready.
 """
+    if "inline link specimen" in text:
+        return """See [retry notes](</tmp/Session retry.md:12> 'draft title').
+
+[![Build badge [details](/tmp/details)](img.svg)](https://example.com/a?x=1&amp;y=2 "Checks")
+
+Read [`` a]`b `` guide](/tmp/guide).
+"""
     if "top-level fence specimen" in text:
         return """Run these lines:
 

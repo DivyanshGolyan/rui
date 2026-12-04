@@ -1,0 +1,414 @@
+const std = @import("std");
+const Code = @import("MarkdownCode.zig");
+
+pub const Input = struct {
+    byte: u8,
+    /// Bounded lookahead beginning at byte, when the rest of the input is available.
+    suffix: ?[]const u8 = null,
+};
+
+pub const Parser = struct {
+    const Usage = enum { top_level, nested };
+    const Kind = enum { link, image };
+    const Close = union(enum) { root: u16, nested: Kind };
+    const Tail = struct {
+        close: Close,
+        destination: Destination = .{},
+        saw_delimiter: bool = false,
+    };
+    const Hold = enum { literal_at_limit, replay_at_limit };
+    const Match = struct { kind: Kind, label: Destination.Range, target: Destination.Range };
+    const Outcome = union(enum) { hold: Hold, match: Match, reject };
+    const Finish = enum { lookahead, bare_web, replay };
+
+    kind: Kind,
+    usage: Usage,
+    label: Label = .{},
+    phase: union(enum) { image_mark, label, tail: Tail },
+
+    pub fn start(opener: u8, usage: Usage) ?Parser {
+        return switch (opener) {
+            '[' => .{ .kind = .link, .usage = usage, .phase = .label },
+            '!' => .{ .kind = .image, .usage = usage, .phase = .image_mark },
+            else => null,
+        };
+    }
+
+    pub fn step(self: *Parser, offset: u16, input: Input) Outcome {
+        const byte = input.byte;
+        const in_label = self.inLabel();
+        if (in_label and byte == '`') {
+            if (input.suffix) |suffix| self.label.useCodeLookahead(suffix);
+        }
+        switch (self.phase) {
+            .image_mark => {
+                if (byte != '[') return .reject;
+                self.phase = .label;
+                return .{ .hold = .literal_at_limit };
+            },
+            .label => {},
+            .tail => |*tail| {
+                switch (tail.destination.push(offset, byte)) {
+                    .hold => {
+                        if (!in_label) return .{ .hold = .replay_at_limit };
+                        if (std.mem.indexOfScalar(u8, "[]`", byte) != null) tail.saw_delimiter = true;
+                        return .{ .hold = .literal_at_limit };
+                    },
+                    .complete => |target| {
+                        switch (tail.close) {
+                            .root => |end| return .{ .match = .{
+                                .kind = self.kind,
+                                .label = .{ .start = self.labelStart(), .end = end },
+                                .target = target,
+                            } },
+                            .nested => |kind| if (self.label.settlePending(if (kind == .image) .valid_image else .link, self.kind)) return .reject,
+                        }
+                        self.phase = .label;
+                        return .{ .hold = .literal_at_limit };
+                    },
+                    .reject => {
+                        const kind = switch (tail.close) {
+                            .root => return .reject,
+                            .nested => |kind| kind,
+                        };
+                        // Earlier destination bytes cannot be reinterpreted as label delimiters.
+                        if (tail.saw_delimiter or (kind == .image and self.label.settlePending(.invalid_image, self.kind))) return .reject;
+                        self.phase = .label;
+                        // The byte that failed the nested destination can still be label syntax.
+                    },
+                }
+            },
+        }
+        switch (self.label.push(byte)) {
+            .hold => {},
+            .reject => return .reject,
+            .close_root => {
+                if (self.usage == .top_level and self.kind == .link and offset == self.labelStart()) return .reject;
+                self.phase = .{ .tail = .{ .close = .{ .root = offset } } };
+                return .{ .hold = .replay_at_limit };
+            },
+            .close_nested => |kind| self.phase = .{ .tail = .{ .close = .{ .nested = kind } } },
+        }
+        return .{ .hold = .literal_at_limit };
+    }
+
+    pub fn finish(self: *const Parser, retained: []const u8, replayed_with_lookahead: bool) Finish {
+        if (!self.inLabel()) return .replay;
+        if (!replayed_with_lookahead and self.label.code.unclosed() and std.mem.indexOf(u8, retained, "](") != null) return .lookahead;
+        return .bare_web;
+    }
+
+    fn inLabel(self: *const Parser) bool {
+        return switch (self.phase) {
+            .image_mark => false,
+            .label => true,
+            .tail => |tail| tail.close != .root,
+        };
+    }
+
+    fn labelStart(self: *const Parser) u16 {
+        return if (self.kind == .image) 2 else 1;
+    }
+};
+
+const Label = struct {
+    depth: u7 = 0,
+    image_levels: u64 = 0,
+    pending_links: u64 = 0,
+    image_marker: bool = false,
+    code: Code = .{},
+    escaped: bool = false,
+    literal_ticks: bool = false,
+
+    const Result = union(enum) { hold, close_root, close_nested: Parser.Kind, reject };
+
+    fn useCodeLookahead(self: *Label, suffix: []const u8) void {
+        if (self.code.active() or self.escaped or self.literal_ticks) return;
+        self.literal_ticks = Code.matchingEnd(suffix) == null;
+    }
+
+    fn push(self: *Label, byte: u8) Result {
+        if (self.literal_ticks and byte == '`') return .hold;
+        self.literal_ticks = false;
+        if (byte == '`' and !self.escaped) {
+            self.code.tick();
+            self.image_marker = false;
+            return .hold;
+        }
+        if (self.code.endRun()) self.code = .{};
+        if (self.code.active()) return .hold;
+        const escaped = self.escaped and punctuation(byte);
+        self.escaped = !escaped and byte == '\\';
+        const image_marker = self.image_marker;
+        self.image_marker = !escaped and byte == '!';
+        if (escaped) return .hold;
+        switch (byte) {
+            '[' => {
+                if (self.depth == 64) return .reject;
+                const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
+                if (image_marker) self.image_levels |= bit else self.image_levels &= ~bit;
+                self.depth += 1;
+            },
+            ']' => {
+                if (self.depth == 0) return .close_root;
+                self.depth -= 1;
+                const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
+                const image = self.image_levels & bit != 0;
+                self.image_levels &= ~bit;
+                return .{ .close_nested = if (image) .image else .link };
+            },
+            else => {},
+        }
+        return .hold;
+    }
+
+    fn settlePending(self: *Label, event: enum { link, valid_image, invalid_image }, root: Parser.Kind) bool {
+        if (event == .link) {
+            if (root == .image) return false;
+            if (self.image_levels == 0) return true;
+            const bit = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
+            self.pending_links |= bit;
+            return false;
+        }
+        const bit = @as(u64, 1) << @as(u6, @intCast(self.depth));
+        if (self.pending_links & bit == 0) return false;
+        self.pending_links &= ~bit;
+        if (event == .valid_image or root == .image) return false;
+        if (self.image_levels == 0) return true;
+        const parent = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
+        self.pending_links |= parent;
+        return false;
+    }
+};
+
+const Destination = struct {
+    const Range = struct { start: u16, end: u16 };
+    const Phase = enum { opener, leading, bare, angle, after_angle, gap, title, after_title };
+    const Result = union(enum) { hold, complete: Range, reject };
+
+    phase: Phase = .opener,
+    start: u16 = 0,
+    end: u16 = 0,
+    depth: u16 = 0,
+    escaped: bool = false,
+    title_close: u8 = 0,
+
+    /// Offsets refer to the caller's bounded candidate. The closing `)` is not in the range.
+    fn push(self: *Destination, offset: u16, byte: u8) Result {
+        if (self.phase == .opener) {
+            if (byte != '(') return .reject;
+            self.phase = .leading;
+            return .hold;
+        }
+        if (byte < ' ' and byte != '\t' or byte == 0x7f) return .reject;
+        const space = byte == ' ' or byte == '\t';
+        if (self.phase == .leading) {
+            if (space) return .hold;
+            self.start = offset;
+            if (byte == '<') {
+                self.start += 1;
+                self.phase = .angle;
+                return .hold;
+            }
+            self.phase = .bare;
+        }
+        const escaped = self.escaped and punctuation(byte);
+        self.escaped = !escaped and byte == '\\';
+        switch (self.phase) {
+            .opener, .leading => unreachable,
+            .bare => {
+                if (escaped) return .hold;
+                if (space) {
+                    if (self.depth != 0) return .reject;
+                    self.end = offset;
+                    self.phase = .gap;
+                } else if (byte == '(') {
+                    self.depth += 1;
+                } else if (byte == ')') {
+                    if (self.depth == 0) return .{ .complete = .{ .start = self.start, .end = offset } };
+                    self.depth -= 1;
+                }
+            },
+            .angle => if (!escaped) switch (byte) {
+                '<' => return .reject,
+                '>' => {
+                    self.end = offset;
+                    self.phase = .after_angle;
+                },
+                else => {},
+            },
+            .after_angle => {
+                if (byte == ')') return self.complete();
+                if (!space) return .reject;
+                self.phase = .gap;
+            },
+            .gap => {
+                if (space) return .hold;
+                if (byte == ')') return self.complete();
+                self.title_close = switch (byte) {
+                    '"', '\'' => byte,
+                    '(' => ')',
+                    else => return .reject,
+                };
+                self.phase = .title;
+            },
+            .title => if (!escaped) {
+                if (byte == self.title_close) self.phase = .after_title else if (self.title_close == ')' and byte == '(') return .reject;
+            },
+            .after_title => {
+                if (byte == ')') return self.complete();
+                if (!space) return .reject;
+            },
+        }
+        return .hold;
+    }
+
+    fn complete(self: Destination) Result {
+        return .{ .complete = .{ .start = self.start, .end = self.end } };
+    }
+};
+
+const InlineLink = struct { label: []const u8, end: usize };
+
+pub fn inlineAt(bytes: []const u8) ?InlineLink {
+    if (bytes.len == 0) return null;
+    var parser = Parser.start(bytes[0], .nested) orelse return null;
+    for (bytes[1..], 1..) |byte, offset| {
+        switch (parser.step(@intCast(offset), .{ .byte = byte, .suffix = bytes[offset..] })) {
+            .hold => {},
+            .reject => return null,
+            .match => |matched| return .{ .label = bytes[matched.label.start..matched.label.end], .end = offset + 1 },
+        }
+    }
+    return null;
+}
+
+/// Return the destination or null if decoding needs more scratch. Keep raw available for literal fallback.
+pub fn decode(raw: []const u8, scratch: []u8) ?[]const u8 {
+    if (std.mem.indexOfAny(u8, raw, "\\&") == null) return raw;
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < raw.len) {
+        if (raw[read] == '\\' and read + 1 < raw.len and punctuation(raw[read + 1])) {
+            read += 1;
+        } else if (raw[read] == '&') {
+            const candidate = raw[read + 1 .. @min(raw.len, read + 33)];
+            if (std.mem.indexOfScalar(u8, candidate, ';')) |end| {
+                var scalar: [4]u8 = undefined;
+                if (reference(candidate[0..end], &scalar)) |bytes| {
+                    if (bytes.len > scratch.len - written) return null;
+                    @memcpy(scratch[written..][0..bytes.len], bytes);
+                    written += bytes.len;
+                    read += end + 2;
+                    continue;
+                }
+            }
+        }
+        if (written == scratch.len) return null;
+        scratch[written] = raw[read];
+        written += 1;
+        read += 1;
+    }
+    return scratch[0..written];
+}
+
+fn punctuation(byte: u8) bool {
+    return byte > ' ' and byte < 0x7f and !std.ascii.isAlphanumeric(byte);
+}
+
+fn reference(name: []const u8, scalar: *[4]u8) ?[]const u8 {
+    if (name.len == 0) return null;
+    if (name[0] != '#') return named(name);
+    const hexadecimal = name.len > 1 and (name[1] == 'x' or name[1] == 'X');
+    const digits = name[if (hexadecimal) @as(usize, 2) else 1..];
+    if (digits.len == 0 or digits.len > @as(usize, if (hexadecimal) 6 else 7)) return null;
+    var value: u32 = 0;
+    for (digits) |digit| {
+        const number = std.fmt.charToDigit(digit, if (hexadecimal) 16 else 10) catch return null;
+        value = value * @as(u32, if (hexadecimal) 16 else 10) + number;
+    }
+    if (value == 0 or value > 0x10ffff or value >= 0xd800 and value <= 0xdfff) value = 0xfffd;
+    const len = std.unicode.utf8Encode(@intCast(value), scalar) catch unreachable;
+    return scalar[0..len];
+}
+
+const entities = @embedFile("markdown_entities.tsv");
+
+fn named(name: []const u8) ?[]const u8 {
+    // Semicolon-terminated names from WHATWG HTML entities.json, in ASCII order.
+    if (std.mem.eql(u8, name, "NewLine")) return "\n";
+    if (std.mem.eql(u8, name, "Tab")) return "\t";
+    var remaining: []const u8 = entities;
+    while (remaining.len > 0) {
+        const midpoint = remaining.len / 2;
+        const start = if (std.mem.lastIndexOfScalar(u8, remaining[0..midpoint], '\n')) |i| i + 1 else 0;
+        const end = start + std.mem.indexOfScalar(u8, remaining[start..], '\n').?;
+        const row = remaining[start..end];
+        const tab = std.mem.indexOfScalar(u8, row, '\t').?;
+        switch (std.mem.order(u8, name, row[0..tab])) {
+            .lt => remaining = remaining[0..start],
+            .gt => remaining = remaining[end + 1 ..],
+            .eq => return row[tab + 1 ..],
+        }
+    }
+    return null;
+}
+
+test "inline link transitions preserve destination and ancestry decisions" {
+    const cases = [_]struct {
+        input: []const u8,
+        usage: Parser.Usage = .top_level,
+        label: ?[]const u8 = null,
+        target: []const u8 = "",
+    }{
+        .{ .input = "[](/x)" },
+        .{ .input = "[](/x)", .usage = .nested, .label = "", .target = "/x" },
+        .{ .input = "![](/x)", .label = "", .target = "/x" },
+        .{ .input = "![a [](x)](/y)", .label = "a [](x)", .target = "/y" },
+        .{ .input = "[a `]` b]( <b c> 't')", .label = "a `]` b", .target = "b c" },
+        .{ .input = "[a [b](/b)](/outer)" },
+        .{ .input = "[![a [b](/b)](/img)](/outer)", .label = "![a [b](/b)](/img)", .target = "/outer" },
+        .{ .input = "[![a [b](/b)]q](/outer)" },
+        .{ .input = "[![a ![b [c](/c)]q](/img)](/outer)", .label = "![a ![b [c](/c)]q](/img)", .target = "/outer" },
+        .{ .input = "[![a ![b [c](/c)]q]q](/outer)" },
+        .{ .input = "[a ![b](/x ](/outer)", .label = "a ![b](/x ", .target = "/outer" },
+        .{ .input = "[a ![b](/x[ ](/outer)" },
+    };
+    for (cases) |case| {
+        var parser = Parser.start(case.input[0], case.usage).?;
+        for (case.input[1..], 1..) |byte, offset| {
+            switch (parser.step(@intCast(offset), .{ .byte = byte })) {
+                .hold => try std.testing.expect(offset + 1 < case.input.len),
+                .reject => {
+                    try std.testing.expectEqual(null, case.label);
+                    break;
+                },
+                .match => |matched| {
+                    try std.testing.expectEqual(case.input.len, offset + 1);
+                    try std.testing.expectEqualStrings(case.label orelse return error.UnexpectedLink, case.input[matched.label.start..matched.label.end]);
+                    try std.testing.expectEqualStrings(case.target, case.input[matched.target.start..matched.target.end]);
+                },
+            }
+        }
+    }
+}
+
+test "inline link recovery uses bounded lookahead once" {
+    const cases = [_]struct { input: []const u8, outcome: Parser.Finish }{
+        .{ .input = "!", .outcome = .replay },
+        .{ .input = "[a](x", .outcome = .replay },
+        .{ .input = "[a `b", .outcome = .bare_web },
+        .{ .input = "[a `b](/x)", .outcome = .lookahead },
+        .{ .input = "[a `b](/x)`", .outcome = .bare_web },
+    };
+    for (cases) |case| {
+        var parser = Parser.start(case.input[0], .top_level).?;
+        for (case.input[1..], 1..) |byte, offset| {
+            try std.testing.expect(parser.step(@intCast(offset), .{ .byte = byte }) == .hold);
+        }
+        try std.testing.expectEqual(case.outcome, parser.finish(case.input, false));
+        try std.testing.expectEqual(if (case.outcome == .lookahead) .bare_web else case.outcome, parser.finish(case.input, true));
+    }
+    const recovered = inlineAt("[a `b](/x)").?;
+    try std.testing.expectEqualStrings("a `b", recovered.label);
+}
