@@ -39,7 +39,6 @@ The static saved-code facts are replay-affecting and must not be silently reinte
 
 Nothing is cached or persisted as a Session phase, and there is no mutable last-activity order or second Session registry.
 `not_modified` is answered before any Store entry, lock or scratch and never while the Store is fenced.
-A filter change discards old rows, token and continuation before a fresh full traversal.
 Sessions are never deleted, so `created_seq` keeps creation order.
 Selective archive filters may scan the whole scope before finding eligible rows.
 Like the [history memo](model-io.md#history-memo), the change hint is derived, never durable and never read by recovery.

@@ -385,6 +385,9 @@ const ParentClick = struct {
     released: bool = false,
 
     const interval_ms = 300;
+    /// Frame ticks arrive every 16 ms. A longer gap between two clock readings is time the overview
+    /// could not read input, so only this much of it counts toward a pending click's window.
+    const responsive_gap_ms = 50;
 };
 
 pub const Event = union(enum) {
@@ -1522,6 +1525,7 @@ pub const State = struct {
     scratch: Vec(u32) = .{},
     folded: Vec(Reference) = .{},
     parent_click: ?ParentClick = null,
+    click_clock_ms: ?u64 = null,
     pin_end: usize = 0,
     ordered_refs: Vec(Reference) = .{},
     full_order: Vec(u32) = .{},
@@ -1562,7 +1566,21 @@ pub const State = struct {
     pub fn nextStart(self: *const State) ?Default {
         return self.default;
     }
+    /// The one owner of the double-click window's clock. Called with every clock reading (presses and
+    /// list settles). A gap longer than ParentClick.responsive_gap_ms is a stall, during which the
+    /// overview could not read input, so the pending click's deadline moves past the excess.
+    fn advanceClickClock(self: *State, at_ms: ?u64) void {
+        const now = at_ms orelse return;
+        const last = self.click_clock_ms;
+        self.click_clock_ms = now;
+        const earlier = last orelse return;
+        if (now <= earlier or now - earlier <= ParentClick.responsive_gap_ms) return;
+        const stall = now - earlier - ParentClick.responsive_gap_ms;
+        if (self.parent_click) |*pending| pending.deadline_ms +|= stall;
+    }
+
     fn parentPress(self: *State, candidate: ?Reference, at_ms: ?u64) enum { open, wait, toggle } {
+        self.advanceClickClock(at_ms);
         const pending = self.parent_click;
         self.cancelParentClick();
         const reference = candidate orelse return .open;
@@ -1592,6 +1610,7 @@ pub const State = struct {
     }
 
     fn readyParentClick(self: *State, focused: bool, at_ms: ?u64) ?Reference {
+        self.advanceClickClock(at_ms);
         if (!focused) {
             self.cancelParentClick();
             return null;
@@ -5090,6 +5109,19 @@ fn creatorFoldCase() !void {
     try expectOrder(&state, &.{ "A", "Child" });
 }
 
+/// Delivers frame-tick list_settled events every 16 ms from `clock.*` up to `to_ms`, the way the
+/// overview's tick arrives while it is responsive. Every step before the last emits nothing; the
+/// last step's effects are returned.
+fn settleFrames(state: *State, clock: *u64, wide: bool, focused: bool, to_ms: u64) !Effects {
+    const frame_ms = 16;
+    while (clock.* + frame_ms < to_ms) {
+        clock.* += frame_ms;
+        try expectEffects(&.{}, try step(state, .{ .list_settled = .{ .wide = wide, .focused = focused, .click_clock_ms = clock.* } }));
+    }
+    clock.* = to_ms;
+    return step(state, .{ .list_settled = .{ .wide = wide, .focused = focused, .click_clock_ms = to_ms } });
+}
+
 fn creatorClickCase() !void {
     const parent: Reference = "a1b2c3".*;
     const child: Reference = "b4n8wd".*;
@@ -5098,7 +5130,9 @@ fn creatorClickCase() !void {
     const release_parent = Event{ .pointer = .{ .phase = .released, .over = target } };
     const last_before_deadline = 100 + ParentClick.interval_ms - 1;
     const deadline = last_before_deadline + 1;
-    for ([_]bool{ false, true }) |wide| for (std.enums.values(enum { single, double, childless, focus_left, drag, ignored, paste, navigation, held_single, held_paste, late_drag, release_elsewhere })) |gesture| {
+    // A frame stall: the clock jumps 1500 ms past the deadline before the second press is handled.
+    const stalled_at = deadline + 1500;
+    for ([_]bool{ false, true }) |wide| for (std.enums.values(enum { single, double, childless, focus_left, drag, ignored, paste, navigation, held_single, held_paste, late_drag, release_elsewhere, stalled, stalled_press })) |gesture| {
         var state = try opened(&.{
             session(&parent, .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 }),
             session(&child, .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent }),
@@ -5110,16 +5144,26 @@ fn creatorClickCase() !void {
         }
         try expectEffects(&.{}, try step(&state, press_parent));
         try expectOrder(&state, &.{ "Parent", "Child" });
-        const after_deadline: Event = .{ .list_settled = .{ .wide = wide, .focused = true, .click_clock_ms = deadline + 1 } };
+        var clock: u64 = 100;
+        if (gesture == .stalled or gesture == .stalled_press) {
+            try expectEffects(&.{}, try step(&state, release_parent));
+            if (gesture == .stalled) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true, .click_clock_ms = stalled_at } }));
+            try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = stalled_at } }));
+            try expectOrder(&state, &.{"Parent"});
+            clock = stalled_at;
+            try expectEffects(&.{}, try settleFrames(&state, &clock, wide, true, stalled_at + ParentClick.interval_ms));
+            try expectOrder(&state, &.{"Parent"});
+            continue;
+        }
         switch (gesture) {
             .held_single, .held_paste, .late_drag, .release_elsewhere => {
-                try expectEffects(&.{}, try step(&state, after_deadline));
+                try expectEffects(&.{}, try settleFrames(&state, &clock, wide, true, deadline + 1));
                 switch (gesture) {
                     .held_single, .held_paste => {
                         const ignored = if (gesture == .held_paste) InputDelivery{ .key = .enter, .pasted = true } else InputDelivery{ .key = .ignored };
                         try expectEffects(&.{}, try step(&state, .{ .input = ignored }));
                         try expectEffects(&.{}, try step(&state, release_parent));
-                        try expectEffects(&.{ .{ .open = parent }, .list_models }, try step(&state, after_deadline));
+                        try expectEffects(&.{ .{ .open = parent }, .list_models }, try settleFrames(&state, &clock, wide, true, deadline + 1));
                     },
                     .late_drag => {
                         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .held, .over = .archived } }));
@@ -5128,7 +5172,7 @@ fn creatorClickCase() !void {
                     .release_elsewhere => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .free, .over = null } })),
                     else => unreachable,
                 }
-                try expectEffects(&.{}, try step(&state, after_deadline));
+                try expectEffects(&.{}, try settleFrames(&state, &clock, wide, true, deadline + 1));
                 continue;
             },
             else => {},
@@ -5144,7 +5188,7 @@ fn creatorClickCase() !void {
             .navigation => try expectEffects(&.{}, try press(&state, .select_next)),
             else => {},
         }
-        try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .wide = wide, .focused = gesture != .focus_left, .click_clock_ms = last_before_deadline } }));
+        try expectEffects(&.{}, try settleFrames(&state, &clock, wide, gesture != .focus_left, last_before_deadline));
         if (gesture == .double) {
             try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = last_before_deadline } }));
             try expectOrder(&state, &.{"Parent"});
@@ -5154,7 +5198,7 @@ fn creatorClickCase() !void {
             try expectOrder(&state, &.{ "Parent", "Child" });
         }
         if (gesture == .paste) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true } }));
-        const settled = try step(&state, .{ .list_settled = .{ .wide = wide, .focused = true, .click_clock_ms = deadline + 1 } });
+        const settled = try settleFrames(&state, &clock, wide, true, deadline + 1);
         const open_parent = gesture == .single or gesture == .ignored or gesture == .paste;
         try expectEffects(if (open_parent) &.{ .{ .open = parent }, .list_models } else &.{}, settled);
     };

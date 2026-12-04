@@ -1,5 +1,5 @@
 {
-  "revision": "af83b6694b28d875eb5ccc7101001e9c9137b8df",
+  "revision": "bdc17ec2d13c09c443803d98ab5233de45e8eee7",
   "sources": {
     "Parser.zig": {
       "sha256": "9935e0eaf80c7b826465769a13b25837974d052a3038839901e16b2ac8bd5381",
@@ -8,15 +8,23 @@
       ]
     },
     "vxfw/App.zig": {
-      "sha256": "b759db5f9025fd20cea2cfd784b9092903a8c8477387e709841d49e9bffc92f3",
+      "sha256": "d70c20f0a90e7d9bc0a01d355df1195fe8363932a8504fe8e7d14918e29d90a6",
       "tests": [
-        "SUI-128 OSC 5522 transport dispatches copied frames and reports only to the App root"
+        "SUI-128 OSC 5522 transport delivers copied frames only to the current App root"
       ]
     },
     "Loop.zig": {
-      "sha256": "15cec3dd1275b861ab05f8656cc8d3b3b791d041b595fd7f310b29cf75233cd1",
+      "sha256": "85702824ab46d1eff39e967f8aabd34a62b3ce18ff8d6841f3311544536db9f0",
       "tests": [
         "SUI-196 OSC 5522 report-all Escape survives a delayed read without changing legacy input"
+      ]
+    },
+    "vxfw/clipboard/Read.zig": {
+      "sha256": "62708411f1e6aaf65dc8a6032ed25305ed426c1da35b135b02132d1387ada870",
+      "tests": [
+        "SUI-117 OSC 5522 clipboard reads settle only the live transaction",
+        "SUI-118 OSC 5522 clipboard reads keep data within their byte bounds",
+        "SUI-122 OSC 5522 clipboard offers request only a supported representation"
       ]
     }
   }

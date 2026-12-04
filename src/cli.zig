@@ -3115,6 +3115,8 @@ test "the CLI refuses a line the table does not admit, which the frontend never 
     }
 }
 
+const live_stdin_notice = "Rui: Terminal stdin belongs to this Session. Set instructions separately with rui session configure --instructions -; redirect schema input from a file.\n";
+
 fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
     var nothing = std.heap.FixedBufferAllocator.init(&.{});
     var problem: cli_args.Refusal = undefined;
@@ -3128,7 +3130,7 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         return false;
     }
     inline for ([_][]const u8{ "instructions", "output-schema" }) |content| if (std.mem.eql(u8, parsed.get(content) orelse "", "-")) {
-        try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Terminal stdin belongs to this Session. Set instructions separately with rui session configure --instructions -; redirect schema input from a file.\n");
+        try std.Io.File.stdout().writeStreamingAll(init.io, live_stdin_notice);
         return false;
     };
     return configure(init, requests_context, &parsed, live, false, observed) catch |err| {
@@ -3137,6 +3139,47 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         if (err == error.CanonicalStoreFailure) return err;
         return false;
     };
+}
+
+test "a live Session refuses a stdin schema or stdin instructions and applies nothing else in that line" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(io, &home_buffer)];
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = [_][*:0]const u8{"rui"};
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &environment, .preopens = .empty };
+    const page = try tmp.dir.createFile(io, "page", .{ .read = true });
+    defer page.close(io);
+    var token: client.Cancellation = .{};
+    var origin: client.FailureOrigin = .local;
+    const context: client.Requests = .{ .io = io, .cancellation = &token, .failure_origin = &origin };
+    const live: LiveAddress = .{ .store = home, .session = "k7m2qx" };
+    for ([_][]const []const u8{
+        &.{ "--instructions", "-" },
+        &.{ "--output-schema", "-" },
+        &.{ "--reasoning-effort", "high", "--output-schema", "-" },
+        &.{ "--output-schema", "-", "--label", "Map the parser" },
+    }) |arguments| {
+        try page.setLength(io, 0);
+        try io.vtable.fileSeekTo(io.userdata, page, 0);
+        const saved = std.c.fcntl(1, std.posix.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        try std.testing.expect(saved >= 0);
+        defer _ = std.c.close(saved);
+        try std.testing.expect(std.c.dup2(page.handle, 1) >= 0);
+        const accepted = liveConfigure(init, context, live, arguments, "Usage: /configure\n", null);
+        try std.testing.expect(std.c.dup2(saved, 1) >= 0);
+        errdefer std.debug.print("arguments={s}\n", .{arguments[0]});
+        try std.testing.expect(!try accepted);
+        var bytes: [512]u8 = undefined;
+        const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
+        try std.testing.expectEqualStrings(live_stdin_notice, printed);
+    }
 }
 
 fn saveEffortDefault(init: std.process.Init, level: []const u8) !void {

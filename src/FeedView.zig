@@ -1460,8 +1460,8 @@ test "FeedView open grouped step row keeps its selection background under the po
         defer std.testing.allocator.destroy(window);
         try window.append(&.{
             .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-            .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-            .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .step = .ok },
+            .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+            .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .joins_group = true },
             .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
@@ -1555,8 +1555,8 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
             try edit.prepare();
             try window.append(&.{
                 .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-                .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&place), .tight = true, .at = 110, .step = .ok },
-                .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .step = .ok },
+                .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&place), .tight = true, .at = 110, .joins_group = true },
+                .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .joins_group = true },
                 .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
             });
             try window.toggleGroup(.{ .position = 20 });
@@ -1634,9 +1634,9 @@ test "FeedView steps fold: a header click or Ctrl-O opens the group and a step c
     try edit.prepare();
     try window.append(&.{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
-        .{ .key = .{ .position = 40 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 160, .step = .ok },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .joins_group = true },
+        .{ .key = .{ .position = 40 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 160, .joins_group = true },
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     });
     var anchor: Feed = .{};
@@ -1694,8 +1694,8 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     try build.prepare();
     try window.append(&.{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .step = .ok },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .joins_group = true },
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     });
     try window.toggleGroup(.{ .position = 20 });

@@ -476,7 +476,10 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const ended = startup: {
         self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
-        break :startup app.run(self.root.widget(), .{ .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake } });
+        break :startup app.run(self.root.widget(), .{
+            .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
+            .clipboard = .{ .currentTarget = Root.clipboardGeneration, .choices = SessionFrontend.clipboard_choices },
+        });
     };
     self.stopApp();
     app.deinit();
@@ -1270,15 +1273,19 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     };
     if (self.state.notice) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
     const notice = try view.noticeSegments(ctx.arena, &self.state, ctx.max.width.?, self.caps);
-    const Stack = @import("widgets/Stack.zig");
-    const footer_visible = view.footerShown(&self.state);
-    const children = try ctx.arena.alloc(Stack.Child, @as(usize, 1) + @intFromBool(footer_visible) + @intFromBool(notice != null));
-    if (notice) |text| children[0] = .{ .widget = try rich(ctx, self.caps, text) };
-    if (footer_visible) children[children.len - 2] = .{ .widget = footer.widget() };
-    children[children.len - 1] = .{ .widget = self.settingsWidget() };
-    const stack = try ctx.arena.create(Stack);
-    stack.* = .{ .children = children };
-    var surface = try stack.widget().draw(ctx);
+    var children: [3]vxfw.Widget = undefined;
+    var count: usize = 0;
+    if (notice) |text| {
+        children[count] = try rich(ctx, self.caps, text);
+        count += 1;
+    }
+    if (view.footerShown(&self.state)) {
+        children[count] = footer.widget();
+        count += 1;
+    }
+    children[count] = self.settingsWidget();
+    const column: vxfw.BoundedColumn = .{ .after = children[0 .. count + 1] };
+    var surface = try column.widget().draw(ctx);
     surface.widget = self.bottomWidget();
     return surface;
 }
@@ -1340,14 +1347,12 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card);
-    const Stack = @import("widgets/Stack.zig");
-    const header = try ctx.arena.create(Stack);
-    const header_rows: []const Stack.Child = &.{
-        .{ .widget = list_top_space.widget() },
-        .{ .widget = self.app_new_session.widget() },
-        .{ .widget = self.app_header.widget() },
+    const header = try ctx.arena.create(vxfw.BoundedColumn);
+    const header_rows = [_]vxfw.Widget{ list_top_space.widget(), self.app_new_session.widget(), self.app_header.widget() };
+    header.* = .{
+        .before = try ctx.arena.dupe(vxfw.Widget, if (card != null) header_rows[1..] else &header_rows),
+        .priority = .top,
     };
-    header.* = .{ .priority = .top, .children = try ctx.arena.dupe(Stack.Child, if (card != null) header_rows[1..] else header_rows) };
     self.app_screen.header = header.widget();
     defer {
         self.app_sessions.endFrame();
@@ -1571,7 +1576,6 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 }
 
 fn destroy(self: *Self) void {
-    self.root.deinitClipboard();
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     if (self.prospect) |retained| retained.input.deinit(self.init.gpa);
@@ -4213,6 +4217,11 @@ test "Host recovery availability is independent of admission pause for the whole
         try std.testing.expectEqual(reachable, frontend.app_input.permission != null);
         try std.testing.expectEqual(@as(u64, 1), frontend.live.queued.count);
         try std.testing.expectEqual(@as(u64, 1), frontend.live.work.state.bash.running);
+        // Readers here scan a Store that does not exist, so each one fails as soon as it runs.
+        // Retire the feed read before polling, so no tick can settle it and the poll owns the next read.
+        try std.testing.expectEqual(reachable, frontend.reader.thread != null);
+        frontend.reader.cancel();
+        frontend.reader.join() catch {};
         frontend.poll_at = 0;
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);

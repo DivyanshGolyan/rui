@@ -1290,20 +1290,27 @@ fn imagePasteKey(key: vaxis.Key) bool {
         (!clipboard_image.command_key and key.matchExact('v', .{ .alt = true }));
 }
 
+pub const clipboard_choices: []const vxfw.clipboard.Choice = &.{
+    .{ .read = .{ .mime = .png, .max_bytes = Input.max_image_bytes } },
+    .{ .read = .{ .mime = .jpeg, .max_bytes = Input.max_image_bytes } },
+    .{ .read = .{ .mime = .text, .max_bytes = Input.capacity + 1 } },
+    .{ .delegate = .tiff },
+};
+
 fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.app_consent.request != null or modalFocus(self) or self.firstPending()) return null;
     return self.input.insertionTarget();
 }
 
-fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, data: Root.ClipboardData) !void {
+fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.shown_notice.dismiss();
     self.notice = null;
     _ = self.app_content.cancelQuote();
-    switch (data) {
-        .image => |bytes| self.attachImage(bytes),
-        .local_image => try self.pasteLocalImage(),
+    switch (result.outcome) {
+        .image => self.attachImage(result.takeImage().?),
+        .delegated => try self.pasteLocalImage(),
         .failure => |reason| self.notice = switch (reason) {
             .text_too_long => refusedNotice(.paste_overflow),
             .image_too_large => .attention("Clipboard image exceeds 16 MiB"),
@@ -2151,38 +2158,30 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
 
 test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
-    const encoded = comptime blk: {
-        var buffer: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
-        _ = std.base64.standard.Encoder.encode(&buffer, png);
-        break :blk buffer;
-    };
     const held = try HeldFrontend.create();
     defer held.destroy();
     try held.settle();
     _ = held.self.input.append("caption");
     var ctx = held.context();
     const root = held.root.widget();
-    try root.handleEvent(&ctx, .{ .clipboard_protocol = true });
-    try std.testing.expect(ctx.cmds.items[0].clipboard_mode);
-
     for ([_]bool{ true, false }) |change_draft| {
-        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=OK:pw=dG9rZW4=" });
-        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DATA:mime=Lg==;aW1hZ2UvcG5n" });
-        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE" });
-        try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1] == .clipboard_output);
+        var result: vxfw.clipboard.Result = .{
+            .generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination,
+            .outcome = .{ .image = .{ .mime = .png, .bytes = try std.heap.page_allocator.dupe(u8, png) } },
+        };
+        defer if (result.takeImage()) |bytes| std.heap.page_allocator.free(bytes);
         if (change_draft) try held.keys("!");
-        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=OK" });
-        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DATA:mime=aW1hZ2UvcG5n;" ++ encoded });
-        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE" });
+        try root.handleEvent(&ctx, .{ .clipboard_read = &result });
         try std.testing.expectEqual(!change_draft, held.self.input.image() != null);
         try std.testing.expect(held.self.submission.intent == null);
     }
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
     try std.testing.expect((try rowWith(held, "[Image 1]")) != null);
-    try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=OK:pw=dG9rZW4=" });
-    try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DATA:mime=Lg==;aW1hZ2UvcG5n" });
-    try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE" });
-    try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=EPERM" });
+    var failure: vxfw.clipboard.Result = .{
+        .generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination,
+        .outcome = .{ .failure = .unavailable },
+    };
+    try root.handleEvent(&ctx, .{ .clipboard_read = &failure });
     try std.testing.expect((try rowWith(held, "Could not read the clipboard")) != null);
     try std.testing.expectEqualSlices(u8, png, held.self.input.image().?.bytes);
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
@@ -2219,15 +2218,12 @@ test "Root paste delivery keeps a pending recall from replacing the pasted draft
             .clipboard => {
                 var ctx = held.context();
                 const root = held.root.widget();
-                try root.handleEvent(&ctx, .{ .clipboard_protocol = true });
-                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=OK:pw=dG9rZW4=" });
-                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==" });
-                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE" });
-                try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1] == .clipboard_output);
+                var result: vxfw.clipboard.Result = .{
+                    .generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination,
+                    .outcome = .{ .text = "pásted" },
+                };
                 try std.testing.expectEqualStrings("original", input.composition().bytes);
-                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=OK" });
-                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;cMOhc3RlZA==" });
-                try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE" });
+                try root.handleEvent(&ctx, .{ .clipboard_read = &result });
                 try std.testing.expectEqual(Input.Landing.stale, input.land(loading, found));
             },
         }
@@ -3853,7 +3849,7 @@ fn showStaged(self: *Self) !void {
                 target_count += 1;
             }
         }
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .step = row.step };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group };
         if (!self.insertFeed(entry, backward)) {
             complete = false;
             break;
@@ -4380,7 +4376,6 @@ const HeldFrontend = struct {
         _ = held.self.submission.join();
         held.self.submission.close();
         held.self.input.deinit();
-        held.root.deinitClipboard();
         held.screen.deinit();
         std.testing.allocator.destroy(held.screen);
         held.tmp.cleanup();
@@ -12104,14 +12099,7 @@ test "clipboard read drops when focus leaves for a drawn model choice and return
         const rect = held.root.focus_rects[button] orelse return error.TestExpectedModelButton;
         var ctx = held.context();
         const root = held.root.widget();
-        try root.handleEvent(&ctx, .{ .clipboard_protocol = true });
-        for ([_][]const u8{
-            "type=read:status=OK:pw=dG9rZW4=",
-            "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
-            "type=read:status=DONE",
-            "type=read:status=OK:id=1",
-            "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==",
-        }) |packet| try root.handleEvent(&ctx, .{ .osc_5522 = packet });
+        const generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination;
 
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{
             .row = @intCast(rect.row),
@@ -12123,7 +12111,8 @@ test "clipboard read drops when focus leaves for a drawn model choice and return
         try std.testing.expect(self.app_info.standaloneOpen());
         try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
         try std.testing.expect(!self.app_info.standaloneOpen());
-        try root.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE:id=1" });
+        var result: vxfw.clipboard.Result = .{ .generation = generation, .outcome = .{ .text = "x" } };
+        try root.handleEvent(&ctx, .{ .clipboard_read = &result });
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
     }
 }

@@ -21,11 +21,8 @@ def _load():
     values["provider_compaction_triggers"] = {provider: int(tokens) for provider, tokens in _TRIGGER.findall(triggers)}
     steps = source.split("pub const price_steps", 1)[1].split("};", 1)[0]
     values["price_steps"] = {model: int(tokens) for model, tokens in _STEP.findall(steps)}
-    catalog = (_ROOT / "src" / "built_in_tool.zig").read_text()
-    names = re.search(r"pub const BuiltInTool = enum \{([^}]+)\};", catalog)
-    assert names, "built-in tool catalog missing"
     withheld = re.findall(r'^const default_tools = without\(tools, "(\w+)"\);$', source, re.MULTILINE)
-    values["tools"] = ",".join(name.strip() for name in names.group(1).split(",") if name.strip() not in withheld)
+    values["tools"] = ",".join(name for name in BUILT_IN_TOOLS if name not in withheld)
     declared = set(re.findall(r"^pub const (\w+)", source, re.MULTILINE))
     assert set(values) == declared, f"{_SOURCE}: teach this reader {sorted(declared - set(values))}"
     return SimpleNamespace(**values)
@@ -42,6 +39,14 @@ def _catalog():
     return rows
 
 
+def _built_in_tools():
+    catalog = (_ROOT / "src" / "built_in_tool.zig").read_text()
+    declaration = re.search(r"pub const BuiltInTool = enum(?:\(\w+\))? \{([^}]+)\};", catalog)
+    assert declaration, "built-in tool catalog missing"
+    return tuple(field.split("=", 1)[0].strip() for field in declaration[1].split(",") if field.strip())
+
+
+BUILT_IN_TOOLS = _built_in_tools()
 DEFAULTS = _load()
 CATALOG = _catalog()
 

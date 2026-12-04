@@ -4,6 +4,12 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
+try:
+    import product_defaults
+finally:
+    sys.path.remove(str(ROOT / "tests/integration"))
+
 FIXTURES = (("tests/integration", (".py", ".sh")),)
 TOOL_LIST_SCANNED = (("src", (".zig",)), ("tests", (".py", ".sh", ".zig", ".go")))
 TOOL_OWNER = "src/built_in_tool.zig"
@@ -23,25 +29,20 @@ def files(root, scanned, skip=()):
 
 
 def owned_numbers(root):
-    sys.path.insert(0, str(root / "tests/integration"))
-    try:
-        import product_defaults as owner
-    finally:
-        sys.path.remove(str(root / "tests/integration"))
     providers = re.search(r"pub const Provider = enum \{([^}]*)\}", (root / "src/provider_name.zig").read_text())
-    defaults = owner.DEFAULTS
+    defaults = product_defaults.DEFAULTS
     numbers = {}
     for name, value in vars(defaults).items():
         if isinstance(value, int):
             numbers[value] = f"DEFAULTS.{name}"
     for provider, tokens in defaults.provider_compaction_triggers.items():
         numbers[tokens] = f"DEFAULTS.provider_compaction_triggers[{provider!r}]"
-    models = [(model, repr(model)) for model, row in owner.CATALOG.items()
-              if row.openai_listed and owner.context_window(model) >= SMALLEST_WINDOW]
+    models = [(model, repr(model)) for model, row in product_defaults.CATALOG.items()
+              if row.openai_listed and product_defaults.context_window(model) >= SMALLEST_WINDOW]
     for model, spelled in [(defaults.recommended_model, "DEFAULTS.recommended_model"), (None, "an unlisted model")] + models:
-        numbers.setdefault(owner.context_window(model), f"context_window({spelled})")
+        numbers.setdefault(product_defaults.context_window(model), f"context_window({spelled})")
         for provider in re.findall(r"\w+", providers[1]):
-            numbers.setdefault(owner.compaction_trigger(provider, model), f"compaction_trigger({provider!r}, {spelled})")
+            numbers.setdefault(product_defaults.compaction_trigger(provider, model), f"compaction_trigger({provider!r}, {spelled})")
     return {value: name for value, name in numbers.items() if value >= SMALLEST_NUMBER}
 
 
@@ -103,13 +104,6 @@ def effort_default_findings(root):
     return findings
 
 
-def built_in_tools(root):
-    match = re.search(r"pub const BuiltInTool = enum \{([^}]*)\}", (root / TOOL_OWNER).read_text())
-    if match is None:
-        raise AssertionError(f"{TOOL_OWNER} declares no BuiltInTool")
-    return re.findall(r"\w+", match[1])
-
-
 def tool_list_findings(root, tools):
     quoted = [re.compile(rf"""["']{tool}["']""") for tool in tools]
     findings = []
@@ -132,7 +126,7 @@ class FixtureLiteralsTest(unittest.TestCase):
                          "not src/caller_error.zig's sentences:\n" + "\n".join(findings))
 
     def test_no_test_lists_every_built_in_tool(self):
-        findings = tool_list_findings(ROOT, built_in_tools(ROOT))
+        findings = tool_list_findings(ROOT, product_defaults.BUILT_IN_TOOLS)
         self.assertEqual(findings, [], f"read the list from {TOOL_OWNER} (BuiltInTool, or tools.built_in in Zig) "
                          "instead:\n" + "\n".join(findings))
 
@@ -179,16 +173,12 @@ class FixtureLiteralsTest(unittest.TestCase):
                              [("src/store/pinned_tests.zig", 1), ("tests/integration/pinned.py", 5)])
 
     def test_readers_see_every_owner(self):
-        sys.path.insert(0, str(ROOT / "tests/integration"))
-        try:
-            from product_defaults import DEFAULTS, context_window
-        finally:
-            sys.path.remove(str(ROOT / "tests/integration"))
+        defaults = product_defaults.DEFAULTS
         numbers = owned_numbers(ROOT)
-        for owned in (*DEFAULTS.provider_compaction_triggers.values(), context_window(DEFAULTS.recommended_model)):
+        for owned in (*defaults.provider_compaction_triggers.values(), product_defaults.context_window(defaults.recommended_model)):
             self.assertIn(owned, numbers)
         self.assertTrue(catalog_prose(ROOT))
-        self.assertTrue(built_in_tools(ROOT))
+        self.assertTrue(product_defaults.BUILT_IN_TOOLS)
 
 if __name__ == "__main__":
     unittest.main()

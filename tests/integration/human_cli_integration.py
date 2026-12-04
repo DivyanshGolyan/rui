@@ -65,7 +65,7 @@ import codex_fixture
 import os_semantics
 from terminal_screen import (BOX_TEXT_INSET, composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text, overview_selected)
-from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from human_cli_fixture import chat_info_close, chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -805,7 +805,7 @@ def persistent_copy_case():
             panel_frame(master, lambda frame: len(capture.clipboard) == copied + 1,
                         b"\x1b[B" * 6 + b"\x1b[C" * 2 + b"\r")
             assert capture.clipboard[-1] == osc52(answer), capture.clipboard
-            panel_frame(master, lambda frame: "Copy last answer" not in frame, b"\x1b")
+            chat_info_close(master)
             copied_code = sent("/copy code")
             assert copied_code == osc52(code), copied_code
             assert any(line.strip() == "print('é')" for line in lines), lines
@@ -1086,14 +1086,14 @@ def silent_read_edit_cases():
             original = termios.tcgetattr(slave)
             held, release = threading.Event(), threading.Event()
             try:
-                caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
-                    env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-                read_terminal(master)
                 def hold(response):
                     held.set()
                     assert release.wait(15), "silent read was not released"
                     return response
-                proxy = canonical.ReplyProxy(host, route, hold)
+                proxy = canonical.ReplyProxy(host, route, hold, match_record={"direction": "forward"})
+                caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
+                    env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
+                read_terminal(master)
                 terminal_gate(caller, master, held, ("silent observation", route))
                 os.write(master, "visible café!\x1b[D\x1b[DX".encode())
                 output = keyed_frame(master, b"", lambda screen, x, y: composer_text(screen) == "visible cafXé!", timeout=5)
@@ -2527,7 +2527,7 @@ def main(selected="all"):
             configured_body = "\n".join(geometry["rows"][geometry["top"]:geometry["input"] - 1])
             for receipt in ("Store:", "Session:", "key:", "admitted:", "replayed:"):
                 assert receipt not in configured_body, configured
-            panel_frame(master, lambda frame: "Copy last answer" not in frame, b"\x1b")
+            chat_info_close(master)
             chat_info_frame(master)
             assert "Your chats keep working while you are away." in terminal_step(master, "\x03", "Your chats keep working")
             assert entered.wait(timeout=5) == 0
@@ -3023,7 +3023,7 @@ def main(selected="all"):
             model_choice_frame(master, b"\x1b[A\r", query="")
             model_choice_frame(master, b"r", query="r")
             panel_frame(master, lambda frame: not model_choice_shown(frame) and "Copy last answer" in frame, b"\x1b")
-            restored = panel_frame(master, lambda frame: "Copy last answer" not in frame and " · r retry" in frame, b"\x1b")
+            restored = chat_info_close(master, lambda frame: " · r retry" in frame)
             assert "Host starting" not in restored, restored
             assert proxy.mutations == [("/v1/message", original)], "a lost observation retransmitted the Message"
             os.write(master, b"\x03")
