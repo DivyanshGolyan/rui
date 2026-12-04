@@ -1,4 +1,6 @@
 """Verify the shared runtime handoff's trust and dependency boundaries."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -63,7 +65,10 @@ class NativeRuntimeTests(unittest.TestCase):
         with (patch.object(runtime.shutil, "which", return_value="/zig"),
               patch.object(runtime.subprocess, "run", side_effect=outcomes) as process,
               patch.object(runtime.store_shards, "execute", return_value=SimpleNamespace(status=0)) as os_tests,
-              patch.object(runtime.store_shards, "report")):
+              patch.object(runtime.store_shards, "report"), redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as diagnostics):
             self.assertEqual(runtime.run(path, "processes"), 17)
             self.assertEqual([call.args[0] for call in process.call_args_list], [["format"], ["allocation"]])
             self.assertEqual(os_tests.call_args.args[0], "os")
+            self.assertIn("error: process exited with code 17\nfailed command: format\n", diagnostics.getvalue())
+            self.assertIn("Build Summary: 2/4 steps succeeded (1 failed)", diagnostics.getvalue())
