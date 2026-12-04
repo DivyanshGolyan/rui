@@ -17,6 +17,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <libproc.h>
+#include <sys/proc.h>
 #include <sys/resource.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
@@ -102,20 +103,18 @@ static int read_proc(int directory, const char *name, unsigned char *data, size_
     return error;
 }
 
-static int observe_generation(int pid, int directory, unsigned long long *started) {
-    (void)pid;
-    struct stat owner;
-    if (fstat(directory, &owner) != 0) return errno;
-    if (owner.st_uid != geteuid()) return EPERM;
+/* Reads starttime (field 22) and the state char (field 3) of /proc/<pid>/stat.
+ * comm may contain spaces, newlines and ')' characters; only the last ')'
+ * precedes the numeric fields. */
+static int read_stat(int directory, unsigned long long *started, char *state) {
     unsigned char bytes[4096];
     size_t length;
     int error = read_proc(directory, "stat", bytes, sizeof(bytes) - 1, &length);
     if (error) return error;
     bytes[length] = 0;
-    /* comm may contain spaces, newlines and ')' characters; only the last
-     * ')' precedes the numeric fields. starttime is field 22. */
     char *end = strrchr((char *)bytes, ')');
-    if (!end || end[1] != ' ') return EINVAL;
+    if (!end || end[1] != ' ' || end[2] == 0 || end[2] == ' ') return EINVAL;
+    *state = end[2];
     char *cursor = end + 2;
     for (unsigned field = 3; field < 22; field++) {
         char *space = strchr(cursor, ' ');
@@ -126,10 +125,23 @@ static int observe_generation(int pid, int directory, unsigned long long *starte
     errno = 0;
     *started = strtoull(cursor, &end, 10);
     if (errno || *end != ' ' || *started == 0) return EINVAL;
+    return 0;
+}
+
+static int observe_generation(int pid, int directory, unsigned long long *started) {
+    (void)pid;
+    struct stat owner;
+    if (fstat(directory, &owner) != 0) return errno;
+    if (owner.st_uid != geteuid()) return EPERM;
+    char state;
+    int error = read_stat(directory, started, &state);
+    if (error) return error;
 
     /* The proc directory's owner may be root for a nondumpable task. Check
      * effective uid explicitly too, never use root's privilege to inspect a
      * different user's environment. */
+    unsigned char bytes[4096];
+    size_t length;
     error = read_proc(directory, "status", bytes, sizeof(bytes) - 1, &length);
     if (error) return error;
     bytes[length] = 0;
@@ -277,6 +289,57 @@ int rui_process_generation(int pid, unsigned long long *started) {
 #endif
 }
 
+
+int rui_process_retired(int pid, unsigned long long started, int *retired) {
+    if (!retired) return EINVAL;
+    *retired = 0;
+    if (pid <= 0 || started == 0) return EINVAL;
+#if defined(__linux__)
+    char path[64];
+    int count = snprintf(path, sizeof(path), "/proc/%d", pid);
+    if (count <= 0 || (size_t)count >= sizeof(path)) return EINVAL;
+    int directory = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (directory < 0) {
+        if (errno != ENOENT && errno != ESRCH) return errno;
+        *retired = 1;
+        return 0;
+    }
+    /* No owner check: stat is world-readable, and a live process that became
+     * nondumpable (or exec'd a setuid binary) has a root-owned /proc entry while
+     * it still runs. Start time and state alone decide retirement. */
+    int error = 0;
+    unsigned long long current = 0;
+    char state = 0;
+    error = read_stat(directory, &current, &state);
+    if (error == ENOENT || error == ESRCH) {
+        /* The process went away between opening its directory and reading it. */
+        error = 0;
+        *retired = 1;
+    } else if (!error) {
+        /* A zombie keeps its /proc entry until it is reaped; it has exited. */
+        *retired = current != started || state == 'Z' || state == 'X';
+    }
+    close(directory);
+    return error;
+#elif defined(__APPLE__)
+    struct proc_bsdinfo info;
+    errno = 0;
+    /* arg 1 lets XNU find an unreaped zombie, which still reports its start time and status. */
+    int count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, sizeof(info));
+    if (count != sizeof(info)) {
+        int error = errno ? errno : ESRCH;
+        if (error != ESRCH) return error;
+        *retired = 1;
+        return 0;
+    }
+    unsigned long long current = (unsigned long long)info.pbi_start_tvsec * 1000000ULL + info.pbi_start_tvusec;
+    /* No uid check: a live process can change its uid (setuid exec) and still be the same Host process. */
+    *retired = current != started || info.pbi_status == SZOMB;
+    return 0;
+#else
+    return ENOTSUP;
+#endif
+}
 
 #if defined(__linux__)
 static void status_field(const char *line, const char *field, unsigned long long *total) {

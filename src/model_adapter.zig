@@ -6096,7 +6096,7 @@ test "CM-66 request preparation streams shared and built-in instructions across 
     };
 }
 
-fn pinnedRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.AttemptBinding, session: []const u8, workspace: []const u8, byte_allowance: usize, item_allowance: usize) ![]u8 {
+fn pinnedRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.AttemptBinding, session: []const u8, byte_allowance: usize, item_allowance: usize) ![]u8 {
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
@@ -6107,21 +6107,24 @@ fn pinnedRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store
     errdefer if (preparation.state.active) preparation.cancel();
     const request = try drainPreparation(&preparation, storage, byte_allowance, item_allowance, 1 << 24);
     defer std.testing.allocator.free(request.bytes);
-    const quoted = try std.json.Stringify.valueAlloc(std.testing.allocator, workspace, .{});
-    defer std.testing.allocator.free(quoted);
-    const named = try std.mem.replaceOwned(u8, std.testing.allocator, request.bytes, quoted[1 .. quoted.len - 1], "WORKSPACE");
-    defer std.testing.allocator.free(named);
-    return std.mem.replaceOwned(u8, std.testing.allocator, named, session, "SESSION");
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+    defer parsed.deinit();
+    const prompt = try std.json.Stringify.valueAlloc(std.testing.allocator, requestSystemPrompt(parsed.value), .{});
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request.bytes, prompt));
+    const normalized = try std.mem.replaceOwned(u8, std.testing.allocator, request.bytes, prompt, "\"SYSTEM_PROMPT\"");
+    defer std.testing.allocator.free(normalized);
+    return std.mem.replaceOwned(u8, std.testing.allocator, normalized, session, "SESSION");
 }
 
 test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, page bounds and peer Messages" {
     const Scenario = enum { pages, tool_results, bounds, peer };
     const Pinned = struct {
         const digests = std.EnumArray(Scenario, *const [64]u8).init(.{
-            .pages = "d3574a8f6295740be8924e9bb66e1707928700b49666f27d8180843cd7286c5a",
-            .tool_results = "180493ac0268ca986712e8f44e472095e78948993ec9f7cea2022c2a68ede187",
-            .bounds = "84e1a04882a979b1fe0c5feed5778a1e03c7730267cf976344fd640b975cb569",
-            .peer = "7eaae2f5c8f2016bdfd820adcdc55b0063964f2b14aea4b5b6233cdacc5108fe",
+            .pages = "d07e93ae812460c262febd8a44a785b6040076c91351316579dcd5aa24529686",
+            .tool_results = "3a6296d20b8e1a447ded5f738e8d6abac15e5e9897e2eabe0188ac51d3f09ccf",
+            .bounds = "f800ce997512be52c490aac950bfe7a5eddbb11d3200068dbc5097037592f341",
+            .peer = "e57802023cd32fed238484bc7b9f299432631fc54dbc90695c6ea8f883c73161",
         });
     };
     const testing = store.testing;
@@ -6195,7 +6198,7 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
         try testing.submitTestMessage(&storage, &tmp, "pinned-last-input", "pinned-last-key", session.slice(), if (scenario == .bounds) &@as([16 * 1024 + 1]u8, @splat('n')) else "the last input");
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         for ([_][2]usize{ .{ preparation_byte_allowance, preparation_item_allowance }, .{ 7, 3 } }) |allowance| {
-            const bytes = try pinnedRequest(&storage, &tmp, binding, session.slice(), workspace, allowance[0], allowance[1]);
+            const bytes = try pinnedRequest(&storage, &tmp, binding, session.slice(), allowance[0], allowance[1]);
             defer std.testing.allocator.free(bytes);
             switch (scenario) {
                 .pages => try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, bytes, "\"output_text\",\"text\":\"answer ")),

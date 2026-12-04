@@ -194,7 +194,7 @@ pub const Connections = struct {
         for (servers, settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice(), 1..) |*dest, *name, *source, generation| {
             dest.* = .{ .timeout_ms = source.call_timeout_ms.value };
             dest.label.set(name.slice()) catch unreachable;
-            if (source.stdio) |*options| {
+            if (source.stdio) |options| {
                 dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, host_directory), .next_generation = generation } };
             } else {
                 dest.transport.http.url.set(source.url.slice()) catch unreachable;

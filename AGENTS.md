@@ -6,6 +6,8 @@ Python tests: `python3 -m pytest -q tests/ci/<file>`.
 Before finishing: `python3 tests/ci/prepush.py`.
 Put tests beside the code they test, in the existing style.
 
+Keep worktrees and handoff evidence under a persistent root. See [Preserve worktrees and handoff evidence](docs/agents/durable-worktrees.md).
+
 ## Work the checks cannot see
 
 - **Review:** read [Review](CODING_STANDARDS.md#review), including when implementing findings. Reviews are read-only unless fixes are requested.

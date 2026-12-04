@@ -1,4 +1,4 @@
-"""Exercise the composer on a plain PTY with a lost first admission reply."""
+"""Exercise first admission and Configure receipts on a plain PTY."""
 import json
 import os
 from pathlib import Path
@@ -44,6 +44,9 @@ def main():
 
         host, _ = start_ready_process([str(RUI), "host", "serve", "--store", str(store), "--settings", str(settings)], env=env, isolate_settings=False)
         preferences = home / ".config" / "rui" / "preferences"
+        def saved_preferences():
+            return dict(line.split("=", 1) for line in preferences.read_text().splitlines())
+
         accepted = threading.Event()
         receipts = []
         process = proxy = master = None
@@ -63,15 +66,25 @@ def main():
                 if select.select([master], [], [], 0.05)[0]:
                     raw.extend(os.read(master, 65536))
 
-        try:
-            proxy = ReplyProxy(host, "/v1/message", lose_first_reply, match_record={"session": ""})
+        def open_composer(expected, label, *args):
+            nonlocal master, process
+            if process is not None:
+                stop_process(process, timeout=5)
+                process = None
+                close_pty(master)
+            raw.clear()
             master, slave = open_pty(columns=140, rows=28)
             try:
-                process = spawn([str(RUI), "--store", str(store), "--connection", "alpha", "--model", "first-model"],
-                                env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+                process = spawn([str(RUI), "--store", str(store), *args], env=env, cwd=workspace,
+                                stdin=slave, stdout=slave, stderr=slave)
             finally:
                 close_pty(slave)
-            pump_until(lambda: b"What shall we work on?" in raw and "alpha · first-model".encode() in raw, "new chat with explicit model")
+            pump_until(lambda: b"What shall we work on?" in raw and expected.encode() in raw, label)
+
+        try:
+            proxy = ReplyProxy(host, "/v1/message", lose_first_reply, match_record={"session": ""})
+            open_composer("alpha · first-model", "new chat with explicit model",
+                          "--connection", "alpha", "--model", "first-model")
             assert roster() == [], "opening a draft created durable history"
             assert not preferences.exists(), "opening a draft saved tentative defaults"
             os.write(master, b"first message from the plain PTY\r")
@@ -96,26 +109,42 @@ def main():
             current = call("session", "inspect", "--session", session)["session"]
             assert current["model"] == "external-edit", current
             assert len(roster()) == 1, "recovery created another Session"
-            remembered = dict(line.split("=", 1) for line in preferences.read_text().splitlines())
+            remembered = saved_preferences()
             assert remembered["last_chat_store"] == str(store.resolve()), remembered
             assert remembered["last_chat_connection"] == "alpha", remembered
             assert remembered["last_chat_model"] == "first-model", remembered
             assert remembered["connection"] == remembered["model"] == "", remembered
-            stop_process(process, timeout=5)
-            process = None
-            close_pty(master)
-            master = None
+            configure_receipts = []
+
+            def lose_second_configure_reply(response):
+                receipt = json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]
+                configure_receipts.append(receipt)
+                return None if len(configure_receipts) == 2 else response
+
+            proxy.match_record = {"session": session}
+            proxy.rewrite = lose_second_configure_reply
+            proxy.route = "/v1/configure"
+            os.write(master, b"/effort high\r")
+            pump_until(lambda: saved_preferences()["reasoning_effort"] == "high", "acknowledged effort becomes the default")
+            assert saved_preferences()["last_chat_model"] == "external-edit"
+            assert configure_receipts[0]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "high"}
+            pump_until(lambda: b"high" in raw, "current effort redraw")
             raw.clear()
-            master, slave = open_pty(columns=140, rows=28)
-            try:
-                process = spawn([str(RUI), "--store", str(store)], env=env, cwd=workspace,
-                                stdin=slave, stdout=slave, stderr=slave)
-            finally:
-                close_pty(slave)
-            pump_until(lambda: b"What shall we work on?" in raw and "alpha · first-model".encode() in raw,
-                       "a later terminal uses the confirmed first Message settings")
-            assert len(roster()) == 1, "opening a remembered draft created durable history"
-            print("Plain PTY preserved one Session and replayed the exact original after a concurrent model edit")
+            os.write(master, b"/effort low\r")
+            pump_until(lambda: len(configure_receipts) == 2 and b"[reply_unconfirmed]" in raw, "unconfirmed Configure guide")
+            assert configure_receipts[1]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "low"}
+            assert saved_preferences()["reasoning_effort"] == "high", "an uncertain Configure saved defaults"
+            call("session", "configure", "--session", session, "--model", "second-external-edit")
+            os.write(master, b"/requests\r")
+            pump_until(lambda: saved_preferences()["reasoning_effort"] == "low", "recovered Configure becomes the default")
+            assert saved_preferences()["last_chat_model"] == "external-edit", "the newer Current replaced the recovered choice"
+            assert saved_preferences()["last_chat_effort"] == "low"
+            assert call("session", "inspect", "--session", session)["session"]["model"] == "second-external-edit"
+            open_composer("alpha · external-edit", "a later terminal uses the exact recovered Configure settings")
+            call("defaults", "configure", "--connection", "beta", "--model", "future-model", "--reasoning-effort", "low")
+            open_composer("beta · future-model", "explicit CLI defaults supersede the confirmed first Message settings")
+            assert len(roster()) == 1, "opening a new draft created durable history"
+            print("Plain PTY recovered the exact first Message and Configure choice, and honored later CLI defaults")
         finally:
             if process is not None:
                 stop_process(process, timeout=5)

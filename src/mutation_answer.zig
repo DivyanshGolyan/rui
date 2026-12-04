@@ -140,7 +140,13 @@ pub const Answer = struct {
 
     result: union(enum) {
         accepted: union(enum) {
-            configure: struct { revision: u64, created: bool, skills: ?SkillsReloadStatus = null, configuration: ?@import("creation_receipt.zig").Configuration = null },
+            configure: struct {
+                revision: u64,
+                created: bool,
+                skills: ?SkillsReloadStatus = null,
+                configuration: ?@import("creation_receipt.zig").Configuration = null,
+                choice: ?@import("chat_choice.zig").Choice = null,
+            },
             message: struct { admission: u64, configuration: ?@import("creation_receipt.zig").Configuration = null },
             session_stop: struct { turn: ?u64, admission_cutoff: u64, completion: SessionStopCompletion },
             session_archive: SessionArchiveObservation,
@@ -188,7 +194,7 @@ pub fn decode(comptime protocol: type, comptime command_reply: type, allocator: 
     switch (target) {
         inline else => |_, kind| {
             const Reply = command_spec.spec(kind).Reply(protocol);
-            inline for (.{ "accepted_create", "accepted", "accepted_skills", "rejected", "conflict" }) |name| {
+            inline for (.{ "accepted_create", "accepted", "accepted_choice", "accepted_skills", "rejected", "conflict" }) |name| {
                 if (comptime !@hasDecl(Reply, name)) continue;
                 const accepted = comptime std.mem.startsWith(u8, name, "accepted");
                 const conflict = comptime std.mem.eql(u8, name, "conflict");
@@ -370,7 +376,12 @@ fn decide(comptime protocol: type, comptime kind: CommandKind, comptime accepted
             } else null;
             const configuration = try creationConfiguration(partial);
             if (answer.created != (configuration != null)) return error.InvalidResponse;
-            break :blk .{ .configure = .{ .revision = try decimalId(answer.revision, false), .created = answer.created, .skills = skills, .configuration = configuration } };
+            const choice = if (@hasField(@TypeOf(answer), "choice")) choice: {
+                try require(partial, ".answer.choice");
+                if (answer.created) return error.InvalidResponse;
+                break :choice answer.choice.value;
+            } else null;
+            break :blk .{ .configure = .{ .revision = try decimalId(answer.revision, false), .created = answer.created, .skills = skills, .configuration = configuration, .choice = choice } };
         },
         .message => blk: {
             try require(partial, ".answer.admission");
@@ -728,9 +739,13 @@ test "CLI-24 creation reply binding" {
     try std.testing.expectError(error.InvalidResponse, decodeForTest(protocol, command_reply, 200, message_head ++ malformed ++ message_tail, "", target).answer);
     const send: Target = .{ .message = .{ .bytes = 3, .digest = @splat(0) } };
     try std.testing.expectError(error.InvalidResponse, decodeForTest(protocol, command_reply, 200, message_head ++ config ++ message_tail, "k7m2qx", send).answer);
-    const configure = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\",\"answer\":{\"status\":\"accepted\",\"replayed\":false,\"session\":\"k7m2qx\",\"revision\":\"1\",\"created\":true" ++ config ++ "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
-    const configured = decodeForTest(protocol, command_reply, 200, configure, "", .configure);
-    try std.testing.expectEqualStrings("/workspace", (try configured.answer).result.accepted.configure.configuration.?.workspace.slice());
+    const configure = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\",\"answer\":{\"status\":\"accepted\",\"replayed\":false,\"session\":\"k7m2qx\",\"revision\":\"1\",\"created\":true" ++ config;
+    const configure_tail = "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
+    const configured = try decodeForTest(protocol, command_reply, 200, configure ++ configure_tail, "", .configure).answer;
+    try std.testing.expectEqualStrings("/workspace", configured.result.accepted.configure.configuration.?.workspace.slice());
+    try std.testing.expectEqual(null, configured.result.accepted.configure.choice);
+    const choice = ",\"choice\":{\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"effort\":\"high\"}";
+    try std.testing.expectError(error.InvalidResponse, decodeForTest(protocol, command_reply, 200, configure ++ choice ++ configure_tail, "", .configure).answer);
 }
 
 test "ADM-23 Message mutation replies bind capture identity and accepted parts ownership" {

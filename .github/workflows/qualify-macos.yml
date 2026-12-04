@@ -24,6 +24,15 @@ on:
         default: footprint
         type: choice
         options: [footprint, resources, native, all]
+      witness:
+        description: Replay one named native fixture instead of a qualification suite
+        type: choice
+        default: none
+        options: [none, configure-current, configure-receipt]
+      promotion_run:
+        description: Optional Actions run ID with the exact main Promote artifacts for this ref
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -34,12 +43,100 @@ permissions:
 cache-mode: read
 
 concurrency:
-  group: qualification-${{ inputs.platform || 'macos' }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ref }}
+  group: qualification-${{ inputs.platform || 'macos' }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.witness || 'none' }}-${{ inputs.promotion_run }}
   cancel-in-progress: true
 
 jobs:
+  witness:
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' && contains(fromJSON('["configure-current","configure-receipt"]'), inputs.witness) }}
+    name: macOS ${{ inputs.witness }} diagnostic replay
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.promotion_run != '' }}
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Stage the workflow's artifact verifier
+        if: ${{ inputs.promotion_run != '' }}
+        run: cp tests/ci/native_witness_inputs.py tests/ci/build_artifact.py "$RUNNER_TEMP/"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Record the native runner and exact candidate
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Darwin/arm64
+          echo "RUI_FAILURE_ARTIFACTS=$RUNNER_TEMP/native-witness-failures" >> "$GITHUB_ENV"
+          printf 'Named native diagnostic on %s, image %s %s\n' \
+            "$(git rev-parse HEAD)" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Restore the exact Promote actor and screen observer
+        if: ${{ inputs.promotion_run != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTION_RUN: ${{ inputs.promotion_run }}
+        run: PYTHONPATH=tests/ci python3 -B "$RUNNER_TEMP/native_witness_inputs.py" "$PROMOTION_RUN" "$RUNNER_TEMP/witness-inputs"
+      - name: Install the native fixture's pinned Python packages
+        if: ${{ inputs.promotion_run != '' }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/witness-python"
+          "$RUNNER_TEMP/witness-python/bin/pip" install --retries 1 -r tests/integration/requirements.txt
+          echo "$RUNNER_TEMP/witness-python/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/setup
+        if: ${{ inputs.promotion_run == '' }}
+        with:
+          targets: '["human-cli-integration"]'
+          cache-part: compiled
+          publish-caches: 'false'
+          reuse-screen-observer: 'true'
+      - name: Build the human CLI fixture inputs on the replay worker
+        if: ${{ inputs.promotion_run == '' }}
+        run: |
+          python3 -B - <<'PY'
+          import sys
+          sys.path.insert(0, "tests/ci")
+          from build_artifact import build, refuse_stale_table
+          refuse_stale_table()
+          build(["human-cli-integration"])
+          PY
+      - name: Run the named fixture
+        env:
+          WITNESS: ${{ inputs.witness }}
+          ARCHIVED: ${{ inputs.promotion_run != '' }}
+        run: |
+          set -euo pipefail
+          bins="$RUNNER_TEMP/rui-compiled-build/bin"
+          actor="$bins/rui-release-safe-check"
+          if [ "$ARCHIVED" = true ]; then
+            bins="$RUNNER_TEMP/witness-inputs"
+            actor="$bins/rui"
+          fi
+          export RUI_TEST_GHOSTTY_VT="$bins/libghostty-vt.dylib"
+          test -r "$RUI_TEST_GHOSTTY_VT"
+          "$actor" --version
+          python3 -B - "$actor" "$WITNESS" <<'PY'
+          import sys
+          sys.path.insert(0, "tests/integration")
+          witness = sys.argv.pop()
+          import host_process
+          import session_chrome_cases
+          cases = {"configure-current": "configure_refresh_case", "configure-receipt": "configure_receipt_case"}
+          host_process.enter()
+          getattr(session_chrome_cases, cases[witness])()
+          PY
+      - name: Retain bounded counterexample evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-witness-failure-${{ github.run_attempt }}
+          path: ${{ env.RUI_FAILURE_ARTIFACTS }}
+          retention-days: 3
+          if-no-files-found: ignore
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && !contains(fromJSON('["configure-current","configure-receipt"]'), inputs.witness) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

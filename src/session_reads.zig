@@ -45,23 +45,8 @@ pub const RenderedRow = struct {
     excluded_key: ?[36]u8 = null,
     queue_terminal: bool = false,
     at: u64 = 0,
-    step: ?tool_fold.Outcome = null,
+    joins_group: bool = false,
 };
-
-/// The outcome a settled tool step contributes to a run of steps; needs_you and active rows are not steps.
-fn stepOutcome(value: anytype) ?tool_fold.Outcome {
-    const sign = switch (value) {
-        .tool_result => |result| result.presentation.sign,
-        .hosted_call => |hosted| hosted.presentation.sign,
-        else => return null,
-    };
-    return switch (sign) {
-        .finished, .sent => .ok,
-        .failed => .failed,
-        .stopped => .other,
-        .needs_you, .active => null,
-    };
-}
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
 pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Outcome;
@@ -487,7 +472,7 @@ fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
     if (prepare_permission) if (job.result.work.work.first_action) |action| {
         try job.files.action.setLength(task.io, 0);
         var output: DisplayCapture = .{ .task = task, .file = job.files.action };
-        if (!try View.permissionWith(reads, action, job.files.scratch, &output, job.colour, job.unicode_script)) return;
+        if (!try View.permissionWith(reads, action, job.files.scratch, &output, job.colour, job.unicode_script, job.result.work.workspace.slice())) return;
         job.result.action = action;
     };
 }
@@ -557,7 +542,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             .tight = false,
             .provisional = pending,
             .at = item.at,
-            .step = stepOutcome(item.value),
             .ended_turn = switch (item.value) {
                 .turn_ended => |ended| if (std.mem.eql(u8, ended.session.slice(), job.session)) ended.turn else null,
                 else => null,
@@ -574,8 +558,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             .assistant => |answer| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = .{ .text = answer.content } },
             else => null,
         } };
-        row.provisional = try View.renderWith(reads, job.files.parts, job.sessionProvider(), item, page.facts.work.work.state.holdsQueue(), &capture, job.colour, job.home, .{ .viewport = job.width_method }, if (open) .{ .open = output.? } else .closed) or pending;
-        row.tight = View.tight(item.value);
+        const rendered = try View.renderWith(reads, job.files.parts, job.sessionProvider(), item, page.facts.work.work.state.holdsQueue(), &capture, job.colour, job.home, .{ .viewport = job.width_method }, if (open) .{ .open = output.? } else .closed);
+        row.provisional = pending;
+        row.tight = rendered.tight;
+        row.joins_group = rendered.joins_group;
         try capture.finish();
         row.length = capture.length;
         row.excluded_key = capture.excluded_key;
@@ -1087,7 +1073,7 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
         if (response == .failure and response.failure.err() == error.CanonicalStoreFailure) return task.requests().failRead(response.failure);
         switch (configureObservation(response, original, selected.store_identity.slice(), job.session)) {
             .accepted, .rejected => |verdict| {
-                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted, .revision = if (verdict == .accepted) response.observation.facts.revision else null };
+                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted, .choice = if (verdict == .accepted) response.observation.facts.choice else null };
                 job.result.configure_resolved_count += 1;
             },
             .absent => {},
@@ -1303,7 +1289,7 @@ const FakeHost = struct {
             value.admission.state = .applied;
             value.admission.turn = 1;
         };
-        return .{ .position = position, .at = 1, .value = value };
+        return .{ .position = position, .ordinal = if (value == .tool_result) 1 else row.ordinal, .at = 1, .value = value };
     }
 
     fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
@@ -1746,6 +1732,9 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
                 try std.testing.expectEqual(@as(usize, 1), host.content_count);
             } else {
                 try std.testing.expectEqual(@as(?u64, 2), job.result.action);
+                var card: [128]u8 = undefined;
+                const drawn = try files[2].readPositionalAll(io, &card, 0);
+                try std.testing.expect(std.mem.indexOf(u8, card[0..drawn], "\n  in /w\n") != null);
                 try std.testing.expectEqual(@as(usize, 1), host.current_count);
                 try std.testing.expectEqual(@as(usize, 0), host.content_count);
                 try std.testing.expectEqual(@as(usize, 1), host.arguments_count);
@@ -2917,4 +2906,46 @@ test "historical export preserves hex Store escaping and canonical Session IDs" 
     try writeExport(&sink, &long, "09azvw", 7, 2);
     const hex: [400]u8 = @bitCast(@as([200][2]u8, @splat("61".*)));
     try std.testing.expectEqualStrings("Raw export: rui session read-content --store-hex " ++ hex ++ " --session 09azvw --position 7 --ordinal 2", sink.bytes[0..sink.length]);
+}
+
+test "peer activity joins settled work through the feed scan" {
+    var peer: protocol.NamedPeer = .{ .session = .{} };
+    try peer.session.set("9f8e7d");
+    try peer.label.set("Reviewer");
+    const sent = try protocol.ToolLine.fromParts("Messaged ", peer, "");
+    const search = try protocol.ToolLine.plain("Search");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .tool_result = .{ .content = FakeHost.textValue(), .presentation = .{ .line = sent, .code = .succeeded, .sign = .sent, .publication_position = 1 } } } },
+        .{ .value = .{ .received = FakeHost.received(2, peer) } },
+        .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 3 }, .action = .{ .kind = .search } } } },
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .refuse_content = true };
+    var job: Job = .{ .session = "k7m2qx", .opening = true, .line_read = .{ .revision = 1, .end = tail.len } };
+    try host.read(&job);
+    try std.testing.expectEqual(@as(usize, 0), host.contents);
+    try std.testing.expectEqual(@as(usize, 3), job.result.row_count);
+    var docs: [3]Viewport.Sized(1024, true) = .{ .{}, .{}, .{} };
+    var entries: [3]feed_window.Entry = undefined;
+    for (job.result.rows[0..3], &docs, &entries) |row, *doc, *entry| {
+        try doc.append(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
+        try doc.prepare();
+        entry.* = .{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .tight = row.tight, .joins_group = row.joins_group, .at = row.at };
+    }
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.session_link ++ "9f8e7d") != null);
+    var window: feed_window.Window = .{};
+    try window.append(entries[1..]);
+    try window.prepend(entries[0..1]);
+    const layout: Viewport.Layout = .{ .width = 80, .method = .unicode };
+    const closed = window.heights(layout);
+    try std.testing.expectEqual(@as(u32, 1), closed[0].lines[0]);
+    try std.testing.expectEqual(@as(usize, 0), closed[1].lines.len);
+    try std.testing.expectEqual(@as(usize, 0), closed[2].lines.len);
+    try window.toggleGroup(entries[0].key);
+    const opened = window.heights(layout);
+    try std.testing.expectEqual(@as(u32, 2), opened[0].lines[0]);
+    try std.testing.expectEqual(@as(u32, 1), opened[1].lines[0]);
+    try std.testing.expectEqual(@as(u32, 1), opened[2].lines[0]);
+    try std.testing.expect(std.mem.indexOf(u8, window.text(entries[0].key).bytes, "Messaged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, window.text(entries[1].key).bytes, "Received message") != null);
+    try std.testing.expect(std.mem.indexOf(u8, window.text(entries[2].key).bytes, "Search") != null);
 }

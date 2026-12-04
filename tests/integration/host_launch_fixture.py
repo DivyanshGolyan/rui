@@ -40,8 +40,8 @@ def matching_hosts(store, *, descendants=False):
     expected = str(pathlib.Path(store).resolve())
     owned = os_semantics.processes_executing(RUI)
     matches = []
-    for pid, text in os_semantics.process_commands():
-        if pid in owned and text[1:3] == ["host", "serve"] and (selected := host_store(text)) is not None:
+    for pid, text in os_semantics.process_commands(owned):
+        if text[1:3] == ["host", "serve"] and (selected := host_store(text)) is not None:
             if selected == expected or (descendants and pathlib.Path(selected).is_relative_to(expected)):
                 matches.append((pid, selected))
     return matches
@@ -53,6 +53,8 @@ def matching_processes(store, *, descendants=False):
 
 def forced_crash_cleanup(store, *, descendants=False):
     hosts = matching_hosts(store, descendants=descendants)
+    if not hosts:
+        return
     for pid, _ in hosts:
         try:
             os.kill(pid, signal.SIGKILL)

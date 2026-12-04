@@ -23,7 +23,8 @@ A refused replacement is reported but does not fail an otherwise successful logi
 
 The overview caches no last-seen list.
 Search is not designed yet.
-vxfw sends each mouse event only to the widget under the pointer, so `overview_view.Carry` alone owns the carry gesture.
+`overview_view.Carry` owns archive and restore gestures through ordinary pointer routing.
+The sidebar width preference belongs to the current terminal run and applies across chats.
 Quietness is never stored or on the wire.
 The Host serves the work state and valid actions, never a second copy of the standing; a reader outside Zig derives it from the [Session work](inspection.md#work-state-and-wait-conditions) table.
 The creator tree replaced needs-you groups (#1609).
@@ -37,7 +38,6 @@ Keys are read while output waits for terminal credit, so Ctrl-C still leaves.
 The overview paints its own look; the conversation and the shell keep the terminal's.
 The background query sends DA1 after OSC 11, so a terminal without OSC 11 ends the wait.
 Windows Terminal is recognised by a non-empty `WT_SESSION`, which WSL forwards when it drops `COLORTERM`.
-Frames end in an SGR reset so no exit path has colours to restore.
 Leaving resets the terminal's background with OSC 111.
 
 Empty-Session creation captures `require_model` rather than binding to an observed Host instance, because the receiving Host and Store own capability admission and replay.
@@ -62,7 +62,7 @@ Logout leaves the saved default provider and model selected for repair until the
 The device code and a post-install future-default failure (missing HOME or failed save) go to the verified terminal stdout, independent of redirected stderr.
 
 Interactive input uses the single conversation-first frontend under [staged persistent input](#staged-persistent-input).
-Schema input takes a file path rather than terminal stdin, and re-entry uses Host facts, not local saved-request guesses.
+`--output-schema -` reads terminal stdin, except beside `--instructions -` or in a live Session, and re-entry uses Host facts, not local saved-request guesses.
 Exit, interruption or a disconnected caller never cancels Host work.
 
 Ctrl-D exits only when the draft has neither text nor an image.
@@ -79,7 +79,6 @@ Ghostty's legacy table sends modified Enter as an xterm modifyOtherKeys key unas
 
 Divyansh decided on 2026-11-10 that Rui tells the terminal about its Sessions only through Mitchell Hashimoto's program status protocol, OSC 7501 (https://www.superlogical.com/rex/docs/build/program-status), and the terminal chooses how and how often to tell the person.
 A terminal that does not take the records ignores them.
-Listing reads apply in order, so a slower read never sets a record back.
 The clear `state=clear:id=rui` removes Rui's records and no other program's.
 Leaving clears Rui's records although the spec lets `done` and `error` outlive the program, because a record of a Session no Rui watches would not change again.
 
@@ -89,8 +88,8 @@ Leaving clears Rui's records although the spec lets `done` and `error` outlive t
 Fresh Sessions use Bash; existing Sessions keep their saved bindings and permission modes.
 A launch naming `--connection` or `--model` uses the resolved binding for a new composer. A bare wide launch can reopen the newest active empty Session left by an earlier client.
 A new composer stays local until the Host accepts its first Message. The capture carries the selected connection, model and effort, workspace, saved creation preferences, and the original text or parts. It requires model admission.
-While the result is uncertain, the composer holds its choices and input. Recovery sends the original capture again and takes the Session ID and original configuration from the receipt. A definite refusal returns the input to the editor.
-The admitted chat keeps its connection in the TUI. Its model and effort remain editable on that connection. Rui remembers the tuple after first Message admission or an acknowledged model or effort edit. An explicit Settings change to chat defaults supersedes the remembered tuple.
+While the result is uncertain, the composer holds its choices and input. Recovery sends the original capture again and takes the Session ID and original configuration from the receipt. A definite refusal or failure before capture returns the input to the editor, where it can be edited or sent again.
+The admitted chat keeps its connection in the TUI. Its model and effort remain editable on that connection. Rui remembers the tuple after first Message admission or an acknowledged model or effort edit. For edits, the direct or recovered Configure receipt supplies the exact accepted choice, even if Current has moved on or the terminal leaves before refreshing. An explicit edit to the default Store, connection, model or effort supersedes the remembered tuple, whether saved in Settings, through `rui defaults configure` or through `/setup`. A confirmation from before that edit cannot restore the superseded choice. If reading or saving preferences fails, Rui reports it in the terminal, including when it joins the admitted request on detach.
 On detach the caller restores the terminal, then the frontend joins its borrowers and writes guidance, then the notice prints.
 Stopping the frontend never cancels Host work: a received Message, Decision or command keeps running.
 No borrower is joined while the terminal is raw, except a returned conversation's reader, which waits at most for the transport's cancellation poll.

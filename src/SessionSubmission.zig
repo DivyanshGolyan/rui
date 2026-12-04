@@ -9,15 +9,10 @@ const original_state = @import("submission_state.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
 const ConfigureInput = @import("configure_input.zig").ConfigureInput;
 const Connection = @import("connection.zig").Name;
-const Effort = @import("model_capability.zig").ReasoningEffort;
 const session_id = @import("session_id.zig");
 const Self = @This();
 
-pub const Choice = struct {
-    connection: Connection,
-    model: protocol.Bounded(protocol.max_model_bytes),
-    effort: ?Effort = null,
-};
+pub const Choice = @import("chat_choice.zig").Choice;
 
 pub const FirstCreation = struct {
     route: Choice,

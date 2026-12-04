@@ -6,14 +6,15 @@ test {
     _ = @import("child_exit_wake.zig");
     _ = @import("InputCapture.zig");
     _ = @import("image_intake.zig");
-    _ = @import("clipboard_paste.zig");
     _ = @import("os/clipboard_image.zig");
     _ = @import("image_file_source.zig");
     _ = @import("read_image_arguments.zig");
     _ = @import("os/read_image_file.zig");
     _ = @import("server_read_image.zig");
     _ = @import("server_github_pr_watch.zig");
+    _ = @import("server_timer.zig");
     _ = @import("host_start.zig");
+    _ = @import("host_settings_checkpoint.zig");
     _ = @import("host_launch_transfer.zig");
     _ = @import("server_mcp_settings.zig");
     _ = @import("testing/host_settings.zig");
@@ -31,8 +32,6 @@ test {
     _ = @import("SignIn.zig");
     _ = @import("choice_row.zig");
     _ = @import("sign_in.zig");
-    _ = @import("widgets/Split.zig");
-    _ = @import("widgets/Stack.zig");
     _ = @import("widgets/Layer.zig");
     _ = @import("widgets/Footer.zig");
     _ = @import("widgets/cell_line.zig");
