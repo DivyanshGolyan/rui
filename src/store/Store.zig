@@ -1477,19 +1477,33 @@ pub const Store = struct {
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, context: anytype, comptime handoff: anytype) !void {
-        const cutoff = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
         defer self.queue().release();
-        try handoff(context, cutoff);
+        try handoff(context, watch);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding) !u64 {
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        const cutoff = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
+        const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
         try self.settle();
-        return cutoff;
+        return watch;
+    }
+
+    /// The newest generation whose touched Sessions the change ring holds; every commit through it is recorded.
+    pub fn recordedGeneration(self: *Store) u64 {
+        self.lockChanges();
+        defer self.unlockChanges();
+        return self.changes.newest;
+    }
+
+    /// Whether a commit after `since`, through `through`, may have touched `session`.
+    pub fn sessionChanged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
+        self.lockChanges();
+        defer self.unlockChanges();
+        return self.changes.mayHaveChanged(session, since, through);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
