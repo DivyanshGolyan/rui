@@ -17,7 +17,6 @@ import zipfile
 
 import build_artifact as compiled
 from select_tests import execution_batches
-import store_shards
 
 TARGETS = ["check-full"]
 PARTS = ("callers", "processes")
@@ -170,6 +169,9 @@ def run(plan_file, part):
             continue
         argv = [arg.replace(FIXTURES, f"{binaries}/").replace(ZIG, zig) for arg in step["argv"]]
         if step["test_protocol"]:
+            # Only a worker executing Zig tests needs the fixture libraries.
+            import store_shards
+
             result = store_shards.execute(argv[0], argv[1:], os.environ.copy(), 2100,
                                           Path(argv[0]).name, test_timeout=300)
             store_shards.report(result)
