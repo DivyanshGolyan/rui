@@ -15,6 +15,7 @@ $XDG_CACHE_HOME/rui (or ~/.cache/rui). Set TLA2TOOLS to use a local jar and
 JAVA to pick a Java 11+ binary.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -93,12 +94,12 @@ def config_text(spec, config, invariants, switch=None, properties=True):
     return head + "INVARIANTS\n" + "".join(f"    {name}\n" for name in invariants) + tail
 
 
-def run(spec, config, invariants, switch=None, properties=True):
+def run(spec, config, invariants, *, jar, switch=None, properties=True):
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch) / spec.name).write_text(spec.read_text())
         (Path(scratch) / f"{spec.stem}.cfg").write_text(config_text(spec, config, invariants, switch, properties))
         result = subprocess.run(
-            [os.environ.get("JAVA", "java"), "-XX:+UseParallelGC", "-cp", str(tla2tools()), "tlc2.TLC",
+            [os.environ.get("JAVA", "java"), f"-Djava.io.tmpdir={scratch}", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC",
              "-workers", "1", "-cleanup", "-metadir", str(Path(scratch) / "states"),
              spec.name],
             capture_output=True, text=True, cwd=scratch, timeout=600)
@@ -119,24 +120,39 @@ def path_of(output):
     return [f"{n}. {action}" for n, action in re.findall(r"^State (\d+): <(\w+)", output, re.M)]
 
 
-def failures(trace=False):
-    found = []
-    for name, spec, config, holding, known in CHECKS:
-        broken, output = run(spec, config, holding)
-        if broken:
-            found.append(f"{name}: {broken} breaks:\n  " + "\n  ".join(path_of(output)))
-        for invariant in known:
-            broken, output = run(spec, config, (invariant,), properties=False)
-            if broken is None:
-                found.append(f"{name}: known finding {invariant} now holds; move it to the holding list")
-            elif trace:
-                print(f"{name}: known finding {invariant}:\n  " + "\n  ".join(path_of(output)))
-    for spec, switch, config, expected in MUTATIONS:
-        holding = next(h for _, s, c, h, _ in CHECKS if s == spec and c == config)
-        broken, _ = run(spec, config, holding, switch)
-        if broken != expected:
-            found.append(f"{switch} on {config}: expected {expected} to break, got {broken or 'no violation'}")
-    return found
+def failures(trace=False, *, workers=1):
+    jar = tla2tools().resolve()
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        checks = []
+        for name, spec, config, holding, known in CHECKS:
+            model = pool.submit(run, spec, config, holding, jar=jar)
+            findings = [(invariant, pool.submit(run, spec, config, (invariant,), jar=jar, properties=False))
+                        for invariant in known]
+            checks.append((name, model, findings))
+        mutations = []
+        for spec, switch, config, expected in MUTATIONS:
+            holding = next(h for _, s, c, h, _ in CHECKS if s == spec and c == config)
+            mutations.append((switch, config, expected, pool.submit(run, spec, config, holding, jar=jar, switch=switch)))
+
+        found = []
+        for name, model, findings in checks:
+            broken, output = model.result()
+            if broken:
+                found.append(f"{name}: {broken} breaks:\n  " + "\n  ".join(path_of(output)))
+            for invariant, finding in findings:
+                broken, output = finding.result()
+                if broken is None:
+                    found.append(f"{name}: known finding {invariant} now holds; move it to the holding list")
+                elif trace:
+                    print(f"{name}: known finding {invariant}:\n  " + "\n  ".join(path_of(output)))
+        for switch, config, expected, mutation in mutations:
+            broken, _ = mutation.result()
+            if broken != expected:
+                found.append(f"{switch} on {config}: expected {expected} to break, got {broken or 'no violation'}")
+        return found
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def main():

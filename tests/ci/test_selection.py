@@ -534,6 +534,15 @@ class SharedHarnessSelectionTest(unittest.TestCase):
 
 
 class SelectionTest(unittest.TestCase):
+    def test_dispatch_retention_runs_on_its_linux_owners_without_a_second_full_dispatch(self):
+        witness = "dispatch-retention-integration"
+        retry = select(["src/retry_policy.zig"], "review", AVAILABLE)
+        self.assertIn(witness, retry["targets"])
+        self.assertNotIn(witness, retry["native_targets"])
+        fixture = select(["tests/integration/dispatch_integration.py"], "review", AVAILABLE)
+        self.assertIn("dispatch-integration", fixture["targets"])
+        self.assertNotIn(witness, fixture["targets"])
+
     def test_ordered_message_capture_selects_provider_and_capture_witnesses(self):
         for path in ("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",
                      "src/cli_args.zig", "src/cli_grammar.zig", "tests/integration/cli_image_integration.py"):
