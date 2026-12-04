@@ -6977,6 +6977,8 @@ test "upgrade process retirement covers macOS zombie generations and living clea
 }
 
 test "client upgrade retirement observes a live tail then an unreaped exit" {
+    const poll = @import("test_poll");
+    const phase_timeout: std.Io.Duration = .fromSeconds(5);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var child = try std.process.spawn(io, .{
@@ -6991,8 +6993,8 @@ test "client upgrade retirement observes a live tail then an unreaped exit" {
     try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
     const pid = child.id.?;
     const started = try @import("host_identity.zig").generation(pid);
-    const until = @import("test_poll").after(io, .fromSeconds(5));
-    try std.testing.expect(!try upgradeGenerationRetired(gpa, io, pid, started, until.raw.nanoseconds));
+    const live_deadline = poll.after(io, phase_timeout);
+    try std.testing.expect(!try upgradeGenerationRetired(gpa, io, pid, started, live_deadline.raw.nanoseconds));
     child.stdin.?.close(io);
     child.stdin = null;
     const Wait = struct {
@@ -7005,11 +7007,12 @@ test "client upgrade retirement observes a live tail then an unreaped exit" {
             return upgradeGenerationRetired(self.gpa, self.io, self.pid, self.started, self.until);
         }
     };
-    var wait: Wait = .{ .gpa = gpa, .io = io, .pid = pid, .started = started, .until = until.raw.nanoseconds };
-    try @import("test_poll").waitUntil(io, until, &wait, Wait.ready);
+    const exit_deadline = poll.after(io, phase_timeout);
+    var wait: Wait = .{ .gpa = gpa, .io = io, .pid = pid, .started = started, .until = exit_deadline.raw.nanoseconds };
+    try poll.waitUntil(io, exit_deadline, &wait, Wait.ready);
     try std.testing.expectEqual(started, try @import("host_identity.zig").generation(pid));
     _ = try child.wait(io);
-    try std.testing.expect(try upgradeGenerationRetired(gpa, io, pid, started, @import("test_poll").after(io, .fromSeconds(5)).raw.nanoseconds));
+    try std.testing.expect(try upgradeGenerationRetired(gpa, io, pid, started, poll.after(io, phase_timeout).raw.nanoseconds));
 }
 
 test "capture routing round trips six placements without conflating selector and wire identity" {
