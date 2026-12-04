@@ -157,7 +157,8 @@ FIXTURES = {
                               (CALLER, "src/SessionFrontend.zig", "src/Overview.zig", "src/request_wait.zig",
                                "src/cli_invocation.zig", "src/cli_args.zig", "src/slash_commands.zig")),
 }
-FIXTURE_COVERS = {"human-cli-integration": {"canonical-failure-integration", "terminal-restoration-integration"}}
+FIXTURE_COVERS = {"human-cli-integration": {"canonical-failure-integration", "terminal-restoration-integration"},
+                  "dispatch-integration": {"dispatch-retention-integration"}}
 TEST_CODE = ("src/*tests.zig", "src/*tests/*", "src/*_test.zig", "src/*testing.zig", "src/*testing/*", "src/mcp/test_server.zig", "src/store/engine_contract.zig",
              "src/socket_fixture.zig", "src/store/mysql_dialect_check.zig", "src/store/history.zig")
 LINUX_ONLY = {"login-signal-integration", "mysql-wire-integration", "deep-modules", "deep-modules-test"}
@@ -538,6 +539,8 @@ RULES = (
      "CLI configuration surface: the measurement runners' configure call against the current CLI"),
     (("src/store.zig", "src/store/*", "!src/store/wire/*"), ("dispatch-debug-integration",), ("dispatch-debug-integration",),
      "Store SQL owners: Debug failure provenance through SQLite"),
+    (("src/retry_policy.zig", "src/failed_responses.zig", I + "model_fixture.py", I + "dispatch_integration.py"),
+     ("dispatch-retention-integration",), (), "Failed provider response evidence and its persisted retry"),
     (("tests/integration/check.sh",), ("check-full",), ("check-full",),
      "Shared process inventory: native cases once, scheduling modes checked by driver tests"),
     (("tests/integration/login_signal_integration.py", "build.zig"), ("login-signal-integration",), (),
@@ -664,6 +667,7 @@ DEEP_MODULES_ALLOWANCE_INPUTS = ("tests/ci/deep_modules.allow", "tests/ci/deep_m
 
 CHECK_COVERS = {
     "test", "test-native", "test-store", "test-http", "test-pg", "admission-integration", "dispatch-integration",
+    "dispatch-retention-integration",
     "read-image-integration", "bash-owner-integration", "bash-lifecycle-integration", "bash-recovery-integration",
     "bash-integration", "bash-environment-integration", "codex-integration", "control-integration",
     "host-status-integration", "host-launch-integration", "host-stop-integration",
@@ -822,7 +826,8 @@ STORE_PATHS = ("src/store.zig", "src/store/*", STORE_MYSQL_TIMES, *UNIT_HARNESS)
 
 
 PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check"})
-PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard", "test-build-translator"})
+PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard", "test-build-translator",
+                                 "dispatch-retention-integration"})
 PROMOTION_CORE_TARGETS = frozenset({"check-full", "test-logic", "admission-debug-integration"})
 PROMOTION_EXTRA_TARGETS = frozenset({"deep-modules", "mysql-wire-integration"})
 PR_NEVER_TARGETS = PROMOTION_EXTRA_TARGETS - PR_OWN_FILE_TARGETS - PR_SELECTED_TARGETS
