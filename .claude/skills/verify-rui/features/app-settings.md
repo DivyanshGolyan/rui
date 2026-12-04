@@ -10,9 +10,9 @@ On Overview press End then Enter, or click **Settings** beside a wide chat. From
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only settings,settings-field-hover,mouse-settings,settings-key-hides-hover,keys,settings-connections,settings-connections-signed-in,settings-connections-check,settings-connections-move`.
+Run `$V frames FULLSHA --only settings,settings-field-hover,mouse-settings,settings-key-hides-hover,keys,settings-connections,settings-connections-signed-in,settings-connections-check,settings-connections-move,settings-connections-restart`.
 
-Frame states: `settings`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-connections`, `settings-connections-signed-in`, `settings-connections-check`, `settings-connections-move`, `panels-settings`
+Frame states: `settings`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-connections`, `settings-connections-signed-in`, `settings-connections-check`, `settings-connections-move`, `settings-connections-restart`, `panels-settings`
 
 Hovering Notifications must leave the selection unchanged; no unit test covers this yet. Keys frames check both sizes: aligned pairs at 140 columns, one column at 46. Model captures belong to [Model choice](./model-choice.md).
 

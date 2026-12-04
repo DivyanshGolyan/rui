@@ -16,6 +16,7 @@ const Hover = @import("widgets/Hover.zig");
 const host_identity = @import("host_identity.zig");
 const platform = @import("platform.zig");
 const host_restart = @import("host_restart.zig");
+const host_restart_all = @import("host_restart_all.zig");
 const host_link = @import("host_link.zig");
 const line_client = @import("line_client.zig");
 const OverviewLines = @import("OverviewLines.zig");
@@ -159,11 +160,19 @@ pub const Operations = struct {
     open: *const fn (*Self, *vxfw.EventContext) anyerror!void,
     /// Opens the live line. Test doubles keep the default, which polls as an older Host would make it.
     dial: *const fn (*Self, client.Requests, ?*const [16]u8) anyerror!Dialed = refuseLine,
+    /// Restarts this Store's Host so it reads its saved settings. Test doubles keep the default, which has no Host to restart.
+    restart: *const fn (*Self, client.Requests) anyerror!Restarted = unavailableRestart,
 };
+
+pub const Restarted = host_restart_all.StoreRestart;
+
+fn unavailableRestart(_: *Self, _: client.Requests) anyerror!Restarted {
+    return Restarted.unavailable("no Host to restart here");
+}
 
 pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };
 
-pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .create = createSession, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine };
+pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .create = createSession, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore };
 
 pub const Left = struct {
     session: view.Reference,
@@ -322,13 +331,14 @@ const Job = union(enum) {
     models: ModelWork,
     defaults: DefaultsEdit,
     move: MoveRequest,
+    restart,
 
     const Quiescence = enum { cancel_read, settle_effect };
 
     fn quiescence(self: Job) Quiescence {
         return switch (self) {
             .host, .dial, .list, .archived, .lines, .models => .cancel_read,
-            .start_host, .create, .stop, .archive, .pin, .defaults, .move => .settle_effect,
+            .start_host, .create, .stop, .archive, .pin, .defaults, .move, .restart => .settle_effect,
         };
     }
 
@@ -352,6 +362,7 @@ const Answer = union(enum) {
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
     moved: @import("host_start.zig").MoveResult,
+    restarted: Restarted,
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -380,6 +391,9 @@ hooks: Hooks,
 ops: Operations,
 state: view.State,
 defaults_save: AppSettings.SaveState = .idle,
+/// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
+restart_shown: AppSettings.RestartView = .idle,
+restart_words: protocol.Bounded(64) = .{},
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
 last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
@@ -1397,6 +1411,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
             overview.last_move = .{ .name = name, .what = .moving };
         }
+        fn restartHost(raw: *anyopaque) void {
+            const overview = owner(raw);
+            if (overview.state.left or overview.job_count == max_jobs or overview.restart_shown == .running) return;
+            overview.queue(.restart);
+            overview.restart_shown = .running;
+        }
+        fn restartOf(raw: *anyopaque) AppSettings.Restart {
+            const overview = owner(raw);
+            return .{ .view = overview.restart_shown, .words = overview.restart_words.slice() };
+        }
         fn movedOf(raw: *anyopaque, name: @import("connection.zig").Name) ?@import("connections_panel.zig").Moved {
             const last = owner(raw).last_move orelse return null;
             return if (last.name.eql(name)) last.what else null;
@@ -1405,7 +1429,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1598,6 +1622,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             const readiness: preferences.Readinesses = .initFill(.configured);
             _ = try preferences.update(self.options.home, edit.edit, &readiness);
         },
+        .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
         .move => |request| {
             var failure: @import("start_report.zig").Failure = undefined;
             self.answer = .{ .moved = try @import("host_start.zig").moveSavedConnection(self.init, self.options.store, request.name.slice(), request.direction, &failure) };
@@ -1610,7 +1635,7 @@ fn flushSaves(self: *Self) !void {
     const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin };
     var failure: ?anyerror = null;
     while (for (self.jobs[0..self.job_count], 0..) |job, index| {
-        if (job == .defaults or job == .move) break index;
+        if (job == .defaults or job == .move or job == .restart) break index;
     } else null) |index| {
         self.job.deinit(self.init.gpa);
         self.job = self.take(index);
@@ -1712,6 +1737,20 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 answer.* = .none;
                 return self.event(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } });
             },
+        },
+        .restart => {
+            if (outcome) |_| {
+                self.restart_words = answer.restarted.words;
+                self.restart_shown = .{ .done = answer.restarted.category };
+                // The Host that answered before the restart is gone; read the one that is there now.
+                if (self.state.left) {
+                    if (answer.restarted.failure) |err| return err;
+                } else self.queueHost(null);
+            } else |err| {
+                self.restart_words.set("could not restart the Host") catch unreachable;
+                self.restart_shown = .{ .done = .failed };
+                if (self.state.left) return err;
+            }
         },
         .move => |request| {
             const what: @import("connections_panel.zig").Moved = if (outcome) |_| switch (answer.moved) {
@@ -2310,6 +2349,10 @@ fn archiveSession(self: *Self, requests: client.Requests, input: client.SessionA
     defer captured.close(io);
     var buffer: client.ReplyBuffer = .{};
     return reply.record(requests.sendCaptured(&captured, .{ .map = self.init.environ_map }, &buffer), captured.identity().key.slice());
+}
+
+fn restartStore(self: *Self, requests: client.Requests) !Restarted {
+    return host_restart_all.restartSelected(self.init, self.init.gpa, self.options.home, self.options.store, requests.cancellation);
 }
 
 fn pinSession(self: *Self, requests: client.Requests, input: client.SessionPinInput, reply: *Reply) !void {
@@ -3282,7 +3325,7 @@ test "a canonical Store failure in a listing ends the overview" {
         }
     }.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expectError(error.CanonicalStoreFailure, rig.settle());
@@ -3300,7 +3343,7 @@ test "a refused first line answers its row, and a canonical Store failure ends t
     var cancellation: client.Cancellation = .{};
     for ([_][]const u8{ "session_not_found", "canonical_store_failure" }) |code| {
         Refuse.code = code;
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
         if (std.mem.eql(u8, code, "canonical_store_failure")) {
@@ -3329,7 +3372,7 @@ test "a stop whose reply was lost names its request on departure" {
         }
     }.stop;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
@@ -3348,7 +3391,7 @@ test "a stop whose reply was lost names its request on departure" {
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
     try say_text.expect("! k7m2qx stop unsure; details on exit", rig.overview.state.notice.?.said());
-    const running = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const running = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer running.close();
     try std.testing.expect(try running.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try running.settle() == null);
@@ -3414,7 +3457,7 @@ test "while a conversation holds the terminal its stop goes first, the listing g
             return readFailure("canonical_store_failure");
         }
     }.list;
-    const failing = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const failing = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer failing.close();
     try std.testing.expect(try failing.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try failing.untilListQueued();
@@ -3444,7 +3487,7 @@ test "a terminal that answers the program status probe gets each Session's recor
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     rig.overview.options.home = home;
@@ -3522,7 +3565,7 @@ test "a Session's record takes its new name when only its Label changes" {
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     rig.overview.options.home = home;
@@ -3561,7 +3604,7 @@ test "each later finish, and each later wait, is a record again though no listin
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     rig.overview.options.home = home;
@@ -3616,7 +3659,7 @@ test "a later Turn's finish the conversation read first is still a record when t
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     rig.overview.options.home = home;
@@ -3652,7 +3695,7 @@ test "a finish the conversation opened on is no done record when a listing reads
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     rig.overview.options.home = home;
@@ -3709,7 +3752,7 @@ test "a stop answered under a conversation says so there, and goes before a list
     }.stop;
     const unsure = "! k7m2qx stop unsure; details on exit";
     var cancellation: client.Cancellation = .{};
-    const finished = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const finished = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer finished.close();
     try std.testing.expect(try finished.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try finished.settle() == null);
@@ -3723,7 +3766,7 @@ test "a stop answered under a conversation says so there, and goes before a list
     try std.testing.expectEqual(@as(usize, 3), Seen.now.lists);
     try say_text.expect(unsure, conversationLine(finished.overview, true).notice.?);
 
-    const queued = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const queued = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer queued.close();
     try std.testing.expect(try queued.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try queued.settle() == null);
@@ -3746,7 +3789,7 @@ test "a failed terminal restore still prints the departure guidance" {
         }
     }.create;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     try std.testing.expect(try rig.press("\r") == null);
     try std.testing.expect(try rig.settle() == null);
@@ -3829,7 +3872,7 @@ test "Host line appears once in overview and chat at wide and narrow widths, nev
         const ops = HostRecovery.operations();
         HostRecovery.dir = tmp.dir;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         const overview = rig.overview;
@@ -3874,7 +3917,7 @@ test "Host line and Settings tail show together without overlap at wide and narr
     const ops = HostRecovery.operations();
     HostRecovery.dir = tmp.dir;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     overview.hooks.scratch = HostRecovery.scratch;
@@ -3999,7 +4042,7 @@ test "Host recovery keeps the open widget drafts and scroll and starts only on a
     const ops = HostRecovery.operations();
     HostRecovery.dir = tmp.dir;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     overview.hooks.scratch = HostRecovery.scratch;
@@ -4061,7 +4104,7 @@ test "Host recovery failed start waits for a retry click and the line also accep
     HostRecovery.availability = .stopped;
     HostRecovery.fail_start = true;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -4097,7 +4140,7 @@ test "Host recovery paused shutting down and upgrading offer no start gesture" {
         const ops = HostRecovery.operations();
         HostRecovery.availability = availability;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -4250,7 +4293,7 @@ test "Host recovery derives launch progress from job custody without copying rea
     };
     const ops = HostRecovery.operations();
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     var ctx = rig.context();
@@ -4326,7 +4369,7 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
         HostRecovery.availability = .stopped;
         HostRecovery.forced_start = case.launch;
         HostRecovery.after_start = after;
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         overview.queue(.{ .host = null });
@@ -4406,7 +4449,7 @@ fn readHostOnce(rig: *Rig) !void {
 test "only the Host read host_link asked for answers it; a facts read that says up does not" {
     const ops = HostRecovery.operations();
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -4451,7 +4494,7 @@ test "a Host that stopped unasked starts again once by itself; any other stop wa
         errdefer std.debug.print("case {any}\n", .{case});
         const ops = HostRecovery.operations();
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -4495,7 +4538,7 @@ test "the automatic start is spent once per run: a second crash and a failed sta
     {
         const ops = HostRecovery.operations();
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -4522,7 +4565,7 @@ test "the automatic start is spent once per run: a second crash and a failed sta
     {
         const ops = HostRecovery.operations();
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -4589,7 +4632,7 @@ test "a conversation that fails to open still names unconfirmed creation on depa
     }.create;
     ops.open = openSession;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     rig.overview.hooks.scratch = struct {
         fn scratch(_: std.process.Init) !std.Io.File {
@@ -4699,7 +4742,7 @@ test "a stop captured and then not sent keeps its handle, here and on departure"
         }
     }.stop;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
@@ -4923,7 +4966,7 @@ test "a wheel over the Archived list reports one viewport, after the draw that a
     var ops = fake_operations;
     ops.window = Window.window;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     Seen.now.listed = listed_references.len;
@@ -4971,7 +5014,7 @@ test "overview Archived window effect runs one job and its reply becomes the win
     var ops = fake_operations;
     ops.window = Window.window;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
@@ -5019,7 +5062,7 @@ test "overview archive effects preserve server filter, pending visibility, and r
     ops.window = Windowing.window;
     Listing.archive_state = .active;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
@@ -5140,7 +5183,7 @@ test "upgrade quiescence settles accepted queued and running archive mutations b
         var ops = fake_operations;
         ops.archive = Gate.archive;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         Gate.entered.store(false, .release);
         Gate.release.store(false, .release);
@@ -5193,7 +5236,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
     var ops = fake_operations;
     ops.archive = Gate.archive;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Gate.entered.store(false, .release);
     Gate.release.store(false, .release);
@@ -5338,7 +5381,7 @@ test "pending model discovery yields to queued Session work and list reads" {
     var ops = fake_operations;
     ops.models = Stub.models;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Stub.requests = 0;
     Stub.overtook = false;
@@ -5372,7 +5415,7 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     var ops = fake_operations;
     ops.models = Stub.models;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Stub.requests = 0;
     const overview = rig.overview;
@@ -5415,7 +5458,7 @@ test "model refresh worker installs a successful reply" {
     var ops = fake_operations;
     ops.models = Stub.models;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
@@ -5449,7 +5492,7 @@ test "Settings' check of a connection runs the model refresh and reads back why 
     var ops = fake_operations;
     ops.models = Stub.models;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     const checked = @import("connection.zig").Name.parse("work").?;
@@ -5493,7 +5536,7 @@ test "upgrade quiescence cancels read jobs rather than granting them mutation cu
     var ops = fake_operations;
     ops.models = Read.models;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Read.cancelled = false;
     rig.overview.queue(.{ .models = .list });
@@ -5589,7 +5632,7 @@ test "SUI-104 overview End then Up shows the tail title before its age" {
     const height = 10;
     for ([_]bool{ false, true }) |unicode| for (cases) |case| {
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         rig.overview.caps = .{ .unicode = unicode };
         Seen.now.listed = listed_references.len;
@@ -5708,7 +5751,7 @@ test "a Session link that fails to open for another reason still ends the app, n
         }
     }.open;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     var ctx = rig.context();
@@ -6674,6 +6717,66 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
 }
 
+test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {
+    const Fake = struct {
+        fn restarted(_: *Self, _: client.Requests) anyerror!Restarted {
+            var out: Restarted = .{ .category = .restarted };
+            out.words.set("restarted") catch unreachable;
+            return out;
+        }
+    };
+    var cancellation: client.Cancellation = .{};
+    var ops = fake_operations;
+    ops.restart = Fake.restarted;
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const backend = overview.settingsBackend();
+    try std.testing.expect(backend.restart_of.?(backend.context).view == .idle);
+    backend.restart_host.?(backend.context);
+    try std.testing.expect(backend.restart_of.?(backend.context).view == .running);
+    // A second ask while the first runs is not queued.
+    const queued = overview.job_count;
+    backend.restart_host.?(backend.context);
+    try std.testing.expectEqual(queued, overview.job_count);
+    try std.testing.expect(try rig.settle() == null);
+    const shown = backend.restart_of.?(backend.context);
+    try std.testing.expect(shown.view == .done);
+    try std.testing.expectEqualStrings("restarted", shown.words);
+    // A restart that fails reaches the departure, which has no row left to show it on.
+    _ = try overview.event(.leave);
+    overview.job = .restart;
+    overview.answer = .none;
+    try std.testing.expectError(error.HostRefused, overview.deliver(error.HostRefused));
+    try std.testing.expect(backend.restart_of.?(backend.context).view == .done);
+    // A restart still queued when the terminal leaves is run and reported, whatever it came to.
+    for ([_]?anyerror{ null, error.HostRefused }) |failure| {
+        const Later = struct {
+            var failing: ?anyerror = null;
+            fn run(_: *Self, _: client.Requests) anyerror!Restarted {
+                var out: Restarted = .{ .category = .restarted, .failure = failing };
+                out.words.set("restarted") catch unreachable;
+                return out;
+            }
+        };
+        Later.failing = failure;
+        var later_cancellation: client.Cancellation = .{};
+        var later_ops = fake_operations;
+        later_ops.restart = Later.run;
+        const later = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, later_ops, &later_cancellation);
+        defer later.close();
+        const later_backend = later.overview.settingsBackend();
+        later_backend.restart_host.?(later_backend.context);
+        _ = try later.overview.event(.leave);
+        if (failure) |err| {
+            try std.testing.expectError(err, later.overview.flushSaves());
+        } else {
+            try later.overview.flushSaves();
+        }
+        try std.testing.expect(later_backend.restart_of.?(later_backend.context).view == .done);
+    }
+}
+
 test "A reorder asked before the terminal leaves is written and reported on departure, whatever it came to" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7467,7 +7570,7 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         const ops = HostRecovery.operations();
         HostRecovery.availability = .stopped;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         overview.caps.depth = depth;
@@ -7530,7 +7633,7 @@ test "Overview Host line inside the card starts in the mark column or the left e
     const ops = HostRecovery.operations();
     HostRecovery.availability = .stopped;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     overview.queue(.{ .host = null });
@@ -7566,7 +7669,7 @@ test "Overview mouse Host line without a start or retry has no hover or click ac
             else => .stopped,
         };
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         overview.queue(.{ .host = null });
@@ -7938,7 +8041,7 @@ fn checkCreationRecovery() !void {
         var ops = fake_operations;
         ops.create = CreationAnswer.create;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         try std.testing.expect(try rig.press("\r") == null);
         if (!uncertain) _ = try rig.overview.event(.leave);
@@ -9334,7 +9437,7 @@ test "overview redraw deadline includes quota header with failed row off screen"
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
     Seen.now.listed = listed_references.len;
@@ -9518,7 +9621,7 @@ test "wide launch waits for listing and opens the newest empty Session without c
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
     var shown = try rig.shown(140, 40);
@@ -9707,7 +9810,7 @@ test "wide launch refused and unconfirmed creation restore the overview" {
         var ops = fake_operations;
         ops.create = Creation.create;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
         var shown = try rig.shown(140, 40);
@@ -9740,7 +9843,7 @@ test "wide launch shows stopped Host recovery and failed listing" {
         ops.list = Listing.read;
         HostRecovery.availability = availability;
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
         var shown = try rig.shown(140, 40);
@@ -10036,7 +10139,7 @@ fn archivedLaterWindowCase() !void {
     var cancellation: client.Cancellation = .{};
     var ops = fake_operations;
     ops.list = Script.bootstrap;
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
 

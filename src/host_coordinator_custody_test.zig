@@ -13,7 +13,7 @@ fn activate(init: std.process.Init, allocator: std.mem.Allocator, options: resta
     _ = init;
     const directory = switch (options.scope) {
         .store => |store| store,
-        .all => return error.BadFixtureScope,
+        .all, .chosen => return error.BadFixtureScope,
     };
     if (!std.mem.eql(u8, directory, "/scratch/store")) return error.BadFixtureDirectory;
     if (getsid(0) != c.getpid()) return error.WorkerNotDetached;
