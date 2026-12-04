@@ -308,16 +308,12 @@ pub const ReadSpec = struct {
 pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect };
 
 /// Whether the write can change a table input to the Session obligation projection.
-pub fn changesObligationInputs(comptime S: type) bool {
-    if (!@hasDecl(S, "made_from")) return true;
-    if (@TypeOf(S.made_from) == ObligationProjectionSpec) return false;
-    if (@TypeOf(S.made_from) != WriteSpec) return true;
-    const statement = (comptime parse(S.made_from.sql)).accepted.statement;
+fn changesObligationInputs(comptime statement: Statement) bool {
     const table = switch (statement) {
         .insert => |insert| insert.table,
         .update => |update| update.table,
         .delete => |delete| delete.table,
-        .select => unreachable,
+        .select => return false,
     };
     const projected_fields = .{
         .session = .{ "session_ref", "parent_ref" },
@@ -390,6 +386,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const expect = spec.expect;
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
+        pub const obligation_inputs = facts.obligation_inputs;
         pub const sql = if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args));
         pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
         pub const uses_now = facts.uses_now;
@@ -415,6 +412,7 @@ pub const Facts = struct {
     single_row: bool = false,
     /// A write's arguments that are, by themselves, a column's whole value (`BoundColumn`).
     bound: []const BoundColumn = &.{},
+    obligation_inputs: bool = true,
 };
 
 pub const TableVariant = struct { signature: []const u8, sqlite: [:0]const u8 };
@@ -487,7 +485,13 @@ fn signature(comptime kind: StatementKind, comptime Args: type, comptime Row: ty
 
 fn factsOf(comptime parsed: Parsed) Facts {
     const shape = shapeOf(parsed.statement);
-    return .{ .uses_now = parsed.uses_now, .shape = shape, .single_row = shape == .select_one, .bound = boundOf(parsed.statement) };
+    return .{
+        .uses_now = parsed.uses_now,
+        .shape = shape,
+        .single_row = shape == .select_one,
+        .bound = boundOf(parsed.statement),
+        .obligation_inputs = changesObligationInputs(parsed.statement),
+    };
 }
 
 fn shapeOf(comptime statement: Statement) Shape {
@@ -548,7 +552,8 @@ fn collect(
     comptime {
         @setEvalBranchQuota(100 * (sql.len + sqlite.len) + 1_000_000);
         _ = Exported(@tagName(kind) ++ "\x1f" ++ sql ++ "\x1f" ++ checked ++ "\x1f" ++ sqlite ++ "\x1f" ++ templateRecord(mysql) ++ "\x1f" ++
-            (if (facts.uses_now) "1" else "0") ++ "\x1f" ++ @tagName(facts.shape) ++ "\x1f" ++ boundRecord(facts.bound) ++ "\x1f" ++ inputs() ++ "\x1c");
+            (if (facts.uses_now) "1" else "0") ++ "\x1f" ++ @tagName(facts.shape) ++ "\x1f" ++ boundRecord(facts.bound) ++ "\x1f" ++
+            (if (facts.obligation_inputs) "1" else "0") ++ "\x1f" ++ inputs() ++ "\x1c");
     }
 }
 
@@ -672,6 +677,7 @@ pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
         pub const sql = renderStatement(text, fieldCount(Args));
         pub const mysql: Template = mysqlTemplate(mysql_text);
         pub const uses_now = R.uses_now;
+        pub const obligation_inputs = false;
         pub const session_fields: []const []const u8 = &.{};
     };
 }

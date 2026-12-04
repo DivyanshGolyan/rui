@@ -308,7 +308,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 };
             }
             inline for (S.session_fields) |field| a.touch(@field(args, field));
-            if (comptime rsql.changesObligationInputs(S)) a.obligation_inputs_changed = true;
+            if (comptime !@hasDecl(S, "obligation_inputs") or S.obligation_inputs) a.obligation_inputs_changed = true;
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
 
