@@ -90,6 +90,28 @@ export const SETTINGS_KINDS = {
 											"kind": "bytes"
 										}
 									}
+								},
+								"stdio": {
+									"fields": {
+										"cwd": {
+											"kind": "bytes"
+										},
+										"env": {
+											"fields": {
+												"*": {
+													"kind": "secret",
+													"fields": {
+														"env": {
+															"kind": "bytes"
+														},
+														"file": {
+															"kind": "bytes"
+														}
+													}
+												}
+											}
+										}
+									}
 								}
 							}
 						}

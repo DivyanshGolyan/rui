@@ -44,7 +44,6 @@ const ConnectionUsage = @import("ConnectionUsage.zig");
 const usage_fetch = @import("usage_fetch.zig");
 const UsageAsks = @import("UsageAsks.zig");
 const model_refusals = @import("model_refusals.zig");
-const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
 const host_drain = @import("host_drain.zig");
 const signal_stack = @import("signal_stack.zig");
@@ -202,7 +201,7 @@ pub const Settings = struct {
     providers: *const providers.Providers = &providers.none,
     presets: []const tools.core_tools.Preset = &.{},
     bash_facts: environment.HostFacts = bash.default_facts,
-    mcp_servers: mcp_servers_module.Servers = .{},
+    mcp_servers: server_mcp_settings.Connections = .{},
 };
 
 const pages = @import("os/pages.zig");
@@ -1135,8 +1134,8 @@ const NativeTurn = struct {
                 break;
             }
         }
-        const mcp_progress = self.mcp.service(toolResults(self.run));
         const relist_progress = serviceRelist(self.run);
+        const mcp_progress = self.mcp.service(toolResults(self.run));
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         return advanceBash(self.run, self.slots, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress;
@@ -5950,15 +5949,14 @@ test "a skill tool reload under heap exhaustion runs again later without fencing
 const ReloadScript = struct {
     const Script = @import("mcp/test_server.zig");
     script: Script,
-    url: [128]u8 = undefined,
-    servers: [1]server_mcp_settings.Server = .{.{}},
+    servers: [1]server_mcp_settings.Server,
     fn start(self: *ReloadScript, startup: []const u8, later: []const []const u8) !void {
         self.script = .{ .reply = startup, .more = later };
         try self.script.start();
-        try self.servers[0].name.set("docs");
-        @memcpy(self.servers[0].bearer_token.bytes[0..6], "secret");
-        self.servers[0].bearer_token.len = 6;
-        try self.servers[0].url.set(try std.fmt.bufPrint(&self.url, "http://127.0.0.1:{d}/mcp", .{self.script.port}));
+        errdefer self.script.stop();
+        var url: [128]u8 = undefined;
+        const endpoint = try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{self.script.port});
+        self.servers[0] = try .testingHttp("docs", endpoint, "secret", server_mcp_settings.default_timeout_ms);
     }
 };
 
@@ -6710,11 +6708,11 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     defer script.stop();
     var url: [128]u8 = undefined;
     var server: server_mcp_settings.Server = .{};
-    try server.name.set("docs");
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
-    const servers = [_]server_mcp_settings.Server{server};
+    try server.label.set("docs");
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    var servers = [_]server_mcp_settings.Server{server};
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;

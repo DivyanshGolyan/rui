@@ -139,3 +139,42 @@ test "settings digest is the SHA-256 of the frame and follows its settings" {
     defer changed.deinit(gpa);
     try std.testing.expect(!std.mem.eql(u8, &before, &digest(changed.bytes)));
 }
+
+test "frozen launch hands MCP argv cwd and environment sources to the child Host" {
+    const gpa = std.testing.allocator;
+    const a = try gpa.create(hs.Settings);
+    defer gpa.destroy(a);
+    a.* = .{};
+    defer a.deinit();
+    const b = try gpa.create(hs.Settings);
+    defer gpa.destroy(b);
+    b.* = .{};
+    defer b.deinit();
+    const checks: hs.Checks = .{
+        .preset = struct {
+            fn check(_: std.mem.Allocator, _: std.json.ObjectMap) error{OutOfMemory}!?[]const u8 {
+                return null;
+            }
+        }.check,
+        .host_field = struct {
+            fn none(_: []const u8) bool {
+                return false;
+            }
+        }.none,
+    };
+    var failure: start_report.Failure = undefined;
+    try hs.assign(a, gpa, "tools.mcp.docs.stdio.command", "local-mcp", checks, &failure);
+    try hs.assign(a, gpa, "tools.mcp.docs.stdio.args", "[\"--mode=serve\",\"\"]", checks, &failure);
+    try hs.assign(a, gpa, "tools.mcp.docs.stdio.cwd", "/host/child\xff", checks, &failure);
+    try hs.assign(a, gpa, "tools.mcp.docs.stdio.env.TOKEN", "env:LOCAL_TOKEN", checks, &failure);
+    var owned = try freeze(gpa, "/host", a, .explicit, &failure);
+    defer owned.deinit(gpa);
+    a.deinit();
+    try std.testing.expectEqual(ProviderIntent.explicit, try decode(owned.bytes, "/host", b, gpa, checks, &failure));
+    const config = &b.tools.mcp.slice()[0].stdio.?;
+    try std.testing.expectEqualStrings("local-mcp", config.command.slice());
+    try std.testing.expectEqualStrings("--mode=serve", config.args.entries[0]);
+    try std.testing.expectEqualStrings("", config.args.entries[1]);
+    try std.testing.expectEqualStrings("/host/child\xff", config.cwd.?.slice());
+    try std.testing.expectEqualStrings("LOCAL_TOKEN", config.env.slice()[0].source.env.slice());
+}
