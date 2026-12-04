@@ -182,6 +182,7 @@ When a Session's connection changes, the conversation shows one quiet `→ Switc
 The **Connections** row of app settings opens a reference of served connections from the Host's `host_info`, one block per connection.
 A bar fills with the part used and says so; only a window at its limit reads `100% used`, so a nearly spent window never rounds up to look spent.
 Usage is reported only for device-code sign-ins: a browser sign-in shows none because that route sends no usage headers, and an API key or plain endpoint bills per use, so its block says it has no usage limits to show.
+**r** restarts this Store's Host so it reads the saved settings, by the same policy as `rui host restart --all`; a restart still queued when the terminal leaves is run and reported on departure.
 The reference asks the overview's Host-read worker for a new reading when it opens and whenever the reading is five seconds old; a window is named by its length in minutes, never by slot.
 **c** asks the Host to read the selected connection's model list through the same refresh the model picker uses, and a row under the name says what it found; a new check clears the old row.
 **u** and **d** move the selected connection up or down one place in the saved settings document's `connections` list, which is the Host's serving order; a connection the saved document does not list cannot be moved.
