@@ -15,13 +15,13 @@ OBSERVER = "libghostty-vt.dylib"
 FIXTURES = re.compile(r"compiled-macos-([1-9]\d*)")
 
 
-def inputs(run_id, repository, source):
-    run_path = f"repos/{repository}/actions/runs/{run_id}"
-    run = compiled.api(run_path)
+def verify_promotion(run, repository, source):
     if (run["path"], run["head_branch"], run["head_sha"], run["head_repository"]["full_name"]) != (
             ".github/workflows/promote.yml", "main", source, repository):
         raise ValueError("Choose a main Promote run for this exact checkout")
-    response = compiled.api(f"{run_path}/artifacts?per_page=100")
+
+
+def select_artifacts(response, run_attempt):
     if response["total_count"] != len(response["artifacts"]):
         raise ValueError("Incomplete Promote artifact listing")
     available = [artifact for artifact in response["artifacts"] if not artifact["expired"]]
@@ -31,7 +31,7 @@ def inputs(run_id, repository, source):
     if not observers:
         raise ValueError("No unexpired Mac fixture artifact in the selected Promote run")
     attempt, observer = max(observers, key=lambda row: row[0])
-    if attempt > run["run_attempt"]:
+    if attempt > run_attempt:
         raise ValueError("Observer is from a later attempt than this Promote run")
     return release, observer, attempt
 
@@ -41,7 +41,10 @@ def restore(run_id, destination):
         raise ValueError("The Promote run must be a numeric Actions run ID")
     source = compiled.git("rev-parse", "HEAD")
     repository = os.environ["GITHUB_REPOSITORY"]
-    release, observer, attempt = inputs(run_id, repository, source)
+    run_path = f"repos/{repository}/actions/runs/{run_id}"
+    run = compiled.api(run_path)
+    verify_promotion(run, repository, source)
+    release, observer, attempt = select_artifacts(compiled.api(f"{run_path}/artifacts?per_page=100"), run["run_attempt"])
     destination.mkdir()
     # The standalone restore uses the producer's run as the existing verifier's boundary.
     os.environ["GITHUB_RUN_ID"] = run_id

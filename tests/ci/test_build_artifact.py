@@ -140,12 +140,12 @@ else:
         original = archived.read_bytes()
         member = 'binaries/test-tests'
         executable = self.root / 'only-executable'
+        self.inputs.update(tree=build_artifact.git('rev-parse', 'HEAD^{tree}'),
+                           system=build_artifact.platform.system(), machine=build_artifact.platform.machine())
         receipt = copy.deepcopy(self.receipt)
+        receipt['inputs'].update(self.inputs)
         for mismatch in ('', 'origin', 'tree', 'archive', 'executable'):
-            with (self.subTest(mismatch=mismatch),
-                  patch.object(build_artifact, 'git', side_effect=lambda *args: 'same-tree' if args[-1] == 'HEAD^{tree}' else 'source'),
-                  patch.object(build_artifact.platform, 'system', return_value=self.inputs['system']),
-                  patch.object(build_artifact.platform, 'machine', return_value=self.inputs['machine'])):
+            with self.subTest(mismatch=mismatch):
                 self.receipt = copy.deepcopy(receipt)
                 if mismatch == 'origin':
                     self.receipt['source_sha'] = 'wrong-source'
