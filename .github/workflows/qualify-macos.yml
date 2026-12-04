@@ -1,416 +1,63 @@
-name: Independent Linux qualification experiment
-'on':
+name: Linux artifact handoff crossover
+on:
   workflow_dispatch:
-    inputs:
-      promotion:
-        type: boolean
-        default: true
-      promotion-head:
-        type: string
-        default: diagnostic
-      release-version:
-        type: string
-        default: 0.0.0
-      base:
-        type: string
-        default: HEAD
-      cache_profile:
-        type: boolean
-        default: false
-      upgrade-owns-startup:
-        type: boolean
-        default: false
 permissions:
   contents: read
   actions: read
 cache-mode: read
 jobs:
-  plan:
-    if: ${{ github.ref == 'refs/heads/codex/ci-linux-independent-proof-20261204' }}
+  handoff:
+    if: ${{ github.ref == 'refs/heads/codex/ci-linux-handoff-crossover-20261204' }}
     runs-on: ubuntu-24.04
-    outputs:
-      candidate_ref: ${{ steps.plan.outputs.candidate_ref }}
-      targets: ${{ steps.plan.outputs.targets }}
-      linux_compile_targets: ${{ steps.plan.outputs.linux_compile_targets }}
-      linux_matrix: ${{ steps.plan.outputs.linux_matrix }}
-      linux_split: ${{ steps.plan.outputs.linux_split }}
-      pr_job: ${{ steps.plan.outputs.pr_job }}
-      compile_only: ${{ steps.plan.outputs.compile_only }}
-      retry: ${{ steps.plan.outputs.retry }}
-      quarantine: ${{ steps.plan.outputs.quarantine }}
-      linux_memory: ${{ steps.plan.outputs.linux_memory }}
+    timeout-minutes: 8
     steps:
-    - id: plan
-      env:
-        CANDIDATE_REF: ${{ github.sha }}
-        TARGETS: '["admission-debug-integration","check-full","test-logic"]'
-        LINUX_COMPILE_TARGETS: '["admission-debug-integration","check-full","test-logic"]'
-        LINUX_MATRIX: '{"include":[{"name":"full-execution","targets":["check-full"],"part":"execution","live_mysql":true,"live_postgres":true,"mysql_dialect":true},{"name":"full-callers+portable","targets":["admission-debug-integration","check-full","test-logic"],"part":"all","live_mysql":false,"live_postgres":false,"mysql_dialect":false,"groups":[{"name":"full-callers","targets":["check-full"],"part":"callers"},{"name":"portable","targets":["admission-debug-integration","test-logic"],"part":"all"}]}]}'
-        LINUX_SPLIT: 'true'
-        PR_JOB: 'false'
-        COMPILE_ONLY: 'false'
-        RETRY: 'false'
-        QUARANTINE: 'off'
-        LINUX_MEMORY: 'false'
-      run: |
-        set -euo pipefail
-        printf '%s=%s\n' candidate_ref "$CANDIDATE_REF" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' targets "$TARGETS" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' linux_compile_targets "$LINUX_COMPILE_TARGETS" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' linux_matrix "$LINUX_MATRIX" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' linux_split "$LINUX_SPLIT" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' pr_job "$PR_JOB" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' compile_only "$COMPILE_ONLY" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' retry "$RETRY" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' quarantine "$QUARANTINE" >> "$GITHUB_OUTPUT"
-        printf '%s=%s\n' linux_memory "$LINUX_MEMORY" >> "$GITHUB_OUTPUT"
-  linux_archive:
-    name: release_build / build (linux-x86_64)
-    if: ${{ inputs.release-version != '' }}
-    uses: ./.github/workflows/release-platform.yml
-    with:
-      sha: ${{ inputs.promotion-head }}
-      version: ${{ inputs.release-version }}
-      platform: linux-x86_64
-      target: x86_64-linux-gnu.2.34
-      runner: ubuntu-24.04
-  linux_build:
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.linux_compile_targets != '' && needs.plan.outputs.linux_compile_targets != '[]' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    outputs:
-      artifact: ${{ steps.publish.outputs.artifact-id }}
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: ${{ needs.plan.outputs.candidate_ref }}
-    - uses: ./.github/actions/setup
-      id: setup
-      with:
-        targets: ${{ needs.plan.outputs.linux_compile_targets }}
-        check-part: compiled
-        screen-sources: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
-        publish-caches: 'false'
-    - name: Record restored Linux cache contents
-      if: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
-      run: |
-        mkdir -p "$RUNNER_TEMP/rui-cache-profile"
-        du -a -b .zig-cache "$HOME/.cache/zig" zig-pkg screen-emulator/zig-pkg > "$RUNNER_TEMP/rui-cache-profile/before.tsv"
-        command -v strace
-        python3 - <<'PY'
-        import json, os, pathlib, subprocess
-        files = [p for root in (pathlib.Path('.zig-cache/h'), pathlib.Path.home() / '.cache/zig/h')
-                 for p in sorted(root.glob('*')) if len(p.name) == 32 and p.is_file()]
-        empty = [str(p) for p in files if p.stat().st_size == 0]
-        pathlib.Path(os.environ['RUNNER_TEMP'], 'rui-cache-profile', 'unfinalized-manifests.json').write_text(json.dumps(empty))
-        empty_set = set(empty)
-        paths = [str(p) for p in files if str(p) not in empty_set]
-        with open(os.environ['RUNNER_TEMP'] + '/rui-cache-profile/manifests.zon', 'w') as out:
-            for i in range(0, len(paths), 128):
-                subprocess.run(['zig', 'cache-cat', *paths[i:i+128]], stdout=out, check=True)
-        PY
-    - name: Compile selected gates once, never test acceptance
-      id: compile
-      timeout-minutes: 32
-      env:
-        TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-        PART: ${{ needs.plan.outputs.linux_split == 'true' && 'rest' || 'all' }}
-        RELEASE_VERSION: ${{ inputs.release-version }}
-      run: |
-        trace=()
-        options=()
-        if [ -n "$RELEASE_VERSION" ]; then options+=(--external-release); fi
-        if [ "${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}" = true ]; then
-          trace=(strace -f -qq -yy -s 4096 -e trace=%file -o "$RUNNER_TEMP/rui-cache-profile/access.trace")
-        fi
-        "${trace[@]}" python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" "${options[@]}"
-    - name: Compare original and compacted caches with unchanged and edited LLVM and PR producers
-      if: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
-      env:
-        TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-        PART: ${{ needs.plan.outputs.linux_split == 'true' && 'rest' || 'all' }}
-      run: |
-        python3 -B tests/ci/cache_snapshot_proof.py --targets "$TARGETS" --part "$PART" \
-          --protect-prefix "$RUNNER_TEMP/rui-compiled-build/bin" \
-          --global-cache "$ZIG_GLOBAL_CACHE_DIR" --zig-lib "$RUNNER_TEMP/rui-zig/lib" --measure-archives
-    - name: Record produced Linux cache contents
-      if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
-      run: du -a -b .zig-cache "$HOME/.cache/zig" zig-pkg screen-emulator/zig-pkg > "$RUNNER_TEMP/rui-cache-profile/after.tsv"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
-      with:
-        name: linux-cache-profile-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/rui-cache-profile
-        compression-level: 1
-        if-no-files-found: error
-        retention-days: 3
-    - name: Save reusable caches even after failure
-      if: ${{ always() }}
-      uses: ./.github/actions/setup/caches
-      with:
-        save-only: 'true'
-        setup-outcome: ${{ steps.setup.outcome }}
-        work-outcome: ${{ steps.compile.outcome }}
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      id: publish
-      with:
-        name: compiled-linux-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/rui-compiled
-        compression-level: 0
-        if-no-files-found: error
-        retention-days: 1
-  linux_build_unit:
-    name: ${{ inputs.promotion-head != '' && 'Linux full execution units' || 'linux_build_unit' }}
-    needs: plan
-    if: ${{ needs.plan.outputs.linux_split == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.promotion-head != '' && 60 || 15 }}
-    env:
-      RUN_UNITS: ${{ inputs.promotion-head != '' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: ${{ needs.plan.outputs.candidate_ref }}
-    - uses: ./.github/actions/setup
-      id: setup
-      with:
-        check-part: compiled-unit
-        publish-caches: 'false'
-    - name: Compile the unit test roots once, never test acceptance
-      id: compile
-      env:
-        TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-      run: python3 -B tests/ci/build_artifact.py build "$TARGETS" --part unit
-    - name: Save reusable caches even after failure
-      if: ${{ always() }}
-      uses: ./.github/actions/setup/caches
-      with:
-        save-only: 'true'
-        setup-outcome: ${{ steps.setup.outcome }}
-        work-outcome: ${{ steps.compile.outcome }}
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      if: ${{ inputs.promotion-head == '' }}
-      id: publish
-      with:
-        name: compiled-linux-unit-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/rui-compiled
-        compression-level: 0
-        if-no-files-found: error
-        retention-days: 1
-    - uses: ./.github/actions/setup/fixtures
-      if: ${{ env.RUN_UNITS == 'true' }}
-      with:
-        targets: '["check-full"]'
-        check-part: execution
-    - uses: ./.github/actions/linux-live-engines
-      if: ${{ env.RUN_UNITS == 'true' }}
-      with:
-        mysql: 'true'
-        postgres: 'true'
-    - uses: ./.github/actions/darwin-tmpdir
-      if: ${{ env.RUN_UNITS == 'true' }}
-    - name: Wait for MySQL 8.4
-      if: ${{ env.RUN_UNITS == 'true' }}
-      run: |
-        python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
-          || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
-    - name: Run the selected unit roots with the live databases
-      id: units
-      if: ${{ env.RUN_UNITS == 'true' }}
-      timeout-minutes: 35
-      env:
-        QUARANTINE: ${{ needs.plan.outputs.quarantine }}
-        RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
-      run: |
-        set -euo pipefail
-        python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units --ci-artifacts "$RUNNER_TEMP/rui-compiled-build/bin" --quarantine "$QUARANTINE"
-    - name: Require that the live MySQL dialect check ran
-      if: ${{ !cancelled() && env.RUN_UNITS == 'true' && steps.units.outcome != 'skipped' }}
-      run: |
-        set -euo pipefail
-        python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
-    - name: Retain bounded failed-fixture diagnostics
-      if: ${{ failure() && inputs.promotion-head != '' }}
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      with:
-        name: failure-linux-full-execution-units-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/rui-failure-artifacts
-        retention-days: 3
-        if-no-files-found: ignore
-    - name: Name the promotion suspects of each failed step
-      if: ${{ failure() && inputs.promotion-head != '' }}
-      env:
-        BASE: ${{ inputs.base }}
-        HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
-      run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
-  linux_fallback:
-    needs:
-    - plan
-    - linux_archive
-    - linux_build
-    if: ${{ !cancelled() && needs.linux_build.result == 'success' && inputs.release-version != '' && (needs.linux_archive.result != 'success' || needs.linux_archive.outputs.artifact == '') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    outputs:
-      artifact: ${{ steps.publish.outputs.artifact-id }}
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: ${{ needs.plan.outputs.candidate_ref }}
-        persist-credentials: false
-    - uses: ./.github/actions/setup
-      with:
-        targets: ${{ needs.plan.outputs.linux_compile_targets }}
-        check-part: compiled
-        publish-caches: 'false'
-    - name: Compile selected gates with the local ReleaseSafe executable
-      env:
-        TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-        PART: ${{ needs.plan.outputs.linux_split == 'true' && 'rest' || 'all' }}
-      run: python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      id: publish
-      with:
-        name: compiled-linux-fallback-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/rui-compiled
-        compression-level: 0
-        if-no-files-found: error
-        retention-days: 1
-  linux_suites:
-    name: linux suites (${{ matrix.name }})
-    needs:
-    - plan
-    - linux_build
-    - linux_archive
-    - linux_fallback
-    if: ${{ !cancelled() && needs.plan.outputs.compile_only == 'false' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.targets != '' && needs.plan.outputs.targets != '[]' && needs.linux_build.result == 'success' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact != '') || needs.linux_fallback.result == 'success') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.promotion && 300 || 35 }}
-    strategy:
-      fail-fast: false
-      max-parallel: 10
-      matrix: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
-    env:
-      RUN_PART: ${{ inputs.promotion-head != '' && matrix.part == 'execution' && 'processes' || matrix.part }}
-      LIVE_MYSQL: ${{ matrix.live_mysql && !(inputs.promotion-head != '' && matrix.part == 'execution') }}
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: ${{ needs.plan.outputs.candidate_ref }}
-    - uses: ./.github/actions/setup
-      id: setup
-      with:
-        targets: ${{ toJSON(matrix.targets) }}
-        compiled: 'true'
-        publish-caches: 'false'
-    - uses: ./.github/actions/linux-live-engines
-      with:
-        mysql: ${{ env.LIVE_MYSQL }}
-        postgres: ${{ matrix.live_postgres && env.RUN_PART != 'processes' }}
-    - name: Use the verified producer artifact or compile locally
-      id: restore
-      env:
-        TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-        ARTIFACT_ID: ${{ needs.linux_fallback.outputs.artifact || needs.linux_build.outputs.artifact }}
-        REST_ONLY: ${{ needs.plan.outputs.linux_split }}
-        GH_TOKEN: ${{ github.token }}
-        LINUX_RELEASE_ARTIFACT: ${{ needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact || '' }}
-        LINUX_RELEASE_VERSION: ${{ inputs.release-version }}
-      run: |
-        options=()
-        if [ -n "$LINUX_RELEASE_ARTIFACT" ]; then
-          options+=(--linux-release-artifact "$LINUX_RELEASE_ARTIFACT" --linux-release-version "$LINUX_RELEASE_VERSION")
-        fi
-        if [ "$REST_ONLY" = true ]; then options+=(--rest-only); fi
-        python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" "${options[@]}"
-    - name: Configure the build runner before acceptance
-      id: compile
-      run: zig build --fetch=all
-    - name: Save reusable caches even after failure
-      if: ${{ always() }}
-      uses: ./.github/actions/setup/caches
-      with:
-        save-only: 'true'
-        setup-outcome: ${{ steps.setup.outcome == 'success' && steps.restore.outcome == 'success' && 'success' || 'failure' }}
-        work-outcome: ${{ steps.compile.outcome }}
-    - name: Give tests macOS's temporary directory shape
-      uses: ./.github/actions/darwin-tmpdir
-    - name: Wait for MySQL 8.4
-      if: ${{ env.LIVE_MYSQL == 'true' }}
-      run: |
-        python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
-          || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
-    - name: Run selected targets
-      timeout-minutes: ${{ matrix.groups && 160 || 35 }}
-      env:
-        TARGETS: ${{ toJSON(matrix.targets) }}
-        CHECK_PART: ${{ env.RUN_PART }}
-        CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
-        RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
-        PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
-        RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
-        QUARANTINE: ${{ needs.plan.outputs.quarantine }}
-        RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
-      run: |
-        set -euo pipefail
-        test "$(uname -m)" = x86_64
-        echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
-        zig fmt --check --ast-check build.zig build src
-        if [ "$PACKED_GROUPS" = "[]" ]; then
-          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
-          exit
-        fi
-        groups=$(jq -ce '.[]' <<<"$PACKED_GROUPS")
-        steps=()
-        while IFS= read -r group; do
-          name=$(jq -er '.name' <<<"$group")
-          targets=$(jq -ce '.targets' <<<"$group")
-          part=$(jq -er '.part' <<<"$group")
-          printf -v command '%q ' timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py "$targets" \
-            --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
-          diagnostics='${RUI_FAILURE_ARTIFACTS:-${RUNNER_TEMP:-/tmp}/rui-failure-artifacts}'
-          steps+=("$name=RUI_FAILURE_ARTIFACTS=\"$diagnostics/$name\" $command")
-        done <<<"$groups"
-        python3 -B tests/ci/steps.py "${steps[@]}"
-    - name: Require that the live MySQL dialect check ran
-      if: ${{ !cancelled() && matrix.mysql_dialect && env.RUN_PART != 'processes' }}
-      run: |
-        set -euo pipefail
-        python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
-    - name: Retain bounded failed-fixture diagnostics
-      if: ${{ failure() }}
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      with:
-        name: failure-linux-${{ matrix.name }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/rui-failure-artifacts
-        retention-days: 3
-        if-no-files-found: ignore
-    - name: Name the promotion suspects of each failed step
-      if: ${{ failure() && inputs.promotion }}
-      env:
-        BASE: ${{ inputs.base }}
-        HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
-      run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
-    - name: Existing Linux measurement-tool checks, not resource qualification
-      if: ${{ needs.plan.outputs.linux_memory == 'true' && contains(matrix.targets, 'test-logic') }}
-      run: |
-        set -euo pipefail
-        python3 -B -m unittest discover -s tests/qualification/linux-memory -v
-        cc -shared -fPIC -pthread -Wall -Wextra -Werror tests/qualification/linux-memory/malloc_probe.c -o "$RUNNER_TEMP/rui-malloc-probe.so"
-        rm "$RUNNER_TEMP/rui-malloc-probe.so"
-  independent_verdict:
-    if: ${{ always() }}
-    needs:
-    - linux_build_unit
-    - linux_suites
-    - linux_archive
-    runs-on: ubuntu-24.04
-    steps:
-    - name: Require both acceptance lanes and the verified archive
-      env:
-        UNIT: ${{ needs.linux_build_unit.result }}
-        SUITES: ${{ needs.linux_suites.result }}
-        ARCHIVE: ${{ needs.linux_archive.result }}
-      run: |
-        test "$UNIT/$SUITES/$ARCHIVE" = success/success/success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          compiled: 'true'
+          publish-caches: 'false'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e7c293ae334293893318bfcc046316cde08d366b
+          path: input-checkout
+          persist-credentials: false
+      - name: Compare verified full and rest-only acquisition without executing fixtures
+        working-directory: input-checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B - <<'PY'
+          import os, sys, time
+          from pathlib import Path
+          sys.path.insert(0, str(Path('../tests/ci').resolve()))
+          import build_artifact as artifact
+
+          # This measurement uses the same published archives in all arms.
+          # It runs no acceptance and uses no binaries from the comparison.
+          os.environ['GITHUB_RUN_ID'] = '47351609592'
+          os.environ['GITHUB_RUN_ATTEMPT'] = '1'
+          targets = [
+              'admission-debug-integration', 'chatgpt-login-integration',
+              'chatgpt-plan-integration', 'check-full', 'cli-image-integration',
+              'codex-credential-integration', 'codex-h2-integration', 'current-facts-integration',
+              'deep-modules', 'dispatch-debug-integration', 'host-status-integration',
+              'human-cli-integration', 'installer-integration', 'login-signal-integration',
+              'measurement-check', 'mysql-wire-integration', 'overview-integration',
+              'public-parts-integration', 'server-delivery-integration', 'settings-integration',
+              'skills-integration', 'test-full', 'test-logic', 'test-vaxis-clipboard',
+              'transport-h2-integration', 'ts-client', 'upgrade-integration',
+          ]
+          for trial, parts in enumerate((('rest', 'unit'), ('rest',), ('rest',), ('rest', 'unit')), 1):
+              artifact.clear()
+              begin = time.monotonic()
+              records = [artifact.fetch('15851260155', targets, external_release=True)]
+              if 'unit' in parts:
+                  records.append(artifact.fetch('15848284390', targets, external_release=True))
+              artifact.verify(records, part='all' if 'unit' in parts else 'rest')
+              files = sum(len(record['executables']) for record in records)
+              print(f'Trial {trial}: {"+".join(parts)} verified {files} executables '
+                    f'in {time.monotonic()-begin:.3f} seconds', flush=True)
+          artifact.clear()
+          PY
