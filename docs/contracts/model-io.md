@@ -27,7 +27,6 @@ Shared instructions do not teach reaching other Sessions: the `start_agent` and 
 No identity tool, alternate CLI-path variable or bundled skill is required.
 
 `rui session start` and `rui session send` serve people and scripts; from a Session's Bash they send unsigned whatever `RUI_ADDRESS`, `RUI_STORE` or `RUI_SENDER_HANDLE` hold.
-A Session may message itself.
 The sender handle is private identity evidence, never model context or permission authority.
 The receiver uses the existing input boundaries; there is no inbox, callback or resident waiter for a future reply.
 
