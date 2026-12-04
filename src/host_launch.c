@@ -173,7 +173,8 @@ long rui_write_launch_input(int fd, const unsigned char *data, size_t length) {
     }
     result = pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (failure) return -(long)failure;
-    return result != 0 ? -(long)result : (long)count;
+    /* A successful write has already transferred bytes even if restoring the mask fails. */
+    return count > 0 || result == 0 ? (long)count : -(long)result;
 }
 
 static int launch_detached(const char *helper_executable, const char *executable,
