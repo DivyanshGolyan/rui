@@ -1,5 +1,4 @@
-name: Build runner cache inventory
-on: workflow_dispatch
+name: Global-only build runner cache timing
 permissions:
   contents: read
   actions: read
@@ -11,37 +10,69 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            slot: 1
-          - runner: ubuntu-24.04
-            slot: 2
-          - runner: macos-15
-            slot: 1
+        - runner: ubuntu-24.04
+          slot: 1
+        - runner: macos-15
+          slot: 1
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup/caches
-        id: caches
-        with:
-          compiled: 'true'
-          publish-caches: 'false'
-      - name: Inventory restored files before artifact download
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          def size(root):
-              return sum(path.stat().st_size for path in root.rglob('*')
-                         if path.is_file() and not path.is_symlink()) if root.is_dir() else 0
-          local = Path('.zig-cache')
-          outputs = local / 'o'
-          restored = {str(path): size(path) for path in (local, outputs, outputs/'ci-compiled', Path.home()/'.cache/zig')}
-          print(json.dumps(restored, sort_keys=True))
-          if (outputs/'ci-compiled').is_dir():
-              print(json.dumps(sorted(path.name for path in (outputs/'ci-compiled').iterdir())))
-          PY
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/setup
+      id: caches
+      with:
+        compiled: 'true'
+        publish-caches: 'false'
+        packages-from-artifact: 'false'
+    - name: Inventory restored files before artifact download
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, os
+        from pathlib import Path
+        def size(root):
+            return sum(path.stat().st_size for path in root.rglob('*')
+                       if path.is_file() and not path.is_symlink()) if root.is_dir() else 0
+        local = Path('.zig-cache')
+        outputs = local / 'o'
+        restored = {str(path): size(path) for path in (local, outputs, outputs/'ci-compiled', Path.home()/'.cache/zig')}
+        print(json.dumps(restored, sort_keys=True))
+        if (outputs/'ci-compiled').is_dir():
+            print(json.dumps(sorted(path.name for path in (outputs/'ci-compiled').iterdir())))
+        PY
+    - name: Compare archived bytes and configure with only the global cache
+      shell: bash
+      run: |
+        set -euo pipefail
+        test -x "$RUNNER_TEMP/rui-zig/zig"
+        command -v zstd
+        export ZIG_LOCAL_PKG_DIR="$PWD/zig-pkg"
+        full=()
+        if [ -d .zig-cache ]; then full=(-C "$PWD" .zig-cache); fi
+        global=(-C "$HOME" .cache/zig)
+        printf 'Full restored snapshot bytes: '
+        tar -cf - "${full[@]}" "${global[@]}" | zstd -q -1 -T2 | wc -c
+        printf 'Global-only snapshot bytes: '
+        tar -cf - "${global[@]}" | zstd -q -1 -T2 | wc -c
+        cp -a "$ZIG_GLOBAL_CACHE_DIR" "$RUNNER_TEMP/original-global-runner"
+        measure() {
+          python3 - "$1" <<'PYTHON'
+        import subprocess,sys,time
+        started=time.monotonic()
+        subprocess.run(['zig','build','--fetch=all'],check=True)
+        print(f'{sys.argv[1]} configured in {time.monotonic()-started:.3f} s',flush=True)
+        PYTHON
+        }
+        measure "Current"
+        if [ -d .zig-cache ]; then mv .zig-cache "$RUNNER_TEMP/old-local-runner"; fi
+        mv "$ZIG_GLOBAL_CACHE_DIR" "$RUNNER_TEMP/old-global-runner"
+        mv "$RUNNER_TEMP/original-global-runner" "$ZIG_GLOBAL_CACHE_DIR"
+        mkdir -p .zig-cache/tmp
+        "$RUNNER_TEMP/zig-cache-restat" .zig-cache/h "$ZIG_GLOBAL_CACHE_DIR/h" -- \
+          "$PWD" "$RUNNER_TEMP/rui-zig/lib" "$PWD/.zig-cache" "$ZIG_GLOBAL_CACHE_DIR"
+        measure "Global-only"
+        test ! -e .zig-cache/o/ci-compiled
+'on': workflow_dispatch
