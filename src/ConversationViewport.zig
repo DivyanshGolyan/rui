@@ -1068,7 +1068,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         /// Keeps the activity marker and an open heading's output marker so the copy retains its selection band.
         /// Returns the start of the copied text after the gutter.
         pub fn copyActivity(self: *Self, source: anytype, offset: usize, gutter: []const u8, tail: []const []const u8) usize {
-            const start = source.activityTextStart(offset).?;
+            const start = source.activityTextStart(offset) orelse offset;
             self.length = 0;
             self.place(source, offset, start);
             self.placePlain(&.{gutter});

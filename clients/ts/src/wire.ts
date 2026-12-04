@@ -1425,6 +1425,8 @@ export interface components {
              * @description Key connections this Host serves, each by its name.
              */
             connections?: Record<string, never>[];
+            /** @description Removed connection names reserved from reuse. */
+            retiredConnections?: string[];
         };
         HostStopReply: {
             /** @constant */

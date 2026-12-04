@@ -15,6 +15,7 @@ test {
     _ = @import("server_github_pr_watch.zig");
     _ = @import("server_timer.zig");
     _ = @import("host_start.zig");
+    _ = @import("host_settings_checkpoint.zig");
     _ = @import("host_launch_transfer.zig");
     _ = @import("server_mcp_settings.zig");
     _ = @import("testing/host_settings.zig");

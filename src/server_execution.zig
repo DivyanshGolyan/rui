@@ -1842,6 +1842,11 @@ fn advanceBash(run: *Run, slots: []ExecutionSlot, workspace: *Workspace) bool {
                 };
             }
             made_progress = made_progress or service.made_progress;
+            if (service.cleanup) |cutoff| {
+                @import("stderr.zig").diagnostic("rui: Bash cleanup unconfirmed action={d} original_pid={d} original_pgid={d} reason={t} phase={t} signal_failed={}\n", .{
+                    active.attempt.binding.action_id, cutoff.spawn_pgid, cutoff.spawn_pgid, cutoff.reason, cutoff.phase, cutoff.signal_failed,
+                });
+            }
             if (service.timeout_action) |action| {
                 run.shared.probes.traceActionDeadline("bash_deadline_serviced", action.deadline_ns, action.signal_failed, active.attempt.binding);
             }

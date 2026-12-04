@@ -98,3 +98,43 @@ test "SUI-147 clipboard expiry follows the latest frame deadline" {
         try std.testing.expectEqual(@as(usize, if (offset < 0) 0 else 1), owner.failures);
     }
 }
+
+test "clipboard read drops when focus leaves and returns before synchronization" {
+    var owner: Owner = .{};
+    owner.input.init();
+    defer owner.input.deinit();
+    const text: vxfw.Text = .{ .text = "" };
+    const widget = text.widget();
+    var root: Root = .{
+        .overview = widget,
+        .list = widget,
+        .session = widget,
+        .session_focus = .{
+            .context = &owner,
+            .changed = Owner.changed,
+            .candidates = Owner.candidates,
+            .clipboard = .{ .target = Owner.target, .paste = Owner.paste },
+        },
+        .size = .{ .width = 120, .height = 24 },
+    };
+    defer root.deinitClipboard();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(std.testing.allocator);
+    const receiver = root.widget();
+    try receiver.handleEvent(&ctx, .{ .clipboard_protocol = true });
+    for ([_][]const u8{
+        "type=read:status=OK:pw=dG9rZW4=",
+        "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
+        "type=read:status=DONE",
+        "type=read:status=OK:id=1",
+        "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==",
+    }) |frame| try receiver.handleEvent(&ctx, .{ .osc_5522 = frame });
+
+    const insertion = owner.input.insertionTarget();
+    try std.testing.expect(try root.focusList(&ctx));
+    try root.focusInput(&ctx);
+    try std.testing.expectEqual(insertion, owner.input.insertionTarget());
+    try receiver.handleEvent(&ctx, .{ .osc_5522 = "type=read:status=DONE:id=1" });
+    try std.testing.expect(!owner.got_text);
+    try std.testing.expectEqual(@as(usize, 0), owner.failures);
+}

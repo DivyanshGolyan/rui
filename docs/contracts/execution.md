@@ -31,6 +31,7 @@ The agent's Bash starts from the caller's client environment, installed as the t
 
 `watch_github_pr` has no per-Session or per-Host limit.
 The watch is a signal to look, never a merge-readiness verdict.
+The watch tracks skipped Check Runs and reaction removals silently. Reaction additions still report.
 Removal means the item left the account-visible collection, not that GitHub proved deletion.
 Complete Actions coverage does not claim every run can be attributed.
 

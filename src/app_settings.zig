@@ -35,6 +35,7 @@ pub const Backend = struct {
     caps: *const fn (*anyopaque) Caps,
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
+    pick_startup_model: ?*const fn (*anyopaque, *vxfw.EventContext, connection.Name, []const u8) anyerror!void = null,
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
     ask_connections: ?*const fn (*anyopaque) void = null,
@@ -95,7 +96,12 @@ pub fn widget(self: *Self) vxfw.Widget {
 pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = "esc" };
 
 /// The Connections reference adds its one key to the Settings box's bottom edge.
+fn startupModelOpen(self: *const Self) bool {
+    return self.model_choice.active and self.model_choice.accept_typed;
+}
+
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
+    if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
 }
 
@@ -147,14 +153,20 @@ pub fn select(self: *Self, row: Row) void {
     self.panel.select(@backingInt(row));
 }
 
+pub fn openStartupModel(self: *Self, selected: connection.Name) void {
+    const backend = self.backend.?;
+    self.select(.model);
+    self.model_choice.openStartup(.{ .context = backend.context, .read = backend.models.? }, selected);
+}
+
 const unavailable_rows = [_]Panel.Field{.{ .label = "", .value = "unavailable: the Host cannot be read" }};
 
 pub fn refresh(self: *Self) !void {
-    try self.readValues();
+    self.cancelEdit();
+    self.readValues();
 }
 
-fn readValues(self: *Self) !void {
-    self.cancelEdit();
+fn readValues(self: *Self) void {
     const backend = self.backend orelse {
         self.read_failed = true;
         self.failures.set(.model, " · settings unavailable");
@@ -212,6 +224,7 @@ fn tail(self: *Self, row: Row) ?[]const u8 {
 fn bind(self: *Self) void {
     _ = self.model_choice.validate();
     const custom_choice = if (self.model_choice.active) self.model_choice.field(@backingInt(Row.model)) else null;
+    const startup_choice = self.startupModelOpen();
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -227,7 +240,7 @@ fn bind(self: *Self) void {
         .value = self.value(row),
         .tail = self.tail(row),
         .selectable = row != .memory,
-        .visible = row != .memory,
+        .visible = row != .memory and (!startup_choice or row == .model),
     };
     const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
     const look: @import("Dialog.zig").Look = .of(caps);
@@ -242,7 +255,7 @@ fn bind(self: *Self) void {
         .quiet = look.quiet,
     });
     self.panel.present(.{
-        .title = "Rui",
+        .title = if (startup_choice) self.model_choice.providerName() else "Rui",
         .top_rule = false,
         .natural_height = true,
         .unicode = caps.unicode,
@@ -296,7 +309,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         },
         .memory, .keys, .connections => unreachable,
         .model, .effort, .permissions, .notifications => {
-            try self.readValues();
+            try self.refresh();
             if (self.read_failed) {
                 self.failures.set(row, " · couldn't read settings");
                 return;
@@ -351,6 +364,10 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.model_choice.accept_typed) {
+        const backend = self.backend.?;
+        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.provider, id);
+    }
     try self.save(ctx, .model, .{
         .provider = .{ .set = self.model_choice.providerName() },
         .model = .{ .set = id },
@@ -456,7 +473,8 @@ fn poll(self: *Self) !void {
         .idle, .pending => return,
         .saved, .failed => {},
     }
-    try self.readValues();
+    if (!self.startupModelOpen() or (row == .model and state == .saved)) self.cancelEdit();
+    self.readValues();
     self.failures.set(row, if (state == .failed) " · couldn't save" else if (self.read_failed) " · couldn't read settings" else null);
     self.saving_row = null;
 }
@@ -538,7 +556,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const memory = if (self.backend) |backend| (if (backend.memory) |read| read(backend.context) else null) else null;
     const text = try @import("memory_text.zig").fit(ctx.arena, memory, self.panel.props.unicode, Panel.valueWidth(size.width));
     self.fields[@backingInt(Row.memory)].value = text;
-    self.fields[@backingInt(Row.memory)].visible = text.len != 0;
+    self.fields[@backingInt(Row.memory)].visible = text.len != 0 and !self.startupModelOpen();
     const surface = try self.panel.widget().draw(ctx);
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
@@ -573,6 +591,9 @@ const Fixture = struct {
     restart_shown: Restart = .{},
     clock: u64 = 0,
     last_edit: ?preferences.Edit = null,
+    model_menu: ?*const picker.Menu = null,
+    startup_provider: ?connection.Name = null,
+    startup_model: protocol.Bounded(capability.max_model_bytes) = .{},
     status: ?upgrade_status.Run = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 0 } }, .outcome = .unchanged } },
 
     fn backend(self: *Fixture) Backend {
@@ -632,6 +653,15 @@ const Fixture = struct {
             self.values = try preferences.update(home, edit, &.initFill(.configured));
             self.save_status = .saved;
         } else self.save_status = .pending;
+    }
+    fn readModels(raw: *anyopaque) ModelChoice.Snapshot {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        return .{ .menu = self.model_menu };
+    }
+    fn pickStartupModel(raw: *anyopaque, _: *vxfw.EventContext, provider_name: connection.Name, id: []const u8) !void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.startup_provider = provider_name;
+        try self.startup_model.set(id);
     }
     fn saveState(raw: *anyopaque) SaveState {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -801,6 +831,63 @@ test "App settings completion uses the backend outcome and reports read failures
             }
         }
     }
+}
+
+test "startup model choice survives a pending Settings save until a model edit succeeds" {
+    const name = connection.Name.parse("openai").?;
+    const menu: picker.Menu = .{ .entries = &.{.{
+        .id = "local-offered",
+        .known = false,
+        .catalogued = false,
+        .providers = connection_names.NameSet.of(&.{name}),
+    }} };
+    for ([_]Row{ .notifications, .model }) |row| for ([_]SaveState{ .saved, .failed }) |answer| for ([_]bool{ false, true }) |pick_row| {
+        var fixture: Fixture = .{ .model_menu = &menu };
+        try fixture.values.provider.set(name.slice());
+        var backend = fixture.backend();
+        backend.models = Fixture.readModels;
+        backend.pick_startup_model = Fixture.pickStartupModel;
+        var page: Self = .{ .backend = backend };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 72, .height = 20 }, .cell_size = .{} };
+        try page.refresh();
+        page.select(row);
+        try press(&page, &ctx, vaxis.Key.enter);
+        if (row == .model) try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(SaveState.pending, fixture.save_status);
+
+        try page.refresh();
+        page.openStartupModel(name);
+        _ = try page.widget().draw(draw_ctx);
+        for ("local") |char| try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+        if (pick_row) try press(&page, &ctx, vaxis.Key.down);
+        try page.widget().handleEvent(&ctx, .tick);
+        try std.testing.expectEqualStrings("Choose model", page.edgeLabels().title);
+        try std.testing.expectEqual(@as(?connection.Name, null), fixture.startup_provider);
+
+        if (answer == .saved) switch (row) {
+            .notifications => fixture.values.notifications = fixture.last_edit.?.notifications.?,
+            .model => try fixture.values.model.set(fixture.last_edit.?.model.set),
+            else => unreachable,
+        };
+        fixture.save_status = answer;
+        try page.widget().handleEvent(&ctx, .tick);
+        _ = try page.widget().draw(draw_ctx);
+        if (row == .model and answer == .saved) {
+            try std.testing.expectEqualStrings("Settings", page.edgeLabels().title);
+            try std.testing.expectEqualStrings("local-offered", page.model());
+            try std.testing.expectEqual(@as(?connection.Name, null), fixture.startup_provider);
+        } else {
+            try std.testing.expectEqualStrings("Choose model", page.edgeLabels().title);
+            try press(&page, &ctx, vaxis.Key.enter);
+            try std.testing.expect(name.eql(fixture.startup_provider.?));
+            try std.testing.expectEqualStrings(if (pick_row) "local-offered" else "local", fixture.startup_model.slice());
+        }
+        try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+        if (answer == .failed) try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(row).?);
+    };
 }
 
 test "App settings and nested Keys share Composer input lines and preserve the draft" {

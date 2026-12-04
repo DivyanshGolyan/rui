@@ -581,6 +581,8 @@ WAIT_HOOKS = []
 
 def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, ready=bool, drain=True,
              clock=None):
+    """Poll within a timeout, or require a ready result before an explicit deadline."""
+    must_finish_in_budget = deadline is not None
     if clock is None:
         clock = time
     if deadline is None:
@@ -591,7 +593,7 @@ def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, 
             for hook, _readers in WAIT_HOOKS:
                 hook()
         value = observe()
-        if clock.monotonic() >= deadline:
+        if must_finish_in_budget and clock.monotonic() >= deadline:
             break
         if ready(value):
             return value
