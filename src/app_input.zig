@@ -201,7 +201,7 @@ pub const Input = union(enum) {
         enter: bool = false,
         printable: bool = false,
     };
-    pub const Mouse = enum { click, list_click, chat_click, wheel, motion };
+    pub const Mouse = enum { click, list_click, chat_click, divider_press, wheel, motion };
 };
 
 pub const Effects = struct {
@@ -249,6 +249,10 @@ pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
         else => true,
     });
     return if (chat_shown) .session else .overview;
+}
+
+pub fn sidebarResizeAllowed(state: State, facts: Facts) bool {
+    return state.layer == .main and facts.wide and facts.session_open and !facts.frame.modal and !state.pasting;
 }
 
 fn navigated(layer: Layer, page: Effects.Page) Effects {
@@ -353,7 +357,11 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         .paste_end => state.pasting = false,
         else => {},
     }
-    if (input == .mouse and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click) and state.pasting) return .{ .route = .swallow };
+    if (input == .mouse) switch (input.mouse) {
+        .divider_press => return if (sidebarResizeAllowed(state.*, facts)) .{} else .{ .route = .swallow },
+        .click, .list_click, .chat_click => if (state.pasting) return .{ .route = .swallow },
+        .wheel, .motion => {},
+    };
     if (state.layer == .sign_in) return .{ .route = .sign_in };
     if (input == .key and state.layer == .settings) {
         const page = facts.settings;
@@ -646,7 +654,7 @@ pub fn sui4RootRouting() !void {
 test "SUI-243 every layer, area and input moves the state as the table says" {
     const LayerCase = enum { main, settings, sign_in_over_main, sign_in_over_settings };
     const AreaCase = enum { main, list, settings_row, button };
-    const Event = enum { printable, enter, escape, ctrl_g, tab, footer_tab, footer_text, paste_start, paste_end, click_list, list_click, chat_click, wheel, key_release, colors, other, back_to_list, session_closed, focus_input, focus_chat, show_main, open_settings, open_sign_in, close_sign_in, signed_in };
+    const Event = enum { printable, enter, escape, ctrl_g, tab, footer_tab, footer_text, paste_start, paste_end, click_list, list_click, chat_click, divider_press, wheel, key_release, colors, other, back_to_list, session_closed, focus_input, focus_chat, show_main, open_settings, open_sign_in, close_sign_in, signed_in };
     const Row = struct {
         layers: []const LayerCase = std.enums.values(LayerCase),
         areas: []const AreaCase = std.enums.values(AreaCase),
@@ -676,7 +684,7 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape, .ctrl_g } },
         .{ .layers = &.{ .settings, .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .enter, .tab, .paste_start, .paste_end, .wheel, .key_release, .back_to_list, .list_click, .click_list, .chat_click, .focus_input } },
         .{ .layers = &.{.main}, .events = &.{ .enter, .paste_end, .wheel, .key_release } },
-        .{ .events = &.{ .colors, .other } },
+        .{ .events = &.{ .divider_press, .colors, .other } },
     };
     const layerOf = struct {
         fn f(case: LayerCase) Layer {
@@ -703,6 +711,7 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
                 .click_list => .{ .mouse = .click },
                 .list_click => .{ .mouse = .list_click },
                 .chat_click => .{ .mouse = .chat_click },
+                .divider_press => .{ .mouse = .divider_press },
                 .wheel => .{ .mouse = .wheel },
                 .key_release => .key_release,
                 .colors => .colors,
@@ -828,6 +837,23 @@ test "App input list activation and chat-pane click share one focus transition t
         try std.testing.expectEqual(resume_effects.focus, click_effects.focus);
         try std.testing.expectEqual(resume_effects.page, click_effects.page);
         try std.testing.expectEqualDeep(activated, clicked);
+    };
+}
+
+test "App input admits the sidebar divider only in a wide chat without a cover, modal or paste" {
+    const layers = [_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } }, .{ .sign_in = .{ .over = .settings } } };
+    const flags = [_]bool{ false, true };
+    for (layers) |layer| for (flags) |wide| for (flags) |session_open| for (flags) |modal| for (flags) |pasting| {
+        const facts: Facts = .{ .wide = wide, .session_open = session_open, .frame = .{ .modal = modal }, .mouse_target = .input };
+        const allowed = layer == .main and wide and session_open and !modal and !pasting;
+        for ([_]Area{ .list, .main, .settings_row, .{ .button = .stop } }) |area| {
+            const start: State = .{ .layer = layer, .area = area, .field = .model, .pasting = pasting };
+            var state = start;
+            const effect = step(&state, facts, .{ .mouse = .divider_press });
+            try std.testing.expectEqual(allowed, sidebarResizeAllowed(start, facts));
+            try std.testing.expectEqual(Effects{ .route = if (allowed) .pass else .swallow }, effect);
+            try std.testing.expectEqualDeep(start, state);
+        }
     };
 }
 

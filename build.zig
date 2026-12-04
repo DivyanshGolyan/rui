@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
     const split_release_host = b.option(bool, "split-release-host", "Compile the serving Host separately in the native release") orelse false;
     const split_release_target = (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) or
-        (target.result.os.tag == .macos and target.result.cpu.arch == .aarch64);
+        darwin.splitReleaseHostSupported(target);
     if (split_release_host and (test_pauses or optimize != .safe or !split_release_target))
         @panic("Separate release Host compilation requires Linux x86_64 or macOS ARM64 ReleaseSafe without test pauses");
     const rui = if (split_release_host)
