@@ -1718,6 +1718,7 @@ test "SH-47 saved path admission" {
         .{ .path = "providers.chatgpt.credentialFile", .reason = "must be an absolute path" },
         .{ .path = "network.caFile", .reason = "a Host started in / has no base for a relative path; give an absolute path" },
         .{ .path = "tools.bash.path", .reason = "a Host started in / has no base for a relative path; give an absolute path" },
+        .{ .path = "tools.mcp.*.stdio.cwd", .reason = "must be an absolute path" },
         .{ .path = "interface.dir", .reason = "must be an absolute path" },
     };
     var schema_paths: usize = 0;
@@ -1738,15 +1739,16 @@ test "SH-47 saved path admission" {
         defer host.close(init.io);
         var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = root[0..try host.realPath(init.io, &root)];
-        var failure: start_report.Failure = undefined;
-        errdefer std.debug.print("path leaf {s}: {s}\n", .{ case.path, failure.message.slice() });
-        try savedEdit(init, dir, case.path, "/tmp/pr7c-path", &failure);
+        const path = try concreteLeaf(arena.allocator(), case.path);
+        var failure: start_report.Failure = .init(.settings_invalid, "");
+        errdefer std.debug.print("path leaf {s}: {s}\n", .{ path, failure.message.slice() });
+        try savedEdit(init, dir, path, "/tmp/pr7c-path", &failure);
         var before_buffer: [hs.max_document_bytes + 1]u8 = undefined;
         const saved_path = try savedPath(init, arena.allocator(), dir);
         const before = try arena.allocator().dupe(u8, (try credentials.readPrivate(saved_path, &before_buffer)).?);
-        try std.testing.expectError(error.SettingsInvalid, savedEdit(init, dir, case.path, "relative/path", &failure));
+        try std.testing.expectError(error.SettingsInvalid, savedEdit(init, dir, path, "relative/path", &failure));
         try std.testing.expectEqual(start_report.StartError.settings_invalid, failure.code);
-        const expected = try std.fmt.allocPrint(arena.allocator(), "{s}: {s}", .{ case.path, case.reason });
+        const expected = try std.fmt.allocPrint(arena.allocator(), "{s}: {s}", .{ path, case.reason });
         try std.testing.expectEqualStrings(expected, failure.message.slice());
         var after_buffer: [hs.max_document_bytes + 1]u8 = undefined;
         try std.testing.expectEqualStrings(before, (try credentials.readPrivate(saved_path, &after_buffer)).?);
@@ -1770,10 +1772,10 @@ test "Host start every generated leaf saves shows loads and unsets to defaults" 
     defer gpa.destroy(effective);
     const expected = try gpa.create(hs.Settings);
     defer gpa.destroy(expected);
-    var failure: start_report.Failure = undefined;
     const parsed = try parseForTest(arena.allocator(), &.{});
     for (hs.leaves) |leaf| {
         const path = try concreteLeaf(arena.allocator(), leaf.pattern);
+        var failure: start_report.Failure = .init(.settings_invalid, "");
         errdefer std.debug.print("saved Host leaf: {s}; {s}\n", .{ path, failure.message.slice() });
         try savedEdit(init, dir, path, leaf.sample_text, &failure);
         try std.testing.expectEqual(@as(u16, 0o600), (try private.statFile(init.io, "host.json", .{})).permissions.toMode() & 0o777);
@@ -1795,7 +1797,7 @@ test "Host start every generated leaf saves shows loads and unsets to defaults" 
         shown.clearRetainingCapacity();
         try showSaved(init, dir, &shown.writer, &failure);
         const restored = try parse(arena.allocator(), shown.written(), &failure);
-        const default_value: std.json.Value = if (std.mem.eql(u8, leaf.default, "null") or std.mem.eql(u8, leaf.default, "(Host directory)") or (std.mem.eql(u8, leaf.kind, "url") and leaf.default.len == 0)) .null else if (std.mem.eql(u8, leaf.kind, "count") or std.mem.eql(u8, leaf.kind, "flag") or std.mem.eql(u8, leaf.kind, "connections")) try parse(arena.allocator(), leaf.default, &failure) else .{ .string = leaf.default };
+        const default_value: std.json.Value = if (std.mem.eql(u8, leaf.default, "null") or std.mem.eql(u8, leaf.default, "(Host directory)") or (std.mem.eql(u8, leaf.kind, "url") and leaf.default.len == 0)) .null else if (leaf.json_schema.type == .array or std.mem.eql(u8, leaf.kind, "count") or std.mem.eql(u8, leaf.kind, "flag") or std.mem.eql(u8, leaf.kind, "connections")) try parse(arena.allocator(), leaf.default, &failure) else .{ .string = leaf.default };
         try expectJsonEqual(default_value, lookup(restored, path) orelse .null);
         const sparse = try private.readFileAlloc(init.io, "host.json", gpa, .limited(hs.max_document_bytes));
         defer gpa.free(sparse);
