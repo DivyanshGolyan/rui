@@ -52,7 +52,15 @@ pub fn build(b: *std.Build) void {
     product.addDependencyCacheSeed(b, target, pinned_transport);
 
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
-    const rui = if (test_pauses) product.addPauseRui(b, target, optimize, "rui", pinned_transport) else product.addRui(b, target, optimize, "rui", pinned_transport);
+    const split_release_host = b.option(bool, "split-release-host", "Compile the serving Host separately in the Linux x86_64 release") orelse false;
+    if (split_release_host and (test_pauses or optimize != .safe or target.result.os.tag != .linux or target.result.cpu.arch != .x86_64))
+        @panic("Separate release Host compilation requires Linux x86_64 ReleaseSafe without test pauses");
+    const rui = if (split_release_host)
+        product.addSplitReleaseRui(b, target, pinned_transport)
+    else if (test_pauses)
+        product.addPauseRui(b, target, optimize, "rui", pinned_transport)
+    else
+        product.addRui(b, target, optimize, "rui", pinned_transport);
     b.installArtifact(rui);
     b.installFile("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md");
 
