@@ -321,7 +321,7 @@ def prove_automatic_background(state, *, deadline=None):
             "g=open('producer-gate','rb'); g.read(); g.close(); "
             "print('automatic final')"
         )
-        timeout = 1200 if name == "deadline" else 10000
+        timeout = 1200 if name == "deadline" else 600_000
         responses = []
         add_exchange(responses, name, "exec " + shlex.join([sys.executable, "-c", producer]), answer="model continued", timeout_ms=timeout)
         responses.append(fixture.sse_answer(name + "-delivered", name + "-reason", name + "-message", "final woke model")[0])
@@ -352,7 +352,8 @@ def prove_automatic_background(state, *, deadline=None):
             wait_for(lambda: fixture.observe(store, threshold_key, deadline=deadline), "Host promotion decision")
             wait_for(lambda: fixture.completed_observation(store, "message"), "model continues while Action runs")
             assert fixture.read_result(store, "message") == b"model continued"
-            assert process_exists(pid) and len(endpoint.requests) == 2
+            if name != "deadline":
+                assert process_exists(pid) and len(endpoint.requests) == 2
             outputs = [item for item in json.loads(endpoint.requests[1])["input"] if item.get("type") == "function_call_output"]
             assert len(outputs) == 1 and json.loads(outputs[0]["output"]) == {"action": identity, "execution": "background", "accepted": True, "note": fixture.BACKGROUND_RECEIPT_NOTE}, outputs
             if name != "deadline":

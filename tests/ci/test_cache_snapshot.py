@@ -262,6 +262,28 @@ class SnapshotTest(unittest.TestCase):
                             path.write_bytes(original)
                             path.chmod(0o755)
 
+    def test_unit_compaction_matches_installed_binaries_by_content(self):
+        current = self.executable("b" * 32, "unit-native")
+        obsolete = self.executable("c" * 32, "unit-native")
+        with (obsolete / "unit-native").open("ab") as output:
+            output.write(b"old test binary")
+        self.add_manifest(self.roots[0], "d" * 32, obsolete.name)
+        old_runner = self.executable("e" * 32, "configurer")
+        with (old_runner / "configurer").open("ab") as output:
+            output.write(b"build runner for another CPU")
+        self.add_manifest(self.roots[0], "f" * 32, old_runner.name)
+        prefix = self.root / "installed-unit"
+        prefix.mkdir()
+        shutil.copy2(current / "unit-native", prefix / "unit-native-tests")
+        (prefix / "ci-cpu.json").write_text("{}")
+        with self.assertRaisesRegex(snapshot.SnapshotError, "usable read mark"):
+            snapshot.compact(*self.roots, prefixes=[prefix], units=True)
+        report = snapshot.compact(*self.roots, prefixes=[prefix], unread={"d" * 32, "f" * 32}, units=True)
+        self.assertEqual(report["protected_hashes"], [current.name])
+        self.assertTrue(current.exists())
+        self.assertFalse(obsolete.exists())
+        self.assertTrue(old_runner.exists())
+
     def test_namespace_substitution_before_invalidation_unlinks_no_owner(self):
         prefix = self.current_prefix()
         obsolete = self.executable("c" * 32)
@@ -591,7 +613,8 @@ class PublicationTest(unittest.TestCase):
                         self.env["GITHUB_EVENT_NAME"] = event
                         self.inputs.update(part=part, targets=[gate])
                         self.write()
-                        self.assertEqual(snapshot.publication_inputs(self.env), (self.root / "rui-compiled-build/bin", False))
+                        self.assertEqual(snapshot.publication_inputs(self.env),
+                                         (self.root / "rui-compiled-build/bin", False, False))
         unread = snapshot.UNREAD_NS
         for after, expected in ((unread + 1, True), (unread + 10**18, True), (unread, False),
                                 (unread - 1, False), (0, False)):
@@ -662,6 +685,17 @@ class PublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(snapshot.SnapshotError, "current producer outputs"):
             snapshot.audit(local, global_cache, unread=set())
 
+    def test_trusted_unit_publisher_selects_only_the_unit_receipt(self):
+        key = self.env["RUI_CACHE_BUILD_KEY"].replace("v4", "v5").replace("-compiled.", "-compiled-unit.")
+        self.env["RUI_CACHE_BUILD_KEY"] = key
+        with self.assertRaises(snapshot.SnapshotError):
+            snapshot.publication_inputs(self.env)
+        self.inputs.update(part="unit")
+        self.write()
+        self.assertEqual(snapshot.publication_inputs(self.env), (self.root / "rui-compiled-build/bin", False, True))
+        with self.assertRaisesRegex(snapshot.SnapshotError, "successful complete compaction"):
+            snapshot.publication_report(self.env, key + "-partial-42-2", "local", "global")
+
     def test_external_release_fixture_producer_can_prepare_a_save(self):
         self.receipt["inputs"] = dict(self.inputs, external_release=True)
         self.write()
@@ -701,7 +735,8 @@ class PublicationTest(unittest.TestCase):
                                 self.assertEqual(report["key"], original)
                                 self.assertEqual(report["invalidated_manifests"], 0)
                                 compact.assert_called_once_with("local", "global", prefixes=[
-                                    self.root / "rui-compiled-build/bin"], unread=None, external_release=False)
+                                    self.root / "rui-compiled-build/bin"], unread=None, external_release=False,
+                                    units=False)
                             else:
                                 with self.assertRaises(snapshot.SnapshotError):
                                     snapshot.publication_report(env, key, "local", "global")

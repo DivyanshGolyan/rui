@@ -28,6 +28,7 @@ const OutputItemKind = historical_domain.OutputItemKind;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 
 pub const OutputMetadataWriter = output_format.OutputMetadataWriter;
+pub const action_value_backlog_limit = @import("domain/action_value.zig").max_pending;
 
 pub const TestingPage = struct {
     page: historical_domain.RequestPage,
