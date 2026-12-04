@@ -1024,7 +1024,7 @@ fn catchUpCorpus(store: *store_module.Store, through: *?u64) bool {
     const generation = store.commitGeneration();
     if (through.* == generation) return false;
     const pending = store.catchUpCorpus() catch |err| pending: {
-        stderr.print("rui: session search indexing paused: {s}\n", .{@errorName(err)});
+        if (err != error.StoreFenced) stderr.print("rui: session search indexing paused: {s}\n", .{@errorName(err)});
         break :pending false;
     };
     // Sample before taking the Store queue so a concurrent publication owes another pass.
