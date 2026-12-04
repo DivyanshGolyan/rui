@@ -388,6 +388,29 @@ test "a peer Message is recorded with the sender Session of the Action that deli
     }.run);
 }
 
+test "a Session may message itself: its own message_agent Action is admitted and delivers to it" {
+    try store_testing.forEachEngine(struct {
+        fn run(store_case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const self_id = try configureTestSession(&storage, "configure-self-message");
+            var tools: wire_request.ConfigureCommand = .{};
+            try tools.key.set("self-message-tools");
+            try tools.session.set(self_id.slice());
+            tools.configuration.tools = try .of(&.{"message_agent"});
+            tools.configuration.permission_mode.state = .value;
+            try tools.configuration.permission_mode.value.set("bypass");
+            try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
+            const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, self_id.slice(), self_id.slice(), "note to self");
+            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(action, self_id.slice(), "note to self", .{}));
+            try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(self_id.slice())).pending_messages);
+        }
+    }.run);
+}
+
 test "refused creation and addressed sends keep their command identity and replay" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
