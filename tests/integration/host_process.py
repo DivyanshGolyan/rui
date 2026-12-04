@@ -591,8 +591,6 @@ def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, 
             for hook, _readers in WAIT_HOOKS:
                 hook()
         value = observe()
-        if clock.monotonic() >= deadline:
-            break
         if ready(value):
             return value
         readers = [fd for _hook, descriptors in WAIT_HOOKS for fd in descriptors()] if drain else []
