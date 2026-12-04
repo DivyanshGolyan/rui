@@ -92,10 +92,25 @@ test('build layouts share partition groups across repins without crossing parts'
     reordered(6, 'compiled', 'macOS-ARM64'),
     {...reordered(7, 'compiled'), key: reordered(7, 'compiled').key + '-extra'},
     cache(8, main, 'Linux-X64', 'compiled-unit'), reordered(9, 'compiled-unit'),
+    {...reordered(10, 'compiled-unit'), key: reordered(10, 'compiled-unit').key.replace('v2', 'v5')},
   ];
   const result = await run(entries);
   assert.ifError(result.error);
-  assert.deepEqual(result.ids, [3, 5, 6, 7, 9]);
+  assert.deepEqual(result.ids, [3, 5, 6, 7, 10]);
+});
+
+test('a legacy unit writer cannot displace a compacted unit snapshot', async () => {
+  const main = 'refs/heads/main';
+  const current = cache(1, main, 'Linux-X64', 'compiled-unit');
+  current.key = current.key.replace('v2', 'v5');
+  const laterLegacy = cache(2, main, 'Linux-X64', 'compiled-unit');
+  const laterPartial = cache(3, main, 'Linux-X64', 'compiled-unit');
+  laterPartial.key += '-partial-123-1';
+  const otherTools = cache(4, main, 'Linux-X64', 'compiled-unit');
+  otherTools.key = otherTools.key.replace('a'.repeat(64), 'd'.repeat(64));
+  const result = await run([current, laterLegacy, laterPartial, otherTools]);
+  assert.ifError(result.error);
+  assert.deepEqual(result.ids, [1, 4]);
 });
 
 function buildKeyPolicy() {
@@ -166,9 +181,12 @@ test('build restores keep each part apart and seed parts without snapshots from 
     assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
   }
   assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
+  const unitWorker = setupOf(job('linux_early_units'));
+  assert.match(unitWorker, /^ +compiled: 'true'$/m);
+  assert.match(unitWorker, /^ +packages-from-artifact: 'false'$/m);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
   const v4 = v2.replace('v2', 'v4');
-  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2]]) {
+  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2.replace('v2', 'v5')]]) {
     const keys = nameKeys(part, 'd'.repeat(64), 'b'.repeat(64));
     assert.deepEqual(order.map(output => keys[output]).filter(key => key !== ''), [
       `${prefix}${part}.${'d'.repeat(64)}-`,
@@ -185,7 +203,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
-    const expression = guard.replace(/inputs\.(?:compiled|cold)|steps\.caches\.outputs\.(?:packages-hit|build-hit)/g, name => {
+    const expression = guard.replace(/inputs\.(?:compiled|cold|packages-from-artifact)|steps\.caches\.outputs\.packages-hit/g, name => {
       assert.ok(Object.hasOwn(values, name), `unknown guard input ${name}`);
       return JSON.stringify(values[name]);
     });
@@ -193,13 +211,16 @@ test('build restores keep each part apart and seed parts without snapshots from 
     return Function(`return (${expression})`)();
   };
   for (const compiled of ['true', 'false']) {
-    for (const cold of ['true', 'false']) {
-      for (const buildHit of ['true', 'false', '']) {
+    for (const packagesFromArtifact of ['true', 'false']) {
+      for (const cold of ['true', 'false']) {
         for (const packagesHit of ['true', 'false', '']) {
-          const values = {'inputs.compiled': compiled, 'inputs.cold': cold,
-            'steps.caches.outputs.build-hit': buildHit, 'steps.caches.outputs.packages-hit': packagesHit};
-          assert.equal(decideFetch(values), compiled !== 'true' && (cold === 'true' || packagesHit !== 'true'),
-            JSON.stringify(values));
+          const values = {
+            'inputs.compiled': compiled, 'inputs.cold': cold,
+            'inputs.packages-from-artifact': packagesFromArtifact, 'steps.caches.outputs.packages-hit': packagesHit,
+          };
+          const suppliesPackages = compiled === 'true' && packagesFromArtifact === 'true';
+          assert.equal(decideFetch(values), !suppliesPackages && (cold === 'true' || packagesHit !== 'true'),
+                       JSON.stringify(values));
         }
       }
     }
@@ -325,7 +346,8 @@ test('compiled restores its v4 snapshot, then seeds from the v2 baseline', () =>
     for (const part of ['all', 'compiled', 'compiled-unit', 'compiled-other', 'codegen', 'baseline']) {
       if (platform === 'Linux-X64' && part === 'compiled') continue;
       const ordinary = keys(part, deps, sources, platform);
-      const version = platform === 'macOS-ARM64' && part === 'compiled' ? 'v3' : 'v2';
+      const version = platform === 'macOS-ARM64' && part === 'compiled' ? 'v3'
+        : platform === 'Linux-X64' && part === 'compiled-unit' ? 'v5' : 'v2';
       const prefix = `rui-build-${version}-${platform}-0.17.1-${'a'.repeat(64)}-`;
       assert.equal(ordinary.key, `${prefix}${part}.${deps}-${sources}`);
       const restoreKeys = order.map(field => ordinary[field]).filter(Boolean);
@@ -669,6 +691,7 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   assert.match(action, /WORK_OUTCOME: \$\{\{ inputs.work-outcome \}\}/);
   assert.match(action, /JOB_SUCCESS: \$\{\{ job.status == 'success' \}\}/);
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
+  assert.match(setup, /^    - name: Mark restored manifests unread for publication\n      if: .*inputs\.check-part == 'compiled-unit'/m);
   assert.match(setup, /test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "RUI_CACHE_COMPILER_READY=true"/);
 });
 

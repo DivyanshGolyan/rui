@@ -84,7 +84,6 @@ Retained executables keep running processes alive but do not guarantee rollback 
 The `stable` branch is a compatibility pointer to the last successfully published release, not an integration branch.
 [Issue #523](https://github.com/DivyanshGolyan/rui/issues/523) records the approved decision and unresolved conversion and relocation work; it does not authorize a new migration or reset policy.
 Development test Stores and configure captures are recreated for changed formats, not migrated; this does not authorize recreating user Stores.
-Pre-provider captures are not accepted or defaulted to Codex.
 
 #### Schema-change rules
 
@@ -142,7 +141,7 @@ Host availability takes priority over concurrent intake throughput.
 Excess classified requests receive their class-specific public busy response before content acquisition, so control and discovery progress without an unbudgeted socket or eviction of classified work.
 No descriptor-credit pool or future-owner reservation is introduced.
 
-Names, references and idempotency keys preserve exact text as specified in [admission terminology](admission.md#names-references-ids-and-idempotency-keys): no trimming, case folding, Unicode normalization or arbitrary whitelist.
+Names, references and idempotency keys preserve exact text as specified in [admission terminology](admission.md#names-references-ids-and-idempotency-keys): no trimming, case folding, Unicode normalization or filtering beyond each kind's documented grammar.
 The representation layer keeps those distinct scopes rather than treating all keys as one 128-byte class.
 Binding and content SHA-256 digests are domain-separated 32-byte values, not authentication.
 No generic identifier validator and no silent truncation.

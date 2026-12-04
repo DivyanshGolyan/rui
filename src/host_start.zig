@@ -1191,7 +1191,7 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     try resolveProviders(init, settings, failure);
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
-        if (server.stdio) |*stdio| {
+        if (server.stdio) |stdio| {
             for (stdio.env.names[0..stdio.env.len], stdio.env.values[0..stdio.env.len]) |*key, *source| {
                 resolve(init, source) catch |err| {
                     var path_buffer: [start_report.max_refusal_message_bytes]u8 = undefined;
@@ -2861,7 +2861,8 @@ fn relativeConnections(value: *const @import("connection.zig").Connections, name
 
 fn relativeBelow(comptime T: type, value: *const T, name: *LeafName) bool {
     if (@typeInfo(T) == .optional) {
-        return if (value.*) |*present| relativeLeaf(@typeInfo(T).optional.child, present, name) else false;
+        const present = hs.presentOf(value) orelse return false;
+        return relativeLeaf(hs.Held(T), present, name);
     }
     if (T == @import("connection.zig").Connections) return relativeConnections(value, name);
     const at = name.len;
