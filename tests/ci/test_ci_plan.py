@@ -4,7 +4,7 @@ from itertools import product
 import unittest
 from unittest.mock import patch
 
-from ci_plan import FUSED_PR_TARGETS, plan
+from ci_plan import plan
 from docs_only import ChangeKind
 from qualification import pack_promotion_callers, shards, split_build
 
@@ -25,10 +25,12 @@ def selection(documentation=False):
 
 
 class PlanTest(unittest.TestCase):
-    def test_only_the_measured_ready_pr_scope_uses_one_build_graph(self):
+    def test_ready_pr_with_an_ordinary_unchanged_compile_scope_uses_one_graph(self):
+        ordinary = ['deep-modules', 'peer-integration', 'test-logic', 'test-native']
         for event, draft, additions, unit, mysql, expected in (
             ('pull_request', False, [], False, False, True),
-            ('pull_request', False, ['test-store'], False, False, False),
+            ('pull_request', False, ['test-store'], False, False, True),
+            ('pull_request', False, ['server-delivery-integration'], False, False, False),
             ('pull_request', False, [], True, False, False),
             ('pull_request', False, [], False, True, False),
             ('pull_request', True, [], False, False, False),
@@ -36,7 +38,7 @@ class PlanTest(unittest.TestCase):
         ):
             with self.subTest(event=event, draft=draft, additions=additions, unit=unit, mysql=mysql):
                 chosen = selection()
-                chosen.update(fast_targets=FUSED_PR_TARGETS + additions, unit_compile_required=unit, mysql_migration=mysql)
+                chosen.update(fast_targets=ordinary + additions, unit_compile_required=unit, mysql_migration=mysql)
                 outcome = plan(chosen, event_name=event, draft=draft, promotion=False, change_kind=ChangeKind.NORMAL)
                 self.assertEqual(outcome.outputs['pr_fused'], expected)
 
@@ -356,7 +358,7 @@ class PrMySqlMigrationTest(unittest.TestCase):
                       change_kind=ChangeKind.NORMAL).outputs
         self.assertIs(output['pr_mysql_migration'], False)
 
-    def test_the_migration_change_adds_no_target_and_no_other_output(self):
+    def test_the_migration_change_disables_fusion_without_adding_targets(self):
         base = dict(selection(), fast_targets=['test-logic', 'test-store'])
         without = plan(dict(base, mysql_migration=False), event_name='pull_request', draft=False,
                        promotion=False, change_kind=ChangeKind.NORMAL).outputs
@@ -366,6 +368,8 @@ class PrMySqlMigrationTest(unittest.TestCase):
         without.pop('pr_mysql_migration')
         with_change.pop('pr_mysql_tests')
         without.pop('pr_mysql_tests')
+        self.assertIs(with_change.pop('pr_fused'), False)
+        self.assertIs(without.pop('pr_fused'), True)
         self.assertEqual(with_change, without)
 
     def test_a_schema_step_change_selects_test_store_on_the_pr(self):

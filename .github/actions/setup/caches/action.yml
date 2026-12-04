@@ -128,7 +128,7 @@ runs:
       if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled == 'true' }}
       shell: bash
       env:
-        CPU: rui-runner-v2-${{ runner.os }}-${{ runner.arch }}-0.17.1-${{ steps.tools.outputs.identity }}-${{ steps.tools.outputs.cpu }}-
+        CPU: rui-runner-v3-${{ runner.os }}-${{ runner.arch }}-0.17.1-${{ steps.tools.outputs.identity }}-${{ steps.tools.outputs.cpu }}-
         BUILD: ${{ hashFiles('build.zig', 'build/**', 'build.zig.zon') }}
       run: |
         {
@@ -184,10 +184,7 @@ runs:
       id: runner-cache
       if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled == 'true' }}
       with:
-        path: |
-          ~/.cache/zig
-          .zig-cache
-          !.zig-cache/o/ci-compiled
+        path: ~/.cache/zig
         key: ${{ steps.runner-keys.outputs.key }}
         restore-keys: ${{ steps.runner-keys.outputs.prefix-cpu }}
     - name: Capture missing exact keys for the later save
@@ -245,10 +242,8 @@ runs:
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: ${{ always() && inputs.save-only == 'true' && steps.save-keys.outputs.runner-key != '' }}
       with:
-        path: |
-          ~/.cache/zig
-          .zig-cache
-          !.zig-cache/o/ci-compiled
+        # The workspace's verified executables belong to the same-run artifact.
+        path: ~/.cache/zig
         key: ${{ steps.save-keys.outputs.runner-key }}
     - uses: ./.github/actions/setup/screen-cache
       if: ${{ inputs.save-only == 'true' && steps.save-keys.outputs.screen-key != '' }}

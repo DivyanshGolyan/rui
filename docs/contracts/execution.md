@@ -15,6 +15,7 @@ No model intent or per-tool option selects backgrounding.
 MCP calls are unordered against each other, limited only by call slots and Active Capacity credits; a model that needs order makes the second call after the first returns (Divyansh, 2026-11-19, #1913).
 
 **Published values.** Ordinary stdout and stderr are not publications.
+A recurring timer is a live Host Action, not a durable schedule. No timer is automatically re-armed after restart.
 
 **Stopping one Action.** Selection acknowledges durable intent, not runner cleanup.
 

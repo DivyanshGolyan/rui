@@ -118,9 +118,9 @@ pub const Attempt = struct {
         }.handoff);
     }
 
-    /// The capability to publish values while this Attempt runs; it lives as long as `input`.
-    pub fn publisher(self: *const Attempt, input: *const store.ActionExecutionInput) action_publication.Publisher {
-        return .{ .store = self.parts.store, .lifecycle = self.parts.lifecycle, .handle = input.sender_handle.slice() };
+    /// The capability to publish values while this Attempt runs; it borrows the saved sender handle.
+    pub fn publisher(self: *const Attempt, sender_handle: []const u8) action_publication.Publisher {
+        return .{ .store = self.parts.store, .lifecycle = self.parts.lifecycle, .handle = sender_handle };
     }
 
     pub fn settle(self: *Attempt, resolution: Resolution) Delivered {

@@ -508,7 +508,10 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const ended = startup: {
         self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
-        break :startup app.run(self.root.widget(), .{ .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake } });
+        break :startup app.run(self.root.widget(), .{
+            .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
+            .clipboard = .{ .currentTarget = Root.clipboardGeneration, .choices = SessionFrontend.clipboard_choices },
+        });
     };
     self.stopApp();
     app.deinit();
@@ -1470,7 +1473,6 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 }
 
 fn destroy(self: *Self) void {
-    self.root.deinitClipboard();
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     std.debug.assert(self.worker.thread == null);

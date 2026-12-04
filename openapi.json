@@ -15217,6 +15217,7 @@
                   "skill",
                   "start_agent",
                   "stop_action",
+                  "timer",
                   "watch_github_pr",
                   "web_search"
                 ]
@@ -15713,6 +15714,7 @@
                   "skill",
                   "start_agent",
                   "stop_action",
+                  "timer",
                   "watch_github_pr",
                   "web_search"
                 ]
