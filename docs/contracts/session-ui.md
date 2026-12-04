@@ -31,15 +31,12 @@ Keys are read while output waits for terminal credit, so Ctrl-C still leaves.
 
 The overview paints its own look; the conversation and the shell keep the terminal's.
 The background query sends DA1 after OSC 11, so a terminal without OSC 11 ends the wait.
-Only `terminal.zig` reads the terminal's environment.
 Windows Terminal is recognised by a non-empty `WT_SESSION`, which WSL forwards when it drops `COLORTERM`.
 Frames end in an SGR reset so no exit path has colours to restore.
 Leaving resets the terminal's background with OSC 111.
-`NO_COLOR` leaves the terminal's background alone.
 
 Empty-Session creation captures `require_model` rather than binding to an observed Host instance, because the receiving Host and Store own capability admission and replay.
 Low-level configuration without that capability condition stays available for offline setup.
-Bare `rui` accepts no initial Message operand.
 
 The footer's model choice waits for the model-list answer before it opens.
 A failed default save shows on the Model field and is not retried.
@@ -56,7 +53,7 @@ Codex owns the model identifier syntax; a bad ID fails at the provider's first r
 `rui defaults inspect` never refreshes, contacts a provider, creates a Host or Session, or imports another CLI's credentials.
 Local usability is not proof of remote acceptance, and existing Sessions keep their exact saved binding despite changed preferences, recommendations or credentials.
 Authentication stays an explicit shell operation separate from the conversation.
-Logout leaves the saved default provider and model selected for repair until the next login; `rui auth logout` with any other provider, `codex` included, is invalid.
+Logout leaves the saved default provider and model selected for repair until the next login.
 The device code and a post-install future-default failure (missing HOME or failed save) go to the verified terminal stdout, independent of redirected stderr.
 
 Interactive input uses the single conversation-first frontend under [staged persistent input](#staged-persistent-input).
@@ -209,7 +206,7 @@ Conversation text starts at the top of the screen, with tool rows and the live l
 CLI reads keep ANSI foreground codes matching the theme roles.
 Content cannot select a style; escaping, exact permission text and terminal cleanup guarantees are unchanged.
 The transcript is authoritative and the UI a projection of it (Divyansh, 2026-11-25).
-Normal tool presentation shows only the canonical outcome heading, yet the full Tool Result stream still drains and authenticates first.
+A collapsed TUI tool row takes its canonical outcome heading from Activity metadata. The saved output is first authenticated on expansion, so a failed read leaves the heading closed. Plain rendering authenticates the Tool Result before emitting its heading.
 Label-only observation uses admission-certified metadata under the public Session activity contract.
 Opening tool output reads only that row again, without moving the feed anchor or live scan cursor; older headings stay reachable by scrolling.
 A late content, integrity or rendering failure after visible output is fatal after terminal restoration, with no retry or rollback.

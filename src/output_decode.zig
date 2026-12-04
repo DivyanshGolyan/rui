@@ -1849,6 +1849,7 @@ test "message phases select one answer without dropping or concatenating text" {
         .{ .first = ",\"phase\":\"partial_answer\"", .second = ",\"phase\":\"final_answer\"", .answer = "second é" },
         .{ .first = ",\"phase\":\"final_answer\"", .second = ",\"phase\":\"partial_answer\"", .answer = "first" },
         .{ .first = ",\"phase\":\"partial_answer\"", .second = "", .failure = error.MissingAssistantAnswer },
+        .{ .first = ",\"phase\":\"partial_answer\",\"end_turn\":false", .second = "", .failure = error.MissingAssistantAnswer },
         .{ .first = "", .second = ",\"phase\":\"partial_answer\"", .failure = error.MissingAssistantAnswer },
         .{ .first = ",\"phase\":\"partial_answer\"", .second = ",\"phase\":\"commentary\"", .failure = error.MissingAssistantAnswer },
         .{ .first = ",\"phase\":\"partial_answer\"", .second = ",\"phase\":\"partial_answer\"", .failure = error.MissingAssistantAnswer },

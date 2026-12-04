@@ -1,6 +1,7 @@
 const std = @import("std");
 const http1 = @import("http1").request;
 const Request = @import("Request.zig");
+const Connection = @import("Connection.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
 const shape = @import("../tool_schema.zig");
@@ -37,10 +38,15 @@ pub const Outcome = union(enum) {
     unavailable,
 };
 
-server: post.Server,
+pub const Target = union(enum) { http: post.Server, stdio: *Connection };
+
 client: post.Client,
+label: []const u8,
 storage: Storage,
-current: Request,
+current: union(enum) {
+    http: struct { server: post.Server, request: Request = undefined },
+    stdio: struct { connection: *Connection, ticket: Connection.Ticket = undefined },
+},
 page_open: bool,
 pages: usize,
 cursor_len: ?usize,
@@ -50,12 +56,15 @@ arena_used: usize,
 left_out: usize,
 ttl_ms: ?u64,
 
-pub fn init(self: *Listing, server: post.Server, client: post.Client, storage: Storage) Error!void {
+pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Client, storage: Storage) !void {
     self.* = .{
-        .server = server,
         .client = client,
+        .label = label,
         .storage = storage,
-        .current = undefined,
+        .current = switch (source) {
+            .http => |server| .{ .http = .{ .server = server } },
+            .stdio => |connection| .{ .stdio = .{ .connection = connection } },
+        },
         .page_open = false,
         .pages = 0,
         .cursor_len = null,
@@ -68,17 +77,21 @@ pub fn init(self: *Listing, server: post.Server, client: post.Client, storage: S
     try self.openPage();
 }
 
-pub fn deinit(self: *Listing) void {
-    if (self.page_open) self.current.deinit();
+pub fn deinit(self: *Listing, now_ms: u64) void {
+    if (!self.page_open) return;
+    switch (self.current) {
+        .http => |*http| http.request.deinit(),
+        .stdio => |*stdio| stdio.connection.discard(stdio.ticket, now_ms),
+    }
     self.page_open = false;
 }
 
 pub fn fd(self: *const Listing) std.posix.fd_t {
-    return self.current.fd();
+    return if (self.current == .http) self.current.http.request.fd() else -1;
 }
 
 pub fn events(self: *const Listing) i16 {
-    return self.current.events();
+    return if (self.current == .http) self.current.http.request.events() else 0;
 }
 
 pub fn entries(self: *const Listing) []const Entry {
@@ -93,35 +106,52 @@ pub fn ttlMs(self: *const Listing) ?u64 {
     return self.ttl_ms;
 }
 
-fn openPage(self: *Listing) Error!void {
+fn openPage(self: *Listing) !void {
     if (self.pages == max_pages) return error.TooMany;
     self.pages += 1;
-    const id: u64 = self.pages;
-    var writer: std.Io.Writer = .fixed(self.storage.request);
     const cursor: ?[]const u8 = if (self.cursor_len) |length| self.cursor_bytes[0..length] else null;
-    post.writeList(&writer, self.server, self.client, id, cursor) catch |err| switch (err) {
-        error.WriteFailed => return error.NoRoom,
-        else => |other| return other,
-    };
-    try self.current.init(self.server.target, writer.buffered(), id, self.storage.answer);
+    switch (self.current) {
+        .http => |*http| {
+            var writer: std.Io.Writer = .fixed(self.storage.request);
+            post.writeList(&writer, http.server, self.client, self.pages, cursor) catch |err| switch (err) {
+                error.WriteFailed => return error.NoRoom,
+                else => |other| return other,
+            };
+            try http.request.init(http.server.target, writer.buffered(), self.pages, self.storage.answer);
+        },
+        .stdio => |*stdio| stdio.ticket = try stdio.connection.queue(.{ .list = cursor }),
+    }
     self.page_open = true;
 }
 
-pub fn advance(self: *Listing) Error!Outcome {
+pub fn advance(self: *Listing, now_ms: u64) !Outcome {
     while (true) {
-        const outcome = try self.current.advance();
-        switch (outcome) {
-            .waiting => return .waiting,
-            .failed => return .unavailable,
-            .answered => |message| switch (message) {
-                .notification => unreachable,
-                .rpc_error => return .unavailable,
-                .result => |result| {
-                    if (!try self.take(result)) return .listed;
-                    self.current.deinit();
-                    self.page_open = false;
-                    try self.openPage();
-                },
+        var owned: ?Connection.OwnedReply = null;
+        defer if (owned) |*answer| answer.deinit();
+        const message = switch (self.current) {
+            .http => |*http| switch (try http.request.advance()) {
+                .waiting => return .waiting,
+                .failed => return .unavailable,
+                .answered => |message| message,
+            },
+            .stdio => |*stdio| found: {
+                const completion = stdio.connection.take(stdio.ticket) orelse return .waiting;
+                self.page_open = false;
+                owned = switch (completion) {
+                    .reply => |answer| answer,
+                    .lost => return .unavailable,
+                };
+                if (owned.?.extent != .complete) return .unavailable;
+                break :found reply.readMessage(owned.?.bytes, owned.?.id) catch return .unavailable;
+            },
+        };
+        switch (message) {
+            .notification => unreachable,
+            .rpc_error => return .unavailable,
+            .result => |result| {
+                if (!try self.take(result)) return .listed;
+                self.deinit(now_ms);
+                try self.openPage();
             },
         }
     }
@@ -144,7 +174,7 @@ fn take(self: *Listing, result: []const u8) Error!bool {
 
 fn leave(self: *Listing, name: ?[]const u8, reason: []const u8) void {
     self.left_out += 1;
-    stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.server.label, name orelse "(unnamed)", reason });
+    stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.label, name orelse "(unnamed)", reason });
 }
 
 fn add(self: *Listing, tool: reply.Tool) Error!void {
@@ -200,10 +230,10 @@ fn run(script: *Script, storage: Storage, listing: *Listing) !Outcome {
     try script.start();
     defer script.stop();
     var url: [64]u8 = undefined;
-    try listing.init(.{ .target = try target(script, &url), .bearer_token = "t" }, .{ .name = "rui", .version = "test" }, storage);
-    defer listing.deinit();
+    try listing.init(.{ .http = .{ .target = try target(script, &url), .bearer_token = "t" } }, "test", .{ .name = "rui", .version = "test" }, storage);
+    defer listing.deinit(0);
     while (true) {
-        const outcome = try listing.advance();
+        const outcome = try listing.advance(0);
         if (outcome != .waiting) return outcome;
         var poll_fd = [_]std.c.pollfd{.{ .fd = listing.fd(), .events = listing.events(), .revents = 0 }};
         if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;

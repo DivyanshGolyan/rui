@@ -37,8 +37,8 @@ fn restoreSignals(self: *Self, which: enum { all, keep_hangup }) void {
     }
 }
 
-pub fn run(self: *Self, root: vaxis.vxfw.Widget) !void {
-    self.app.run(root, .{}) catch |err| if (!hungUp(err, self.app.tty.tty_writer.err)) return err;
+pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options) !void {
+    self.app.run(root, options) catch |err| if (!hungUp(err, self.app.tty.tty_writer.err)) return err;
 }
 
 fn hungUp(ended: anyerror, write: ?anyerror) bool {

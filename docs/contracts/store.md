@@ -77,11 +77,9 @@ The relaunch handoff is a cross-version contract: the departing binary writes it
 A valid handoff reenters through the startup owner `rui session resume` uses, and can trigger neither fresh-Session admission nor login.
 The handoff's `overview` field stays for compatibility and is emitted empty; `line` is kept so an incompatible old-client ending reads `Upgraded to <version>` rather than asking for another restart.
 Each eligible Host follows the [detached launch admission contract](host.md#detached-launch-admission), and the coordinator waits for process and runtime/Store lease retirement before starting the target.
-Only `host_start.spawn` constructs Host-child argv.
 Once accepted, a restart-all batch finishes even if the caller departs, and completes every target after the originating Host stops.
 The coordinator pins `self_executable` because Darwin's `std.process.executablePath` follows the launch path again on each call, usually the `~/.local/bin/rui` symlink that publication repoints.
 `runtime_directory` alone owns per-user runtime naming.
-Legacy flat `<hash>.sock` sockets are never removed.
 External historical installers have no serialization or no-downgrade guarantee.
 Retained executables keep running processes alive but do not guarantee rollback after Store migration.
 The `stable` branch is a compatibility pointer to the last successfully published release, not an integration branch.

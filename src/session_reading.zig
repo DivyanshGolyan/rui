@@ -17,6 +17,7 @@ pub fn settleMode(upgrade_requested: bool, command_queued: bool) departure.Mode 
 pub const Inspection = enum { copy, command, other };
 
 pub const Shows = enum {
+    none,
     message,
     recalled,
     staged,
@@ -31,6 +32,7 @@ pub fn shows(phase: ReadPhase, inspection: Inspection) Shows {
         .tool => .tool,
         .recall => .recalled,
         .activity, .fill, .permission => .staged,
+        .hint => .none,
         .inspection => if (inspection == .copy) .copy else .page,
     };
 }
@@ -43,7 +45,7 @@ pub const Unavailable = union(enum) { say: Say, copy };
 
 pub fn unavailable(phase: ReadPhase, inspection: Inspection) Unavailable {
     return switch (phase) {
-        .activity, .fill, .permission => .{ .say = .attention("Messages unavailable; scroll to retry.") },
+        .activity, .fill, .permission, .hint => .{ .say = .attention("Messages unavailable; scroll to retry.") },
         .message => .{ .say = .attention("Message unavailable.") },
         .tool => .{ .say = .attention("Tool output unavailable.") },
         .recall => .{ .say = .attention("Sent message unavailable.") },
@@ -104,6 +106,7 @@ test "a completed read shows what its phase read; only /copy's inspection copies
         .{ .activity, .other, .staged },
         .{ .fill, .other, .staged },
         .{ .permission, .copy, .staged },
+        .{ .hint, .other, .none },
         .{ .inspection, .copy, .copy },
         .{ .inspection, .command, .page },
     };

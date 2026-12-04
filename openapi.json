@@ -5771,13 +5771,190 @@
                             }
                           ],
                           "format": "credential-source",
-                          "description": "Bearer-token source."
+                          "description": "HTTP bearer-token source."
                         },
                         {
                           "type": "null"
                         }
                       ],
                       "x-rui-kind": "secret"
+                    },
+                    "stdio": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "command": {
+                              "type": "string",
+                              "maxLength": 1023,
+                              "x-maxBytes": 1023,
+                              "description": "Executable name or path, passed directly to the operating system."
+                            },
+                            "args": {
+                              "type": "array",
+                              "maxItems": 32,
+                              "items": {
+                                "type": "string",
+                                "maxLength": 2048,
+                                "x-maxBytes": 2048
+                              },
+                              "description": "Arguments passed directly to the executable, in order."
+                            },
+                            "cwd": {
+                              "anyOf": [
+                                {
+                                  "oneOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "hex": {
+                                          "type": "string",
+                                          "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                        }
+                                      },
+                                      "required": [
+                                        "hex"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  ],
+                                  "x-rui-kind": "bytes",
+                                  "x-rui-native-path-limit": true,
+                                  "format": "absolute-path",
+                                  "description": "Absolute working directory. Default: the Host directory."
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "x-rui-kind": "bytes",
+                              "x-rui-native-path-limit": true
+                            },
+                            "env": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "anyOf": [
+                                  {
+                                    "oneOf": [
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "env": {
+                                            "oneOf": [
+                                              {
+                                                "type": "string",
+                                                "maxLength": 128,
+                                                "x-maxBytes": 128
+                                              },
+                                              {
+                                                "type": "object",
+                                                "properties": {
+                                                  "hex": {
+                                                    "type": "string",
+                                                    "maxLength": 256,
+                                                    "x-maxBytes": 256,
+                                                    "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                                  }
+                                                },
+                                                "required": [
+                                                  "hex"
+                                                ],
+                                                "additionalProperties": false
+                                              }
+                                            ],
+                                            "x-rui-kind": "bytes"
+                                          }
+                                        },
+                                        "required": [
+                                          "env"
+                                        ],
+                                        "additionalProperties": false
+                                      },
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "file": {
+                                            "oneOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "object",
+                                                "properties": {
+                                                  "hex": {
+                                                    "type": "string",
+                                                    "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                                  }
+                                                },
+                                                "required": [
+                                                  "hex"
+                                                ],
+                                                "additionalProperties": false
+                                              }
+                                            ],
+                                            "x-rui-kind": "bytes",
+                                            "x-rui-native-path-limit": true
+                                          }
+                                        },
+                                        "required": [
+                                          "file"
+                                        ],
+                                        "additionalProperties": false
+                                      },
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "value": {
+                                            "type": "string",
+                                            "maxLength": 1024,
+                                            "x-maxBytes": 1024
+                                          }
+                                        },
+                                        "required": [
+                                          "value"
+                                        ],
+                                        "additionalProperties": false,
+                                        "description": "Literal secret; accepted only from a pipe, never from a settings file."
+                                      },
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "owner": {
+                                            "const": true
+                                          }
+                                        },
+                                        "required": [
+                                          "owner"
+                                        ],
+                                        "additionalProperties": false
+                                      }
+                                    ],
+                                    "format": "credential-source",
+                                    "description": "Named sources for child environment variables."
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "x-rui-kind": "secret"
+                              },
+                              "propertyNames": {
+                                "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+                              },
+                              "maxProperties": 16,
+                              "description": "Named sources for child environment variables."
+                            }
+                          },
+                          "additionalProperties": false,
+                          "description": "Local MCP process. Select either stdio or the HTTP URL and token."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "callTimeoutMs": {
                       "type": "integer",
@@ -5899,6 +6076,16 @@
             },
             "format": "connection-list",
             "description": "Key connections this Host serves, each by its name."
+          },
+          "retiredConnections": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "string",
+              "maxLength": 16,
+              "x-maxBytes": 16
+            },
+            "description": "Removed connection names reserved from reuse."
           }
         },
         "additionalProperties": false,

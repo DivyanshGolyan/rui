@@ -36,7 +36,7 @@ pub const Checks = struct {
     preset: PresetCheck,
     host_field: connection.HostField,
 };
-const Kind = enum { text, path, url, count, flag, choice, secret, named, providers, presets };
+const Kind = enum { text, path, url, count, flag, choice, secret, named, providers, presets, text_list };
 
 pub fn Text(comptime capacity: usize) type {
     return struct {
@@ -198,6 +198,7 @@ pub const Settings = struct {
     execution: Execution = .{},
     presets: Presets = .{},
     connections: connection.Connections = .{},
+    retired_connections: RetiredConnections = .{},
     pub const doc = .{
         .store = "Where the Host keeps canonical facts. One Adapter.",
         .providers = "The providers served, exactly the listed set when present.",
@@ -208,6 +209,7 @@ pub const Settings = struct {
         .execution = "How Turns run.",
         .presets = "Named creation specs held only by this Host.",
         .connections = "Key connections this Host serves, each by its name.",
+        .retired_connections = "Removed connection names reserved from reuse.",
     };
     pub fn wipe(self: *Settings) void {
         wipeValue(Settings, self);
@@ -283,9 +285,68 @@ pub const Tools = struct {
 pub const McpServer = struct {
     url: Url(.loopback_http) = .{},
     bearer_token: Secret(.required) = .{},
+    stdio: ?McpStdio = null,
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
-    pub const doc = .{ .url = "Plain HTTP to a loopback literal.", .bearer_token = "Bearer-token source.", .call_timeout_ms = "The longest one tool call may run." };
+    pub const doc = .{
+        .url = "Plain HTTP to a loopback literal.",
+        .bearer_token = "HTTP bearer-token source.",
+        .stdio = "Local MCP process. Select either stdio or the HTTP URL and token.",
+        .call_timeout_ms = "The longest one tool call may run.",
+    };
 };
+
+pub const McpStdio = struct {
+    pub const max_environment = 16;
+    // A command is also a PATH lookup name, so its schema has a fixed text bound.
+    command: Text(1023) = .{},
+    args: Arguments = .{},
+    cwd: ?Path = null,
+    env: Named(max_environment, Secret(.required)) = .{},
+    pub const doc = .{
+        .command = "Executable name or path, passed directly to the operating system.",
+        .args = "Arguments passed directly to the executable, in order.",
+        .cwd = "Absolute working directory. Default: the Host directory.",
+        .env = "Named sources for child environment variables.",
+    };
+};
+
+const Arguments = TextList(32, 2048, "argument", "--flag", false);
+const RetiredConnections = TextList(256, connection.max_name_bytes, "retired connection name", "retired-route", true);
+
+fn TextList(comptime capacity: usize, comptime byte_limit: usize, comptime item_description: []const u8, comptime sample: []const u8, comptime names: bool) type {
+    return struct {
+        pub const kind: Kind = .text_list;
+        pub const max = capacity;
+        pub const max_bytes = byte_limit;
+        const description = item_description;
+        const sample_json = "[\"" ++ sample ++ "\"]";
+        entries: [][]u8 = &.{},
+        allocator: ?std.mem.Allocator = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.allocator) |gpa| {
+                for (self.entries) |entry| secret_value.wipeAndFree(gpa, entry, .of(u8), @returnAddress());
+                gpa.free(self.entries);
+            }
+            self.* = .{};
+        }
+
+        pub fn contains(self: *const @This(), name: []const u8) bool {
+            for (self.entries) |entry| if (std.mem.eql(u8, entry, name)) return true;
+            return false;
+        }
+
+        fn checkItem(text: []const u8, previous: []const []u8) ?[]const u8 {
+            if (names) {
+                if (connection.Name.parse(text) == null) return "invalid retired connection name";
+                for (previous) |entry| if (std.mem.eql(u8, entry, text)) return "duplicate retired connection name";
+            } else if (text.len > max_bytes or !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) {
+                return "arguments must be bounded UTF-8 without NUL";
+            }
+            return null;
+        }
+    };
+}
 pub const Interface = struct {
     dir: PathKind(max_runtime_dir_bytes, .interface) = .{ .anchored = true },
     lifetime: Choice(Lifetime, .detached) = .{},
@@ -347,6 +408,7 @@ fn composedBound(comptime T: type) usize {
         .named => 2 + T.max * (quotedBound(max_mcp_name_bytes) + 2 + composedBound(T.Child)),
         .providers => composedBound(T.Table),
         .presets => 2 + preset_value.max_presets * (quotedBound(preset_value.max_preset_name_bytes) + 2 + 6 * max_document_bytes),
+        .text_list => 2 + T.max * (1 + quotedBound(T.max_bytes)),
     };
     return switch (@typeInfo(T)) {
         .@"struct" => |info| blk: {
@@ -402,7 +464,7 @@ fn unresolvedValue(comptime T: type, value: *const T) bool {
 pub const Schema = struct {
     pub const os_bytes_pattern = "^([0-9a-f]{2})*(?![\\s\\S])";
 
-    type: enum { string, integer, boolean, object, one_of },
+    type: enum { string, integer, boolean, object, one_of, array },
     nullable: bool = false,
     path_accepts_empty: bool = false,
     native_path_limit: bool = false,
@@ -429,6 +491,8 @@ pub const Schema = struct {
     source_file_native_path_limit: bool = false,
     set_capacity: ?usize = null,
     name_max_bytes: ?usize = null,
+    max_items: ?usize = null,
+    item_max_bytes: ?usize = null,
 };
 pub const Leaf = struct {
     pattern: []const u8,
@@ -608,6 +672,14 @@ fn leafFor(comptime T: type, comptime value: T, comptime pattern: []const u8, co
             row.sample_json = "{\"workspace\":\"/tmp/host-settings\",\"connection\":\"" ++ @tagName(std.enums.values(provider_name.Provider)[0]) ++ "\",\"model\":\"sample-model\",\"effort\":null,\"compactAt\":1000,\"tools\":[\"bash\"],\"permissionMode\":\"ask\"}";
             row.sample_text = row.sample_json;
         },
+        .text_list => {
+            row.json_schema.type = .array;
+            row.json_schema.max_items = T.max;
+            row.json_schema.item_max_bytes = T.max_bytes;
+            row.default = "[]";
+            row.sample_json = T.sample_json;
+            row.sample_text = row.sample_json;
+        },
         .named, .providers => @compileError("set is not an atomic leaf"),
     }
     if (nullable) row.default = "null";
@@ -622,7 +694,7 @@ pub const Group = struct {
     max_entries: ?usize = null,
     min_entries: usize = 0,
     name_max_bytes: ?usize = null,
-    name_format: ?enum { mcp, preset } = null,
+    name_format: ?enum { mcp, preset, env } = null,
 };
 pub const groups: []const Group = blk: {
     @setEvalBranchQuota(200_000);
@@ -643,7 +715,7 @@ fn collectGroups(comptime T: type, comptime prefix: []const u8, comptime doc: []
     if (comptime isList(T)) return &.{};
     if (@typeInfo(T) == .optional) return collectGroups(@typeInfo(T).optional.child, prefix, doc, true);
     if (comptime isKind(T)) return switch (T.kind) {
-        .named => &[_]Group{.{ .pattern = prefix, .kind = .named, .doc = doc, .max_entries = T.max, .name_max_bytes = max_mcp_name_bytes, .name_format = .mcp }} ++ collectGroups(T.Child, joined(prefix, "*"), doc, false),
+        .named => &[_]Group{.{ .pattern = prefix, .kind = .named, .doc = doc, .max_entries = T.max, .name_max_bytes = max_mcp_name_bytes, .name_format = if (T.Child == McpServer) .mcp else .env }} ++ collectGroups(T.Child, joined(prefix, "*"), doc, false),
         .presets => &.{.{ .pattern = prefix, .kind = .named, .doc = doc, .max_entries = preset_value.max_presets, .name_max_bytes = preset_value.max_preset_name_bytes, .name_format = .preset }},
         .providers => blk: {
             const info = @typeInfo(T.Table).@"struct";
@@ -816,6 +888,7 @@ fn applyBounded(settings: *Settings, gpa: std.mem.Allocator, document: []const u
     errdefer settings.wipe();
     const value = try parseJson(&read, document, "");
     try readValue(Settings, settings, value, "", &read);
+    try checkRetiredConnections(settings, failure);
 }
 fn string(value: std.json.Value, at: []const u8, read: *const Read) Error![]const u8 {
     return if (value == .string) value.string else refuse(read.failure, at, "must be text");
@@ -980,7 +1053,23 @@ fn readKind(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, r
             }
         },
         .presets => try readPresets(dest, value, at, read),
+        .text_list => try readTextList(T, dest, value, at, read),
     }
+}
+
+fn readTextList(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, read: *const Read) Error!void {
+    if (value != .array) return refuse(read.failure, at, "must be an array of " ++ T.description ++ "s");
+    if (value.array.items.len > T.max) return refuse(read.failure, at, "too many " ++ T.description ++ "s");
+    var next: T = .{ .entries = try read.gpa.alloc([]u8, value.array.items.len), .allocator = read.gpa };
+    @memset(next.entries, &.{});
+    errdefer next.deinit();
+    for (next.entries, value.array.items, 0..) |*entry, raw, index| {
+        const text = try string(raw, at, read);
+        if (T.checkItem(text, next.entries[0..index])) |reason| return refuse(read.failure, at, reason);
+        entry.* = try read.gpa.dupe(u8, text);
+    }
+    dest.deinit();
+    dest.* = next;
 }
 fn validEnv(text: []const u8) bool {
     return text.len != 0 and std.mem.indexOfAny(u8, text, "=\x00") == null;
@@ -1200,6 +1289,7 @@ fn wipeValue(comptime T: type, value: *T) void {
     if (comptime isKind(T)) {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
+            .text_list => value.deinit(),
             .named => for (&value.values) |*entry| wipeValue(T.Child, entry),
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
@@ -1226,7 +1316,7 @@ fn dispose(comptime T: type, value: *T) void {
     if (comptime isKind(T)) {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
-            .presets => value.deinit(),
+            .presets, .text_list => value.deinit(),
             .named => for (&value.values) |*entry| dispose(T.Child, entry),
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
@@ -1323,6 +1413,21 @@ fn unservedConnection(failure: *start_report.Failure, name: []const u8, field: [
     return refuse(failure, at, why);
 }
 
+pub fn checkRetiredConnections(settings: *const Settings, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    for (settings.connections.entries) |*entry| {
+        const name = entry.value.name.slice();
+        if (settings.retired_connections.contains(name)) return unservedConnection(failure, name, "name", "connection name is retired");
+    }
+}
+
+pub fn checkServedConnections(settings: *const Settings, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    try checkRetiredConnections(settings, failure);
+    if (settings.connections.unserved()) |found| return unservedConnection(failure, found.name, found.field, found.why);
+    for (settings.connections.entries) |*entry| {
+        if (signInRefusal(settings, &entry.value)) |found| return unservedConnection(failure, entry.value.name.slice(), found.field, found.why);
+    }
+}
+
 pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{SettingsInvalid}!Prepared {
     try validateShape(Settings, settings, "", failure);
     if (!settings.interface.dir.anchored and (settings.interface.dir.slice().len == 0 or std.mem.eql(u8, settings.interface.dir.slice(), "/"))) return refuse(failure, "interface.dir", "must be anchored to a non-root interface directory");
@@ -1359,14 +1464,24 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
             }
         }
     }
-    if (settings.connections.unserved()) |found| return unservedConnection(failure, found.name, found.field, found.why);
-    for (settings.connections.entries) |*entry| {
-        if (signInRefusal(settings, &entry.value)) |found| return unservedConnection(failure, entry.value.name.slice(), found.field, found.why);
-    }
+    try checkServedConnections(settings, failure);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
-        var buffer: [start_report.max_refusal_message_bytes / 2]u8 = undefined;
-        if (!secret_value.valid(server.bearer_token.value())) return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
-        _ = http.parseTarget(server.url.slice()) catch return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.url", .{name.slice()}) catch unreachable, "must be plain HTTP to a loopback literal");
+        var buffer: [max_leaf_path_bytes]u8 = undefined;
+        if (server.stdio) |*stdio| {
+            if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0)
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
+            if (stdio.command.slice().len == 0)
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.command", .{name.slice()}) catch unreachable, "must name an executable");
+            for (stdio.env.names[0..stdio.env.len], stdio.env.slice()) |*key, *source| {
+                if (!secret_value.valid(source.value()))
+                    return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), key.slice() }) catch unreachable, "credential source has not been resolved");
+            }
+        } else {
+            if (server.url.slice().len == 0)
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
+            if (!secret_value.valid(server.bearer_token.value()))
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
+        }
     }
     return .{ .proof = @ptrCast(settings) };
 }
@@ -1436,6 +1551,7 @@ fn writeValue(comptime T: type, value: *const T, out: *std.Io.Writer) std.Io.Wri
                 }
                 try out.writeByte('}');
             },
+            .text_list => try std.json.Stringify.value(value.entries, .{}, out),
             .presets => {
                 try out.writeByte('{');
                 for (value.specs, 0..) |preset, i| {
@@ -1530,6 +1646,10 @@ fn expectSame(comptime T: type, a: *const T, b: *const T) !void {
                 try std.testing.expectEqualStrings(a.slice(), b.slice());
             },
             .url => try std.testing.expectEqualStrings(a.slice(), b.slice()),
+            .text_list => {
+                try std.testing.expectEqual(a.entries.len, b.entries.len);
+                for (a.entries, b.entries) |av, bv| try std.testing.expectEqualStrings(av, bv);
+            },
             .count, .flag, .choice => try std.testing.expectEqual(a.value, b.value),
             .secret => {
                 try std.testing.expectEqual(std.meta.activeTag(a.source), std.meta.activeTag(b.source));
@@ -1644,7 +1764,7 @@ test "Host settings every derived leaf refuses duplicates wrong kinds and litera
         try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, duplicate, .pipe, checkSample, &failure));
         try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), at) != null);
         try std.testing.expectEqual(start_report.StartError.settings_invalid, failure.code);
-        const wrong = try sampleDocument(gpa, at, if (std.mem.eql(u8, leaf.pattern, "connections")) "{}" else "[]", false);
+        const wrong = try sampleDocument(gpa, at, if (leaf.json_schema.type == .array or std.mem.eql(u8, leaf.pattern, "connections")) "{}" else "[]", false);
         defer gpa.free(wrong);
         try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, wrong, .pipe, checkSample, &failure));
         try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), at) != null);
@@ -1707,11 +1827,19 @@ fn validateShape(comptime T: type, value: *const T, at: []const u8, failure: *st
                 if (value.text.len > T.max_bytes) return refuse(failure, at, "URL exceeds its byte bound");
                 switch (T.url_rule) {
                     .https_endpoint => endpoint_value.validateEndpoint(value.slice()) catch return refuse(failure, at, "invalid provider endpoint"),
-                    .loopback_http => _ = http.parseTarget(value.slice()) catch return refuse(failure, at, "must be plain HTTP to a loopback literal"),
+                    .loopback_http => if (value.slice().len != 0) {
+                        _ = http.parseTarget(value.slice()) catch return refuse(failure, at, "must be plain HTTP to a loopback literal");
+                    },
                 }
             },
             .count => if (value.value < T.min or value.value > T.max) return refuse(failure, at, "integer is outside its bounds"),
             .flag, .choice => {},
+            .text_list => {
+                if (value.entries.len > T.max) return refuse(failure, at, "too many " ++ T.description ++ "s");
+                for (value.entries, 0..) |entry, index| {
+                    if (T.checkItem(entry, value.entries[0..index])) |reason| return refuse(failure, at, reason);
+                }
+            },
             .secret => {
                 switch (value.source) {
                     .env => |*env| if (env.len > max_secret_env_name_bytes or !validEnv(env.slice())) return refuse(failure, at, "invalid environment variable name"),
@@ -1797,6 +1925,43 @@ test "Host settings every derived bounded leaf refuses one byte or integer beyon
         try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, doc, .pipe, checkSample, &failure));
         try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), at) != null);
         try std.testing.expectError(error.SettingsInvalid, assign(settings, gpa, at, value.written(), checkSample, &failure));
+    }
+}
+
+test "Host settings seal a single transport per MCP name after composition" {
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(Settings);
+    defer gpa.destroy(settings);
+    const http_input = "{\"url\":\"http://127.0.0.1/mcp\",\"bearerToken\":{\"value\":\"http-secret\"}}";
+    const stdio_input = "{\"stdio\":{\"command\":\"mcp-agent\",\"args\":[\"--flag\",\"\"],\"env\":{\"TOKEN\":{\"value\":\"stdio-secret\"}}}}";
+    const Case = struct { input: []const u8, at: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .input = "\"web\":" ++ http_input ++ ",\"child\":" ++ stdio_input },
+        .{ .input = "\"name\":{}", .at = "tools.mcp.name" },
+        .{ .input = "\"name\":{\"url\":\"http://127.0.0.1/mcp\"}", .at = "tools.mcp.name.bearerToken" },
+        .{ .input = "\"name\":{\"stdio\":{\"args\":[]}}", .at = "tools.mcp.name.stdio.command" },
+        .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"url\":\"http://127.0.0.1/mcp\"}", .at = "tools.mcp.name" },
+        .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"bearerToken\":{\"env\":\"HTTP_KEY\"}}", .at = "tools.mcp.name" },
+        .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\",\"env\":{\"TOKEN\":{\"env\":\"CHILD_KEY\"}}}}", .at = "tools.mcp.name.stdio.env.TOKEN" },
+    }) |case| {
+        settings.* = .{};
+        defer settings.deinit();
+        var failure: start_report.Failure = undefined;
+        const document = try std.fmt.allocPrint(gpa, "{{\"providers\":{{}},\"tools\":{{\"mcp\":{{{s}}}}}}}", .{case.input});
+        defer gpa.free(document);
+        try apply(settings, gpa, document, .pipe, checkSample, &failure);
+        try anchor(settings, "/host");
+        if (case.at) |at| {
+            try std.testing.expectError(error.SettingsInvalid, seal(settings, &failure));
+            try std.testing.expect(std.mem.startsWith(u8, failure.message.slice(), at));
+        } else {
+            _ = try seal(settings, &failure);
+            var canonical: std.Io.Writer.Allocating = .init(gpa);
+            defer canonical.deinit();
+            try write(settings, &canonical.writer);
+            try std.testing.expect(std.mem.indexOf(u8, canonical.written(), "http-secret") == null);
+            try std.testing.expect(std.mem.indexOf(u8, canonical.written(), "stdio-secret") == null);
+        }
     }
 }
 
@@ -2013,6 +2178,10 @@ test "Host settings schema derives container constraints and every leaf parent" 
                 .named => switch (row.name_format.?) {
                     .mcp => {
                         try std.testing.expectEqual(max_mcp_servers, row.max_entries.?);
+                        try std.testing.expectEqual(max_mcp_name_bytes, row.name_max_bytes.?);
+                    },
+                    .env => {
+                        try std.testing.expectEqual(McpStdio.max_environment, row.max_entries.?);
                         try std.testing.expectEqual(max_mcp_name_bytes, row.name_max_bytes.?);
                     },
                     .preset => {
@@ -2240,7 +2409,8 @@ const VacancyWitness = struct {
         defer settings.deinit();
         const at = try concrete(std.testing.allocator, leaf.pattern);
         defer std.testing.allocator.free(at);
-        const parent = at[0..std.mem.lastIndexOfScalar(u8, at, '.').?];
+        const is_named_secret = comptime std.mem.endsWith(u8, leaf.pattern, ".*");
+        const parent = if (is_named_secret) at else at[0..std.mem.lastIndexOfScalar(u8, at, '.').?];
         const set = parent[0..std.mem.lastIndexOfScalar(u8, parent, '.').?];
         const name = parent[set.len + 1 ..];
         const is_mysql = comptime std.mem.eql(u8, leaf.json_schema.format.?, "mysql-login-source");
@@ -2273,7 +2443,7 @@ const VacancyWitness = struct {
             .whole_populated => if (is_mysql) {
                 try document(settings, operation_gpa, at, "{\"value\":\"mysql://u:x@localhost/db\"}", &failure);
             } else {
-                const replacement = try std.fmt.allocPrint(std.testing.allocator, "{{\"{s}\":{{}}}}", .{name});
+                const replacement = try std.fmt.allocPrint(std.testing.allocator, "{{\"{s}\":{s}}}", .{ name, if (is_named_secret) "null" else "{}" });
                 defer std.testing.allocator.free(replacement);
                 try document(settings, operation_gpa, set, replacement, &failure);
             },
@@ -2413,6 +2583,8 @@ test "Host settings every Path leaf round trips OS bytes and allowed path rules"
             var failure: start_report.Failure = undefined;
             try apply(a, gpa, "{\"providers\":{}}", .file, checkSample, &failure);
             try assign(a, gpa, at, candidate, checkSample, &failure);
+            if (std.mem.eql(u8, leaf.pattern, "tools.mcp.*.stdio.cwd"))
+                try assign(a, gpa, "tools.mcp.sample.stdio.command", "mcp-agent", checkSample, &failure);
             try anchor(a, "/tmp/path-roundtrip");
             _ = try seal(a, &failure);
             var out: std.Io.Writer.Allocating = .init(gpa);

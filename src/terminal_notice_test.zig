@@ -9,7 +9,7 @@ pub fn main(init: std.process.Init) !void {
         defer runtime.deinit();
         var probe: ResizeProbe = .{};
         var root: @import("Root.zig") = .{ .overview = probe.widget(), .list = probe.widget() };
-        try runtime.run(root.widget());
+        try runtime.run(root.widget(), .{});
         return;
     }
     if (args.len == 2 and (std.mem.eql(u8, args[1], "consent-replaced") or std.mem.eql(u8, args[1], "consent-live"))) {
@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
         var probe: ConsentProbe = .{ .replace_request = std.mem.eql(u8, args[1], "consent-replaced") };
         var root: @import("Root.zig") = .{ .overview = probe.widget(), .list = probe.widget() };
         root.overview_keys = .{ .context = &probe, .take = ConsentProbe.key };
-        try runtime.run(root.widget());
+        try runtime.run(root.widget(), .{});
         if (probe.decision) |decision|
             std.debug.print("decision={d}:{s}\n", .{ decision.action, @tagName(decision.choice) })
         else
@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
             fn event(_: *anyopaque, _: *@import("vaxis").vxfw.EventContext, _: @import("vaxis").vxfw.Event) !void {}
         }.event;
         var root: @import("Root.zig") = .{ .overview = screen, .list = screen };
-        try runtime.run(root.widget());
+        try runtime.run(root.widget(), .{});
         return;
     }
     if (args.len == 2 and std.mem.eql(u8, args[1], "app-init-oom")) {

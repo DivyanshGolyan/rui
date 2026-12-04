@@ -653,6 +653,13 @@ fn namedLogoutText(buffer: []u8, name: []const u8, ended: chatgpt_plan_login.End
     return .{ .ok = true, .text = text catch "Rui: Signed out.\n" };
 }
 
+test "auth logout refuses every provider but chatgpt before it reads any credential" {
+    const init: std.process.Init = undefined;
+    for ([_][]const u8{ "codex", "openai", "ChatGPT" }) |provider| {
+        try std.testing.expectError(error.InvalidArguments, planLogout(init, provider, null, null));
+    }
+}
+
 test "a named logout says how that one sign-in ended, and fails while it may remain" {
     var buffer: [768]u8 = undefined;
     const Case = struct { chatgpt_plan_login.Ended, bool, []const u8 };

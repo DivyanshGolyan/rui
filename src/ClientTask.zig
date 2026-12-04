@@ -9,6 +9,11 @@ io: std.Io = undefined,
 context: *anyopaque = undefined,
 run: Run = undefined,
 thread: ?std.Thread = null,
+/// Set before starting the task. The callback context must outlive the worker join.
+on_complete: ?struct {
+    context: *anyopaque,
+    notify: *const fn (*anyopaque, std.Io) void,
+} = null,
 cancellation: client.Cancellation = .{},
 mutex: std.Io.Mutex = .init,
 result: struct {
@@ -31,8 +36,9 @@ pub fn start(self: *Self, io: std.Io, context: *anyopaque, run: Run) !void {
 fn execute(self: *Self) void {
     const result = self.run(self.context, self);
     self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
     self.result.outcome = result;
+    self.mutex.unlock(self.io);
+    if (self.on_complete) |done| done.notify(done.context, self.io);
 }
 
 pub fn requests(self: *Self) client.Requests {

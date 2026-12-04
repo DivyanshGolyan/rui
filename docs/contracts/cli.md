@@ -31,8 +31,7 @@ The [inspection contract](inspection.md#search-session-history) defines search s
 #### Configuration and input
 
 Addressed configuration does not probe existence, inherit the configuring agent's settings or apply creation defaults to an existing peer.
-`session send` requires an already configured Session; a later send failure does not undo accepted configuration.
-With no operands the legacy stdin-only capture stays byte-identical.
+A later send failure does not undo accepted configuration.
 Domain validation and saved rejection stay with the existing owners.
 
 #### Help and prerequisites
@@ -81,7 +80,7 @@ No automatic retry or fresh-key replacement follows from a failed process exit.
 The 100 ms cancellation quantum is not an end-to-end return bound.
 The Zig and TypeScript clients share one 60-second inactivity rule.
 Source-file and synchronous sink work are not preemptible.
-The selected terminal outcome outranks Session work, and terminal observations omit `work` rather than fabricate runnable work.
+The selected terminal outcome outranks Session work.
 The exact Action ID is the attention target, without periodic reminders.
 Current inspection and keyed observations are separate snapshots, and no reader substitutes a successor's result for the originally selected Message.
 Semantic JSON trades roughly five input traversals for fixed storage and independence from JSON field order.

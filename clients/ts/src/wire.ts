@@ -1380,6 +1380,32 @@ export interface components {
                             /** @constant */
                             owner: true;
                         }) | null;
+                        stdio?: {
+                            /** @description Executable name or path, passed directly to the operating system. */
+                            command?: string;
+                            /** @description Arguments passed directly to the executable, in order. */
+                            args?: string[];
+                            cwd?: (string | {
+                                hex: string;
+                            }) | null;
+                            /** @description Named sources for child environment variables. */
+                            env?: {
+                                [key: string]: ({
+                                    env: string | {
+                                        hex: string;
+                                    };
+                                } | {
+                                    file: string | {
+                                        hex: string;
+                                    };
+                                } | {
+                                    value: string;
+                                } | {
+                                    /** @constant */
+                                    owner: true;
+                                }) | null;
+                            };
+                        } | null;
                         /** @description The longest one tool call may run. */
                         callTimeoutMs?: number;
                     };
@@ -1416,6 +1442,8 @@ export interface components {
              * @description Key connections this Host serves, each by its name.
              */
             connections?: Record<string, never>[];
+            /** @description Removed connection names reserved from reuse. */
+            retiredConnections?: string[];
         };
         HostStopReply: {
             /** @constant */
