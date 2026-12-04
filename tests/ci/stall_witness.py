@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Record when this runner stops scheduling a sleeping process, with load and swap at that moment.
+
+usage: stall_witness.py LOG
+
+Runs until terminated. A fixture that times out while this log shows a stall over its window was
+starved by the machine, not slowed by the Host.
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+INTERVAL = 0.25
+STALL = 1.0
+PERIOD = 30.0
+MAX_BYTES = 256 * 1024
+
+
+def stall(previous, now, interval=INTERVAL, threshold=STALL):
+    late = now - previous - interval
+    return late if late >= threshold else None
+
+
+def swap():
+    try:
+        return subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True,
+                              timeout=5).stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def line(kind, extra=""):
+    load = " ".join(f"{value:.2f}" for value in os.getloadavg())
+    return f"{time.strftime('%H:%M:%S', time.gmtime())}Z {kind}{extra} load={load} swap={swap()}\n"
+
+
+def run(path, clock=time.monotonic, sleep=time.sleep, running=lambda: True):
+    written = 0
+    with open(path, "a", encoding="utf-8") as log:
+        def record(text):
+            nonlocal written
+            if written + len(text) <= MAX_BYTES:
+                log.write(text)
+                log.flush()
+                written += len(text)
+
+        record(line("start"))
+        previous = periodic = clock()
+        while running():
+            sleep(INTERVAL)
+            now = clock()
+            if (late := stall(previous, now)) is not None:
+                record(line("stall", f" late={late:.2f}s"))
+            if now - periodic >= PERIOD:
+                record(line("sample"))
+                periodic = now
+            previous = now
+
+
+def main(argv):
+    if len(argv) != 2:
+        raise SystemExit(__doc__)
+    os.makedirs(os.path.dirname(os.path.abspath(argv[1])), exist_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    run(argv[1])
+
+
+if __name__ == "__main__":
+    main(sys.argv)
