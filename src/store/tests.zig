@@ -903,6 +903,14 @@ pub fn refreshFrontierForTesting(storage: *Store, session: []const u8) !void {
 }
 
 pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8) !void {
+    return projectFrontiersForTesting(storage, sessions, true);
+}
+
+pub fn touchFrontiersForTesting(storage: *Store, sessions: []const []const u8) !void {
+    return projectFrontiersForTesting(storage, sessions, false);
+}
+
+fn projectFrontiersForTesting(storage: *Store, sessions: []const []const u8, refresh: bool) !void {
     std.debug.assert(sessions.len > 0 and sessions.len <= 4);
     const Refresh = struct {
         pub const Guards = error{};
@@ -913,6 +921,7 @@ pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8)
             .cardinality = .optional,
         });
         refs: []const []const u8,
+        refresh: bool,
         rows: [4]head.Result = undefined,
 
         pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
@@ -920,14 +929,17 @@ pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8)
                 for (b.refs, b.rows[0..b.refs.len]) |ref, *row| r.read(head, .{ .session = ref }, row);
                 return .round;
             }
-            for (b.rows[0..b.refs.len]) |row| r.obligationsChanged((row orelse return error.CorruptStore).session);
+            for (b.rows[0..b.refs.len]) |row| {
+                const session = (row orelse return error.CorruptStore).session;
+                if (b.refresh) r.obligationsChanged(session) else _ = try r.positions(session);
+            }
             return .commit;
         }
     };
     const entry = try store_core.enter(storage, .none);
     defer entry.release();
-    var refresh: Refresh = .{ .refs = sessions };
-    return entry.finishTransaction(store_core.Ordinary.none, .{}, TestingScript(Refresh).run(&entry, &refresh));
+    var script: Refresh = .{ .refs = sessions, .refresh = refresh };
+    return entry.finishTransaction(store_core.Ordinary.none, .{}, TestingScript(Refresh).run(&entry, &script));
 }
 
 pub fn settleMessagesForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, comptime count: usize, same_text: bool, repeat_at: ?usize) !void {

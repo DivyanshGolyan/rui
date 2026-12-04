@@ -22,6 +22,7 @@ const configureTestSessionAsk = shared_fixtures.configureTestSessionAsk;
 const expectOneWork = shared_fixtures.expectOneWork;
 const refreshFrontierForTesting = shared_fixtures.refreshFrontierForTesting;
 const refreshFrontiersForTesting = shared_fixtures.refreshFrontiersForTesting;
+const touchFrontiersForTesting = shared_fixtures.touchFrontiersForTesting;
 const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleTwoActionsForTesting = shared_fixtures.settleTwoActionsForTesting;
 const testingAgentSpec = shared_fixtures.testingAgentSpec;
@@ -69,7 +70,13 @@ test "obligation projection recomputes a dirty forest together in either head or
 test "obligation projection rejects a cyclic component even alongside a rooted component" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ false, true }) |three_node| {
+            const Trial = struct { three_node: bool, refresh: bool };
+            for ([_]Trial{
+                .{ .three_node = false, .refresh = true },
+                .{ .three_node = true, .refresh = true },
+                .{ .three_node = false, .refresh = false },
+                .{ .three_node = true, .refresh = false },
+            }) |trial| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -80,9 +87,11 @@ test "obligation projection rejects a cyclic component even alongside a rooted c
                 const right = try configureTestSession(&storage, "cycle-right");
                 const extra = try configureTestSession(&storage, "cycle-extra");
                 try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ right.slice(), left.slice() });
-                try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ if (three_node) extra.slice() else left.slice(), right.slice() });
-                if (three_node) try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ left.slice(), extra.slice() });
-                if (refreshFrontiersForTesting(&storage, &.{ root.slice(), left.slice() })) |_| {
+                try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ if (trial.three_node) extra.slice() else left.slice(), right.slice() });
+                if (trial.three_node) try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ left.slice(), extra.slice() });
+                const sessions: []const []const u8 = &.{ root.slice(), left.slice() };
+                const result = if (trial.refresh) refreshFrontiersForTesting(&storage, sessions) else touchFrontiersForTesting(&storage, sessions);
+                if (result) |_| {
                     return error.TestUnexpectedResult;
                 } else |_| {}
                 try std.testing.expect(storage.isFenced());
