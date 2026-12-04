@@ -144,7 +144,7 @@ fn buildSqlite(built: *Built, start: *const Start) !void {
         try sqlite.exec(database, std.fmt.comptimePrint("PRAGMA application_id={d};PRAGMA user_version={d}", .{ schema.application_id, schema.migration_baseline }));
         try insertBaselineMeta(database, built.root());
         if (start.baseline_rows) try sqlite.exec(database, store_testing.baseline_rows);
-        for (stepsBelow(start.format)) |step| for (step.sqlite) |statement| try sqlite.exec(database, statement);
+        for (stepsBelow(start.format)) |step| try schema.applySqliteStep(database, step);
         try setSqliteFormat(database, start.format);
         try sqlite.exec(database, "COMMIT");
     }
@@ -229,7 +229,7 @@ fn nextSqliteHistory(seed: *Built, format: u32) !void {
     const database = seed.raw.?;
     try sqlite.exec(database, "BEGIN");
     errdefer sqlite.rollback(database);
-    for (step.sqlite) |statement| try sqlite.exec(database, statement);
+    try schema.applySqliteStep(database, step);
     try sqlite.exec(database, "COMMIT");
 }
 
@@ -321,9 +321,7 @@ test "a Store built at every format from the baseline to the current one upgrade
         }
     }
     if (try mysql_testing.available()) {
-        var format: u32 = schema.migration_baseline;
-        while (format <= schema.schema_version) : (format += 1) {
-            if (format != schema.migration_baseline and format != schema.schema_version) continue;
+        for ([_]u32{ schema.migration_baseline, schema.schema_version - 1, schema.schema_version }) |format| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             const start: Start = .{ .format = format };

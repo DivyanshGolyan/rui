@@ -594,6 +594,7 @@ pub const Watch = struct {
             const previous = self.runs.get(key);
             if (previous) |old| if (std.meta.eql(old, state)) continue;
             try remember(&self.runs, &self.run_keys, key, state);
+            if (state == .completed and state.completed == .skipped) continue;
             if (self.runs_seeded) self.stage(change, .{ .check_changed = .{
                 .check = .{ .id = check.id, .state = .{ .check_run = state } },
                 .previous = if (previous) |old| .{ .check_run = old } else null,
@@ -897,6 +898,31 @@ test "PRW-75 a complete baseline is silent and only confirmed per-ID check chang
     _ = watch.step(.{ .reported = .delivered });
     try expectCheck(watch.step(sample(head, .open, &.{cancelled}, .complete)), cancelled, .{ .check_run = running.data.check_run });
     _ = watch.step(.{ .reported = .delivered });
+}
+
+test "PR watch records skipped runs without reporting them" {
+    for ([_]Watch.Report{ .delivered, .held }) |disposition| {
+        var watch = Watch.init(std.testing.allocator, .loopback, 0);
+        defer watch.deinit();
+        const head: Digest = @splat(0xab);
+        const running = run(1, .in_progress);
+        const skipped = run(1, .{ .completed = .skipped });
+        const discovered_skip = run(2, .{ .completed = .skipped });
+        const failed = run(2, .{ .completed = .failure });
+        try std.testing.expect(watch.step(sample(head, .open, &.{running}, .complete)) == .wait_ms);
+        try std.testing.expect(watch.step(sample(head, .open, &.{ skipped, discovered_skip }, .complete)) == .wait_ms);
+        try std.testing.expect(watch.step(sample(head, .open, &.{ skipped, discovered_skip }, .complete)) == .wait_ms);
+        try expectCheck(watch.step(sample(head, .open, &.{ run(3, .{ .completed = .skipped }), failed }, .complete)), failed, .{ .check_run = discovered_skip.data.check_run });
+        const after = watch.step(.{ .reported = disposition });
+        if (disposition == .held) {
+            try std.testing.expectEqual(Outcome.changed, after.end.outcome);
+            try std.testing.expectEqual(failed.id, after.end.change.?.detail.check_changed.check.id);
+        } else {
+            try std.testing.expect(after == .wait_ms);
+            const ending = watch.step(sample(head, .merged, &.{run(4, .{ .completed = .skipped })}, .complete));
+            try std.testing.expectEqual(Outcome.merged, ending.end.outcome);
+        }
+    }
 }
 
 fn commitStatus(id: u64, timestamp: i64, state: CommitState) ObservedCheck {

@@ -1532,6 +1532,8 @@ const Settlement = struct {
             .hosted_pattern_content_id = neutral.pattern,
             .call_failed = neutral.call_failed,
         });
+        if (record.kind == .function_call or neutral.hosted_action != null)
+            try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
         if (neutral.hosted_action != null) try s.recordTargets(a, batch, record.ordinal, neutral.target_count, region.start, region.end);
         s.imported_items += 1;
         if (s.purpose != .assistant_response or record.kind != .message) return;
@@ -1553,6 +1555,7 @@ const Settlement = struct {
             .item_ordinal = record.ordinal,
             .content_id = text,
         });
+        try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .assistant);
     }
 
     noinline fn recordTargets(s: *Settlement, a: anytype, batch: *Batch, item_ordinal: u64, expected: u64, start: u64, end: u64) !void {

@@ -1,12 +1,17 @@
 from contextlib import redirect_stdout
+from datetime import date, timedelta
 import io
+import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import native_runtime
 import quarantine
 import run_selected
 from report_issue import fixtures
@@ -169,6 +174,55 @@ class RunSelectedTest(unittest.TestCase):
     def test_a_real_failure_or_a_strict_change_never_reruns(self):
         self.assertEqual(self.verdict("admission", self.REAL), (1, 1))
         self.assertEqual(self.verdict("off", self.FLAKY), (1, 1))
+
+    def test_runtime_and_build_runner_apply_the_same_promotion_quarantine(self):
+        picker = "tests/integration/model_picker_integration.py"
+        today = date.fromisoformat(quarantine.today())
+        entry = dict(FLAKE, path=picker, signature=f"{picker}: assert ready raised AssertionError")
+        entry.update(added=(today - timedelta(days=1)).isoformat(), expires=(today + timedelta(days=1)).isoformat())
+        actor = native_runtime.FIXTURES + native_runtime.compiled.RELEASE_EXECUTABLE
+
+        def failure(case, path):
+            return (f"{case} failed: exit=1\nTraceback (most recent call last):\n"
+                    f'  File "{ROOT / path}", line 2, in <module>\n'
+                    "    assert ready\nAssertionError\n")
+
+        listed_failure = failure("model-picker", picker)
+        unlisted_failure = failure("terminal-restoration", "tests/integration/terminal_restoration_integration.py")
+        for log, attempts in (("model-picker passed: exit=0\n", 1), (listed_failure, 2),
+                              (unlisted_failure, 1), (listed_failure + unlisted_failure, 1)):
+            status = int("failed: exit=" in log)
+            for label in ("build", "runtime"):
+                with self.subTest(log=log.splitlines()[0], runner=label), tempfile.TemporaryDirectory() as scratch:
+                    directory = Path(scratch)
+                    shutil.copy2(quarantine.__file__, directory / "quarantine.py")
+                    (directory / "quarantine.json").write_text(json.dumps({"flakes": [entry]}))
+                    plan = directory / native_runtime.PLAN
+                    path = "tests/integration/check.sh"
+                    argv = [sys.executable, "-c", f"print({log!r}, end=''); raise SystemExit({status})", path, actor]
+                    plan.write_text(json.dumps({"callers": [
+                        dict(id=0, dependencies=[], test_protocol=False, argv=[sys.executable, "-c", "pass"]),
+                        dict(id=1, dependencies=[0], test_protocol=False, argv=argv),
+                    ]}))
+                    build_log = log
+                    if status:
+                        build_log += f"error: process exited with code 1\nfailed command: sh {path}\n" + summary(1)
+                    zig = directory / "zig"
+                    (directory / "stock-run.log").write_text(build_log)
+                    zig.write_text(f'#!/bin/sh\ncat "$(dirname "$0")/stock-run.log"\nexit {status}\n')
+                    zig.chmod(0o755)
+                    cli = [sys.executable, "-B", "-m", "run_selected", '["check-full"]',
+                           "--check-part", "callers", "--quarantine", "promotion"]
+                    if label == "runtime":
+                        cli += ["--ci-artifacts", scratch, "--runtime-plan", str(plan)]
+                    environment = dict(os.environ, PATH=f"{scratch}{os.pathsep}{os.environ['PATH']}", RUNNER_TEMP=scratch,
+                                       PYTHONPATH=os.pathsep.join((scratch, str(ROOT / "tests/ci"))),
+                                       GITHUB_STEP_SUMMARY=str(directory / "summary"),
+                                       RUI_FAILURE_ARTIFACTS=str(directory / "failures"))
+                    result = subprocess.run(cli, cwd=ROOT, env=environment, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.stdout.count("Executing: "), attempts, result.stdout)
+                    self.assertEqual("rerunning it once" in result.stdout, attempts == 2)
 
     def test_the_first_red_batch_stops_the_rest_and_names_every_target_not_run(self):
         targets = '["host-launch-integration", "host-stop-integration", "test-native", "upgrade-integration"]'

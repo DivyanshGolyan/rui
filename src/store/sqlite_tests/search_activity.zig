@@ -454,3 +454,322 @@ test "INS-8 searchActivity matches only documented public text with bounded snip
     try corruptContentFences();
     try missingAssistantFencesOnlyInScannedRange();
 }
+
+test "bundled SQLite FTS5 supports descending bounded reads over combined terms under the Store connection policy" {
+    const sqlite = @import("../sqlite.zig");
+    const c = sqlite.c;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const database = storage.sqliteDatabase();
+    try sqlite.exec(database, "CREATE VIRTUAL TABLE temp.corpus USING fts5(body, linked)");
+    try sqlite.exec(database, "INSERT INTO temp.corpus(rowid,body) VALUES (1,'parser regression'),(2,'parser only'),(3,'Regression Parser'),(4,'parser regression'),(5,'parser regression')");
+    const statement = try sqlite.prepare(database, "SELECT rowid FROM temp.corpus WHERE corpus MATCH ?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 2");
+    defer _ = c.sqlite3_finalize(statement);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_text(statement, 1, "\"parser\" AND \"regression\"", -1, null));
+    for ([_]struct { upper: i64, expected: []const i64 }{
+        .{ .upper = 5, .expected = &.{ 4, 3 } },
+        .{ .upper = 3, .expected = &.{1} },
+        .{ .upper = 1, .expected = &.{} },
+    }) |page| {
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_int64(statement, 2, page.upper));
+        for (page.expected) |key| {
+            try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
+            try std.testing.expectEqual(key, c.sqlite3_column_int64(statement, 0));
+        }
+        try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(statement));
+        try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_SORT, 0));
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_reset(statement));
+    }
+    try sqlite.exec(database, "INSERT INTO temp.corpus(rowid,body,linked) VALUES (6,'message_agent','description'),(7,'read_transcript','description')");
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_text(statement, 1, "body:\"parser\" OR linked:description", -1, null));
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_int64(statement, 2, 7));
+    for ([_]i64{ 6, 5 }) |key| {
+        try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
+        try std.testing.expectEqual(key, c.sqlite3_column_int64(statement, 0));
+    }
+    try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(statement));
+    try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_SORT, 0));
+}
+
+test "corpus search returns a person's exact admission once and keeps a cursor below later writes" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try configureTestSession(&storage, "corpus-first");
+    const second = try configureTestSession(&storage, "corpus-second");
+    try store_testing.submitTestMessageParts(&storage, &tmp, "corpus-old", first.slice(), &.{
+        .{ .bytes = "amber first" }, .{ .bytes = "old quartz" },
+    });
+    const applied = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleItemsForTesting(&storage, &tmp, applied, &.{"{\"type\":\"message\",\"id\":\"ordinary-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"assistant amber quartz\"}]}"}, "assistant amber quartz");
+    try submitTestMessage(&storage, &tmp, "corpus-new", "corpus-new", second.slice(), "pending Amber QUARTZ");
+    var archive: protocol.SessionArchiveCommand = .{ .archived = true };
+    try archive.key.set("corpus-archive");
+    try archive.session.set(first.slice());
+    try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+    while (try storage.catchUpCorpus()) {}
+
+    const out = try arena.create(api.Page);
+    const request: api.Request = .{ .start = .{ .query = try api.Query.from("\"AMBER\" quartz"), .kinds = .initOne(.user), .limit = 1 } };
+    try storage.searchSessions(&request, out);
+    try std.testing.expect(out.status == .ready and out.count == 1 and out.next != null);
+    try std.testing.expect(out.hits[0].session.eql(second.slice()));
+    const token = out.next.?;
+    try submitTestMessage(&storage, &tmp, "corpus-later", "corpus-later", second.slice(), "later amber quartz");
+    while (try storage.catchUpCorpus()) {}
+    try storage.searchSessions(&.{ .continue_from = token }, out);
+    try std.testing.expect(out.status == .ready and out.count == 1 and out.next == null);
+    const hit = &out.hits[0];
+    try std.testing.expect(hit.session.eql(first.slice()) and hit.archived);
+    try std.testing.expectEqual(@as(u8, 2), hit.witness_count);
+    try std.testing.expectEqual(@as(?u32, 0), hit.witnesses[0].part);
+    try std.testing.expectEqual(@as(?u32, 1), hit.witnesses[1].part);
+    const activity = try arena.create(protocol.ActivityFacts);
+    try storage.activityPage(&.{ .session = first, .kinds = .initOne(.admission) }, activity);
+    try std.testing.expectEqual(@as(usize, 1), activity.count);
+    try std.testing.expectEqual(activity.items[0].position, hit.position);
+    try std.testing.expectEqual(activity.items[0].ordinal, hit.ordinal);
+
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("quartz"), .archive = .archived, .kinds = .initOne(.assistant) } }, out);
+    try std.testing.expect(out.status == .ready and out.count == 1 and out.hits[0].session.eql(first.slice()));
+    try std.testing.expectEqualStrings("assistant amber quartz", out.hits[0].witnesses[0].snippet.slice());
+}
+
+test "corpus search keeps partial large publications invisible and resumes them after Store reopen" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    var open = true;
+    defer if (open) storage.close() catch unreachable;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const session = try configureTestSession(&storage, "corpus-large-session");
+    const text = try arena.alloc(u8, 300 * 1024);
+    @memset(text, 'x');
+    @memcpy(text[0.."firsttoken ".len], "firsttoken ");
+    @memcpy(text[text.len - " lasttoken".len ..], " lasttoken");
+    try submitTestMessage(&storage, &tmp, "corpus-large", "corpus-large", session.slice(), text);
+    const request: api.Request = .{ .start = .{ .query = try api.Query.from("firsttoken lasttoken") } };
+    const out = try arena.create(api.Page);
+    try std.testing.expect(try storage.catchUpCorpus());
+    try storage.searchSessions(&request, out);
+    try std.testing.expect(out.status == .ready and out.catching_up and out.count == 0);
+
+    try storage.close();
+    open = false;
+    try testingStore(&storage, &tmp, std.testing.io);
+    open = true;
+    while (try storage.catchUpCorpus()) {}
+    try storage.searchSessions(&request, out);
+    try std.testing.expect(out.status == .ready and !out.catching_up and out.count == 1);
+    const hit = &out.hits[0];
+    try std.testing.expect(hit.session.eql(session.slice()) and hit.witness_count == 2);
+    try std.testing.expectEqual(@as(u64, 0), hit.witnesses[0].byte_offset);
+    try std.testing.expect(hit.witnesses[1].byte_offset > 256 * 1024);
+}
+
+test "corpus search keeps the original Message address when a Session is retried" {
+    const search = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store: Store = undefined;
+    try testingStore(&store, &tmp, std.testing.io);
+    defer store.close() catch unreachable;
+    const session = try configureTestSession(&store, "corpus-retry-session");
+    try submitTestMessage(&store, &tmp, "corpus-retry-input", "corpus-retry-input", session.slice(), "original amber");
+    const attempt = (try store.admitNextModelAttempt(.{})).?.permit.binding;
+    try store.settleModelAttemptFailure(attempt, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+    var retry: protocol.SessionRetryCommand = .{ .session = session, .retry_offer = attempt.turn_id };
+    try retry.key.set("retry-original");
+    try std.testing.expect(store.retrySession(&retry, .{}) == .accepted);
+    const retried = (try store.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expect(retried.turn_id != attempt.turn_id);
+    while (try store.catchUpCorpus()) {}
+
+    const activity = try store_core.activityPageForTesting(&store, .{ .session = session, .kinds = .initOne(.admission) });
+    try std.testing.expectEqual(@as(usize, 1), activity.count);
+    const page = try std.testing.allocator.create(search.Page);
+    defer std.testing.allocator.destroy(page);
+    try store.searchSessions(&.{ .start = .{ .query = try search.Query.from("amber") } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 1 and page.next == null);
+    try std.testing.expect(page.hits[0].session.eql(session.slice()) and page.hits[0].kind == .user);
+    try std.testing.expectEqual(activity.items[0].position, page.hits[0].position);
+    try std.testing.expectEqual(activity.items[0].ordinal, page.hits[0].ordinal);
+}
+
+fn publishLinkedCorpusCalls(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, peer: []const u8, count: usize) !protocol.Bounded(protocol.max_session_bytes) {
+    const fixtures = @import("../tests.zig");
+    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+    var create = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+    create.configuration.tools = try .of(&.{ "message_agent", "read_transcript" });
+    create.configuration.permission_mode.state = .value;
+    try create.configuration.permission_mode.value.set("bypass");
+    const session = (try storage.configure(&create, .{})).accepted.session;
+    var input_key: [64]u8 = undefined;
+    const input = try std.fmt.bufPrint(&input_key, "{s}-input", .{key});
+    try submitTestMessage(storage, tmp, input, input, session.slice(), "go");
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const arguments = [2][]const u8{
+        try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{peer}),
+        try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{peer}),
+    };
+    var encoded: [2][]const u8 = undefined;
+    for (arguments, &encoded) |argument, *quoted| {
+        const text = try std.json.Stringify.valueAlloc(arena, argument, .{});
+        quoted.* = text[1 .. text.len - 1];
+    }
+    const calls = try arena.alloc(fixtures.TestingCall, count);
+    for (calls, 0..) |*call, index| {
+        const item = try std.fmt.allocPrint(arena, "linked-{d}", .{index});
+        const tool = index % 2;
+        call.* = .{
+            .item_id = item,
+            .name = if (tool == 0) "message_agent" else "read_transcript",
+            .encoded_call_id = item,
+            .decoded_call_id = item,
+            .encoded_arguments = encoded[tool],
+            .decoded_arguments = arguments[tool],
+        };
+    }
+    try fixtures.settleCallsForTesting(storage, tmp, binding, key, calls);
+    return session;
+}
+
+fn setCorpusPeerLabel(storage: *Store, peer: []const u8, key: []const u8, label: ?[]const u8) !void {
+    var command: @import("../../wire_request.zig").ConfigureCommand = .{};
+    try command.key.set(key);
+    try command.session.set(peer);
+    if (label) |text| {
+        command.configuration.label.state = .value;
+        try command.configuration.label.value.set(text);
+    } else command.configuration.label.state = .explicit_null;
+    try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
+}
+
+fn expectCorpusDescription(storage: *Store, hit: *const @import("../../session_search.zig").Hit, expected_word: []const u8) !void {
+    var request: protocol.ActivityPage = .{
+        .position = hit.position - 1,
+        .kinds = .initOne(.call),
+        .limit = 1,
+    };
+    try request.session.set(hit.session.slice());
+    const page = try store_core.activityPageForTesting(storage, request);
+    try std.testing.expectEqual(@as(usize, 1), page.count);
+    try std.testing.expectEqual(hit.position, page.items[0].position);
+    try std.testing.expectEqual(hit.ordinal, page.items[0].ordinal);
+    const description = page.items[0].value.call.description orelse return error.TestUnexpectedResult;
+    const witness = &hit.witnesses[hit.witness_count - 1];
+    try std.testing.expectEqual(@as(@TypeOf(witness.field), .description), witness.field);
+    try std.testing.expectEqual(@as(?u32, null), witness.part);
+    try std.testing.expectEqualStrings(witness.snippet.slice(), description.slice()[@intCast(witness.byte_offset)..][0..witness.snippet.len]);
+    const range = witness.highlights[0];
+    try std.testing.expect(std.ascii.eqlIgnoreCase(expected_word, witness.snippet.slice()[range.offset..][0..range.length]));
+}
+
+test "corpus search reads current linked call descriptions across label edits and older pages" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const peer = try configureTestSession(&storage, "corpus-linked-peer");
+    const sender = try publishLinkedCorpusCalls(&storage, &tmp, "corpus-linked-source", peer.slice(), 2);
+    try setCorpusPeerLabel(&storage, peer.slice(), "corpus-linked-initial", "unused Amber");
+    try setCorpusPeerLabel(&storage, peer.slice(), "corpus-linked-prechange", "unused Beryl");
+    try setCorpusPeerLabel(&storage, peer.slice(), "corpus-linked-preclear", null);
+    try setCorpusPeerLabel(&storage, peer.slice(), "corpus-linked-first", "steady Cinnabar");
+    while (try storage.catchUpCorpus()) {}
+    const page = try std.testing.allocator.create(api.Page);
+    defer std.testing.allocator.destroy(page);
+    const call_only: api.Kinds = .initOne(.call);
+    for ([_][]const u8{ "amber", "beryl" }) |word| {
+        try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from(word), .kinds = call_only } }, page);
+        try std.testing.expect(page.status == .ready and page.count == 0);
+    }
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("cinnabar"), .kinds = call_only } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 2);
+    var newer: u64 = 0;
+    var older: u64 = 0;
+    for (page.hits[0..page.count], 0..) |*hit, index| {
+        try std.testing.expect(hit.session.eql(sender.slice()));
+        try expectCorpusDescription(&storage, hit, "cinnabar");
+        if (index == 0) newer = hit.position else older = hit.position;
+    }
+    try std.testing.expect(older < newer);
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("steady"), .kinds = call_only, .limit = 1 } }, page);
+    try std.testing.expect(page.count == 1 and page.hits[0].position == newer);
+    const cursor = page.next orelse return error.TestUnexpectedResult;
+    try setCorpusPeerLabel(&storage, peer.slice(), "corpus-linked-new-label", "steady Émeraude");
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("cinnabar"), .kinds = call_only } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 0);
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("ÉMERAUDE"), .kinds = call_only } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 2);
+    for (page.hits[0..page.count]) |*hit| try expectCorpusDescription(&storage, hit, "ÉMERAUDE");
+    const later = try publishLinkedCorpusCalls(&storage, &tmp, "corpus-linked-later", peer.slice(), 2);
+    while (try storage.catchUpCorpus()) {}
+    try storage.searchSessions(&.{ .continue_from = cursor }, page);
+    try std.testing.expect(page.status == .ready and page.count == 1 and page.next == null);
+    try std.testing.expect(page.hits[0].session.eql(sender.slice()) and page.hits[0].position == older);
+    try expectCorpusDescription(&storage, &page.hits[0], "steady");
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("read Émeraude"), .kinds = call_only } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 2);
+    try std.testing.expect(page.hits[0].session.eql(later.slice()));
+    for (page.hits[0..page.count]) |*hit| {
+        try std.testing.expectEqual(@as(u8, 2), hit.witness_count);
+        try std.testing.expectEqual(@as(api.Field, .name), hit.witnesses[0].field);
+        try expectCorpusDescription(&storage, hit, "Émeraude");
+    }
+    try setCorpusPeerLabel(&storage, peer.slice(), "corpus-linked-clear", null);
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("steady"), .kinds = call_only } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 0);
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from(peer.slice()), .kinds = call_only } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 4);
+    for (page.hits[0..page.count]) |*hit| try expectCorpusDescription(&storage, hit, peer.slice());
+    try setCorpusPeerLabel(&storage, peer.slice(), "corpus-linked-after-clear", "Obsidian");
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("obsidian"), .kinds = call_only } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 4);
+    for (page.hits[0..page.count]) |*hit| try expectCorpusDescription(&storage, hit, "obsidian");
+}
+
+test "corpus search bounds dense linked calls on pages with no hits" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const peer = try configureTestSession(&storage, "corpus-dense-peer");
+    for (0..9) |index| {
+        var key: [32]u8 = undefined;
+        _ = try publishLinkedCorpusCalls(&storage, &tmp, try std.fmt.bufPrint(&key, "corpus-dense-{d}", .{index}), peer.slice(), 16);
+    }
+    while (try storage.catchUpCorpus()) {}
+    const page = try std.testing.allocator.create(api.Page);
+    defer std.testing.allocator.destroy(page);
+    const request: api.Request = .{ .start = .{ .query = try api.Query.from("absent-quartz"), .kinds = .initOne(.call) } };
+    const before = storage.testing_content_work.rounds;
+    try storage.searchSessions(&request, page);
+    try std.testing.expect(page.status == .ready and page.count == 0);
+    try std.testing.expectEqual(@as(u16, 128 * 3), storage.testing_content_work.rounds - before);
+    const cursor = page.next orelse return error.TestUnexpectedResult;
+    const before_next = storage.testing_content_work.rounds;
+    try storage.searchSessions(&.{ .continue_from = cursor }, page);
+    try std.testing.expect(page.status == .ready and page.count == 0 and page.next == null);
+    try std.testing.expectEqual(@as(u16, 16 * 3), storage.testing_content_work.rounds - before_next);
+}

@@ -6,7 +6,7 @@ from pathlib import Path
 from caller_errors import Token, close_brace, lex, production
 
 ROOT = Path(__file__).resolve().parents[2]
-GENERIC = frozenset("path dir file env url endpoint hex value key owner interface".split())
+GENERIC = frozenset("path dir file env url endpoint hex value key owner interface args command cwd".split())
 
 
 def snake(name):

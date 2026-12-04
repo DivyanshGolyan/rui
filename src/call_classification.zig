@@ -42,6 +42,7 @@ pub const CallFacts = struct {
     invalid_mcp_arguments: bool = false,
     read_image: ?bool = null,
     github_pr_watch: ?bool = null,
+    timer: ?bool = null,
     find_tools: bool = false,
     skill: bool = false,
     read_transcript: bool = false,
@@ -123,6 +124,7 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
         .removed = removed,
         .read_image = if (runner == .read_image) try @import("read_image_arguments.zig").valid(arguments) else null,
         .github_pr_watch = if (runner == .github_pr_watch) (try @import("github_pr_watch_descriptor.zig").parseSource(arguments)) != null else null,
+        .timer = if (runner == .timer) try @import("timer_arguments.zig").valid(arguments) else null,
         .invalid_mcp_arguments = if (runner == .mcp) !try checkMcpArguments(arguments) else false,
         .read_transcript = transcript and (runner == null or runner == .core),
         .transcript_id = if (transcript and (runner == null or runner == .core)) try transcriptDescriptionId(arguments) else null,
@@ -234,6 +236,7 @@ pub const removed_tool_result = "This tool was removed.";
 pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, name: anytype, name_length: u64, name_digest: [32]u8, buffer: *[192]u8) ![]const u8 {
     switch (code) {
         .invalid_arguments => {
+            if (facts.timer == false) return @import("timer_arguments.zig").invalid_text;
             if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github_pr': expected a GitHub.com pull request URL and optional GitHub login.";
             if (facts.read_image == false) return "Invalid arguments for tool 'read_image': expected only a nonempty Host-local path string of at most 4096 UTF-8 bytes.";
             if (facts.invalid_mcp_arguments) return std.fmt.bufPrint(buffer, "Invalid arguments for tool '{s}': the arguments are not one well-formed JSON object.", .{facts.tool.?.name});
@@ -262,7 +265,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
 
 pub fn classifyCall(facts: *const CallFacts) ?tool_proposal.Rejection {
     if (facts.tool == null) return .unknown_tool;
-    if (facts.read_image == false or facts.github_pr_watch == false) return .invalid_arguments;
+    if (facts.read_image == false or facts.github_pr_watch == false or facts.timer == false) return .invalid_arguments;
     if (facts.invalid_mcp_arguments) return .invalid_arguments;
     if (facts.bash) |check| if (check == .rejected) return .invalid_arguments;
     if (facts.message_agent) |check| if (check == .rejected) return .invalid_arguments;

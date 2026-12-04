@@ -237,6 +237,28 @@ pub const Requests = struct {
         return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
+    pub fn searchSessions(self: Requests, store_path: []const u8, request: *const @import("session_search.zig").Request, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
+        reply_buffer.len = 0;
+        try self.check();
+        const paths = try resolveClientPaths(self.io, store_path);
+        var body: protocol.RequestBuffer = .{};
+        try body.appendShape(protocol.session_search_request.head, .{paths.store_identity.slice()});
+        switch (request.*) {
+            .start => |start| try body.appendShape(protocol.session_search_request.start, .{ start.query.slice(), start.kinds, start.archive, @as(u64, start.limit) }),
+            .continue_from => |cursor| try body.appendShape(protocol.session_search_request.continuation, .{cursor.slice()}),
+        }
+        const fd = try openRead(self, &paths, "/v1/session-search", body.slice(), null);
+        defer closeSocket(self.io, fd);
+        const head = try readResponseHeadUntil(self, fd, .{}, null);
+        if (head.status != 200) {
+            if (head.kind != .command_json) return error.InvalidResponse;
+            return .{ .command = try readCommandBodyUntil(self, fd, head, reply_buffer, .{}, null) };
+        }
+        if (head.kind != .command_json or head.content_length > @import("session_search_reply.zig").max_bytes) return error.InvalidResponse;
+        try readResponseBody(self, fd, head.content_length, sink, .stream, null);
+        return .{ .report = .{ .bytes = head.content_length } };
+    }
+
     pub fn listArchivedWindow(self: Requests, store_path: []const u8, window: session_list.ArchivedWindow, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();
@@ -1242,44 +1264,6 @@ fn settleUnanswered(candidate: *UpgradeCandidate, sighting: host_endpoint.Sighti
             return .keep;
         },
     }
-}
-
-pub fn upgradeGenerationRetired(allocator: std.mem.Allocator, io: std.Io, pid: c_int, started: u64, deadline: i128) !bool {
-    const identity = @import("host_identity.zig");
-    const before = identity.generation(pid) catch null;
-    var uid: [32]u8 = undefined;
-    const processes = try std.process.run(allocator, io, .{
-        .argv = &.{ "/bin/ps", "-u", try std.fmt.bufPrint(&uid, "{d}", .{std.c.geteuid()}), "-o", "pid=,stat=" },
-        .stdout_limit = .limited(1024 * 1024),
-        .stderr_limit = .limited(4096),
-        .timeout = .{ .deadline = .{ .raw = .{ .nanoseconds = @intCast(deadline) }, .clock = .awake } },
-    });
-    defer allocator.free(processes.stdout);
-    defer allocator.free(processes.stderr);
-    if (!processes.term.success() or processes.stderr.len != 0) return error.HostProcessSnapshotUnavailable;
-    const after = identity.generation(pid) catch null;
-    return retirementReading(processes.stdout, pid, started, before, after);
-}
-
-fn retirementReading(bytes: []const u8, pid: c_int, started: u64, before: ?u64, after: ?u64) !bool {
-    if ((before != null and before.? != started) or (after != null and after.? != started)) return true;
-    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
-    var populated = false;
-    var state: ?[]const u8 = null;
-    while (lines.next()) |line| {
-        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
-        const actual = std.fmt.parseInt(c_int, fields.next() orelse return error.HostProcessSnapshotUnavailable, 10) catch return error.HostProcessSnapshotUnavailable;
-        const status = fields.next() orelse return error.HostProcessSnapshotUnavailable;
-        if (actual <= 0 or status.len == 0 or fields.next() != null) return error.HostProcessSnapshotUnavailable;
-        populated = true;
-        if (actual == pid) {
-            if (state != null) return error.HostProcessSnapshotUnavailable;
-            state = status;
-        }
-    }
-    if (!populated) return error.HostProcessSnapshotUnavailable;
-    if (state) |status| return status[0] == 'Z' and before == started and after == started;
-    return before != started and after != started;
 }
 
 const refused_connect_retry_ns = 200 * std.time.ns_per_ms;
@@ -6976,76 +6960,6 @@ test "an unanswered socket goes only when a fresh look proves its endpoint dead,
             .unanswered => unreachable,
         });
     };
-}
-
-test "upgrade process retirement covers macOS zombie generations and living cleanup tails" {
-    const pid: c_int = 42;
-    const generation: u64 = 100;
-    const Case = struct {
-        name: []const u8,
-        census: []const u8,
-        before: ?u64,
-        after: ?u64,
-        retired: bool,
-    };
-    for ([_]Case{
-        .{ .name = "alive", .census = "42 S\n80 R\n", .before = generation, .after = generation, .retired = false },
-        .{ .name = "living cleanup tail", .census = "42 Sl+\n80 R\n", .before = generation, .after = generation, .retired = false },
-        .{ .name = "stopped but not exited", .census = "42 T\n80 R\n", .before = generation, .after = generation, .retired = false },
-        .{ .name = "old macOS query excludes zombie", .census = "42 Z\n80 R\n", .before = null, .after = null, .retired = false },
-        .{ .name = "macOS query includes exact zombie", .census = "42 Z+\n80 R\n", .before = generation, .after = generation, .retired = true },
-        .{ .name = "zombie generation unavailable before", .census = "42 Z\n80 R\n", .before = null, .after = generation, .retired = false },
-        .{ .name = "zombie generation unavailable after", .census = "42 Z\n80 R\n", .before = generation, .after = null, .retired = false },
-        .{ .name = "PID reused before census", .census = "42 S\n80 R\n", .before = generation + 1, .after = generation + 1, .retired = true },
-        .{ .name = "PID reused across census", .census = "42 S\n80 R\n", .before = generation, .after = generation + 1, .retired = true },
-        .{ .name = "gone", .census = "80 R\n", .before = null, .after = null, .retired = true },
-        .{ .name = "contradictory absence", .census = "80 R\n", .before = generation, .after = generation, .retired = false },
-        .{ .name = "absence contradicts earlier generation", .census = "80 R\n", .before = generation, .after = null, .retired = false },
-        .{ .name = "absence contradicts later generation", .census = "80 R\n", .before = null, .after = generation, .retired = false },
-    }) |case| {
-        errdefer std.debug.print("retirement case: {s}\n", .{case.name});
-        try std.testing.expectEqual(case.retired, try retirementReading(case.census, pid, generation, case.before, case.after));
-    }
-    for ([_][]const u8{ "", "42\n", "not-a-pid Z\n", "42 Z extra\n", "42 Z\n42 S\n" }) |malformed| try std.testing.expectError(error.HostProcessSnapshotUnavailable, retirementReading(malformed, pid, generation, generation, generation));
-}
-
-test "client upgrade retirement observes a live tail then an unreaped exit" {
-    const poll = @import("test_poll");
-    const phase_timeout: std.Io.Duration = .fromSeconds(5);
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "printf R; read gate" },
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    });
-    defer child.kill(io);
-    var buffer: [64]u8 = undefined;
-    var reader = child.stdout.?.readerStreaming(io, &buffer);
-    try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
-    const pid = child.id.?;
-    const started = try @import("host_identity.zig").generation(pid);
-    const live_deadline = poll.after(io, phase_timeout);
-    try std.testing.expect(!try upgradeGenerationRetired(gpa, io, pid, started, live_deadline.raw.nanoseconds));
-    child.stdin.?.close(io);
-    child.stdin = null;
-    const Wait = struct {
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        pid: c_int,
-        started: u64,
-        until: i128,
-        fn ready(self: *@This()) !bool {
-            return upgradeGenerationRetired(self.gpa, self.io, self.pid, self.started, self.until);
-        }
-    };
-    const exit_deadline = poll.after(io, phase_timeout);
-    var wait: Wait = .{ .gpa = gpa, .io = io, .pid = pid, .started = started, .until = exit_deadline.raw.nanoseconds };
-    try poll.waitUntil(io, exit_deadline, &wait, Wait.ready);
-    try std.testing.expectEqual(started, try @import("host_identity.zig").generation(pid));
-    _ = try child.wait(io);
-    try std.testing.expect(try upgradeGenerationRetired(gpa, io, pid, started, poll.after(io, phase_timeout).raw.nanoseconds));
 }
 
 test "capture routing round trips six placements without conflating selector and wire identity" {

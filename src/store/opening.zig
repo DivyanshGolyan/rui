@@ -30,9 +30,10 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
 /// Saves `offered` as the store's host tool set, in batches, and adopts the saved set id.
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
     if (!offered.valid()) return error.InvalidHostToolSet;
-    for (std.enums.values(tool_record.Tool)) |tool| {
-        const index = offered.find(@tagName(tool)) orelse return error.InvalidHostToolSet;
-        if (!std.mem.eql(u8, &offered.digests[index], &tool_record.built_in_tool_set.digests[@backingInt(tool)])) return error.InvalidHostToolSet;
+    const built_ins = tool_record.built_in_tool_set;
+    for (built_ins.records, built_ins.digests) |record, *digest| {
+        const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
+        if (!std.mem.eql(u8, &offered.digests[index], digest)) return error.InvalidHostToolSet;
     }
     const digest = tool_set_domain.toolSetDigest(offered);
     if (try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, @as(?usize, null) })) |_| return;

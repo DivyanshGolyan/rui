@@ -18,6 +18,7 @@ INHERITED = (
     "RUI_TEST_TERMINAL_NOTICE", "RUI_TEST_GHOSTTY_VT", "RUI_TEST_MYSQL_ADMIN",
     "RUI_UPGRADE_FAILURES", "RUI_RENDERER_RETAIN_COMPARISON", "RUI_ACTIVITY_MEASURE", "RUI_ACTIVITY_ITEM_BYTES",
     "RUI_MEASURE_GLIBC_TUNABLES",
+    "RUNNER_ENVIRONMENT",
     "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "ZIG_LOCAL_PKG_DIR",
     "RUI_UNIT_TEST_TIMEOUT",
     *live_engines.VARIABLES,
@@ -581,27 +582,36 @@ WAIT_HOOKS = []
 
 def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, ready=bool, drain=True,
              clock=None):
+    """Poll within a timeout, or require a ready result before an explicit deadline."""
+    must_finish_in_budget = deadline is not None
     if clock is None:
         clock = time
+    now = started = clock.monotonic()
     if deadline is None:
-        deadline = clock.monotonic() + timeout
-    value = None
-    while clock.monotonic() < deadline:
+        deadline = started + timeout
+    value, observations, slowest = None, 0, 0.0
+    while now < deadline:
         if drain:
             for hook, _readers in WAIT_HOOKS:
                 hook()
+        asked = now
         value = observe()
-        if clock.monotonic() >= deadline:
+        now = clock.monotonic()
+        observations, slowest = observations + 1, max(slowest, now - asked)
+        if must_finish_in_budget and now >= deadline:
             break
         if ready(value):
             return value
         readers = [fd for _hook, descriptors in WAIT_HOOKS for fd in descriptors()] if drain else []
-        pause = min(interval, max(0, deadline - clock.monotonic()))
+        pause = min(interval, max(0, deadline - now))
         if readers and clock is time:
             select.select(readers, [], [], pause)
         else:
             clock.sleep(pause)
-    raise WaitTimeout(f"timed out waiting for {description}; last observed {value!r}")
+        now = clock.monotonic()
+    # The timeline tells a starved observer apart from a state that never arrived.
+    raise WaitTimeout(f"timed out waiting for {description} after {now - started:.3f}s; "
+                      f"{observations} observations, slowest {slowest:.3f}s; last observed {value!r}")
 
 
 def wait_for_execution_release(inspect, deadline):

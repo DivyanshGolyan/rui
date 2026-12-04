@@ -242,6 +242,20 @@ pub const routes = [_]Route{
         }, .{ live_list_deltas, live_list_deltas, live_list_deltas, .{"window"} }),
     },
     .{
+        .path = "/v1/session-search",
+        .kind = .session_search,
+        .summary = "Search public Session Activity, or continue from an opaque cursor.",
+        .variants = &.{
+            variant(protocol.session_search_request.head ++ protocol.session_search_request.query ++ .{
+                Optional(protocol.session_search_request.kinds),
+                Optional(protocol.session_search_request.archive),
+                Optional(protocol.session_search_request.limit),
+            } ++ .{"}"}, .{}),
+            variant(protocol.session_search_request.head ++ protocol.session_search_request.continuation, .{}),
+        },
+        .reply = jsonReply(.{search_wire.page_head ++ .{BoundedListOf(SearchHit, @import("session_search.zig").max_hits, false)} ++ search_wire.page_tail}),
+    },
+    .{
         .path = "/v1/public-parts",
         .kind = .public_parts,
         .summary = "The complete certified, ordered part list of a Message or Action Resolution parts value, addressed by its owner in the Session.",
@@ -341,6 +355,14 @@ fn isOptional(comptime part: anytype) bool {
 fn actionValuesShape() @TypeOf(.{protocol.action_read_reply.values_head} ++ .{BoundedListOf(protocol.action_read_reply.item, @import("action_read.zig").page_items, false)} ++ protocol.action_read_reply.values_tail) {
     return .{protocol.action_read_reply.values_head} ++ .{BoundedListOf(protocol.action_read_reply.item, @import("action_read.zig").page_items, false)} ++ protocol.action_read_reply.values_tail;
 }
+
+const search_wire = @import("session_search_reply.zig");
+const SearchWitness = struct {
+    pub const openapi_shape = search_wire.witness_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"]}"};
+};
+const SearchHit = struct {
+    pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
+};
 
 const PublicPart = struct {
     pub const openapi_name = "PublicPart";
@@ -623,7 +645,7 @@ const SettingsSchema = struct {
                         .additionalProperties = try self.child(fact.pattern, "*"),
                         .propertyNames = try d.object(.{
                             .pattern = Value{ .string = try std.fmt.allocPrint(d.arena, "^[{s}]{{1,{d}}}(?![\\s\\S])", .{
-                                if (fact.name_format.? == .mcp) "A-Za-z0-9_-" else "a-z0-9_-", fact.name_max_bytes.?,
+                                if (fact.name_format.? == .preset) "a-z0-9_-" else "A-Za-z0-9_-", fact.name_max_bytes.?,
                             }) },
                         }),
                     });
@@ -855,6 +877,12 @@ pub const Document = struct {
             value = try d.object(.{ .oneOf = Value{ .array = alternatives } });
         } else if (fact.hex_object) |hex| {
             value = try d.osBytes(if (fact.native_path_limit) null else fact.max_bytes.?, hex.pattern, if (fact.native_path_limit) null else hex.max_length);
+        } else if (fact.type == .array) {
+            value = try d.object(.{
+                .type = Value{ .string = "array" },
+                .maxItems = try d.unsigned(fact.max_items.?),
+                .items = try d.boundedString(fact.item_max_bytes.?),
+            });
         } else if (fact.format != null and std.mem.eql(u8, fact.format.?, "agent-spec")) {
             value = try d.ref("AgentSpec");
         } else if (fact.format != null and std.mem.eql(u8, fact.format.?, "connection-list")) {
@@ -1486,7 +1514,7 @@ fn publishedRequestSchemas() !void {
                 try std.testing.expectEqual(@as(usize, 3), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));
             },
-            .list_sessions, .host_stop, .tools_reload => {
+            .list_sessions, .session_search, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));
             },

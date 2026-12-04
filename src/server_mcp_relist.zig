@@ -23,7 +23,7 @@ pub const Relist = struct {
     };
 
     allocator: std.mem.Allocator,
-    servers: []const server_mcp_settings.Server,
+    servers: []server_mcp_settings.Server,
     seed: u64,
     slots: [hs.max_mcp_servers]relist.Slot = @splat(.{}),
     asks: [hs.max_mcp_servers]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
@@ -62,7 +62,7 @@ pub const Relist = struct {
         }
     };
 
-    pub fn init(allocator: std.mem.Allocator, servers: []const server_mcp_settings.Server, seed: u64) Relist {
+    pub fn init(allocator: std.mem.Allocator, servers: []server_mcp_settings.Server, seed: u64) Relist {
         return .{ .allocator = allocator, .servers = servers, .seed = seed, .listen = Listen.init(allocator, servers, seed) };
     }
 
@@ -86,8 +86,8 @@ pub const Relist = struct {
     pub fn askAll(self: *Relist, only: ?[]const u8, out: *[hs.max_mcp_servers]Asked) usize {
         var count: usize = 0;
         for (self.servers, 0..) |*server, index| {
-            if (only) |name| if (!std.mem.eql(u8, name, server.name.slice())) continue;
-            out[count] = .{ .server = server.name.slice(), .generation = self.ask(index) };
+            if (only) |name| if (!std.mem.eql(u8, name, server.name())) continue;
+            out[count] = .{ .server = server.name(), .generation = self.ask(index) };
             count += 1;
         }
         return count;
@@ -120,9 +120,11 @@ pub const Relist = struct {
 
     pub fn wakeAt(self: *const Relist) ?u64 {
         var earliest: ?u64 = self.listen.wakeAt();
-        for (&self.slots) |*slot| {
-            const at = slot.wakeAt() orelse continue;
-            earliest = if (earliest) |current| @min(current, at) else at;
+        for (self.slots[0..self.servers.len], self.servers) |*slot, *server| {
+            if (server.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
+            if (server.link() != .probing) {
+                if (slot.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
+            }
         }
         return earliest;
     }
@@ -135,19 +137,24 @@ pub const Relist = struct {
         while (true) {
             if (stop) |cancel| if (cancel.load(.acquire)) return error.Stopped;
             var failure: ?anyerror = null;
-            _ = self.service(store, offered.nowMs(io), &failure);
+            _ = self.service(store, server_mcp_settings.nowMs(io), &failure);
             if (failure) |err| return err;
             if (self.firstAttemptsEnded()) break;
-            var fds: [hs.max_mcp_servers]std.posix.pollfd = undefined;
+            var fds: [hs.max_mcp_servers * (1 + server_mcp_settings.pollfds_per_child)]std.posix.pollfd = undefined;
             var polled: usize = 0;
             for (self.pending[0..self.servers.len], held[0..self.servers.len]) |slot_pending, waiting| if (slot_pending) |pending| if (!waiting) {
                 fds[polled] = .{ .fd = pending.fd(), .events = pending.events(), .revents = 0 };
                 polled += 1;
             };
+            for (self.servers) |*server| {
+                const child_fds = server.pollfds();
+                @memcpy(fds[polled..][0..child_fds.len], &child_fds);
+                polled += child_fds.len;
+            }
             _ = std.posix.poll(fds[0..polled], 100) catch {};
         }
         try self.publish(store, saved, held[0..self.servers.len]);
-        const now_ms = offered.nowMs(io);
+        const now_ms = server_mcp_settings.nowMs(io);
         for (0..self.servers.len) |index| if (held[index]) self.settleListed(index, now_ms);
         for (0..self.servers.len) |index| self.publishView(index);
     }
@@ -181,6 +188,13 @@ pub const Relist = struct {
 
     pub fn service(self: *Relist, store: *store_module.Store, now_ms: u64, failure: *?anyerror) bool {
         var progress = false;
+        for (self.servers, 0..) |*server, index| {
+            if (server.service(self.allocator, now_ms)) {
+                if (self.held == null) _ = self.ask(index);
+                self.listen.reconnect(index, now_ms);
+                progress = true;
+            }
+        }
         for (0..self.servers.len) |index| {
             const want = self.asks[index].load(.acquire);
             if (want != self.reprobed[index]) {
@@ -206,7 +220,7 @@ pub const Relist = struct {
         for (0..self.servers.len) |index| {
             if (self.held) |held| if (held[index]) continue;
             const slot = &self.slots[index];
-            if (self.pending[index]) |pending| switch (pending.advance()) {
+            if (self.pending[index]) |pending| switch (pending.advance(now_ms)) {
                 .waiting => if (pending.expired(now_ms)) {
                     self.diagnoseFailure(index);
                     self.settle(index, .failed, now_ms);
@@ -233,11 +247,11 @@ pub const Relist = struct {
                     progress = true;
                 },
             };
-            if (self.pending[index] == null and slot.due(now_ms)) {
+            if (self.pending[index] == null and self.servers[index].link() != .probing and slot.due(now_ms)) {
                 slot.begin();
                 self.publishView(index);
                 progress = true;
-                self.pending[index] = offered.Pending.start(self.allocator, &self.servers[index], now_ms);
+                self.pending[index] = self.startList(index, now_ms);
                 if (self.pending[index] == null) {
                     self.diagnoseFailure(index);
                     slot.end(.failed, now_ms);
@@ -246,6 +260,16 @@ pub const Relist = struct {
             }
         }
         return progress;
+    }
+
+    fn startList(self: *Relist, index: usize, now_ms: u64) ?*offered.Pending {
+        const server = &self.servers[index];
+        const target: Listing.Target = switch (server.link()) {
+            .http => .{ .http = server.httpTarget() orelse return null },
+            .connected => |connection| .{ .stdio = connection },
+            .probing, .unavailable => return null,
+        };
+        return offered.Pending.start(self.allocator, target, server.name(), server_mcp_settings.client, now_ms);
     }
 
     fn settleListed(self: *Relist, index: usize, now_ms: u64) void {
@@ -274,7 +298,7 @@ pub const Relist = struct {
     }
 
     fn diagnoseFailure(self: *const Relist, index: usize) void {
-        stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers[index].name.slice()});
+        stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers[index].name()});
     }
 
     fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: []const bool) !void {
@@ -291,17 +315,17 @@ pub const Relist = struct {
         for (self.servers, sources, 0..) |*server, *source, index| {
             const kept = if (next[index].arena != null) &next[index] else &self.kept[index];
             source.* = .{
-                .server = server.name.slice(),
+                .server = server.name(),
                 .listed = if (kept.arena != null) kept.entries else null,
                 .listed_left_out = kept.left_out,
             };
         }
         var report: offered.Report = .{};
         const set = try offered.merge(memory, base, sources, &report);
-        for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers[drop.source].name.slice(), drop.name, drop.reason.text() });
+        for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers[drop.source].name(), drop.name, drop.reason.text() });
         const owned = try memory.create(tools.HostToolSet);
         owned.* = set;
-        for (self.servers, self.names[0..self.servers.len]) |*server, *name| name.* = server.name.slice();
+        for (self.servers, self.names[0..self.servers.len]) |*server, *name| name.* = server.name();
         owned.configured_servers = self.names[0..self.servers.len];
         try store_module.opening.saveHostToolSet(store, owned);
 
@@ -311,7 +335,7 @@ pub const Relist = struct {
             copy.* = .{};
         };
         for (self.servers, 0..) |*server, index| {
-            self.tools[index] = countOwned(owned, server.name.slice());
+            self.tools[index] = countOwned(owned, server.name());
             self.left_out[index] = sources[index].listed_left_out + report.droppedFrom(index);
             self.publishView(index);
         }
@@ -350,16 +374,16 @@ test "a re-list of one server decides every server's names from the lists now in
     var docs_url: [128]u8 = undefined;
     var notes_url: [128]u8 = undefined;
     var docs: server_mcp_settings.Server = .{};
-    try docs.name.set("docs");
-    @memcpy(docs.bearer_token.bytes[0..6], "secret");
-    docs.bearer_token.len = 6;
-    try docs.url.set(try std.fmt.bufPrint(&docs_url, "http://127.0.0.1:{d}/mcp", .{docs_script.port}));
+    try docs.label.set("docs");
+    @memcpy(docs.transport.http.token.bytes[0..6], "secret");
+    docs.transport.http.token.len = 6;
+    try docs.transport.http.url.set(try std.fmt.bufPrint(&docs_url, "http://127.0.0.1:{d}/mcp", .{docs_script.port}));
     var notes: server_mcp_settings.Server = .{};
-    try notes.name.set("notes");
-    @memcpy(notes.bearer_token.bytes[0..6], "secret");
-    notes.bearer_token.len = 6;
-    try notes.url.set(try std.fmt.bufPrint(&notes_url, "http://127.0.0.1:{d}/mcp", .{notes_script.port}));
-    const servers = [_]server_mcp_settings.Server{ docs, notes };
+    try notes.label.set("notes");
+    @memcpy(notes.transport.http.token.bytes[0..6], "secret");
+    notes.transport.http.token.len = 6;
+    try notes.transport.http.url.set(try std.fmt.bufPrint(&notes_url, "http://127.0.0.1:{d}/mcp", .{notes_script.port}));
+    var servers = [_]server_mcp_settings.Server{ docs, notes };
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -409,11 +433,11 @@ test "re-list folds asks made during a list into one more list" {
     defer script.stop();
     var url: [128]u8 = undefined;
     var server: server_mcp_settings.Server = .{};
-    try server.name.set("docs");
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
-    const servers = [_]server_mcp_settings.Server{server};
+    try server.label.set("docs");
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    var servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -447,11 +471,11 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
     defer script.stop();
     var url: [128]u8 = undefined;
     var server: server_mcp_settings.Server = .{};
-    try server.name.set("docs");
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
-    const servers = [_]server_mcp_settings.Server{server};
+    try server.label.set("docs");
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    var servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -497,17 +521,18 @@ test "published status follows each list and keeps its tool count through a fail
     const store_module_testing = @import("store.zig").testing;
     const alpha = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}]}}");
     const alpha_beta = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"beta\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+    const partial = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"unpublished\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"more\"}}");
     const down = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-    var script: Script = .{ .reply = alpha, .more = &.{ down, alpha_beta } };
+    var script: Script = .{ .reply = alpha, .more = &.{ partial, down, alpha_beta } };
     try script.start();
     defer script.stop();
     var url: [128]u8 = undefined;
     var server: server_mcp_settings.Server = .{};
-    try server.name.set("docs");
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
-    const servers = [_]server_mcp_settings.Server{server};
+    try server.label.set("docs");
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    var servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -525,6 +550,8 @@ test "published status follows each list and keeps its tool count through a fail
     const second = owner.ask(0);
     try serviceUntilFinishedQuietly(&owner, &storage, second);
     try std.testing.expectEqual(relist.Status{ .state = .waiting, .last = .failed, .finished = 2, .tools = 1, .left_out = 0 }, owner.status(0));
+    try std.testing.expect(storage.hostTools().host_tool_set.find("alpha") != null);
+    try std.testing.expect(storage.hostTools().host_tool_set.find("unpublished") == null);
 
     const third = owner.ask(0);
     try serviceUntilFinished(&owner, &storage, third);
@@ -565,11 +592,11 @@ fn serviceUntilFinished(owner: *Relist, storage: *store_module.Store, generation
 
 fn oneServer(name: []const u8, port: u16) !server_mcp_settings.Server {
     var server: server_mcp_settings.Server = .{};
-    try server.name.set(name);
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
+    try server.label.set(name);
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
     var url: [128]u8 = undefined;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{port}));
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{port}));
     return server;
 }
 
@@ -581,7 +608,7 @@ test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, no
     var script: Script = .{ .reply = timed, .more = &.{timed} };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -612,7 +639,7 @@ test "EXR-70 a list without a ttlMs never re-lists by time" {
     var script: Script = .{ .reply = untimed };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("notes", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("notes", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -636,7 +663,7 @@ test "EXR-70 startup sets the deadline of a list that lands before the Host serv
     var script: Script = .{ .reply = timed };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -659,7 +686,7 @@ test "EXR-70 each ttl cycle of one list draws its own jitter" {
     var script: Script = .{ .reply = timed, .more = &.{ timed, timed } };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -686,7 +713,7 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     var script: Script = .{ .reply = timed, .more = &.{timed} };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -770,7 +797,7 @@ test "EXR-88 a pushed list_changed leads to exactly one re-list that lands" {
     };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -795,7 +822,7 @@ test "EXR-89 a dropped listen stream reopens after its backoff, and its new ackn
     var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{ listReply(&.{"alpha"}), listReply(&.{"alpha"}) }, .listening = &listening };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -831,7 +858,7 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
         var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{listReply(&.{"alpha"})}, .listening = &listening };
         try script.start();
         defer script.stop();
-        const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+        var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
         var owner = Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         var tmp = std.testing.tmpDir(.{});
@@ -860,7 +887,7 @@ test "EXR-91 a held listen stream is not a list in flight, and a dropped one wak
     var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{listReply(&.{"alpha"})}, .listening = &listening };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -886,7 +913,7 @@ test "EXR-94 a client ask after a stream-driven re-list lists the server again, 
     var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{ listReply(&.{"alpha"}), listReply(&.{ "alpha", "beta" }) }, .listening = &listening };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -912,7 +939,7 @@ test "EXR-90 a list that recovers probes a refusing stream again, once" {
     var script: Script = .{ .reply = failing, .more = &.{ listReply(&.{"alpha"}), listReply(&.{"alpha"}) }, .listening = &listening };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -948,7 +975,7 @@ test "EXR-88 two notices that arrive while a list is in flight fold into one mor
     };
     try script.start();
     defer script.stop();
-    const servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});

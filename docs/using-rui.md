@@ -52,6 +52,20 @@ To review each command first, open chat info with **Alt+I**, select **Permission
 Review the command and choose **Allow once** or **Deny**. If you were drafting when the request arrived, press Esc or Ctrl-G to show the choice.
 Your draft stays intact and typing does not authorize the command.
 
+## Long-running Bash commands
+
+Rui can move a running Bash command to the background after `execution.backgroundAfterMs` milliseconds (30 seconds by default).
+The original tool call returns a receipt with the Action ID, and the same command keeps running.
+Rui delivers the final result to the agent as new input and can wake an idle Session.
+The agent can end its turn while the command runs and receive the result later.
+
+Bash has a separate execution deadline, set by `tools.bash.timeoutMs` (five minutes by default).
+For a command that needs longer, ask the agent to set `timeout_ms` on the Bash call.
+The budget starts when the process starts and includes time the command spends waiting inside the shell.
+Output and backgrounding leave the original deadline in effect.
+At expiry, Rui terminates the process group.
+For CLI inspection and progress updates, see [Read an Action](scripting.md#read-an-action) and [Publish progress from Bash](scripting.md#publish-progress-from-bash).
+
 ## Input
 
 You can edit and paste multiline text at the prompt.
@@ -70,6 +84,7 @@ When you exit, your shell's screen returns as it was, and conversation text does
 
 Scroll with PgUp, PgDn, the arrow keys or the mouse wheel.
 Keep scrolling up to read older conversation in the same feed.
+Rui loads rows needed for the visible feed and your scroll before fetching an optional title from the first message; it loads extra rows around the feed afterward.
 While you are scrolled up, `↓ N new` counts arriving rows; click it to return to the end.
 Esc or Ctrl-G returns to the latest messages, and from there to the overview.
 Ctrl-End, or End on an empty draft, returns to the latest messages and stays in the conversation.
@@ -205,9 +220,18 @@ Scripts use the same flags with `rui session configure`, and `rui session inspec
 If the retained input still cannot fit after compaction, the request fails with an error.
 Rui does not compact unchanged input again.
 
+### Recurring reminders
+
+Ask Rui to remind the Session at a regular interval, for example every 10 minutes to check a running job.
+The model can call `timer` with `interval_minutes` from 1 to 720 and a nonempty `message` of up to 4,096 UTF-8 bytes.
+The first tick is due after a full interval. Once the Action is in the background, later ticks deliver the message as new Session input.
+The timer runs for up to 24 hours on the current Host. Missed ticks may be skipped.
+Use the usual Action stop control to end it early.
+The timer holds one Active Capacity credit while it runs. If all credits are occupied, a reminder can queue until a credit frees up for the model.
+
 ### Loading tools on demand
 
-The built-in catalog, in name order, is `bash`, `find_tools`, `message_agent`, `read_image`, `read_transcript`, `skill`, `start_agent`, `stop_action`, `watch_github_pr`, `web_search`.
+The built-in catalog, in name order, is `bash`, `find_tools`, `message_agent`, `read_image`, `read_transcript`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github_pr`, `web_search`.
 Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when the model does not support images or the Host cannot read them.
 
 Set `--tools` to the tools a Session may use, and `--loaded-tools` to offer its model a smaller

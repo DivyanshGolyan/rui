@@ -42,6 +42,7 @@ Migration choices a reader of the step text cannot recover:
 - `provider_text` stays, written empty by new refusals, until a later format drops it (#2282 W7).
 - Step 105 leaves existing Sessions without a compaction choice record, because earlier formats did not retain whether a value was chosen or defaulted.
 - For this release Message inserts also fill the old required key and time columns; the old binding and queue indexes can be removed after a release carries the replacement.
+- Step 107 assigns historical SQLite search entries a Store-wide order from saved publication times, breaking ties by Session reference and Activity position. Format 106 did not record a Store-wide publication order.
 - [Session provenance](sessions.md#session-provenance) owns the creator rules of steps 80 and 88.
 
 The schema writes each closed value set as fixed literals, so the Store format never silently follows a code enum, and changing a set is a format change.
@@ -76,17 +77,14 @@ The relaunch handoff is a cross-version contract: the departing binary writes it
 A valid handoff reenters through the startup owner `rui session resume` uses, and can trigger neither fresh-Session admission nor login.
 The handoff's `overview` field stays for compatibility and is emitted empty; `line` is kept so an incompatible old-client ending reads `Upgraded to <version>` rather than asking for another restart.
 Each eligible Host follows the [detached launch admission contract](host.md#detached-launch-admission), and the coordinator waits for process and runtime/Store lease retirement before starting the target.
-Only `host_start.spawn` constructs Host-child argv.
 Once accepted, a restart-all batch finishes even if the caller departs, and completes every target after the originating Host stops.
 The coordinator pins `self_executable` because Darwin's `std.process.executablePath` follows the launch path again on each call, usually the `~/.local/bin/rui` symlink that publication repoints.
 `runtime_directory` alone owns per-user runtime naming.
-Legacy flat `<hash>.sock` sockets are never removed.
 External historical installers have no serialization or no-downgrade guarantee.
 Retained executables keep running processes alive but do not guarantee rollback after Store migration.
 The `stable` branch is a compatibility pointer to the last successfully published release, not an integration branch.
 [Issue #523](https://github.com/DivyanshGolyan/rui/issues/523) records the approved decision and unresolved conversion and relocation work; it does not authorize a new migration or reset policy.
 Development test Stores and configure captures are recreated for changed formats, not migrated; this does not authorize recreating user Stores.
-Pre-provider captures are not accepted or defaulted to Codex.
 
 #### Schema-change rules
 
@@ -144,7 +142,7 @@ Host availability takes priority over concurrent intake throughput.
 Excess classified requests receive their class-specific public busy response before content acquisition, so control and discovery progress without an unbudgeted socket or eviction of classified work.
 No descriptor-credit pool or future-owner reservation is introduced.
 
-Names, references and idempotency keys preserve exact text as specified in [admission terminology](admission.md#names-references-ids-and-idempotency-keys): no trimming, case folding, Unicode normalization or arbitrary whitelist.
+Names, references and idempotency keys preserve exact text as specified in [admission terminology](admission.md#names-references-ids-and-idempotency-keys): no trimming, case folding, Unicode normalization or filtering beyond each kind's documented grammar.
 The representation layer keeps those distinct scopes rather than treating all keys as one 128-byte class.
 Binding and content SHA-256 digests are domain-separated 32-byte values, not authentication.
 No generic identifier validator and no silent truncation.

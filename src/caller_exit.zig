@@ -102,6 +102,26 @@ pub fn knownError(err: anyerror) Status {
     return forCode(.not_sent, caller_error.of(err));
 }
 
+pub const FinalFailure = union(enum) {
+    report: caller_error.Code,
+    record_if_done: Status,
+    restart_unconfirmed,
+
+    pub fn of(err: anyerror) FinalFailure {
+        if (err == error.HostRestartUnconfirmed) return .restart_unconfirmed;
+        if (err == error.InvalidInvocation) return .{ .record_if_done = .invalid };
+        const code = caller_error.of(err);
+        return if (err == error.Reported or reportedByOwner(err))
+            .{ .record_if_done = forCode(.not_sent, code) }
+        else
+            .{ .report = code };
+    }
+};
+
+pub fn reportedByOwner(err: anyerror) bool {
+    return err == error.InvalidModel or err == error.InvalidLabel or err == error.HostStopped or err == error.InteractiveTerminalRequired or err == error.CallerFailure;
+}
+
 test "an invalid label refused before capture is a fresh invocation error" {
     try std.testing.expectEqual(Status.invalid, knownError(error.InvalidLabel));
 }

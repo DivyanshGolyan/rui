@@ -3,7 +3,7 @@
 
 This is a source architecture check, not Zig's lazy declaration analysis. Both
 platform branches count; test declarations, comments and string contents do not.
-It owns the widgets and Store boundaries, the Store's access-source list, and
+It owns the widgets, server-overview and Store boundaries, the Store's access-source list, and
 that every test file is named by a test that a test root reaches. Module cycles
 belong to `zig build deep-modules` (tests/ci/deep_modules/ModuleCycle.zig).
 The Store's boundary is checked over every file under src/, tests included.
@@ -119,6 +119,15 @@ def widgets_boundary(root):
                                  "std, vaxis or files inside src/widgets/")
 
 
+def server_overview_boundary(root):
+    overview = (root / "src/overview_view.zig").resolve()
+    for path in sorted((root / "src").glob("server*.zig")):
+        for imported in production_imports(path.read_text(), tests=True):
+            if (path.parent / imported).resolve() == overview:
+                raise ValueError(f"{path.relative_to(root)} imports overview_view.zig; the Host server must not "
+                                 "hold the client's overview view or its Store rows")
+
+
 def store_boundary(root):
     resolved = root.resolve()
     for path in sorted((root / "src").rglob("*.zig")):
@@ -178,6 +187,7 @@ def main():
     args = parser.parse_args()
     try:
         widgets_boundary(args.root)
+        server_overview_boundary(args.root)
         store_boundary(args.root)
         store_access_sources(args.root)
         tests_reached(args.root)

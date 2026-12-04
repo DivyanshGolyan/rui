@@ -13,6 +13,7 @@ pub const Fixture = struct {
 pub const fixtures = [_]Fixture{
     .{ .step = "read-image-integration", .description = "Run image Action authorization, explicit input failures and pending lifecycle", .script = "tests/integration/read_image_integration.py", .screen = true },
     .{ .step = "dispatch-integration", .description = "Run the targeted model dispatch, output, retry, and recovery shortcut", .script = "tests/integration/dispatch_integration.py", .rui = .pause },
+    .{ .step = "dispatch-retention-integration", .description = "Check first-attempt failed response evidence and persisted retries", .script = "tests/integration/dispatch_integration.py", .args = &.{"failed-response-retention"} },
     .{ .step = "skills-integration", .description = "Run isolated native skills capture, replay and creation cases", .script = "tests/integration/skills_integration.py", .screen = true },
     .{ .step = "login-signal-integration", .description = "Run the Linux-only one-shot login signal loader witness", .script = "tests/integration/login_signal_integration.py" },
     .{ .step = "current-facts-integration", .description = "Run the real Current producer/consumer observation oracle", .script = "tests/integration/current_facts_integration.py" },
