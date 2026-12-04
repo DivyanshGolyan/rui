@@ -1,5 +1,6 @@
 const std = @import("std");
 const protocol = @import("../protocol.zig");
+const wire_request = @import("../wire_request.zig");
 const store_core = @import("Store.zig");
 const testing = @import("testing.zig");
 const fixtures = @import("tests.zig");
@@ -77,6 +78,36 @@ test "Session retry replays one receipt across competing commands and restart" {
             try retry.key.set("original");
             try std.testing.expect(storage.retrySession(&retry, .{}) == .conflict);
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_admission WHERE retry_turn_id IS NOT NULL", .{}));
+        }
+    }.run);
+}
+
+test "a configuration edit alone leaves a failed Session's retry offer usable" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_core.Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try testing.configureTestSession(&storage, "config-edit");
+            try testing.submitTestMessage(&storage, &tmp, "edit-input", "edit-original", session.slice(), "run");
+            const failed = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(failed, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+            var edit: wire_request.ConfigureCommand = .{};
+            try edit.key.set("edit-after-failure");
+            try edit.session.set(session.slice());
+            edit.configuration.label.state = .value;
+            try edit.configuration.label.value.set("Edited after failure");
+            try std.testing.expect(try storage.configure(&edit, .{}) == .accepted);
+            const read = try store_core.activityPageForTesting(&storage, .{ .session = session });
+            try std.testing.expectEqual(failed.turn_id, read.work.work.actions.retry_offer.?);
+            var retry: protocol.SessionRetryCommand = .{ .session = session, .retry_offer = failed.turn_id };
+            try retry.key.set("edit-retry");
+            const accepted = storage.retrySession(&retry, .{});
+            try std.testing.expect(accepted == .accepted);
+            try std.testing.expectEqual(failed.turn_id, accepted.accepted.retry_offer);
+            try std.testing.expect(!accepted.accepted.replayed);
         }
     }.run);
 }
