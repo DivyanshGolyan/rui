@@ -179,3 +179,45 @@ test "an exhausted Attempt still retains its effort refusal for the next Operati
     try view.settings(&settings);
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), settings.reasoning_effort);
 }
+
+test "configure choice remains the accepted revision after later edits" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var create = try completeConfiguration("receipt-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.1-sol");
+    const created = (try storage.configure(&create, .{})).accepted;
+    try std.testing.expect(created.choice == null);
+    const session = created.session;
+    try std.testing.expect((try store_testing.observeCommandForTesting(&storage, "receipt-create")).kind.configure.choice == null);
+
+    var edit: wire_request.ConfigureCommand = .{};
+    try edit.key.set("receipt-edit");
+    try edit.session.set(session.slice());
+    edit.configuration.reasoning_effort.state = .value;
+    try edit.configuration.reasoning_effort.value.set("high");
+    const direct = (try storage.configure(&edit, .{})).accepted.choice.?;
+    try std.testing.expectEqualStrings("gpt-6.1-sol", direct.model.slice());
+    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), direct.effort);
+
+    try std.testing.expect((try configureTestEffort(&storage, "receipt-later", session.slice(), .value, "low")) == .accepted);
+    try storage.close();
+    try testingStore(&storage, &tmp, std.testing.io);
+    const replay = (try storage.configure(&edit, .{})).accepted.choice.?;
+    const observed = (try store_testing.observeCommandForTesting(&storage, "receipt-edit")).kind.configure.choice.?;
+    for ([_]@TypeOf(direct){ replay, observed }) |choice| {
+        try std.testing.expectEqual(direct.connection, choice.connection);
+        try std.testing.expectEqualStrings(direct.model.slice(), choice.model.slice());
+        try std.testing.expectEqual(direct.effort, choice.effort);
+    }
+
+    var rejected = edit;
+    try rejected.key.set("receipt-rejected");
+    try rejected.configuration.reasoning_effort.value.set("invalid");
+    try std.testing.expect((try storage.configure(&rejected, .{})) == .rejected);
+    const rejected_observation = try store_testing.observeCommandForTesting(&storage, "receipt-rejected");
+    try std.testing.expectEqual(.rejected, rejected_observation.status);
+    try std.testing.expect(rejected_observation.kind.configure.choice == null);
+}

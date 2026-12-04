@@ -167,7 +167,6 @@ expansion: struct {
 } = .{},
 presence: departure.Presence = .here,
 notice: ?Say = null,
-remember_edit: ?RememberEdit = null,
 notice_buffer: [notice_capacity]u8 = undefined,
 shown_notice: session_chrome.Notice(notice_capacity) = .{},
 failure: ?struct { key: [36]u8, state: Submission.State, bar: session_notice.Failure, page: ?[]const u8 = null } = null,
@@ -641,42 +640,16 @@ fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
     return out.buffered();
 }
 
-fn reserveConfigure(self: *Self, intent: []const u8) !overview_view.IntentAdmission {
-    return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = intent } });
-}
-
-const RememberEdit = struct {
-    connection: @import("connection.zig").Name,
-    defaults_revision: ?u64,
-    acknowledgement: union(enum) {
-        awaiting,
-        uncertain: @import("configure_outcome.zig").Original,
-        confirmed: u64,
-    } = .awaiting,
-};
-
-fn beginRememberEdit(self: *Self, affects_defaults: bool) void {
-    if (!affects_defaults or self.app_hooks.preferences == null) return;
-    const connection = self.line.provider orelse return;
-    self.remember_edit = .{ .connection = connection, .defaults_revision = self.preferencesRevision() };
-}
-
-fn acknowledgeRememberEdit(self: *Self, outcome: @import("configure_outcome.zig").Outcome) void {
-    const edit = if (self.remember_edit) |*pending| pending else return;
-    switch (outcome) {
-        .accepted => |revision| if (revision) |value| {
-            edit.acknowledgement = .{ .confirmed = value };
-        } else {
-            self.remember_edit = null;
-        },
-        .unconfirmed => |original| edit.acknowledgement = .{ .uncertain = original },
-        .rejected, .not_sent => self.remember_edit = null,
-    }
+fn reserveConfigure(self: *Self, intent: []const u8, remember: enum { none, chat, slash_effort }) !overview_view.IntentAdmission {
+    var reservation: @import("configure_outcome.zig").Intent = .{ .text = intent };
+    if (remember != .none and self.app_hooks.preferences != null) if (self.line.provider) |connection| {
+        reservation.remember = .{ .connection = connection, .revision = self.preferencesRevision(), .also_default_effort = remember == .slash_effort };
+    };
+    return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = reservation } });
 }
 
 fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcome) !void {
     if (self.info_effect != .configure) return;
-    if (self.remember_edit) |edit| if (edit.acknowledgement == .awaiting) self.acknowledgeRememberEdit(outcome);
     _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = outcome } } });
     self.info_effect = info_save.step(self.info_effect, .{ .edit_done = switch (outcome) {
         .accepted => .saved,
@@ -719,8 +692,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             try frontend.infoMaySave();
             const held = try edit.copiedInto(&frontend.info_bytes);
             var intent_buffer: [1024]u8 = undefined;
-            if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held)) != .admitted) return error.Busy;
-            frontend.beginRememberEdit(held == .model or held == .effort);
+            if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held), if (held == .model or held == .effort) .chat else .none) != .admitted) return error.Busy;
             frontend.info_edit = held;
             frontend.info_effect = info_save.step(frontend.info_effect, .{ .started = .edit });
         }
@@ -2148,6 +2120,9 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
             };
         }
     }
+    self.settleConfigureObservations(reader) catch |err| {
+        if (skills_error == null) skills_error = err;
+    };
     var admission = self.submission.join();
     self.followAdmission(admission) catch |err| {
         admission = .{ .failed = .{ .err = err } };
@@ -3535,11 +3510,11 @@ fn runLine(self: *Self) !void {
             self.notice = Say.attention("Busy; try again shortly.");
             return;
         }
-        if (try self.reserveConfigure(intent) != .admitted) {
+        const remember = slash_commands.parse(text).command.name == .effort;
+        if (try self.reserveConfigure(intent, if (remember) .slash_effort else .none) != .admitted) {
             self.notice = Say.attention("Configure not admitted; use /requests or exit for details.");
             return;
         }
-        self.beginRememberEdit(slash_commands.parse(text).command.name == .effort);
         self.info_effect = info_save.step(self.info_effect, .{ .started = .edit });
     }
     const held = self.upgradeHeld();
@@ -3743,6 +3718,7 @@ fn settleReader(self: *Self) !void {
     } else if (panel_copy) {
         self.info_effect = info_save.step(self.info_effect, .{ .worker_done = .{ .kind = .copy, .ok = end == .complete and self.job.result.copied == .clipboard } });
     }
+    try self.settleConfigureObservations(end);
     if (end != .complete and (phase == .message or phase == .tool)) self.expansion.reading = null;
     if (end == .failed and (phase == .activity or phase == .permission) and (self.job.opening or self.job.open_status or self.job.watch_status))
         self.app_info.capture(.failed);
@@ -4073,24 +4049,20 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
             if (self.job.result.hint) |hint| self.hint = hint;
         };
     }
-    if (phase == .inspection and self.inspection.kind == .requests) {
-        if (self.job.result.configure_resolved_count != 0) {
-            self.info_effect = info_save.step(self.info_effect, .receipt_observed);
-            self.inspection.status_requested = true;
-            self.poll_at = 0;
-        }
-        for (self.job.result.configure_resolved[0..self.job.result.configure_resolved_count]) |resolved| {
-            if (self.remember_edit) |pending| if (pending.acknowledgement == .uncertain) {
-                const original = pending.acknowledgement.uncertain;
-                if (std.mem.eql(u8, &original.key, &resolved.original.key) and original.store.eql(resolved.original.store.slice())) {
-                    self.acknowledgeRememberEdit(if (resolved.accepted) .{ .accepted = resolved.revision } else .rejected);
-                }
-            };
-            _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = resolved } });
-            self.app_info.clearUnconfirmed(resolved.original);
-        }
-    }
     if (observed) |read| try self.lender.observed(self.lender.context, read.snapshot, read.opening);
+}
+
+fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
+    if (end == .absent or self.reading.phase != .inspection or self.job.inspection_kind != .requests) return;
+    const resolved = self.job.result.configure_resolved[0..self.job.result.configure_resolved_count];
+    if (resolved.len == 0) return;
+    self.info_effect = info_save.step(self.info_effect, .receipt_observed);
+    self.inspection.status_requested = true;
+    self.poll_at = 0;
+    for (resolved) |receipt| {
+        _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = receipt } });
+        self.app_info.clearUnconfirmed(receipt.original);
+    }
 }
 
 test "feed reads wait for a measured viewport before the optional title" {
@@ -4255,16 +4227,6 @@ fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.inspection.status == null) return;
     if (self.job.result.status) {
         self.inspection.status = @intFromBool(self.job.status_taken == &self.inspection.sessions[1]);
-        if (self.remember_edit) |edit| if (edit.acknowledgement == .confirmed) {
-            const status = &self.inspection.sessions[self.inspection.status.?];
-            const revision = edit.acknowledgement.confirmed;
-            if (status.revision >= revision) self.remember_edit = null;
-            if (status.revision == revision and status.provider.eql(edit.connection)) self.rememberConfirmed(edit.defaults_revision, null, .{
-                .connection = status.provider,
-                .model = status.model,
-                .effort = status.effort,
-            });
-        };
     }
     if (self.job.open_status) {
         self.inspection.status_requested = false;
@@ -11070,6 +11032,85 @@ test "chat info typed configure completion never parses a slash line and retains
             try std.testing.expect(std.mem.indexOf(u8, bytes[0..count], "Configuration not confirmed") != null);
         }
     }
+}
+
+test "confirmed model edits are remembered before any status frame, including on departure" {
+    const wire = @import("testing/fake_host.zig");
+    const Host = struct {
+        pub fn answer(_: *@This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            const request = try wire.readRequest(fd, &buffer) orelse return;
+            if (!request.is("/v1/inspect-session")) return error.UnexpectedRequest;
+            wire.respond(fd, "200 OK", "application/json", "", idleCurrentForTest);
+        }
+    };
+    const Test = struct {
+        overview: overview_view.State = undefined,
+        remembered: ?@import("configure_outcome.zig").Confirmed = null,
+
+        fn revision(_: *anyopaque) !u64 {
+            return 14;
+        }
+        fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+            const fixture: *@This() = @ptrCast(@alignCast(raw));
+            const effects = try overview_view.step(&fixture.overview, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
+            if (effects.remember_chat) |confirmed| {
+                try std.testing.expect(fixture.remembered == null);
+                fixture.remembered = confirmed;
+            }
+            return effects.intent_admission;
+        }
+        fn firstMessage(_: *anyopaque, _: u64, _: ?[]const u8, _: Submission.Choice) !void {
+            return error.UnexpectedMessage;
+        }
+        fn configure(_: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
+            try std.testing.expectEqualStrings("gpt-5.5", attempt.edit.model);
+            return .{ .accepted = .{ .store = try .from(store), .choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high } } };
+        }
+        pub fn run(fixture: *@This(), _: *Host, dir: std.Io.Dir, store: []const u8) !void {
+            for ([_]bool{ true, false }) |departing| {
+                try fixture.overview.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
+                defer fixture.overview.deinit();
+                const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
+                defer held.destroy();
+                const self = &held.self;
+                self.store = store;
+                self.files.inspection = try dir.createFile(std.testing.io, "configure-view", .{ .read = true });
+                defer self.files.inspection.close(std.testing.io);
+                self.files.scratch = try dir.createFile(std.testing.io, "configure-facts", .{ .read = true });
+                defer self.files.scratch.close(std.testing.io);
+                try captureInfo(held, "Existing chat");
+                self.line.provider = .parse("codex");
+                self.app_hooks.context = fixture;
+                self.app_hooks.configure = configure;
+                self.app_hooks.preferences = .{ .revision = revision, .remember = firstMessage };
+                self.lender.context = fixture;
+                self.lender.step = step;
+                const backend = self.infoBackend();
+                try backend.configure(backend.context, .{ .model = "gpt-5.5" });
+                try self.startQueuedCommand();
+                try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), self, struct {
+                    fn done(frontend: *Self) !bool {
+                        return frontend.reader.completed();
+                    }
+                }.done);
+                if (departing) {
+                    self.stop();
+                    try std.testing.expect(try self.settleDeparture(.detached, {}).end == .detached);
+                } else try self.settleReader();
+                const confirmed = fixture.remembered orelse return error.MissingConfirmedChoice;
+                try std.testing.expectEqual(@as(?u64, 14), confirmed.revision);
+                try std.testing.expectEqualStrings(store, confirmed.accepted.store.slice());
+                try std.testing.expectEqualStrings("codex", confirmed.accepted.choice.connection.slice());
+                try std.testing.expectEqualStrings("gpt-5.5", confirmed.accepted.choice.model.slice());
+                try std.testing.expect(confirmed.accepted.choice.effort == .high and !confirmed.also_default_effort);
+                fixture.remembered = null;
+            }
+        }
+    };
+    var host: Host = .{};
+    var fixture: Test = .{};
+    try wire.withHost(&host, &fixture);
 }
 
 test "chat info retains Session detach keys with full-page and standalone choices and preserves the hidden draft" {

@@ -2593,7 +2593,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     if (observed) |outcome| {
         const key: [36]u8 = saved.key.slice()[0..36].*;
         outcome.* = if (reply.answer) |answer| switch (answer.result) {
-            .accepted => |admission| .{ .accepted = admission.configure.revision },
+            .accepted => |admission| .{ .accepted = if (admission.configure.choice) |choice| .{ .store = saved.store, .choice = choice } else null },
             .rejected => .rejected,
             .conflict => .{ .unconfirmed = .{ .key = key, .store = saved.store } },
         } else |_| .{ .unconfirmed = .{ .key = key, .store = saved.store } };
@@ -2948,7 +2948,7 @@ fn infoConfiguration(store: []const u8, session: []const u8, edit: *const ChatIn
     return input;
 }
 
-pub fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8) !void {
+fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8) !void {
     return sessionCommandWithOutcome(init, read, destination, reference, input_buffer, null);
 }
 
@@ -2998,8 +2998,7 @@ fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, d
             var arguments: [live_capacity][]const u8 = undefined;
             const spelled = liveArguments(command.name, argument, &arguments) catch
                 return std.Io.File.stdout().writeStreamingAll(init.io, typed_usage);
-            const accepted = try liveConfigure(init, requests_context, live, spelled, typed_usage, observed);
-            if (accepted and command.name == .effort and spelled.len == 2) try saveEffortDefault(init, spelled[1]);
+            _ = try liveConfigure(init, requests_context, live, spelled, typed_usage, observed);
         },
         else => return error.UnknownArgument,
     }
@@ -3180,28 +3179,6 @@ test "a live Session refuses a stdin schema or stdin instructions and applies no
         const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
         try std.testing.expectEqualStrings(live_stdin_notice, printed);
     }
-}
-
-fn saveEffortDefault(init: std.process.Init, level: []const u8) !void {
-    const edit: preferences.Edit = .{ .reasoning_effort = if (std.mem.eql(u8, level, "default")) .clear else .{
-        .set = std.meta.stringToEnum(model_capability.ReasoningEffort, level) orelse return,
-    } };
-    const home = init.environ_map.get("HOME") orelse {
-        stderr.diagnostic("rui: /effort changed this Session only; saving it for new Sessions needs an absolute HOME.\n", .{});
-        return;
-    };
-    const readiness: preferences.Readinesses = .initFill(.configured);
-    _ = preferences.update(home, edit, &readiness) catch |err| {
-        const said = preferences.failure(err);
-        if (said.saved) {
-            stderr.diagnostic("rui: /effort saved for new Sessions; {s}.\n", .{said.reason.?});
-        } else stderr.diagnostic("rui: /effort changed this Session only; not saved for new Sessions ({s}).\n", .{said.reason orelse @tagName(caller_error.of(preferenceFailure(err)))});
-        return;
-    };
-    try std.Io.File.stdout().writeStreamingAll(init.io, if (edit.reasoning_effort == .clear)
-        "Rui: New Sessions start at their model's default effort.\n"
-    else
-        "Rui: New Sessions start at this effort when their model offers it.\n");
 }
 
 const setup_capacity = cli_args.live_setup.tokenCapacity();

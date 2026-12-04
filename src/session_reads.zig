@@ -1073,7 +1073,7 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
         if (response == .failure and response.failure.err() == error.CanonicalStoreFailure) return task.requests().failRead(response.failure);
         switch (configureObservation(response, original, selected.store_identity.slice(), job.session)) {
             .accepted, .rejected => |verdict| {
-                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted, .revision = if (verdict == .accepted) response.observation.facts.revision else null };
+                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted, .choice = if (verdict == .accepted) response.observation.facts.choice else null };
                 job.result.configure_resolved_count += 1;
             },
             .absent => {},

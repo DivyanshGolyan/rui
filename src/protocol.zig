@@ -2620,15 +2620,51 @@ pub const parts_reference_shape = .{ "{\"type\":\"parts\",\"bytes\":\"", Hole.de
 
 pub const creation_configuration_shape = .{ ",\"configuration\":{\"connection\":\"", Hole{ .text = connection.max_name_bytes }, "\",\"model\":", Hole{ .string = max_model_bytes }, ",\"reasoning_effort\":", Hole{ .optional_tag = ReasoningEffort }, ",\"workspace\":", Hole{ .string = max_workspace_bytes }, ",\"tools\":", Hole{ .json = @import("creation_receipt_wire.zig").NamesJson }, ",\"loaded_tools\":", Hole{ .json = @import("creation_receipt_wire.zig").NamesJson }, ",\"permission_mode\":\"", Hole{ .tag = cli_value.PermissionMode }, "\",\"compaction_trigger\":", Hole.optional_id, "}" };
 
+pub const ChatChoiceJson = struct {
+    value: @import("chat_choice.zig").Choice,
+
+    pub const openapi_name = "ChatChoice";
+    pub const json_shape = .{ "{\"connection\":\"", Hole{ .text = connection.max_name_bytes }, "\",\"model\":", Hole{ .string = max_model_bytes }, ",\"effort\":", Hole{ .optional_tag = ReasoningEffort }, "}" };
+    pub const max_json_bytes = shapeBytes(json_shape);
+
+    pub fn writeJson(self: *const ChatChoiceJson, out: *std.Io.Writer) !void {
+        try writeShape(out, json_shape, .{ self.value.connection.slice(), self.value.model.slice(), self.value.effort });
+    }
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !ChatChoiceJson {
+        const field = @import("wire_field.zig");
+        const Wire = struct {
+            connection: field.JsonString(connection.max_name_bytes),
+            model: field.JsonString(max_model_bytes),
+            effort: ?field.JsonEnum(ReasoningEffort),
+        };
+        var strict = options;
+        strict.ignore_unknown_fields = false;
+        const wire = try std.json.innerParse(Wire, allocator, source, strict);
+        if (!model_capability.validModelSyntax(wire.model.slice())) return error.InvalidCharacter;
+        return .{ .value = .{
+            .connection = connection.Name.parse(wire.connection.slice()) orelse return error.InvalidCharacter,
+            .model = wire.model.value,
+            .effort = if (wire.effort) |effort| effort.value else null,
+        } };
+    }
+
+    pub const member = .{ ",\"choice\":", Hole{ .json = ChatChoiceJson } };
+};
+
 pub const configuration_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.configure).reply_type ++ "\",\"answer\":{\"status\":";
     const execution = "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
-    pub const accepted = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"revision\":\"", Hole.decimal, "\",\"created\":", Hole.boolean, execution };
-    pub const accepted_create = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"revision\":\"", Hole.decimal, "\",\"created\":", Hole.boolean } ++ creation_configuration_shape ++ .{execution};
-    pub const accepted_skills = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"revision\":\"", Hole.decimal, "\",\"created\":false,\"skills\":\"", Hole{ .tag = SkillsReloadStatus }, "\"" ++ execution };
+    const accepted_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"revision\":\"", Hole.decimal };
+    const created = .{ "\",\"created\":", Hole.boolean };
+    const addressed = .{"\",\"created\":false"};
+    pub const accepted = accepted_head ++ created ++ .{execution};
+    pub const accepted_create = accepted_head ++ created ++ creation_configuration_shape ++ .{execution};
+    pub const accepted_skills = accepted_head ++ addressed ++ .{ ",\"skills\":\"", Hole{ .tag = SkillsReloadStatus }, "\"" ++ execution };
+    pub const accepted_choice = accepted_head ++ addressed ++ ChatChoiceJson.member ++ .{execution};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = ConfigurationRejection }, "\",\"message\":", Hole{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }, ",\"missing\":", Hole{ .optional_json = @import("required_settings.zig").Missing }, execution };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"" ++ execution };
-    pub const max_bytes = maxShapeBytes(.{ accepted, accepted_create, accepted_skills, rejected, conflict });
+    pub const max_bytes = maxShapeBytes(.{ accepted, accepted_create, accepted_skills, accepted_choice, rejected, conflict });
 };
 
 pub const message_reply = struct {
@@ -2760,7 +2796,9 @@ pub const command_observation_reply = struct {
         return .{ shape[0], shape[1], shape[2], shape[3], shape[4] ++ @tagName(status) ++ shape[6], shape[7] };
     }
     pub const code = .{ ",\"code\":", Hole{ .string = max_code_bytes } };
-    pub const revision = .{ ",\"revision\":\"", Hole.decimal, "\",\"created\":", Hole.boolean };
+    const revision_head = .{ ",\"revision\":\"", Hole.decimal };
+    pub const revision = revision_head ++ .{ "\",\"created\":", Hole.boolean };
+    pub const revision_with_choice = revision_head ++ .{"\",\"created\":false"} ++ ChatChoiceJson.member;
     pub const input = .{ ",\"input\":", Hole{ .json = MessageInputJson } };
     pub const state = .{ ",\"state\":\"", Hole{ .tag = MessageRequestState }, "\"" };
     pub const queue = .{ ",\"queue\":{\"admission\":\"", Hole.decimal, "\",\"admitted_at\":\"", Hole.decimal, "\"}" };

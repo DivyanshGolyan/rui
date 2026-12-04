@@ -837,6 +837,10 @@ fn defaultsRevision(raw: *anyopaque) !u64 {
 
 fn rememberConfirmed(raw: *anyopaque, revision: u64, store: ?[]const u8, choice: @import("SessionSubmission.zig").Choice) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    try self.publishRememberedChat(revision, store, choice, .chat);
+}
+
+fn publishRememberedChat(self: *Self, revision: u64, store: ?[]const u8, choice: @import("chat_choice.zig").Choice, remember: preferences.Remember) !void {
     const identity = if (store) |canonical|
         try protocol.Bounded(protocol.max_store_bytes).from(canonical)
     else
@@ -846,7 +850,7 @@ fn rememberConfirmed(raw: *anyopaque, revision: u64, store: ?[]const u8, choice:
         .connection = choice.connection,
         .model = choice.model,
         .effort = choice.effort,
-    })) return;
+    }, remember)) return;
     const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
     std.debug.assert(next == null);
 }
@@ -1615,6 +1619,17 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
 
 /// Runs what the view asked for: queues the reads and writes, and runs host_link's line effects.
 fn runEffects(self: *Self, effects: view.Effects) !EventResult {
+    if (effects.remember_chat) |remember| {
+        const saved = if (remember.revision) |revision| self.publishRememberedChat(revision, remember.accepted.store.slice(), remember.accepted.choice, if (remember.also_default_effort) .chat_and_default_effort else .chat) else error.InvalidPreferences;
+        saved catch {
+            if (self.state.left) {
+                stderr.diagnostic("rui: Chat settings confirmed; could not remember them for New chat.\n", .{});
+            } else {
+                const next = try self.event(.{ .remember_chat_failed = remember.revision == null });
+                std.debug.assert(next == null);
+            }
+        };
+    }
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
@@ -5336,7 +5351,7 @@ test "pending model discovery yields to queued Session work and list reads" {
     Stub.requests = 0;
     Stub.overtook = false;
     const overview = rig.overview;
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
     try overview.dispatch(.all);
     try rig.answered();
@@ -5371,22 +5386,22 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
     const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } };
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 1), Stub.requests);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 2), Stub.requests);
     try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
@@ -5412,7 +5427,7 @@ test "model refresh worker installs a successful reply" {
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
     try overview.dispatch(.all);
     try rig.answered();
@@ -6529,7 +6544,7 @@ test "App settings typed saves own their strings and settle through the Overview
         .effort = .high,
     };
     const original_revision = (try preferences.load(home)).defaults_revision;
-    try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed));
+    try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed, .chat));
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
     defer rig.close();
@@ -6560,7 +6575,7 @@ test "App settings typed saves own their strings and settle through the Overview
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
     const page = &overview.root.settings_page;
-    try std.testing.expect(try preferences.rememberChat(home, saved.defaults_revision, confirmed));
+    try std.testing.expect(try preferences.rememberChat(home, saved.defaults_revision, confirmed, .chat));
     page.select(.notifications);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
@@ -8312,7 +8327,7 @@ const EmptySessionOwner = struct {
         }
         row.revision += 1;
         configurations += 1;
-        return .{ .accepted = row.revision };
+        return .{ .accepted = null };
     }
 
     fn frontend(self: *EmptySessionOwner) *SessionFrontend {

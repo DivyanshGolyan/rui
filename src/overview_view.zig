@@ -1,4 +1,5 @@
 const std = @import("std");
+const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
 const session_class = @import("session_class.zig");
 const Bounded = @import("bounded.zig").Bounded;
@@ -433,6 +434,7 @@ pub const Event = union(enum) {
     model_refresh: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer },
 
     defaults_saved: ?Default,
+    remember_chat_failed: bool,
     startup_model_picked: Default,
     composer_admitted: Reference,
     signed_in: SignedIn,
@@ -590,11 +592,11 @@ fn unknownConfigure(request: *const Request, reference: Reference) bool {
         std.mem.eql(u8, &request.session.?, &reference) and request.text.len == 36;
 }
 
-fn originalOf(request: *const Request) @import("configure_outcome.zig").Original {
+fn originalOf(request: *const Request) configure_outcome.Original {
     return .{ .key = request.text.slice()[0..36].*, .store = request.configure_store };
 }
 
-pub fn unknownConfigureKeys(state: *const State, reference: Reference, out_keys: *[max_requests]@import("configure_outcome.zig").Original) usize {
+pub fn unknownConfigureKeys(state: *const State, reference: Reference, out_keys: *[max_requests]configure_outcome.Original) usize {
     var count: usize = 0;
     for (state.requests[0..state.request_count]) |*request| {
         if (!unknownConfigure(request, reference)) continue;
@@ -642,7 +644,7 @@ pub fn models(state: *const State) ModelsView {
     };
 }
 
-pub fn latestUnknownConfigure(state: *const State, reference: Reference) ?@import("configure_outcome.zig").Original {
+pub fn latestUnknownConfigure(state: *const State, reference: Reference) ?configure_outcome.Original {
     var at = state.request_count;
     while (at > 0) {
         at -= 1;
@@ -1114,9 +1116,9 @@ pub const ConversationInput = union(enum) {
     unarchive,
     pin: bool,
     configure: union(enum) {
-        reserve: []const u8,
-        completed: struct { outcome: @import("configure_outcome.zig").Outcome, connection: ?@import("connection.zig").Name = null },
-        observed: @import("configure_outcome.zig").Resolved,
+        reserve: configure_outcome.Intent,
+        completed: struct { outcome: configure_outcome.Outcome, connection: ?@import("connection.zig").Name = null },
+        observed: configure_outcome.Resolved,
     },
     /// The chat's scan that carried host_link's ticket ended: `read` when it landed.
     chat_read: struct { ticket: host_link.Ticket, read: bool },
@@ -1287,6 +1289,7 @@ pub const IntentAdmission = enum { admitted, refused };
 pub const Effects = struct {
     browse_open: bool = false,
     intent_admission: IntentAdmission = .refused,
+    remember_chat: ?configure_outcome.Confirmed = null,
     items: [8]Effect = undefined,
     len: usize = 0,
 
@@ -1341,6 +1344,7 @@ pub const Request = struct {
     configure_store: Bounded(@import("store_path.zig").max_bytes) = .{},
     configure_connection: ?@import("connection.zig").Name = null,
     configure_superseded: bool = false,
+    configure_remember: ?configure_outcome.Remember = null,
 };
 
 pub const Notice = struct {
@@ -2278,15 +2282,20 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .pin => |pinned| pinIntent(state, .{ .reference = input.reference, .pinned = pinned }, &effects),
                 .configure => |configure_event| switch (configure_event) {
                     .reserve => |intent| {
-                        if (intent.len <= max_configure_intent_bytes and std.unicode.utf8ValidateSlice(intent) and state.pendingAt(.configure, input.reference) == null and state.request(.configure, input.reference)) {
-                            state.requests[state.request_count - 1].configure_intent.set(intent) catch unreachable;
+                        if (intent.text.len <= max_configure_intent_bytes and std.unicode.utf8ValidateSlice(intent.text) and state.pendingAt(.configure, input.reference) == null and state.request(.configure, input.reference)) {
+                            const request = &state.requests[state.request_count - 1];
+                            request.configure_intent.set(intent.text) catch unreachable;
+                            request.configure_remember = intent.remember;
                             effects.intent_admission = .admitted;
                         }
                     },
                     .completed => |completion| {
                         if (state.pendingAt(.configure, input.reference)) |at| {
                             switch (completion.outcome) {
-                                .accepted => {
+                                .accepted => |accepted| {
+                                    if (accepted) |receipt| if (state.requests[at].configure_remember) |remember| {
+                                        effects.remember_chat = remember.confirmed(receipt);
+                                    };
                                     if (completion.connection != null) supersedeOlderConfigure(state, input.reference, at);
                                     settleConfigureModels(state, &effects, completion.connection);
                                     state.answer(at, .done, "");
@@ -2306,6 +2315,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                             if (request.kind != .configure or request.status != .unknown or request.session == null or
                                 !std.mem.eql(u8, &request.session.?, &input.reference) or !request.text.eql(&original.key) or
                                 !request.configure_store.eql(original.store.slice())) continue;
+                            if (resolved.accepted) if (resolved.choice) |choice| if (request.configure_remember) |remember| {
+                                effects.remember_chat = remember.confirmed(.{ .store = original.store, .choice = choice });
+                            };
                             if (resolved.accepted and request.configure_connection != null and !request.configure_superseded) {
                                 supersedeOlderConfigure(state, input.reference, at);
                                 settleConfigureModels(state, &effects, request.configure_connection);
@@ -2470,6 +2482,10 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 if (admitHostRequest(state)) effects.add(.{ .compose = picked });
             };
         },
+        .remember_chat_failed => |reading_preferences| state.say(.attention, "Chat settings confirmed · Could not {s}", .{if (reading_preferences)
+            "read New chat preferences"
+        else
+            "remember them for New chat"}),
         .defaults_saved => |saved| {
             if (saved) |binding| state.default = binding;
         },
@@ -5931,12 +5947,12 @@ test "SUI-135 Configure ledger retains each unknown through later edits and Sess
     for ([_]bool{ false, true }) |second_unknown| {
         var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
         defer state.deinit();
-        const first = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort medium" } } } });
+        const first = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort medium" } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, first.intent_admission);
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = a, .store = store } } } } } } });
-        const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort high" } } } });
+        const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort high" } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
-        const second: @import("configure_outcome.zig").Outcome = if (second_unknown) .{ .unconfirmed = .{ .key = b, .store = store } } else .{ .accepted = null };
+        const second: configure_outcome.Outcome = if (second_unknown) .{ .unconfirmed = .{ .key = b, .store = store } } else .{ .accepted = null };
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = second } } } } });
         _ = try step(&state, .{ .conversation = null });
         _ = try step(&state, .{ .conversation = ref });
@@ -5970,37 +5986,48 @@ test "SUI-135 Configure ledger capacity is released only by the matching observe
         var key: [36]u8 = "01234567-89ab-4cde-8012-0123456789a0".*;
         key[35] = '0' + @as(u8, @intCast(at));
         if (at == 0) first = key;
-        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: high" } } } });
+        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: high" } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = key, .store = store } } } } } } });
     }
-    const refused = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: low" } } } });
+    const refused = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: low" } } } } });
     try std.testing.expectEqual(IntentAdmission.refused, refused.intent_admission);
     const unrelated: [36]u8 = "01234567-89ab-4cde-8012-0123456789af".*;
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = unrelated, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests), state.request_count);
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = first, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests - 1), state.request_count);
-    const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: low" } } } });
+    const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: low" } } } } });
     try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
 }
 
 test "SUI-135 identical Configure keys in different Stores retire independently" {
     const ref = "k7m2qx".*;
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
-    const Original = @import("configure_outcome.zig").Original;
+    const Original = configure_outcome.Original;
     const a: Original = .{ .key = key, .store = try .from("/store-a") };
     const b: Original = .{ .key = key, .store = try .from("/store-b") };
     var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
     defer state.deinit();
-    for ([_]Original{ a, b }) |original| {
-        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: medium" } } } });
+    const provider = connection.Name.parse("codex").?;
+    for ([_]Original{ a, b }, 7..) |original, revision| {
+        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: medium", .remember = .{ .connection = provider, .revision = revision } } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original } } } } } });
     }
     var snapshot: [max_requests]Original = undefined;
     try std.testing.expectEqual(@as(usize, 2), unknownConfigureKeys(&state, ref, &snapshot));
-    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = b, .accepted = true } } } } });
+    _ = try step(&state, .{ .conversation = null });
+    _ = try step(&state, .{ .conversation = ref });
+    const recovered: configure_outcome.Resolved = .{ .original = b, .accepted = true, .choice = .{ .connection = provider, .model = try .from("gpt-5.5"), .effort = .medium } };
+    const wrong_session = try step(&state, .{ .conversed = .{ .reference = "a1b2c3".*, .work = .idle, .input = .{ .configure = .{ .observed = recovered } } } });
+    try std.testing.expect(wrong_session.remember_chat == null);
+    const observed = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = recovered } } } });
+    const confirmed = observed.remember_chat orelse return error.MissingConfirmedChoice;
+    try std.testing.expectEqual(@as(?u64, 8), confirmed.revision);
+    try std.testing.expect(confirmed.accepted.store.eql("/store-b") and confirmed.accepted.choice.model.eql("gpt-5.5") and confirmed.accepted.choice.effort == .medium);
+    const replay = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = recovered } } } });
+    try std.testing.expect(replay.remember_chat == null);
     try std.testing.expectEqual(@as(usize, 1), state.request_count);
     try std.testing.expect(state.requests[0].text.eql(&key));
     try std.testing.expect(state.requests[0].configure_store.eql("/store-a"));
@@ -11945,7 +11972,7 @@ test "an accepted account move waits for a scheduler opportunity" {
     defer state.deinit();
     _ = try step(&state, .{ .open = "models".* });
     _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-    _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "edit" } } } });
+    _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "edit" } } } } });
     try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("work").? } } } } }));
     try std.testing.expect(state.modelRefreshOpportunity(0, true) == null);
     const work = state.modelRefreshOpportunity(1, false).?;
@@ -11955,16 +11982,16 @@ test "an accepted account move waits for a scheduler opportunity" {
 
 test "Configure settlement refreshes only the current accepted account move once" {
     const Name = @import("connection.zig").Name;
-    const original: @import("configure_outcome.zig").Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
+    const original: configure_outcome.Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
     for ([_]bool{ false, true }) |accepted| for ([_]bool{ false, true }) |superseded| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
         defer state.deinit();
         _ = try step(&state, .{ .open = "models".* });
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
         _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original }, .connection = Name.parse("work").? } } } } });
         if (superseded) {
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "newer account" } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "newer account" } } } } });
             _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = Name.parse("work").? } } } } });
             _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "current\n" } } }}) } });
         }
@@ -11977,7 +12004,7 @@ test "Configure settlement refreshes only the current accepted account move once
 
 test "recovered account moves supersede only older accepted moves of the same Session" {
     const Name = @import("connection.zig").Name;
-    const Original = @import("configure_outcome.zig").Original;
+    const Original = configure_outcome.Original;
     const a: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
     const b: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ac".*, .store = try .from("/store") };
     for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |second_accepted| for ([_]bool{ false, true }) |other_session| {
@@ -11987,7 +12014,7 @@ test "recovered account moves supersede only older accepted moves of the same Se
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
         const second: Reference = if (other_session) "second".* else "models".*;
         for ([_]struct { reference: Reference, original: Original, name: []const u8 }{ .{ .reference = "models".*, .original = a, .name = "alpha" }, .{ .reference = second, .original = b, .name = "beta" } }) |item| {
-            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
             _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = item.original }, .connection = Name.parse(item.name).? } } } } });
         }
         const first_event: Event = .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = a, .accepted = true } } } } };
@@ -12013,11 +12040,11 @@ test "refresh completion retains the last menu for stale host, move, and timeout
         state.read_instance = host;
         _ = try step(&state, .{ .open = "models".* });
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "edit" } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "edit" } } } } });
         _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("work").? } } } } });
         const work = state.modelRefreshOpportunity(0, false).?;
         if (scenario == .move) {
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "new edit" } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "new edit" } } } } });
             _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("other").? } } } } });
         }
         _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
