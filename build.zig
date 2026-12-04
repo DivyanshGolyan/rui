@@ -50,6 +50,9 @@ pub fn build(b: *std.Build) void {
     }
     const pinned_transport = product.addPinnedTransport(b, target);
     product.addDependencyCacheSeed(b, target, pinned_transport);
+    const host_profile = product.addHostServeProfile(b, target, pinned_transport);
+    const host_profile_step = b.step("host-serve-profile", "Compile the isolated Host runtime for boundary measurements");
+    host_profile_step.dependOn(&b.addInstallBinFile(host_profile.getEmittedBin(), "host-serve-profile.o").step);
 
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
     const rui = if (test_pauses) product.addPauseRui(b, target, optimize, "rui", pinned_transport) else product.addRui(b, target, optimize, "rui", pinned_transport);

@@ -164,6 +164,19 @@ pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?
     return withX86Backend(core, true);
 }
 
+pub fn addHostServeProfile(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTransport) *std.Build.Step.Compile {
+    const core = b.addObject(.{
+        .name = "host-serve-profile",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/host_serve_profile.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false, .ReleaseSafe);
+    return withX86Backend(core, target.result.os.tag == .linux and target.result.cpu.arch == .x86_64);
+}
+
 pub fn linkPrActor(
     b: *std.Build,
     core: *std.Build.Step.Compile,
