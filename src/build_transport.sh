@@ -118,7 +118,7 @@ if [ -n "$openssl_destdir" ]; then
     PATH="$hidden_root/compiler:$PATH"
     release_date=$(sed -n 's/^RELEASE_DATE="\([^"]*\)"$/\1/p' "$openssl_source/VERSION.dat")
     test -n "$release_date"
-    SOURCE_DATE_EPOCH=$(LC_ALL=C date -u -d "$release_date" +%s)
+    SOURCE_DATE_EPOCH=$(LC_ALL=C perl -MTime::Piece -e 'print Time::Piece->strptime($ARGV[0], "%d %b %Y")->epoch' "$release_date")
     export SOURCE_DATE_EPOCH
 fi
 
