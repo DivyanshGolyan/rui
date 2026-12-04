@@ -23,7 +23,8 @@ A refused replacement is reported but does not fail an otherwise successful logi
 
 The overview caches no last-seen list.
 Search is not designed yet.
-vxfw sends each mouse event only to the widget under the pointer, so `overview_view.Carry` alone owns the carry gesture.
+`overview_view.Carry` owns archive and restore gestures through ordinary pointer routing.
+The sidebar width preference belongs to the current terminal run and applies across chats.
 Quietness is never stored or on the wire.
 The Host serves the work state and valid actions, never a second copy of the standing; a reader outside Zig derives it from the [Session work](inspection.md#work-state-and-wait-conditions) table.
 The creator tree replaced needs-you groups (#1609).
