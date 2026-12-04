@@ -12,7 +12,7 @@ Code and tests own admission and Session configuration; this file keeps only dec
 | Reference | Complete value that addresses an object. |
 | ID | Host-assigned identity of a durable object. |
 | Idempotency key | Identifies a submission across retries so its original committed answer can be recovered. It does not promise exactly-once external effects. |
-| Label | Never an address or model input; selects no work; two Sessions may share one. |
+| Label | Selects no work. |
 
 ### Naming and configuring a Session
 
@@ -23,10 +23,6 @@ To use another wire format, create a new Session: V1 has no fork, history transf
 `parent` is a Session ID relation, never a revisioned setting (D178).
 Message admission validates the command and immutable content without provider I/O; acceptance guarantees valid canonical Conversation input if later selected.
 No separate creation, reservation, attachment or must-be-new operation is selected.
-
-### Retrying a failed Session
-
-A configuration edit alone can leave the retry offer usable.
 
 ### Recovering a submission after a lost reply
 

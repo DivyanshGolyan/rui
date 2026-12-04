@@ -281,6 +281,19 @@ def host_socket_unlink_violations(root=ROOT):
     return found
 
 
+QUIC_WORDS = re.compile(r"(?<![A-Za-z0-9])(?:quic|msquic|ngtcp2|nghttp3|http/?3)(?![A-Za-z0-9])", re.I)
+
+
+def quic_violations(root=ROOT):
+    files = [root / "build.zig", root / "build.zig.zon", *sorted((root / "build").rglob("*"))]
+    found = []
+    for file in (f for f in files if f.is_file()):
+        match = QUIC_WORDS.search(file.read_text())
+        if match:
+            found.append(f"{file.relative_to(root).as_posix()}: mentions {match.group()}; HTTP/3 and QUIC are absent from the build")
+    return found
+
+
 def mac_path(path):
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in MAC_PATHS)
 
@@ -422,7 +435,7 @@ def main():
     builds = [(path.relative_to(ROOT).as_posix(), path.read_text()) for path in build_files.files()]
     messages = ([message for name, source in builds if not mac_path(name) for message in build_violations(source, name)]
                 + violations(sites()) + bind_violations(bind_sites()) + flag_violations() + self_executable_violations()
-                + host_socket_unlink_violations()
+                + host_socket_unlink_violations() + quic_violations()
                 + [message for folder in ("integration", "qualification")
                    for path in sorted((ROOT / "tests" / folder).rglob("*.py"))
                    for message in pty_close_violations(path.read_text(), path.relative_to(ROOT).as_posix())])

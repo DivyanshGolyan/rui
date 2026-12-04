@@ -23,8 +23,6 @@ No separate settings store or applied-state machinery exists.
 Settings are plain data captured per invocation; each Session evolves independently and sharing a settings object creates no shared entity.
 Revisions add no provider capabilities.
 
-Only the missing-tool code is durable; the advisory message is derived from the current Host's catalog, including on replay.
-
 Configuration carries no sender, so any client that reaches the Store may relabel any Session, as it may already reconfigure it.
 
 Catalog effort support is source metadata, not account entitlement or live backend qualification.
@@ -39,7 +37,7 @@ This boundary does not define when action permission policy changes take effect;
 
 `.claude` roots, marketplaces, installation and package machinery are not read (rejected).
 Discovery reads no sibling resources and runs no script.
-Normal defaults offer and load `skill` even with no skills; an explicit restricted tool set stays authoritative.
+Normal defaults load `skill` even with no skills.
 There is no `--skill` option or `/skill` command; there is no active-skill state, body pinning, retention exception, reinjection or baseline rewriting.
 An unreadable or oversized bound skill fails a `message_agent` or `start_agent` call with nothing sent or started.
 Catalog suggestions are never a frontend filesystem reader or persistent active-skill registry.
@@ -53,9 +51,6 @@ History floors never drop an `agents_md` entry, so a captured file stays shown f
 
 ## Recording and rendering instruction updates
 
-A fresh equal instruction value is an update and records an entry (A→A).
-Matching replay adds nothing.
-The configuration revision and its instruction entry commit atomically.
 Operation admission and replay derive from canonical originating-update references and the initial baseline, never text equality or a queue/applied flag/receipt.
 
 The provider adapter owns provider- and model-specific projection, provided the request preserves instruction authority.
