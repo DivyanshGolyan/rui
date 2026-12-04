@@ -46,12 +46,12 @@ test("collection search returns one addressable page and keeps its cursor opaque
 });
 
 test("collection search exposes each non-ready status and delegates omitted filters to the Host", async () => {
-	for (const status of ["building", "restart", "unsupported"]) {
+	for (const [status, catchingUp] of [["building", true], ["building", false], ["restart", false], ["unsupported", false]] as const) {
 		let requests = 0;
 		const sessions = new Sessions({ exchange: async (_path, build) => {
 			requests++;
 			assert.deepEqual(JSON.parse(build("/store")), { ...envelope, query: "term" });
-			return Buffer.from(JSON.stringify({ ...reply, status, hits: [], next: null, catching_up: false }));
+			return Buffer.from(JSON.stringify({ ...reply, status, hits: [], next: null, catching_up: catchingUp }));
 		} });
 		assert.deepEqual(await sessions.search({ query: "term" }), { status });
 		assert.equal(requests, 1);
@@ -70,11 +70,20 @@ test("a collection search continuation cannot discard a query or filters", async
 	}
 });
 
-
 test("collection search rejects malformed Host success pages before exposing evidence", async () => {
 	const ready = { ...reply, status: "ready", hits: [hit], next: null, catching_up: false };
+	const witness = hit.witnesses[0]!;
+	const withRange = (offset: string, length: string) => {
+		const highlights = [{ offset, length }];
+		return { ...hit, highlights, witnesses: [{ ...witness, highlights }] };
+	};
 	for (const body of [null, {}, { ...ready, version: "old" }, { ...ready, type: "activity_search" },
 		{ ...ready, status: "other" }, { ...ready, status: "building" }, { ...ready, next: 42 },
+		{ ...ready, status: "restart", hits: [], catching_up: true }, { ...ready, status: "unsupported", hits: [], catching_up: true },
+		{ ...ready, hits: [{ ...hit, position: "0" }] }, { ...ready, hits: [{ ...hit, session: "iiiiii" }] },
+		{ ...ready, hits: [{ ...hit, snippet: "π xxxx" }] }, { ...ready, hits: [{ ...hit, highlights: [{ offset: "0", length: "2" }] }] },
+		{ ...ready, hits: [withRange("1", "2")] }, { ...ready, hits: [withRange("0", "1")] },
+		{ ...ready, hits: [{ ...hit, witnesses: [witness, { ...witness, highlights: [{ offset: "0", length: "1" }] }] }] },
 		{ ...ready, hits: Array(17).fill(hit) }, { ...ready, hits: [{ ...hit, witnesses: [] }] },
 		{ ...ready, hits: [{ ...hit, position: "18446744073709551616" }] },
 		{ ...ready, hits: [{ ...hit, highlights: [{ offset: "200", length: "1" }] }] },
@@ -83,4 +92,15 @@ test("collection search rejects malformed Host success pages before exposing evi
 		await assert.rejects(sessions.search({ query: "term" }), (error: unknown) =>
 			error instanceof RuiRequestError && error.code === "invalid_response");
 	}
+});
+
+test("a highlight can cover a complete multibyte character", async () => {
+	const highlights = [{ offset: "0", length: "2" }];
+	const match = { ...hit, highlights, witnesses: [{ ...hit.witnesses[0], highlights }] };
+	const sessions = new Sessions({ exchange: async () => Buffer.from(JSON.stringify({
+		...reply, status: "ready", hits: [match], next: null, catching_up: false,
+	})) });
+	const result = await sessions.search({ query: "π" });
+	assert.equal(result.status, "ready");
+	assert.deepEqual(result.hits[0]?.highlights, [{ offset: 0, length: 2 }]);
 });

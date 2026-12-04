@@ -1,5 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { RuiRequestError } from "./errors.ts";
+import { SESSION_ID } from "./follow.ts";
 import type { Link } from "./sessions.ts";
 import { WIRE_VERSION } from "./transport.ts";
 import type { components } from "./wire.ts";
@@ -73,53 +74,68 @@ function invalid(): never {
 	throw new RuiRequestError("invocation_error", "invalid_response");
 }
 
-function decimal(value: string): string {
+function record(value: unknown): Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) invalid();
+	return value as Record<string, unknown>;
+}
+
+function decimal(value: unknown): string {
 	if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,19})$/u.test(value) ||
 		(value.length === 20 && value > "18446744073709551615")) invalid();
 	return value;
 }
 
-function boundedText(value: string, max: number): boolean {
-	return typeof value === "string" && Buffer.byteLength(value) <= max;
+function boundedText(value: unknown, max: number): value is string {
+	return typeof value === "string" && Buffer.byteLength(value) <= max && !/[\uD800-\uDFFF]/u.test(value);
 }
 
-function excerpt(row: Pick<Schemas["SearchWitness"], "snippet" | "highlights">) {
+function excerpt(row: Record<string, unknown>) {
 	if (!boundedText(row.snippet, 160) || !Array.isArray(row.highlights) || row.highlights.length !== 1) invalid();
-	const highlights = row.highlights.map(range => {
-		const offset = Number(decimal(range.offset));
-		const length = Number(decimal(range.length));
-		if (length === 0 || offset + length > Buffer.byteLength(row.snippet)) invalid();
-		return { offset, length };
-	});
-	return { snippet: row.snippet, highlights };
+	const range = record(row.highlights[0]);
+	const offset = Number(decimal(range.offset));
+	const length = Number(decimal(range.length));
+	const bytes = Buffer.from(row.snippet);
+	if (length === 0 || offset + length > bytes.length || !isUtf8(bytes.subarray(offset, offset + length))) invalid();
+	return { snippet: row.snippet, highlights: [{ offset, length }] };
 }
 
-function toHit(hit: Schemas["SearchHit"]): SessionSearchHit {
-	if (!boundedText(hit.session, 6) || hit.session.length !== 6 || !kindOrder.includes(hit.kind) ||
+function toWitness(value: unknown): SessionSearchWitness {
+	const row = record(value);
+	if (row.field !== "text" && row.field !== "name" && row.field !== "description") invalid();
+	const part = row.part === null ? null : Number(decimal(row.part));
+	if (part !== null && part > 0xffffffff) invalid();
+	return { field: row.field, part, byteOffset: decimal(row.byte_offset), ...excerpt(row) };
+}
+
+function toHit(value: unknown): SessionSearchHit {
+	const hit = record(value);
+	if (typeof hit.session !== "string" || !SESSION_ID.test(hit.session) ||
+		(hit.kind !== "user" && hit.kind !== "assistant" && hit.kind !== "call") ||
 		typeof hit.archived !== "boolean" || (hit.session_label !== null && !boundedText(hit.session_label, 100)) ||
 		!Array.isArray(hit.witnesses) || hit.witnesses.length < 1 || hit.witnesses.length > 8) invalid();
+	const position = decimal(hit.position);
+	if (position === "0") invalid();
+	const witnesses = hit.witnesses.map(toWitness);
+	const first = witnesses[0]!;
+	const primary = excerpt(hit);
+	if (primary.snippet !== first.snippet || primary.highlights[0]!.offset !== first.highlights[0]!.offset ||
+		primary.highlights[0]!.length !== first.highlights[0]!.length) invalid();
 	return {
-		sessionId: hit.session, position: decimal(hit.position), ordinal: decimal(hit.ordinal), kind: hit.kind,
-		sessionLabel: hit.session_label, archived: hit.archived, ...excerpt(hit),
-		witnesses: hit.witnesses.map(witness => {
-			if (witness.field !== "text" && witness.field !== "name" && witness.field !== "description") invalid();
-			const part = witness.part === null ? null : Number(decimal(witness.part));
-			if (part !== null && part > 0xffffffff) invalid();
-			return { field: witness.field, part, byteOffset: decimal(witness.byte_offset), ...excerpt(witness) };
-		}),
+		sessionId: hit.session, position, ordinal: decimal(hit.ordinal), kind: hit.kind,
+		sessionLabel: hit.session_label, archived: hit.archived, ...primary, witnesses,
 	};
 }
 
 function page(bytes: Buffer): SessionSearchPage {
 	if (!isUtf8(bytes)) invalid();
-	const reply: Schemas["SessionSearchReply"] = JSON.parse(bytes.toString("utf8"));
+	const reply = record(JSON.parse(bytes.toString("utf8")));
 	if (reply.version !== WIRE_VERSION || reply.type !== "session_search" || !Array.isArray(reply.hits) ||
 		reply.hits.length > 16 || typeof reply.catching_up !== "boolean" ||
 		(reply.next !== null && (!boundedText(reply.next, 512) || !reply.next.length))) invalid();
 	switch (reply.status) {
 		case "ready": return { status: "ready", hits: reply.hits.map(toHit), next: reply.next, catchingUp: reply.catching_up };
 		case "building": case "restart": case "unsupported":
-			if (reply.hits.length || reply.next !== null || reply.catching_up) invalid();
+			if (reply.hits.length || reply.next !== null || (reply.status !== "building" && reply.catching_up)) invalid();
 			return { status: reply.status };
 		default: return invalid();
 	}
