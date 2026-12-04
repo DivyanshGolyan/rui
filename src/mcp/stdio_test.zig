@@ -349,3 +349,50 @@ test "MCP stdio survives a broken input pipe and classifies the rejected first w
     try testing.expectEqual(Connection.WriteProgress.ended, connection.advanceCall(ticket, 0));
     try expectLoss(connection, ticket, .unsent, .{ .write_error = .PIPE });
 }
+
+test "MCP stdio terminates an inheriting worker after its wrapper exits with stdout open" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &path);
+    const cwd = try testing.allocator.dupeSentinel(u8, path[0..len], 0);
+    defer testing.allocator.free(cwd);
+    const connection = try begin(probe_script ++
+        \\IFS= read -r list || exit 13
+        \\(
+        \\  trap 'printf stopped > status.tmp; mv status.tmp status; exit 0' TERM
+        \\  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+        \\  while :; do :; done
+        \\) &
+        \\exit 0
+    , cwd, 1);
+    defer connection.deinit();
+    try ready(connection);
+    const list = try connection.queue(.{ .list = null });
+    try expectReply(connection, list, "{\"tools\":[]}");
+    const watchdog = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
+    while (connection.state() != .closed) {
+        connection.step(0);
+        if (std.Io.Clock.awake.now(testing.io).nanoseconds >= watchdog.nanoseconds) return error.FixtureWatchdog;
+        try std.Thread.yield();
+    }
+    try testing.expect(!connection.isReaped());
+    const term_due = connection.wakeAt().?;
+    connection.step(term_due);
+    while (true) {
+        _ = tmp.dir.statFile(testing.io, "status", .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (std.Io.Clock.awake.now(testing.io).nanoseconds >= watchdog.nanoseconds) return error.FixtureWatchdog;
+                try std.Thread.yield();
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+    if (connection.wakeAt()) |kill_due| connection.step(kill_due);
+    try waitReaped(connection, connection.wakeAt() orelse term_due);
+    const stopped = try tmp.dir.readFileAlloc(testing.io, "status", testing.allocator, .limited(64));
+    defer testing.allocator.free(stopped);
+    try testing.expectEqualStrings("stopped", stopped);
+}
