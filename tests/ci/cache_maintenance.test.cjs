@@ -99,6 +99,20 @@ test('build layouts share partition groups across repins without crossing parts'
   assert.deepEqual(result.ids, [3, 5, 6, 7, 10]);
 });
 
+test('a legacy unit writer cannot displace a compacted unit snapshot', async () => {
+  const main = 'refs/heads/main';
+  const current = cache(1, main, 'Linux-X64', 'compiled-unit');
+  current.key = current.key.replace('v2', 'v5');
+  const laterLegacy = cache(2, main, 'Linux-X64', 'compiled-unit');
+  const laterPartial = cache(3, main, 'Linux-X64', 'compiled-unit');
+  laterPartial.key += '-partial-123-1';
+  const otherTools = cache(4, main, 'Linux-X64', 'compiled-unit');
+  otherTools.key = otherTools.key.replace('a'.repeat(64), 'd'.repeat(64));
+  const result = await run([current, laterLegacy, laterPartial, otherTools]);
+  assert.ifError(result.error);
+  assert.deepEqual(result.ids, [1, 4]);
+});
+
 function buildKeyPolicy() {
   const action = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
   const step = action.match(/- name: Name the build cache keys\n[\s\S]*?\n    - /)[0];

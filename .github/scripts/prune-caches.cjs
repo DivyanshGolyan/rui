@@ -16,6 +16,9 @@ module.exports = async function pruneCaches({github, context, core}) {
   candidates.sort((a, b) => b.created - a.created || b.cache.id - a.cache.id);
   const retained = new Set();
   const obsolete = [];
+  const compactedUnitTools = new Set(candidates
+    .filter(({cache, group}) => group === 'build/Linux-X64/compiled-unit' && cache.key.startsWith('rui-build-v5-'))
+    .map(({cache}) => toolIdentity(cache.key)));
   for (const {cache, pull, group} of candidates) {
     if (pull) {
       obsolete.push(cache);
@@ -26,6 +29,11 @@ module.exports = async function pruneCaches({github, context, core}) {
     // rolls out a runner image, jobs on either image restore only their own
     // identity.
     const tools = toolIdentity(cache.key);
+    if ((group === 'build/Linux-X64/compiled-unit' || group === 'partial/build/Linux-X64/compiled-unit')
+        && cache.key.startsWith('rui-build-v2-') && compactedUnitTools.has(tools)) {
+      obsolete.push(cache);
+      continue;
+    }
     const retentionGroup = tools === null ? group : `${group}@${tools}`;
     if (retained.has(retentionGroup)) obsolete.push(cache);
     retained.add(retentionGroup);
