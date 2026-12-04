@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from import_architecture import (production_imports, store_access_sources, store_boundary, tests_reached,
+from import_architecture import (TOKEN, production_imports, store_access_sources, store_boundary, tests_reached,
                                  widgets_boundary)
 
 
@@ -29,6 +29,17 @@ class ImportArchitectureTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         with patch("build_files.unit_roots", side_effect=FileNotFoundError("runner namespace is unavailable")):
             tests_reached(root)
+
+    def test_renderer_tick_registration_belongs_to_root(self):
+        src = Path(__file__).resolve().parents[2] / "src"
+        owners = set()
+        for path in src.rglob("*.zig"):
+            tokens = [token for token in TOKEN.findall(path.read_text()) if not token.startswith(("//", "\\"))]
+            calls = zip(tokens, tokens[1:], tokens[2:], tokens[3:])
+            if any((dot, name, paren) == (".", "tick", "(") and argument != ")"
+                   for dot, name, paren, argument in calls):
+                owners.add(path.relative_to(src).as_posix())
+        self.assertEqual({"Root.zig"}, owners)
 
     def test_repository_widgets_are_independent(self):
         widgets_boundary(Path(__file__).resolve().parents[2])

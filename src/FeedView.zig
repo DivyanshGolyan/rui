@@ -58,8 +58,6 @@ handler: ?Handler = null,
 selection: ?Selection = null,
 retry_press: ?struct { cell: Cell, offer: u64 } = null,
 reveal: Reveal.State = .hidden,
-/// When the tick FeedView last asked for fires; `onTick` and `schedule` alone change it.
-wake: ?u64 = null,
 drawn: Drawn = .{},
 
 pub const Handler = struct {
@@ -483,7 +481,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!v
                 ctx.redraw = true;
             };
         },
-        .tick => try self.onTick(ctx, nowMs(ctx.io)),
         else => {},
     }
 }
@@ -567,8 +564,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             held.row = self.drawn.row;
             held.edge = if (at.row <= 0) .up else if (at.row >= self.drawn.height - 1) .down else .none;
             const now_ms = nowMs(ctx.io);
-            if (held.edge == .none) held.scroll_at = null else if (held.scroll_at == null) held.scroll_at = now_ms + edge_scroll_ms;
-            try self.schedule(ctx, now_ms);
+            if (held.edge == .none) held.scroll_at = null else if (held.scroll_at == null) held.scroll_at = now_ms + selecting.edge_scroll_ms;
             ctx.consumeAndRedraw();
         },
         .release => {
@@ -719,37 +715,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// Milliseconds between a drag's edge scrolls.
-const edge_scroll_ms = 50;
-
-/// FeedView's one tick owner. Each tick does only the work due at `now_ms`, so a tick that arrives early or twice
-/// changes nothing: the reveal's confirmation ends at its deadline, and the drag scrolls one step per interval.
-fn onTick(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
-    if (self.wake) |wake| if (wake <= now_ms) {
-        self.wake = null;
-    };
+pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     _ = try self.revealEvent(ctx, .tick, now_ms);
-    if (self.selection) |*held| if (held.scroll_at) |due| {
-        if (held.phase != .dragging or held.edge == .none) {
-            held.scroll_at = null;
-        } else if (due <= now_ms) {
-            held.scroll_at = now_ms + edge_scroll_ms;
-            if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
-            ctx.redraw = true;
-        }
-    };
-    try self.schedule(ctx, now_ms);
 }
 
-/// Asks for a tick at the earlier of the drag's next edge scroll and the reveal's deadline, unless the tick already
-/// asked for comes first. One wake is counted on at a time, so no event can start a second chain of ticks.
-fn schedule(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
-    const scroll_at = if (self.selection) |held| held.scroll_at else null;
-    const reveal_at = Reveal.deadline(self.reveal);
-    const due = if (scroll_at) |step| (if (reveal_at) |ends| @min(step, ends) else step) else reveal_at orelse return;
-    if (self.wake) |wake| if (wake <= due) return;
-    self.wake = due;
-    try ctx.tick(@intCast(@min(due -| now_ms, std.math.maxInt(u32))), self.widget());
+pub fn advanceDrag(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
+    const held = if (self.selection) |*value| value else return;
+    const due = held.scroll_at orelse return;
+    if (now_ms < due) return;
+    held.scroll_at = selecting.nextEdgeScroll(due, now_ms);
+    if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
+    ctx.redraw = true;
 }
 
 fn nowMs(io: std.Io) u64 {
@@ -769,7 +745,7 @@ fn revealAt(self: *const Self, at: Cell) Reveal.Event {
 }
 
 /// Runs one reveal event and returns whether it changed the reveal: the machine decides, and this shell copies the
-/// message's text and asks for the tick that ends a copy's confirmation.
+/// message's text.
 fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now_ms: u64) !bool {
     const step = Reveal.update(self.reveal, happened, now_ms);
     const before = self.reveal;
@@ -782,7 +758,6 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
             .nothing => {},
         },
     }
-    try self.schedule(ctx, now_ms);
     const changed = !std.meta.eql(before, step.state);
     if (changed) ctx.redraw = true;
     return changed;
@@ -2162,16 +2137,12 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try clickCell(&view, &ctx, &report, mark_col, bubble_gap);
         try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
         for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("hello there", command.copy_to_clipboard);
-        var ticks: usize = 0;
-        for (ctx.cmds.items) |command| if (command == .tick) {
-            ticks += 1;
-        };
-        try std.testing.expectEqual(@as(usize, 1), ticks);
+        for (ctx.cmds.items) |command| try std.testing.expect(command != .tick);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ✓" }, view.look.quiet);
         const due = Reveal.deadline(view.reveal).?;
-        try std.testing.expect(!try view.revealEvent(&ctx, .tick, due - 1));
+        try view.expireReveal(&ctx, due - 1);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ✓" }, view.look.quiet);
-        try std.testing.expect(try view.revealEvent(&ctx, .tick, due));
+        try view.expireReveal(&ctx, due);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
 
         // A click on the same message hides the reveal.
@@ -2339,12 +2310,10 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         // "hello" ends 2 cells inside the right edge, at column 44; its row is followed by the lower cap and the gap.
         var row: u16 = 0;
         while (!std.mem.eql(u8, testCell(frame, row, 39), "h")) row += 1;
-        var deadlines: [2]u64 = .{ 0, 0 };
         if (copied_twice) {
-            for ([_][2]u16{ .{ 40, row }, .{ 43, row + 2 }, .{ 43, row + 2 } }, 0..) |cell, index| {
+            for ([_][2]u16{ .{ 40, row }, .{ 43, row + 2 }, .{ 43, row + 2 } }) |cell| {
                 try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}M", .{ cell[0] + 1, cell[1] + 1 }));
                 try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ cell[0] + 1, cell[1] + 1 }));
-                if (index != 0) deadlines[index - 1] = Reveal.deadline(view.reveal).?;
                 _ = try testFrame(&view, alloc, 46, 8);
             }
             try std.testing.expectEqual(@as(usize, 2), clipboardCommands(&ctx));
@@ -2353,25 +2322,16 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;1;{d}M", .{row + 4}));
         try quoteReport(&view, &ctx, "\x1b[<32;1;1M");
         const first = view.selection.?.scroll_at.?;
-        try std.testing.expectEqual(@as(?u64, if (copied_twice) @min(first, deadlines[0]) else first), view.wake);
-        // Deliver every tick FeedView asked for, each twice, and stray ticks at both copies' deadlines and between steps.
-        const strays = [_]u64{ deadlines[0], deadlines[1], first + 25, first + 475 };
         const end = first + span_ms;
-        var now: u64 = 0;
-        while (true) {
-            var at = view.wake orelse end + 1;
-            for (strays) |stray| if (stray > now and stray < at) {
-                at = stray;
-            };
-            if (at > end) break;
-            now = at;
-            try view.onTick(&ctx, now);
-            try view.onTick(&ctx, now);
+        var now = first - 16;
+        while (now <= end + 15) : (now += 16) {
+            try view.expireReveal(&ctx, now);
+            try view.advanceDrag(&ctx, now);
+            try view.advanceDrag(&ctx, now);
         }
-        try std.testing.expectEqual(@as(usize, span_ms / edge_scroll_ms + 1), scrolls.count);
-        // The confirmation ended at its last deadline, and the drag still asks for exactly its next step.
+        try std.testing.expectEqual(@as(usize, span_ms / selecting.edge_scroll_ms + 1), scrolls.count);
         try std.testing.expect(!view.reveal.done());
-        try std.testing.expectEqual(view.selection.?.scroll_at, view.wake);
+        for (ctx.cmds.items) |command| try std.testing.expect(command != .tick);
     }
 }
 

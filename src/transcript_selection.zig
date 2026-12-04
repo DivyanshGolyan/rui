@@ -5,6 +5,13 @@ const Hover = @import("widgets/Hover.zig");
 const TerminalText = @import("TerminalText.zig");
 const Document = viewport.Document;
 
+pub const edge_scroll_ms = 50;
+
+pub fn nextEdgeScroll(due: u64, now_ms: u64) u64 {
+    // Keep the cadence through ordinary wake jitter, then reset it after a missed interval.
+    return if (now_ms - due < edge_scroll_ms) due + edge_scroll_ms else now_ms + edge_scroll_ms;
+}
+
 pub const Spot = struct {
     start: u64,
     end: u64,
