@@ -142,7 +142,7 @@ The model adapter owns Codex request grammar, output interpretation, managed-rou
 Configuration and saved-result inspection need no credential.
 Live provider allowance-header availability and stderr delivery are unverified.
 An observation proves neither a current account nor usage availability.
-A signed-out connection keeps its reading until another request starts, since `host_info` reads no credentials.
+A connection's reading survives requests under the same owner and clears when its owner changes.
 A failed usage read leaves the last reading and its age.
 Access tokens may be opaque: the pinned first-party login tests accept opaque tokens without `exp`, so mandatory `exp` would reject supported exchanges.
 There is no JWT verification, JWKS/discovery or generic OAuth framework.

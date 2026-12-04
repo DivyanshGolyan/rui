@@ -62,7 +62,7 @@ Logout leaves the saved default provider and model selected for repair until the
 The device code and a post-install future-default failure (missing HOME or failed save) go to the verified terminal stdout, independent of redirected stderr.
 
 Interactive input uses the single conversation-first frontend under [staged persistent input](#staged-persistent-input).
-Schema input takes a file path rather than terminal stdin, and re-entry uses Host facts, not local saved-request guesses.
+`--output-schema -` reads terminal stdin, except beside `--instructions -` or in a live Session, and re-entry uses Host facts, not local saved-request guesses.
 Exit, interruption or a disconnected caller never cancels Host work.
 
 Ctrl-D exits only when the draft has neither text nor an image.
@@ -79,7 +79,6 @@ Ghostty's legacy table sends modified Enter as an xterm modifyOtherKeys key unas
 
 Divyansh decided on 2026-11-10 that Rui tells the terminal about its Sessions only through Mitchell Hashimoto's program status protocol, OSC 7501 (https://www.superlogical.com/rex/docs/build/program-status), and the terminal chooses how and how often to tell the person.
 A terminal that does not take the records ignores them.
-Listing reads apply in order, so a slower read never sets a record back.
 The clear `state=clear:id=rui` removes Rui's records and no other program's.
 Leaving clears Rui's records although the spec lets `done` and `error` outlive the program, because a record of a Session no Rui watches would not change again.
 
