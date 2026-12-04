@@ -956,6 +956,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     var measurement: LifecycleMeasurement = .{};
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
+    const index_corpus = run.shared.store.kind() == .sqlite;
+    var corpus_through: ?u64 = null;
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
             .run = &run,
@@ -972,6 +974,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.shared.lifecycle.resetDispatchWake();
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(&run, &drain, workspace, &native, outcome)) |wait| wait else break;
+        const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
+            catchUpCorpus(run.shared.store, &corpus_through);
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
@@ -979,6 +983,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
                     run.shared.lifecycle.fenceDispatch("live line settlement", err);
                     break;
                 };
+                if (corpus_pending) {
+                    heap_release.worked = true;
+                    continue;
+                }
                 if (heap_release.due(slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
                 const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
                 const kind_ms: u32 = switch (kind) {
@@ -1007,6 +1015,18 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         );
     }
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
+}
+
+fn catchUpCorpus(store: *store_module.Store, through: *?u64) bool {
+    const generation = store.commitGeneration();
+    if (through.* == generation) return false;
+    const pending = store.catchUpCorpus() catch |err| pending: {
+        stderr.print("rui: session search indexing paused: {s}\n", .{@errorName(err)});
+        break :pending false;
+    };
+    // Sample before taking the Store queue so a concurrent publication owes another pass.
+    if (!pending) through.* = generation;
+    return pending;
 }
 
 fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {

@@ -75,6 +75,7 @@ Migration choices a reader of the step text cannot recover:
 - Step 105 leaves existing Sessions without a compaction choice record, because earlier formats did not retain whether a value was chosen or defaulted.
 - Step 106 splits Message admission into `session_admission` and `message_admission`.
   For this release Message inserts also fill the old required key and time columns; the old binding and queue indexes can be removed after a release carries the replacement.
+- Step 107 registers historical public search entries in SQLite using saved times, then Session reference and Activity position to break ties. The Host builds the FTS5 index after opening the Store. MySQL receives no search tables.
 - [Session provenance](sessions.md#session-provenance) owns the creator rules of steps 80 and 88.
 
 A column's own value rules (an integer range, an octet length, a closed tag set, a charset or an initial) are values of its `schema.Column`, so one rule renders the CHECK and is evaluated by `column_rules.accepts` before any statement is sent.

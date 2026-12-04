@@ -19,7 +19,7 @@ pub const rsql_table_inputs = [_][]const u8{
     "src/session_settings.zig", "src/store_path.zig",                   "src/store_id.zig",         "src/tool_name.zig",
     "src/bounded.zig",          "src/tool_record.zig",                  "src/prefix_seal.zig",      "src/retry_policy.zig",
     "src/turn_policy.zig",      "src/store/domain/model_admission.zig", "src/store/sqlite.zig",     "src/store/mysql_literal.zig",
-    "src/outcome_code.zig",     "src/store/catalog.zig",                "src/store/rules/rule.zig",
+    "src/outcome_code.zig",     "src/store/catalog.zig",                "src/store/rules/rule.zig", "src/store/corpus_schema.zig",
 };
 
 /// The Store format number declared in src/store/schema.zig, read as text: importing schema.zig
@@ -584,6 +584,7 @@ fn sqliteMacros(module: *std.Build.Module) void {
     module.addCMacro("SQLITE_DEFAULT_PCACHE_INITSZ", "0");
     module.addCMacro("SQLITE_USE_URI", "0");
     module.addCMacro("SQLITE_ENABLE_API_ARMOR", "1");
+    module.addCMacro("SQLITE_ENABLE_FTS5", "1");
 }
 
 fn configureYaml(b: *std.Build, compile: *std.Build.Step.Compile) void {

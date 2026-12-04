@@ -280,6 +280,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .session_send => try message(init, parsed, null),
         .session_inspect => try inspect(init, parsed),
         .session_list => try sessions(init, parsed),
+        .session_search => try searchSessions(init, parsed),
         .session_stop => try stopSession(init, parsed),
         .session_archive => try archiveSession(init, parsed, true),
         .session_unarchive => try archiveSession(init, parsed, false),
@@ -4444,6 +4445,77 @@ fn sinceArgument(text: []const u8) error{InvalidSince}!protocol.SinceToken {
         _ = @import("stderr.zig").write("rui: --since takes the since value of an earlier rui session list, unchanged.\n");
         return error.InvalidSince;
     };
+}
+
+fn writeSearchText(out: *std.Io.Writer, text: []const u8) !void {
+    var safe: @import("TerminalText.zig") = .{ .mode = .line };
+    try safe.feed(out, text);
+    try safe.finish(out);
+}
+
+test "session search human text escapes terminal controls" {
+    var storage: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&storage);
+    try writeSearchText(&out, "name\x1b[31m\nnext");
+    try std.testing.expectEqualStrings("name\\x1b[31m\\nnext", out.buffered());
+}
+
+fn searchSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
+    const search = @import("session_search.zig");
+    if (parsed.get("cursor") != null and (parsed.positional != null or parsed.get("kind") != null or parsed.get("limit") != null)) return error.InvalidCursor;
+    var request: search.Request = undefined;
+    if (parsed.get("cursor")) |cursor| {
+        var value: search.Cursor = .{};
+        try value.set(cursor);
+        request = .{ .continue_from = value };
+    } else {
+        var start: search.Start = .{ .query = .{} };
+        try start.query.set(parsed.positional orelse return error.InvalidQuery);
+        if (parsed.get("kind")) |kind| {
+            start.kinds = .empty;
+            start.kinds.insert(std.meta.stringToEnum(search.Kind, kind) orelse return error.InvalidQuery);
+        }
+        if (parsed.get("limit")) |limit| start.limit = try std.fmt.parseInt(u8, limit, 10);
+        request = .{ .start = start };
+    }
+    var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const store = try selectedStore(init, parsed.get("store"), &selected_buffer);
+    const file = try renderScratch(init);
+    defer file.close(init.io);
+    var buffer: client.ReplyBuffer = .{};
+    const reply = (client.Requests{ .io = init.io }).searchSessions(store, &request, file, &buffer) catch |err| return readTransportFailure(init.io, store, err);
+    const page = switch (try protocol_reply.SessionSearchReply.decode(init.io, file, reply)) {
+        .page => |page| page,
+        .failure => |failure| {
+            try writeCommandReply(init.io, reply.command, .stderr);
+            return readFailureError(failure);
+        },
+    };
+    if (parsed.has("json")) {
+        var output: JsonOutput = undefined;
+        const writer = output.init(init.io, .stdout);
+        @import("session_search_reply.zig").writePage(writer, &page) catch |err| return output.failure(err);
+        writer.writeByte('\n') catch |err| return output.failure(err);
+        try output.finish();
+    } else {
+        var output_buffer: [protocol.content_window_bytes]u8 = undefined;
+        var output = std.Io.File.stdout().writerStreaming(init.io, &output_buffer);
+        if (page.status != .ready) try output.interface.print("{t}\n", .{page.status});
+        for (page.hits[0..page.count]) |hit| {
+            try output.interface.print("{s} {d}.{d} {t} ", .{ hit.session.slice(), hit.position, hit.ordinal, hit.kind });
+            if (hit.session_label) |label| try writeSearchText(&output.interface, label.slice());
+            if (hit.archived) try output.interface.writeAll(" [archived]");
+            try output.interface.writeAll("\n  ");
+            try writeSearchText(&output.interface, hit.witnesses[0].snippet.slice());
+            try output.interface.writeByte('\n');
+        }
+        if (page.next) |next| {
+            try output.interface.writeAll("Next: ");
+            try writeSearchText(&output.interface, next.slice());
+            try output.interface.writeByte('\n');
+        }
+        try output.interface.flush();
+    }
 }
 
 fn sessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {

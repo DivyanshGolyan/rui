@@ -237,6 +237,28 @@ pub const Requests = struct {
         return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
+    pub fn searchSessions(self: Requests, store_path: []const u8, request: *const @import("session_search.zig").Request, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
+        reply_buffer.len = 0;
+        try self.check();
+        const paths = try resolveClientPaths(self.io, store_path);
+        var body: protocol.RequestBuffer = .{};
+        try body.appendShape(protocol.session_search_request.head, .{paths.store_identity.slice()});
+        switch (request.*) {
+            .start => |start| try body.appendShape(protocol.session_search_request.start, .{ start.query.slice(), start.kinds, start.archive, @as(u64, start.limit) }),
+            .continue_from => |cursor| try body.appendShape(protocol.session_search_request.continuation, .{cursor.slice()}),
+        }
+        const fd = try openRead(self, &paths, "/v1/session-search", body.slice(), null);
+        defer closeSocket(self.io, fd);
+        const head = try readResponseHeadUntil(self, fd, .{}, null);
+        if (head.status != 200) {
+            if (head.kind != .command_json) return error.InvalidResponse;
+            return .{ .command = try readCommandBodyUntil(self, fd, head, reply_buffer, .{}, null) };
+        }
+        if (head.kind != .command_json or head.content_length > @import("session_search_reply.zig").max_bytes) return error.InvalidResponse;
+        try readResponseBody(self, fd, head.content_length, sink, .stream, null);
+        return .{ .report = .{ .bytes = head.content_length } };
+    }
+
     pub fn listArchivedWindow(self: Requests, store_path: []const u8, window: session_list.ArchivedWindow, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();

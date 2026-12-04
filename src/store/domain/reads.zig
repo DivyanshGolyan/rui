@@ -1530,7 +1530,48 @@ const StopRead = struct {
     }
 };
 
-const ItemRead = struct {
+pub const ItemRead = struct {
+    /// Visits only certified public Text and call metadata for one exact Activity address.
+    pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, kind: @import("../../session_search.zig").Kind, visitor: anytype) !void {
+        const mapped = try pages.Mapped(CorpusScratch).map();
+        defer mapped.unmap();
+        const scratch = mapped.value;
+        var public_value: ?Located = null;
+        try readItems(1, a, session, std.math.maxInt(i64), &.{.{ .position = position, .ordinal = 0 }}, (&scratch.item)[0..1], null, &public_value);
+        switch (scratch.item.value) {
+            .admission, .assistant => {
+                if (kind != if (scratch.item.value == .admission) @as(@TypeOf(kind), .user) else .assistant) return error.CorruptStore;
+                const found = public_value orelse return error.CorruptStore;
+                switch (found.value) {
+                    .text => |reference| try content_domain.ContentReader.visitCorpus(a, visitor, .text, null, .{ .store = a.store, .content_id = found.id, .reference = reference }),
+                    .parts => |value| {
+                        scratch.cursor.init(.{ .content_id = @intCast(found.id), .reference = .{ .parts = value.identity } });
+                        while (try scratch.cursor.next(a)) |part| {
+                            if (part.kind == .text) try content_domain.ContentReader.visitCorpus(a, visitor, .text, part.ordinal, .{ .store = a.store, .content_id = @intCast(part.content_id), .reference = part.reference });
+                        }
+                    },
+                }
+            },
+            .call => |*call| {
+                if (kind != .call) return error.CorruptStore;
+                const reference = fieldReference(call.fields[@backingInt(tool_proposal.Field.name)]);
+                const id = try content_domain.contentIdOf(a, reference, false);
+                try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .store = a.store, .content_id = id, .reference = reference });
+                if (call.description) |*description| try visitor.inlineText(.description, description.slice());
+            },
+            .hosted_call => |*call| {
+                if (kind != .call) return error.CorruptStore;
+                if (call.presentation.line) |*line| {
+                    if (line.description()) |description| {
+                        try visitor.inlineText(.name, "web_search");
+                        try visitor.inlineText(.description, description.slice());
+                    }
+                }
+            },
+            else => return error.CorruptStore,
+        }
+    }
+
     position: u64,
     ordinal: u64,
     item: *activity_facts.Item,
@@ -2145,3 +2186,5 @@ pub fn proposal(a: anytype, session: []const u8, position: u64) !activity_read.P
     try read.found();
     return metadata;
 }
+
+const CorpusScratch = struct { item: activity_facts.Item, cursor: content_parts.Cursor };

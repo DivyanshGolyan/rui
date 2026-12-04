@@ -192,6 +192,18 @@ Batches share one queued write transaction with source publication last, because
 Removed IDs keep their older rows, which current-generation reads ignore; runtime SQL never deletes them.
 One Store read selects source presence and that generation's facts together, shared by single-model admission and model-list reads; restart reads the same authority without waiting for discovery.
 
+### Search Session history
+
+`POST /v1/session-search` searches public Activity across the selected SQLite Store. The request supplies `query` with optional `kinds`, `archive`, and `limit`, or it supplies `cursor` to continue a page.
+The query accepts up to eight words in 256 UTF-8 bytes. ASCII letters match without regard to case. Every word must occur within the same Activity entry.
+The search includes a person's Message at its admission, each assistant message, and each public tool call name or description. Only Text parts of a multipart Message contribute to matches.
+A Session Retry keeps the original Message at the same admission address. New assistant messages and calls from the Retry have their own addresses.
+Each hit carries the Session reference, exact decimal-string `position` and `ordinal`, kind, current Session label and archive state, and matching excerpts. A witness names its field and Text part when present, with byte offsets and highlight lengths.
+Open the hit through the existing public Activity reader for its Session. A tool call's exact content is its original arguments. The Activity row has its description.
+
+The Host returns the newest matching publications first. A continuation resumes below the last examined publication and excludes newer publications. A bounded search page can carry a continuation even when it has no hits.
+`building` means the Host is indexing the initial history. `catching_up` on a ready page means newer Activity is still being indexed. `restart` asks the caller to start the query again after an index generation change. `unsupported` is the result on a MySQL Store.
+
 ### Work state and wait conditions
 
 A Message observation follows its own `binding` or exclusion: unbound queued input may depend on a predecessor's active Turn, bound input on its own Turn, and neither inherits an unrelated Turn's failure.

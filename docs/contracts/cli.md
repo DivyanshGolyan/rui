@@ -23,6 +23,16 @@ Recovery retransmits the original captured intent with its original identity and
 A keyed result read streams only the originally bound terminal public answer, never private provider items.
 Request listing enumerates local captures, not Store-wide work history.
 
+#### Search Session history
+
+`rui session search QUERY` reads public Activity across the selected SQLite Store, including archived Sessions and every Workspace.
+It searches a person's Messages, assistant messages, and tool call names and descriptions.
+`--kind user|assistant|call` limits results to one kind, and `--limit N` sets the page size from 1 to 16.
+`--json` writes one search page with exact Activity addresses and the continuation cursor.
+Pass that cursor as `rui session search --cursor TOKEN --json` to continue the same query and filters.
+The command uses the running Host and does not admit work or start a Host.
+The [inspection contract](inspection.md#search-session-history) defines search scope, word matching, and page statuses.
+
 #### Configuration and input
 
 Fresh `session configure` without a Session selector or preset captures creation intent and the selected Workspace, connection and model before transmission.

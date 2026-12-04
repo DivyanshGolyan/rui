@@ -454,3 +454,148 @@ test "INS-8 searchActivity matches only documented public text with bounded snip
     try corruptContentFences();
     try missingAssistantFencesOnlyInScannedRange();
 }
+
+test "bundled SQLite FTS5 supports descending bounded conjunctive reads under the Store connection policy" {
+    const sqlite = @import("../sqlite.zig");
+    const c = sqlite.c;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const database = storage.sqliteDatabase();
+    try sqlite.exec(database, "CREATE VIRTUAL TABLE temp.corpus USING fts5(body)");
+    try sqlite.exec(database, "INSERT INTO temp.corpus(rowid,body) VALUES (1,'parser regression'),(2,'parser only'),(3,'Regression Parser'),(4,'parser regression'),(5,'parser regression')");
+    const statement = try sqlite.prepare(database, "SELECT rowid FROM temp.corpus WHERE corpus MATCH ?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 2");
+    defer _ = c.sqlite3_finalize(statement);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_text(statement, 1, "\"parser\" AND \"regression\"", -1, null));
+    for ([_]struct { upper: i64, expected: []const i64 }{
+        .{ .upper = 5, .expected = &.{ 4, 3 } },
+        .{ .upper = 3, .expected = &.{1} },
+        .{ .upper = 1, .expected = &.{} },
+    }) |page| {
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_int64(statement, 2, page.upper));
+        for (page.expected) |key| {
+            try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
+            try std.testing.expectEqual(key, c.sqlite3_column_int64(statement, 0));
+        }
+        try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(statement));
+        try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_SORT, 0));
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_reset(statement));
+    }
+}
+
+test "corpus search returns a person's exact admission once and keeps a cursor below later writes" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try configureTestSession(&storage, "corpus-first");
+    const second = try configureTestSession(&storage, "corpus-second");
+    try store_testing.submitTestMessageParts(&storage, &tmp, "corpus-old", first.slice(), &.{
+        .{ .bytes = "amber first" }, .{ .bytes = "old quartz" },
+    });
+    const applied = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleItemsForTesting(&storage, &tmp, applied, &.{"{\"type\":\"message\",\"id\":\"ordinary-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"assistant amber quartz\"}]}"}, "assistant amber quartz");
+    try submitTestMessage(&storage, &tmp, "corpus-new", "corpus-new", second.slice(), "pending Amber QUARTZ");
+    var archive: protocol.SessionArchiveCommand = .{ .archived = true };
+    try archive.key.set("corpus-archive");
+    try archive.session.set(first.slice());
+    try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+    while (try storage.catchUpCorpus()) {}
+
+    const out = try arena.create(api.Page);
+    const request: api.Request = .{ .start = .{ .query = try api.Query.from("\"AMBER\" quartz"), .kinds = .initOne(.user), .limit = 1 } };
+    try storage.searchSessions(&request, out);
+    try std.testing.expect(out.status == .ready and out.count == 1 and out.next != null);
+    try std.testing.expect(out.hits[0].session.eql(second.slice()));
+    const token = out.next.?;
+    try submitTestMessage(&storage, &tmp, "corpus-later", "corpus-later", second.slice(), "later amber quartz");
+    while (try storage.catchUpCorpus()) {}
+    try storage.searchSessions(&.{ .continue_from = token }, out);
+    try std.testing.expect(out.status == .ready and out.count == 1 and out.next == null);
+    const hit = &out.hits[0];
+    try std.testing.expect(hit.session.eql(first.slice()) and hit.archived);
+    try std.testing.expectEqual(@as(u8, 2), hit.witness_count);
+    try std.testing.expectEqual(@as(?u32, 0), hit.witnesses[0].part);
+    try std.testing.expectEqual(@as(?u32, 1), hit.witnesses[1].part);
+    const activity = try arena.create(protocol.ActivityFacts);
+    try storage.activityPage(&.{ .session = first, .kinds = .initOne(.admission) }, activity);
+    try std.testing.expectEqual(@as(usize, 1), activity.count);
+    try std.testing.expectEqual(activity.items[0].position, hit.position);
+    try std.testing.expectEqual(activity.items[0].ordinal, hit.ordinal);
+
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("quartz"), .archive = .archived, .kinds = .initOne(.assistant) } }, out);
+    try std.testing.expect(out.status == .ready and out.count == 1 and out.hits[0].session.eql(first.slice()));
+    try std.testing.expectEqualStrings("assistant amber quartz", out.hits[0].witnesses[0].snippet.slice());
+}
+
+test "corpus search keeps partial large publications invisible and resumes them after Store reopen" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    var open = true;
+    defer if (open) storage.close() catch unreachable;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const session = try configureTestSession(&storage, "corpus-large-session");
+    const text = try arena.alloc(u8, 300 * 1024);
+    @memset(text, 'x');
+    @memcpy(text[0.."firsttoken ".len], "firsttoken ");
+    @memcpy(text[text.len - " lasttoken".len ..], " lasttoken");
+    try submitTestMessage(&storage, &tmp, "corpus-large", "corpus-large", session.slice(), text);
+    const request: api.Request = .{ .start = .{ .query = try api.Query.from("firsttoken lasttoken") } };
+    const out = try arena.create(api.Page);
+    try std.testing.expect(try storage.catchUpCorpus());
+    try storage.searchSessions(&request, out);
+    try std.testing.expect(out.status == .ready and out.catching_up and out.count == 0);
+
+    try storage.close();
+    open = false;
+    try testingStore(&storage, &tmp, std.testing.io);
+    open = true;
+    while (try storage.catchUpCorpus()) {}
+    try storage.searchSessions(&request, out);
+    try std.testing.expect(out.status == .ready and !out.catching_up and out.count == 1);
+    const hit = &out.hits[0];
+    try std.testing.expect(hit.session.eql(session.slice()) and hit.witness_count == 2);
+    try std.testing.expectEqual(@as(u64, 0), hit.witnesses[0].byte_offset);
+    try std.testing.expect(hit.witnesses[1].byte_offset > 256 * 1024);
+}
+
+test "corpus search keeps the original Message address when a Session is retried" {
+    const search = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store: Store = undefined;
+    try testingStore(&store, &tmp, std.testing.io);
+    defer store.close() catch unreachable;
+    const session = try configureTestSession(&store, "corpus-retry-session");
+    try submitTestMessage(&store, &tmp, "corpus-retry-input", "corpus-retry-input", session.slice(), "original amber");
+    const attempt = (try store.admitNextModelAttempt(.{})).?.permit.binding;
+    try store.settleModelAttemptFailure(attempt, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+    var retry: protocol.SessionRetryCommand = .{ .session = session, .retry_offer = attempt.turn_id };
+    try retry.key.set("retry-original");
+    try std.testing.expect(store.retrySession(&retry, .{}) == .accepted);
+    const retried = (try store.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expect(retried.turn_id != attempt.turn_id);
+    while (try store.catchUpCorpus()) {}
+
+    const activity = try store_core.activityPageForTesting(&store, .{ .session = session, .kinds = .initOne(.admission) });
+    try std.testing.expectEqual(@as(usize, 1), activity.count);
+    const page = try std.testing.allocator.create(search.Page);
+    defer std.testing.allocator.destroy(page);
+    try store.searchSessions(&.{ .start = .{ .query = try search.Query.from("amber") } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 1 and page.next == null);
+    try std.testing.expect(page.hits[0].session.eql(session.slice()) and page.hits[0].kind == .user);
+    try std.testing.expectEqual(activity.items[0].position, page.hits[0].position);
+    try std.testing.expectEqual(activity.items[0].ordinal, page.hits[0].ordinal);
+}

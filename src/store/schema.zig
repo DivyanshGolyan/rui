@@ -7,9 +7,10 @@ const Bounded = @import("../bounded.zig").Bounded;
 const rsql = @import("rsql.zig");
 const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
+const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 106;
+pub const schema_version: u32 = 107;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -78,6 +79,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 104, .digest = 0x232cede0e4d3ed62 },
     .{ .schema_version = 105, .digest = 0x6bece6b59c54fab7 },
     .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
+    .{ .schema_version = 107, .digest = 0x6f730a504b77bb79 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1596,6 +1598,18 @@ pub const migrations = [_]Migration{
             "CREATE INDEX session_admission_session_pending ON session_admission(session_admission_session_pending_lead,admission_id)",
         },
     },
+    .{
+        .from = 106,
+        .sqlite = &.{
+            "CREATE TABLE corpus_publication(key INTEGER PRIMARY KEY, session_ref TEXT NOT NULL, position INTEGER NOT NULL, kind INTEGER NOT NULL, UNIQUE(session_ref,position)) STRICT",
+            "CREATE TABLE corpus_checkpoint(slot INTEGER PRIMARY KEY CHECK(slot=1), generation TEXT NOT NULL, indexed INTEGER NOT NULL, initial INTEGER NOT NULL, field INTEGER NOT NULL, byte_offset INTEGER NOT NULL, chunk INTEGER NOT NULL, skipping INTEGER NOT NULL) STRICT",
+            "CREATE VIRTUAL TABLE corpus_fts USING fts5(body, field UNINDEXED, part UNINDEXED, byte_offset UNINDEXED, tokenize='ascii')",
+            "INSERT INTO corpus_checkpoint VALUES(1,lower(hex(randomblob(16))),0,0,0,0,0,0)",
+            "INSERT INTO corpus_publication(session_ref,position,kind) SELECT session_ref,position,kind FROM (SELECT m.session_ref,m.admission_position AS position,1 AS kind,a.admitted_at AS time FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id AND a.session_ref=m.session_ref WHERE m.source_kind=1 AND m.admission_position IS NOT NULL UNION ALL SELECT session_ref,session_position,2,recorded_at FROM conversation_entry WHERE entry_kind=3 UNION ALL SELECT item.session_ref,item.session_position,3,op.resolved_at FROM model_output_item item JOIN model_operation op USING(operation_id) WHERE item.item_kind IN (3,5)) ORDER BY time,session_ref,position",
+            "UPDATE corpus_checkpoint SET initial=coalesce((SELECT max(key) FROM corpus_publication),0)",
+        },
+        .mysql = &.{},
+    },
 };
 
 comptime {
@@ -2074,7 +2088,11 @@ fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const 
         var result: []const Object = &.{};
         for (onEngine(&tables, .sqlite)) |table| result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = createTable(table, form) }};
         for (indexes) |index| result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createIndex(index) }};
-        return result;
+        return result ++ &[_]Object{
+            .{ .kind = .table, .name = "corpus_publication", .sql = corpus.publications },
+            .{ .kind = .table, .name = "corpus_checkpoint", .sql = corpus.checkpoint },
+            .{ .kind = .table, .name = "corpus_fts", .sql = corpus.words },
+        };
     }
 }
 
@@ -2487,7 +2505,7 @@ pub fn sqliteMetaSeedSql() [:0]const u8 {
 }
 const store_meta_sql = sqliteMetaSeedSql();
 pub const store_id_bytes = 16;
-const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_meta_sql };
+const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_meta_sql, corpus.initialize };
 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
@@ -2627,6 +2645,7 @@ pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Fo
     try sqlite.exec(database, "BEGIN EXCLUSIVE");
     errdefer sqlite.rollback(database);
     try sqlite.exec(database, ddlIn(.sqlite, form));
+    try sqlite.exec(database, corpus.initialize);
     try sqlite.exec(database, identity_sql);
     try sqlite.exec(database, version_sql);
     const statement = try sqlite.prepare(database, store_meta_sql);
@@ -2775,6 +2794,7 @@ fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !voi
     const statement = try sqlite.prepare(database, "SELECT type,name,tbl_name,sql FROM sqlite_schema");
     defer _ = c.sqlite3_finalize(statement);
     var matched: usize = 0;
+    var shadow_matched: usize = 0;
     rows: while (true) {
         switch (c.sqlite3_step(statement)) {
             c.SQLITE_DONE => break,
@@ -2790,6 +2810,13 @@ fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !voi
             return error.WrongStoreSchema;
         }
         const name = try columnText(statement, 1);
+        inline for (corpus.shadow) |shadow| {
+            if (std.mem.eql(u8, name, shadow[0])) {
+                if (!std.mem.eql(u8, kind, "table") or !std.mem.eql(u8, shadow[1], try columnText(statement, 3))) return error.WrongStoreSchema;
+                shadow_matched += 1;
+                continue :rows;
+            }
+        }
         for (expected) |object| {
             if (!std.mem.eql(u8, object.name, name)) continue;
             if (!std.mem.eql(u8, @tagName(object.kind), kind) or !std.mem.eql(u8, object.sql, try columnText(statement, 3))) {
@@ -2801,7 +2828,7 @@ fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !voi
         }
         return error.WrongStoreSchema;
     }
-    if (matched != expected.len) return error.WrongStoreSchema;
+    if (matched != expected.len or shadow_matched != corpus.shadow.len) return error.WrongStoreSchema;
 }
 
 fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {

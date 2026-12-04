@@ -361,6 +361,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/session-search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Search public Session Activity, or continue from an opaque cursor. */
+        post: operations["sessionSearch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/public-parts": {
         parameters: {
             query?: never;
@@ -3119,6 +3136,32 @@ export interface components {
             store: string;
             key: string;
         };
+        SearchHit: {
+            session: string;
+            position: components["schemas"]["Decimal"];
+            ordinal: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            kind: "user" | "assistant" | "call";
+            session_label: string | null;
+            archived: boolean;
+            snippet: string;
+            highlights: {
+                offset: components["schemas"]["Decimal"];
+                length: components["schemas"]["Decimal"];
+            }[];
+            witnesses: components["schemas"]["SearchWitness"][];
+        };
+        SearchWitness: {
+            /** @enum {string} */
+            field: "text" | "name" | "description";
+            part: components["schemas"]["Decimal"] | null;
+            byte_offset: components["schemas"]["Decimal"];
+            snippet: string;
+            highlights: {
+                offset: components["schemas"]["Decimal"];
+                length: components["schemas"]["Decimal"];
+            }[];
+        };
         SessionArchiveConflictReply: {
             /** @constant */
             version: "42";
@@ -3311,6 +3354,37 @@ export interface components {
             first_message: components["schemas"]["FirstMessage"] | null;
             work: components["schemas"]["SessionWork"];
             peers: components["schemas"]["PeerFacts"];
+        };
+        SessionSearchReply: {
+            /** @constant */
+            version: "42";
+            /** @constant */
+            type: "session_search";
+            /** @enum {string} */
+            status: "ready" | "building" | "restart" | "unsupported";
+            hits: components["schemas"]["SearchHit"][];
+            next: string | null;
+            catching_up: boolean;
+        };
+        SessionSearchRequest: {
+            /** @constant */
+            version: "42";
+            /** @constant */
+            kind: "session_search";
+            store: string;
+            query: string;
+            /** @description Each at most once, in the order the enum lists them. */
+            kinds?: ("user" | "assistant" | "call")[];
+            /** @enum {string} */
+            archive?: "all" | "active" | "archived";
+            limit?: components["schemas"]["Decimal"];
+        } | {
+            /** @constant */
+            version: "42";
+            /** @constant */
+            kind: "session_search";
+            store: string;
+            cursor: string;
         };
         SessionStopConflictReply: {
             /** @constant */
@@ -4766,6 +4840,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListSessionsReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    sessionSearch: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The wire version this document describes. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionSearchReply"];
                 };
             };
             /** @description A refusal or failure. */
