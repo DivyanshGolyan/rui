@@ -923,8 +923,12 @@ def frozen_settings_launches(root, env):
             try:
                 ready = held_start(directory, arguments, mutate)
                 assert host_process.capability_routes(ready["capabilities"]) == expected, (door, mutation, policy, ready)
+                checkpoint = directory / "host.applied"
                 if door == "saved":
+                    assert checkpoint.read_bytes()[-32 - len(admitted):-32] == admitted, door
                     source.write_bytes(admitted)
+                else:
+                    assert not checkpoint.exists(), "a one-off settings source became the recovery checkpoint"
                 observed = status(directory, selected_env)
                 assert instance(observed, 2) == ready["instance"]
                 assert host_process.capability_routes(observed["capabilities"]) == expected, observed
@@ -955,6 +959,20 @@ def frozen_settings_launches(root, env):
             assert ready["store"] == str(data_a.resolve()) and host_process.capability_routes(ready["capabilities"]) == none, ready
             assert (data_a / "rui.sqlite3").is_file() and not data_b.exists()
             assert (interface / "rui.sock").is_socket()
+            checkpoint = directory / "host.applied"
+            record = checkpoint.read_bytes()
+            assert checkpoint.stat().st_mode & 0o777 == 0o600
+            assert record.endswith(admitted + hashlib.sha256(record[:-32]).digest())
+            assert os.fsencode(data_a.resolve()) in record and os.fsencode(data_b) not in record
+            assert os.fsencode(interface / "rui.sock") in record
+            assert bytes.fromhex(ready["instance"]) in record
+            assert bytes.fromhex(ready["settings_digest"]) in record
+            assert json.loads(source.read_bytes())["store"]["sqlite"]["dir"] == str(data_b)
+            # Starting again adopts the ready Host. A changed saved file cannot become its proof.
+            write_source(source, {**document, "execution": {"activeCapacity": 7}})
+            adopted = run_start(directory, selected_env)
+            assert adopted.returncode == 0 and json.loads(adopted.stdout)["instance"] == ready["instance"]
+            assert checkpoint.read_bytes() == record
             source.write_bytes(admitted)
             observed = status(directory, selected_env)
             assert instance(observed, 2) == ready["instance"] and observed["store"] == str(data_a.resolve()), observed

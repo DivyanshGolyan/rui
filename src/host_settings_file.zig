@@ -18,7 +18,7 @@ pub fn checkPreset(gpa: std.mem.Allocator, spec: std.json.ObjectMap) error{OutOf
     };
 }
 
-pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Allocator, host: []const u8, settings: *hs.Settings, checks: hs.Checks, failure: *start_report.Failure) !std.json.Value {
+pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Allocator, host: []const u8, settings: *hs.Settings, checks: hs.Checks, failure: *start_report.Failure, source: ?*?[]u8) !std.json.Value {
     const path = try std.fs.path.join(scratch, &.{ host, "host.json" });
     _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .object = .{} },
@@ -32,11 +32,13 @@ pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Alloca
     const bytes = private_file.read(io, path, buffer) catch return unreadable(failure);
     if (bytes) |document| {
         try hs.apply(settings, settings_gpa, document, .file, checks, failure);
-        return std.json.parseFromSliceLeaky(std.json.Value, scratch, document, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, document, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
             if (err == error.OutOfMemory) return err;
             failure.* = .init(.settings_invalid, "settings: must be a JSON document");
             return error.SettingsInvalid;
         };
+        if (source) |capture| capture.* = try settings_gpa.dupe(u8, document);
+        return parsed;
     }
     return .{ .object = .{} };
 }
