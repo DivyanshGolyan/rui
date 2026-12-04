@@ -5427,6 +5427,39 @@ test "stdin capture uses the same decoded bound before publication" {
         }
     }
 }
+test "stdin-only message capture keeps its record bytes" {
+    const Stdin = struct {
+        var sent: bool = false;
+        fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            if (operation == .file_read_streaming and operation.file_read_streaming.file.handle == std.Io.File.stdin().handle) {
+                if (sent) return .{ .file_read_streaming = error.EndOfStream };
+                sent = true;
+                const input = "a\nb\x00€";
+                @memcpy(operation.file_read_streaming.data[0][0..input.len], input);
+                return .{ .file_read_streaming = input.len };
+            }
+            return std.testing.io.vtable.operate(userdata, operation);
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}/record", .{root});
+    var vtable = io.vtable.*;
+    vtable.operate = Stdin.operate;
+    const input_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    var captured = try captureMessage(input_io, .{ .store = root, .session = "k7m2qx", .text_path = "-" }, .{ .explicit = .{ .record = path, .key = "stdin-key" } }).get();
+    defer captured.close(io);
+    var expected_buffer: [1024]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buffer, "{{\"version\":\"{s}\",\"kind\":\"message\",\"store\":\"{s}\",\"key\":\"stdin-key\",\"session\":\"k7m2qx\",\"text\":{{\"state\":\"value\",\"value\":\"a\\nb\\u0000€\"}}}}", .{ protocol.wire_version, root });
+    var record: [1024]u8 = undefined;
+    const count = try captured.file.readPositionalAll(io, &record, 0);
+    try std.testing.expectEqualStrings(expected, record[0..count]);
+}
 fn testPipe() ![2]std.posix.fd_t {
     var descriptors: [2]std.posix.fd_t = undefined;
     if (std.c.pipe(&descriptors) != 0) return error.TestPipeFailed;

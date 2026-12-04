@@ -72,14 +72,20 @@ fn reveal(shape: Shape, block: Block, offset: usize, from_below: bool) usize {
     return offset;
 }
 
+/// The rows that scroll with a block: the last one also carries any rows after it, so they can be brought into view.
+fn extent(shape: Shape, index: usize) Block {
+    const block = shape.blocks[index];
+    return if (index + 1 == shape.blocks.len) .{ .first = block.first, .end = @max(block.end, shape.total_rows) } else block;
+}
+
 fn moveTo(shape: Shape, at: Position, target: usize, from_below: bool) Position {
-    const offset = reveal(shape, shape.blocks[target], at.row_offset, from_below);
+    const offset = reveal(shape, extent(shape, target), at.row_offset, from_below);
     return .{ .selected = target, .row_offset = clampOffset(shape, offset) };
 }
 
 /// A block taller than the viewport scrolls within itself before the selection moves on, so each of its rows comes into view.
 fn stepBlock(shape: Shape, at: Position, delta: isize) Position {
-    const block = shape.blocks[at.selected];
+    const block = extent(shape, at.selected);
     if (delta > 0 and oversized(shape, block) and block.end > at.row_offset + shape.viewport_height) {
         return .{ .selected = at.selected, .row_offset = clampOffset(shape, at.row_offset + 1) };
     }
@@ -129,7 +135,7 @@ fn expectInDomain(shape: Shape, at: Position) !void {
     try std.testing.expect(at.row_offset <= most(shape));
     if (shape.blocks.len == 0) return std.testing.expectEqual(@as(usize, 0), at.selected);
     try std.testing.expect(at.selected < shape.blocks.len);
-    const block = shape.blocks[at.selected];
+    const block = extent(shape, at.selected);
     if (oversized(shape, block)) return std.testing.expect(overlaps(shape, block, at.row_offset));
     try std.testing.expect(block.first >= at.row_offset);
     try std.testing.expect(block.end <= at.row_offset + shape.viewport_height);
@@ -155,31 +161,37 @@ fn walk(shape: Shape, from: Position, delta: isize, seen: []bool) !Position {
 test "SUI-202 a selected block stays in range and in view through every step, page and press, for blocks shorter than, equal to and taller than the viewport" {
     var blocks: [3]Block = undefined;
     for (1..7) |viewport| for ([_]Layout{ .shorter, .equal, .taller }) |layout| for (1..4) |count| {
-        const rows = stack(&blocks, count, blockHeight(layout, viewport));
-        const shape: Shape = .{ .blocks = blocks[0..count], .total_rows = rows, .viewport_height = viewport };
-        for (0..count) |selected| for (0..rows + 3) |row_offset| {
-            const at: Position = .{ .selected = selected, .row_offset = row_offset };
-            for ([_]Event{ .{ .step = 1 }, .{ .step = -1 }, .{ .page = 1 }, .{ .page = -1 } }) |event| {
-                try expectInDomain(shape, next(shape, at, event));
-            }
-            for (0..count) |index| try expectInDomain(shape, next(shape, at, .{ .press = index }));
-        };
+        for (0..3) |trailing| {
+            const rows = stack(&blocks, count, blockHeight(layout, viewport)) + trailing;
+            const shape: Shape = .{ .blocks = blocks[0..count], .total_rows = rows, .viewport_height = viewport };
+            for (0..count) |selected| for (0..rows + 3) |row_offset| {
+                const at: Position = .{ .selected = selected, .row_offset = row_offset };
+                for ([_]Event{ .{ .step = 1 }, .{ .step = -1 }, .{ .page = 1 }, .{ .page = -1 } }) |event| {
+                    try expectInDomain(shape, next(shape, at, event));
+                }
+                for (0..count) |index| try expectInDomain(shape, next(shape, at, .{ .press = index }));
+            };
+        }
     };
 }
 
 test "SUI-203 every row of every block comes into view stepping down, and again stepping back up, for blocks shorter than, equal to and taller than the viewport" {
     var blocks: [3]Block = undefined;
     for (1..7) |viewport| for ([_]Layout{ .shorter, .equal, .taller }) |layout| for (1..4) |count| {
-        const rows = stack(&blocks, count, blockHeight(layout, viewport));
-        const shape: Shape = .{ .blocks = blocks[0..count], .total_rows = rows, .viewport_height = viewport };
-        var seen: [32]bool = @splat(false);
-        const bottom = try walk(shape, .{}, 1, &seen);
-        try std.testing.expectEqual(count - 1, bottom.selected);
-        for (blocks[0..count]) |block| for (block.first..block.end) |row| try std.testing.expect(seen[row]);
-        seen = @splat(false);
-        const top = try walk(shape, bottom, -1, &seen);
-        try std.testing.expectEqual(@as(usize, 0), top.selected);
-        for (blocks[0..count]) |block| for (block.first..block.end) |row| try std.testing.expect(seen[row]);
+        for (0..3) |trailing| {
+            const rows = stack(&blocks, count, blockHeight(layout, viewport)) + trailing;
+            const shape: Shape = .{ .blocks = blocks[0..count], .total_rows = rows, .viewport_height = viewport };
+            var seen: [32]bool = @splat(false);
+            const bottom = try walk(shape, .{}, 1, &seen);
+            try std.testing.expectEqual(count - 1, bottom.selected);
+            // Rows after the last block, such as a Host line, are reachable too.
+            for (blocks[0..count]) |block| for (block.first..block.end) |row| try std.testing.expect(seen[row]);
+            for (blocks[count - 1].end..rows) |row| try std.testing.expect(seen[row]);
+            seen = @splat(false);
+            const top = try walk(shape, bottom, -1, &seen);
+            try std.testing.expectEqual(@as(usize, 0), top.selected);
+            for (blocks[0..count]) |block| for (block.first..block.end) |row| try std.testing.expect(seen[row]);
+        }
     };
 }
 

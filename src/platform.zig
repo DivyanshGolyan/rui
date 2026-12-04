@@ -976,6 +976,16 @@ test "Store target paths keep SQLite routing with a separately launched runtime"
     try std.testing.expectEqualStrings(socket, lease.paths.socket.slice());
 }
 
+test "Host scratch path is absolute, so spill footers name absolute files" {
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    var lease = try StoreLease.acquire(std.testing.io, tmp.root[0..tmp.root_len]);
+    defer lease.release();
+    const scratch = lease.paths.scratch.slice();
+    try std.testing.expect(std.fs.path.isAbsolute(scratch));
+    try std.testing.expect(std.mem.endsWith(u8, scratch, scratch_suffix));
+}
+
 test "Store target paths refuse invalid runtime hints without SQLite fallback" {
     const id = "0123456789abcdef0123456789abcdef";
     for ([_][]const u8{ "", "relative" }) |hint| {
