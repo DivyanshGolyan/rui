@@ -113,31 +113,15 @@ pub fn nameTests(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarge
     return &ci.run(tests).step;
 }
 
-/// Keep acceptance fresh while allowing Zig to overlap independent commands.
-/// Inherited stdio holds Zig's global stderr lock for the command's lifetime.
-/// Checked stderr is buffered and reported on success and failure; route stdout
-/// there as well so fixture diagnostics and quarantine signatures remain visible.
-pub fn concurrentAcceptance(b: *std.Build) void {
-    var visited: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
-    for (b.top_level_steps.values()) |root| concurrentStep(b, &root.step, &visited);
-}
-
-fn concurrentStep(b: *std.Build, step: *std.Build.Step, visited: *std.AutoHashMapUnmanaged(*std.Build.Step, void)) void {
-    const entry = visited.getOrPut(b.allocator, step) catch @panic("OOM");
-    if (entry.found_existing or step.cast(std.Build.Step.Compile) != null) return;
-    if (step.cast(std.Build.Step.Run)) |run| {
-        // Generators, explicit I/O checks and Zig's test protocol own their I/O.
-        if (run.stdio != .infer_from_args or run.captured_stdout != null or run.captured_stderr != null) return;
-        for (run.argv.items) |arg| switch (arg) {
-            .output_file, .output_file_dep, .output_directory => return,
-            else => {},
-        };
-        run.argv.insertSlice(b.allocator, 0, &.{
-            .{ .bytes = "sh" },              .{ .bytes = "-c" },
-            .{ .bytes = "exec \"$@\" >&2" }, .{ .bytes = "rui-acceptance" },
-        }) catch @panic("OOM");
-        run.expectExitCode(0);
-        run.has_side_effects = true;
-    }
-    for (step.dependencies.items) |dependency| concurrentStep(b, dependency, visited);
+/// Inherited stdio holds Zig's global stderr lock until the child finishes.
+/// Buffer an independent acceptance command's combined output as checked
+/// stderr so Zig can run its peers and still report its diagnostics.
+pub fn bufferAcceptance(b: *std.Build, run: *std.Build.Step.Run) void {
+    std.debug.assert(run.stdio == .infer_from_args and run.captured_stdout == null and run.captured_stderr == null);
+    run.argv.insertSlice(b.allocator, 0, &.{
+        .{ .bytes = "sh" },              .{ .bytes = "-c" },
+        .{ .bytes = "exec \"$@\" >&2" }, .{ .bytes = "rui-acceptance" },
+    }) catch @panic("OOM");
+    run.expectExitCode(0);
+    run.has_side_effects = true;
 }
