@@ -321,9 +321,7 @@ test "a Store built at every format from the baseline to the current one upgrade
         }
     }
     if (try mysql_testing.available()) {
-        var format: u32 = schema.migration_baseline;
-        while (format <= schema.schema_version) : (format += 1) {
-            if (format != schema.migration_baseline and format != schema.schema_version) continue;
+        for ([_]u32{ schema.migration_baseline, schema.schema_version - 1, schema.schema_version }) |format| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             const start: Start = .{ .format = format };
