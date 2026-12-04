@@ -1,0 +1,61 @@
+name: Compare SQLite CI fixture filesystems
+on:
+  push:
+    branches: [codex/ci-sqlite-workspace-proof-20261204]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sqlite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9bf984c4b0d7c50f557c06f96bf85b65aa7708aa
+          persist-credentials: false
+      - name: Verify the existing Promote Store test executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fixture-python"
+          "$RUNNER_TEMP/fixture-python/bin/pip" install -r tests/integration/requirements.txt
+          GITHUB_RUN_ID=47419680358 PYTHONPATH=tests/ci "$RUNNER_TEMP/fixture-python/bin/python" -B - <<'PY'
+          import os
+          from pathlib import Path
+          import build_artifact
+
+          build_artifact.restore_compiled_executable(
+              '15885627147', 'compiled-linux-unit-1', 1, 'binaries/unit-store-store_tests',
+              Path(os.environ['RUNNER_TEMP']) / 'unit-store-store_tests')
+          PY
+      - name: Run all SQLite Store cases in a same-runner crossover
+        env:
+          RUI_TEST_REQUIRE_ENGINES: sqlite
+        run: |
+          set -euo pipefail
+          launcher="$GITHUB_WORKSPACE/tests/ci/store_shards.py"
+          python="$RUNNER_TEMP/fixture-python/bin/python"
+          for order in disk-first ram-first; do
+            case "$order" in
+              disk-first) arms='disk ram';;
+              ram-first) arms='ram disk';;
+            esac
+            for arm in $arms; do
+              case "$arm" in
+                disk) root=$(mktemp -d "$RUNNER_TEMP/sqlite.XXXXXX");;
+                ram) root=$(mktemp -d /dev/shm/rui-sqlite.XXXXXX);;
+              esac
+              log="$RUNNER_TEMP/sqlite-$order-$arm.log"
+              findmnt -T "$root" -o TARGET,FSTYPE,OPTIONS
+              (cd "$root"; "$python" -B "$launcher" run "$RUNNER_TEMP/unit-store-store_tests" --timeout 400) > "$log" 2>&1 || { cat "$log"; exit 1; }
+              printf '%s %s\n' "$order" "$arm" | tee -a "$GITHUB_STEP_SUMMARY"
+              cat "$log"
+              grep -E '^Store (root wall:|shard [0-9]+/[0-9]+:)' "$log" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          for log in "$RUNNER_TEMP"/sqlite-*.log; do
+            sed -nE 's/^(Store shard [0-9]+\/[0-9]+: [0-9]+ passed, [0-9]+ skipped),.*/\1/p' "$log" | sort > "$log.inventory"
+            cmp "$log.inventory" "$RUNNER_TEMP/sqlite-disk-first-disk.log.inventory"
+          done
