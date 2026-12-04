@@ -72,7 +72,7 @@ Every later control or settlement rechecks its own canonical authority.
 
 ### Effect interfaces and evidence
 
-Effect modules own handles, bounded windows and charged scratch, never SQLite, permission or retry policy.
+Effect modules own handles, bounded windows and charged scratch, never SQLite, permission or Attempt retry policy.
 After commit, adapters materialize requests into unlinked scratch, and no transaction spans request construction, provider or process execution, target mutation or delivery.
 Core reaches effects through private closed inputs and evidence; no public provider module or generic dispatch registry exists.
 A codec is pinned per Session behind one value contract with no Host callbacks, file access or unstored state, so it can later run outside the Host's address space.
@@ -100,7 +100,7 @@ Uncertainty alone requires neither User intervention nor Turn termination, and S
 
 ### Retries and timeouts
 
-A present `error.code` always wins over `error.type`, even an unreadable one.
+A string `error.code` wins over `error.type`, even an unrecognized one; a non-string code counts as absent.
 A Turn saved before refusal and sign-in codes became neutral keeps its old code, which reads as an unknown failure with no trouble band or reset time, and the Store does not fence it.
 Classification, retries and continuation never read the failure report.
 Local admission and preparation time is not provider inactivity, but waiting for a connection or the peer's stream limit consumes it.
@@ -122,14 +122,13 @@ The `timed_out` guidance changes neither deadline policy nor automatic-replay ru
 A creation with `parent`, like `start_agent`, snapshots the parent's Host-memory environment and installs it only after the real creation COMMIT and before the Store releases its lock (D169, D176, D178); replays and refusals install nothing.
 The environment never enters the Store, logs or diagnostics.
 The Store calls the intake back after a fresh Message commits and before it releases its lock, so the later admission wins and replays install nothing.
-`message_agent` and `start_agent` deliveries carry no environment, never displace one and fill none.
+A `message_agent` delivery carries no environment, never displaces one and fills none.
 Lock order is the Store lock, then the register's leaf mutex; execution takes only the register's, and the register neither allocates nor frees under it.
 Failure to allocate the launch copy of the environment settles `spawn_failed` before launch.
 
 #### Facts tracked independently
 
 The anchored original process group is the cancellation scope; descendants that make another group or session are outside it.
-A group-signal `EPERM` behind a saved result had no live targets and the result carries no retirement note; other signal failures remain a visible warning.
 
 #### Retiring the original process group
 
