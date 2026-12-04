@@ -6,12 +6,15 @@ const tool_result = @import("tool_result.zig");
 const store = @import("store.zig");
 const protocol = @import("protocol.zig");
 const Running = @import("mcp/Running.zig");
-const offered = @import("mcp/offered.zig");
+const post = @import("mcp/post.zig");
+const result_text = @import("mcp/result_text.zig");
 const action_attempt = @import("action_attempt.zig");
 const result_fault = @import("result_fault.zig");
 
-pub const Server = @import("mcp/servers.zig").Server;
-pub const Servers = @import("mcp/servers.zig").Servers;
+const server_settings = @import("server_mcp_settings.zig");
+const nowMs = server_settings.nowMs;
+pub const Server = server_settings.Server;
+pub const Servers = server_settings.Connections;
 
 pub const capacity = 16;
 
@@ -27,18 +30,17 @@ pub const Active = struct {
     attempt: action_attempt.Attempt = undefined,
     store: *store.Store = undefined,
     arena: std.heap.ArenaAllocator,
-    running: Running = undefined,
-    started: bool = false,
+    running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
-        if (self.started) self.running.deinit();
         self.arena.deinit();
         allocator.destroy(self);
     }
 
     fn destroy(self: *Active, results: tool_result.Results) void {
         const closing = self.attempt.close();
+        if (self.running) |*running| running.deinit();
         self.freeLocal(results.allocator);
         closing.finish();
     }
@@ -73,9 +75,7 @@ pub const Calls = struct {
         const entry = place orelse return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store, .arena = .init(results.allocator) };
-        const timeout_ms = for (servers.entries) |*server| {
-            if (std.mem.eql(u8, server.name, call.server.slice())) break server.timeout_ms;
-        } else @import("mcp/servers.zig").default_timeout_ms;
+        const timeout_ms = if (servers.find(call.server.slice())) |server| server.timeout_ms else server_settings.default_timeout_ms;
         active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
             .attempt => |attempt| attempt,
             .busy, .refused => {
@@ -92,7 +92,7 @@ pub const Calls = struct {
             active.destroy(results);
             return .admitted;
         };
-        if (!active.started) {
+        if (active.running == null) {
             active.destroy(results);
             return .admitted;
         }
@@ -103,49 +103,41 @@ pub const Calls = struct {
     pub fn service(self: *Calls, results: tool_result.Results) bool {
         var progress = false;
         for (&self.entries) |*entry| if (entry.*) |active| {
-            switch (active.attempt.stopped()) {
-                .fenced => return progress,
-                .stopped => {
-                    cancel(active);
-                    active.destroy(results);
-                    entry.* = null;
-                    progress = true;
-                    continue;
-                },
-                .running => {},
-            }
             const now = nowMs(results.io);
-            const fd = active.running.fd();
-            if (fd >= 0 and now < active.running.deadlineMs()) {
-                var poll: std.c.pollfd = .{ .fd = fd, .events = active.running.events(), .revents = 0 };
-                const ready = std.c.poll(@ptrCast(&poll), 1, 0);
-                if (ready == 0) continue;
-            }
-            var ended: ?@import("mcp/result_text.zig").Ended = null;
-            if (!active.running.requestSent()) {
-                active.attempt.dispatch(.{ .active = active, .now = now, .ended = &ended }, struct {
+            const running = &active.running.?;
+            var outcome: Running.Step = switch (active.attempt.stopped()) {
+                .fenced => return progress,
+                .stopped => running.step(now, .stop),
+                .running => running.step(now, .observe),
+            };
+            if (outcome == .waiting and running.mayWrite()) {
+                active.attempt.dispatch(.{ .running = running, .now = now, .outcome = &outcome }, struct {
                     fn send(context: anytype) !void {
-                        context.ended.* = context.active.running.poll(context.now);
+                        context.outcome.* = context.running.step(context.now, .write);
                     }
-                }.send) catch |err| {
-                    switch (err) {
-                        error.SupersededByControl => cancel(active),
-                        error.HostDispatchSuppressed => {},
-                        else => _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } }),
+                }.send) catch |err| switch (err) {
+                    error.SupersededByControl => outcome = running.step(now, .stop),
+                    else => {
+                        if (err != error.HostDispatchSuppressed) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });
+                        active.destroy(results);
+                        entry.* = null;
+                        progress = true;
+                        continue;
+                    },
+                };
+            }
+            switch (outcome) {
+                .waiting => {},
+                .progress => progress = true,
+                .ended => |ended| {
+                    switch (ended) {
+                        .answer => |answer| complete(results, active, answer),
+                        .stopped => |sent| settleStop(active, sent),
                     }
                     active.destroy(results);
                     entry.* = null;
                     progress = true;
-                    continue;
-                };
-            } else {
-                ended = active.running.poll(now);
-            }
-            if (ended) |finished| {
-                complete(results, active, finished);
-                active.destroy(results);
-                entry.* = null;
-                progress = true;
+                },
             }
         };
         return progress;
@@ -272,10 +264,6 @@ fn settleFailure(active: *Active, failure: result_fault.Failure, seal: bool) voi
     }
 }
 
-fn nowMs(io: std.Io) u64 {
-    return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, std.time.ns_per_ms));
-}
-
 fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) void {
     _ = active.attempt.settle(.{ .text = .{ .code = code, .text = text } });
 }
@@ -284,7 +272,7 @@ fn preparationFailed(active: *Active, err: anyerror) void {
     if (active.store.isFenced()) {
         _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP input", .fault = .{ .store = err } } });
     } else if (err == error.SupersededByControl) {
-        cancel(active);
+        settleStop(active, false);
     } else {
         settle(active, .spawn_failed, "Failed, not run: the Host could not prepare this MCP call.");
     }
@@ -295,9 +283,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     const input = try arena.create(store.ActionExecutionInput);
     try active.store.readActionExecutionInput(.mcp, active.attempt.binding, input);
     active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
-    const config = for (servers.entries) |*server| {
-        if (std.mem.eql(u8, server.name, input.runner.mcp.server.slice())) break server;
-    } else {
+    const config = servers.find(input.runner.mcp.server.slice()) orelse {
         const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{input.runner.mcp.server.slice()});
         settle(active, .spawn_failed, text);
         return;
@@ -305,9 +291,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     const arguments = try readContent(active.store, arena, input.arguments);
     var turn: std.Io.Writer.Allocating = .init(arena);
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});
-    const start: Running.Input = .{
-        .server = .{ .target = config.target, .bearer_token = config.token },
-        .client = offered.client,
+    const call: post.Call = .{
         .name = @import("tools.zig").remoteNameOf(input.runner.mcp.name.slice(), input.runner.mcp.remote_name.slice()),
         .input_schema = try readContent(active.store, arena, input.runner.mcp.input_schema),
         .arguments = arguments,
@@ -317,19 +301,38 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
             .root_session_id = input.runner.mcp.root.slice(),
             .turn_id = turn.written(),
         },
-        .id = 1,
-        .server_name = config.name,
-        .timeout_ms = input.timeout_ms,
     };
-    switch (active.attempt.launch(.channel, std.Io.Clock.Timestamp.now(results.io, .awake), .{ .results = results, .active = active, .input = start }, begin)) {
+    const target: Running.Target = switch (config.link()) {
+        .http => .{ .http = config.httpTarget() orelse return error.ServerUnavailable },
+        .connected => |connection| .{ .stdio = connection },
+        .probing, .unavailable => {
+            const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{config.name()});
+            settle(active, .spawn_failed, text);
+            return;
+        },
+    };
+    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
+    const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
+        .target = target,
+        .client = server_settings.client,
+        .name = call.name,
+        .input_schema = call.input_schema,
+        .arguments = call.arguments,
+        .caller = call.caller,
+        .id = 1,
+        .server_name = config.name(),
+        .timeout_ms = input.timeout_ms,
+    } }, begin);
+    switch (launch_result) {
         .started => {},
         .authority, .handoff => |err| return err,
     }
 }
 
 fn begin(context: anytype) !void {
-    try context.active.running.start(context.results.allocator, context.input, nowMs(context.results.io));
-    context.active.started = true;
+    context.active.running = @as(Running, undefined);
+    errdefer context.active.running = null;
+    try context.active.running.?.start(context.results.allocator, context.input, nowMs(context.results.io));
 }
 
 fn readContent(canonical: *store.Store, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {
@@ -347,8 +350,7 @@ fn readContent(canonical: *store.Store, allocator: std.mem.Allocator, reference:
     return bytes;
 }
 
-fn cancel(active: *Active) void {
-    const sent = active.started and active.running.requestSent();
+fn settleStop(active: *Active, sent: bool) void {
     const text = @import("mcp_action_text.zig");
     settle(active, if (sent) .indeterminate else .cancelled, if (sent) text.stop_unknown else text.stop_not_sent);
 }
@@ -410,9 +412,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         defer script.stop();
         var url_buffer: [128]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-        var server_name = "docs".*;
-        var token = "t".*;
-        var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1").request.parseTarget(url), .timeout_ms = 10_000 }};
+        var configs = [_]Server{try Server.testingHttp("docs", url, "t", 10_000)};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -420,7 +420,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &entries);
         defer retention.cleanupAll();
         var custody_records: [2]execution.CustodyRecord = @splat(.{});
-        var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .entries = &configs }, .retention = &retention };
+        var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = &configs }, .retention = &retention };
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
@@ -492,9 +492,7 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     defer script.stop();
     var url_buffer: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-    var server_name = "docs".*;
-    var token = "t".*;
-    var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1").request.parseTarget(url), .timeout_ms = 10_000 }};
+    var configs = [_]Server{try Server.testingHttp("docs", url, "t", 10_000)};
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
@@ -502,7 +500,7 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &entries);
     defer retention.cleanupAll();
     var custody_records: [2]execution.CustodyRecord = @splat(.{});
-    var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .entries = &configs }, .retention = &retention };
+    var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = &configs }, .retention = &retention };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
@@ -552,10 +550,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try store.settleCallsForTesting(&storage, &tmp, model, "calls", &.{.{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
         const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
-        var oversized_token: [40 * 1024]u8 = @splat('t');
-        var name = "docs".*;
-        var url = "http://127.0.0.1:1/mcp".*;
-        var configs = [_]Server{.{ .name = &name, .url = &url, .token = &oversized_token, .target = try @import("http1").request.parseTarget(&url), .timeout_ms = 30_000 }};
+        var configs = [_]Server{try Server.testingHttp("docs", "http://127.0.0.1:1/mcp", "invalid\nheader", 30_000)};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -564,7 +559,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         defer retention.cleanupAll();
         var custody_records: [2]execution.CustodyRecord = @splat(.{});
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = if (case == .allocation) 0 else 1 });
-        var host: Fixture = .{ .io = std.testing.io, .allocator = if (case == .allocation or case == .preparation) failing.allocator() else std.testing.allocator, .lease = undefined, .store = &storage, .mcp_servers = .{ .entries = if (case == .unavailable) &.{} else &configs }, .retention = &retention };
+        var host: Fixture = .{ .io = std.testing.io, .allocator = if (case == .allocation or case == .preparation) failing.allocator() else std.testing.allocator, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = if (case == .unavailable) &.{} else &configs }, .retention = &retention };
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
@@ -632,7 +627,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
             if (case != .preparation and case != .unavailable) {
                 const active = calls.entries[0].?;
                 try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
-                try std.testing.expectEqual(@as(std.posix.fd_t, -1), active.running.fd());
+                try std.testing.expectEqual(@as(std.posix.fd_t, -1), active.running.?.fd());
                 try std.testing.expectError(error.DispatchPermitConsumed, execution_state.custody.consumeLaunchAuthority(active.attempt.token, .{ .action = active.attempt.binding }, std.Io.Clock.Timestamp.now(host.io, .awake)));
                 if (case == .shutdown) {
                     _ = host.lifecycle.advance(.stopping);
@@ -665,7 +660,7 @@ fn adapterTestInput(port: u16) Running.Input {
     var target = @import("http1").request.parseTarget("http://127.0.0.1:1/mcp") catch unreachable;
     target.port = port;
     return .{
-        .server = .{ .target = target, .bearer_token = "t" },
+        .target = .{ .http = .{ .target = target, .bearer_token = "t" } },
         .client = .{ .name = "rui", .version = "test" },
         .name = "search",
         .input_schema = "{\"properties\":{\"q\":{}}}",

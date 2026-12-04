@@ -1,5 +1,7 @@
 const std = @import("std");
 const utf8_validation = @import("../utf8_validation.zig");
+const Connection = @import("Connection.zig");
+const reply = @import("reply.zig");
 const Call = @import("Call.zig");
 const post = @import("post.zig");
 const result_text = @import("result_text.zig");
@@ -11,8 +13,10 @@ const Running = @This();
 pub const max_answer_bytes = result_text.max_answer_bytes;
 const request_margin = 32 * 1024;
 
+pub const Target = union(enum) { http: post.Server, stdio: *Connection };
+
 pub const Input = struct {
-    server: post.Server,
+    target: Target,
     client: post.Client,
     name: []const u8,
     input_schema: []const u8,
@@ -46,7 +50,8 @@ const State = union(enum) {
     }
 };
 
-call: Call = undefined,
+channel: union(enum) { http: Call, stdio: Ticket } = undefined,
+received: ?Connection.OwnedReply = null,
 gpa: Allocator,
 scratch: []u8,
 request: []u8,
@@ -54,7 +59,14 @@ answer: []u8,
 server_name: []const u8,
 timeout_ms: u64,
 deadline_ms: u64,
+observed_ms: u64,
 state: State,
+
+const Ticket = struct { connection: *Connection, id: Connection.Ticket };
+const Trigger = enum { observe, write, stop };
+const Cause = enum { arrival, timeout, stop };
+pub const Ended = union(enum) { answer: result_text.Ended, stopped: bool };
+pub const Step = union(enum) { waiting, progress, ended: Ended };
 
 pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{OutOfMemory}!void {
     self.* = .{
@@ -65,40 +77,58 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         .server_name = input.server_name,
         .timeout_ms = input.timeout_ms,
         .deadline_ms = now_ms +| input.timeout_ms,
+        .observed_ms = now_ms,
         .state = .done,
     };
     errdefer self.deinit();
     self.scratch = try gpa.alloc(u8, input.arguments.len);
-    const request_bytes = std.math.add(usize, input.arguments.len, request_margin) catch return error.OutOfMemory;
-    self.request = try gpa.alloc(u8, request_bytes);
-    self.answer = pages.mapZeroed(u8, max_answer_bytes) catch return error.OutOfMemory;
-    self.call.init(.{
-        .server = input.server,
-        .client = input.client,
-        .name = input.name,
-        .input_schema = input.input_schema,
-        .arguments = input.arguments,
-        .caller = input.caller,
-        .id = input.id,
-        .scratch = self.scratch,
-        .request = self.request,
-        .answer = self.answer,
-    }) catch |err| {
+    const prepared = Call.prepare(.{ .name = input.name, .input_schema = input.input_schema, .arguments = input.arguments, .caller = input.caller }, self.scratch) catch |err| {
         self.transition(.{ .init_failed = err });
         return;
     };
+    switch (input.target) {
+        .http => |server| {
+            const request_bytes = std.math.add(usize, input.arguments.len, request_margin) catch return error.OutOfMemory;
+            self.request = try gpa.alloc(u8, request_bytes);
+            self.answer = pages.mapZeroed(u8, max_answer_bytes) catch return error.OutOfMemory;
+            self.channel = .{ .http = undefined };
+            self.channel.http.init(.{
+                .server = server,
+                .client = input.client,
+                .id = input.id,
+                .prepared = prepared,
+                .request = self.request,
+                .answer = self.answer,
+            }) catch |err| {
+                self.transition(.{ .init_failed = err });
+                return;
+            };
+        },
+        .stdio => |connection| {
+            const call = prepared.call;
+            const ticket = connection.queue(.{ .call = .{ .name = call.name, .arguments = call.arguments, .caller = call.caller } }) catch |err| {
+                self.transition(.{ .init_failed = err });
+                return;
+            };
+            self.channel = .{ .stdio = .{ .connection = connection, .id = ticket } };
+        },
+    }
     self.transition(.init_ok);
 }
 
-/// The one writer of `state`: leaving `active` releases the call.
 fn transition(self: *Running, event: State.Event) void {
     const next = State.next(self.state, event);
-    if (self.state == .active and next != .active) self.call.deinit();
+    if (self.state == .active and next != .active) switch (self.channel) {
+        .http => |*http| http.deinit(),
+        .stdio => |stream| stream.connection.discard(stream.id, self.observed_ms),
+    };
     self.state = next;
 }
 
 pub fn deinit(self: *Running) void {
     self.transition(.dropped);
+    if (self.received) |*owned| owned.deinit();
+    self.received = null;
     pages.unmapZeroed(self.answer);
     self.gpa.free(self.request);
     self.gpa.free(self.scratch);
@@ -108,15 +138,79 @@ pub fn deinit(self: *Running) void {
 }
 
 pub fn fd(self: *const Running) std.posix.fd_t {
-    return if (self.state == .active) self.call.fd() else -1;
+    return if (self.state == .active and self.channel == .http) self.channel.http.fd() else -1;
 }
 
 pub fn events(self: *const Running) i16 {
-    return if (self.state == .active) self.call.events() else 0;
+    return if (self.state == .active and self.channel == .http) self.channel.http.events() else 0;
 }
 
-pub fn requestSent(self: *const Running) bool {
-    return self.state == .active and self.call.requestSent();
+fn ready(descriptor: std.posix.pollfd) bool {
+    if (descriptor.fd < 0) return true;
+    var fds = [_]std.posix.pollfd{descriptor};
+    return (std.posix.poll(&fds, 0) catch 0) != 0;
+}
+
+pub fn mayWrite(self: *const Running) bool {
+    if (self.state != .active) return false;
+    return switch (self.channel) {
+        .http => |*http| !http.requestSent() and ready(.{ .fd = http.fd(), .events = http.events(), .revents = 0 }),
+        .stdio => |stream| stream.connection.mayAdvanceCall(stream.id) and ready(stream.connection.pollfds()[0]),
+    };
+}
+
+fn deliveryLoss(self: *Running, cause: Cause, sent: bool, err: anyerror) Step {
+    return switch (cause) {
+        .arrival => self.finishAnswer(if (sent) .{ .lost = err } else .{ .not_sent = err }),
+        .stop => self.finish(.{ .stopped = sent }),
+        .timeout => self.finishAnswer(.{ .timed_out = .{ .after_ms = self.timeout_ms, .sent = sent } }),
+    };
+}
+
+/// Only .write may send a call. The caller holds the Action dispatch handoff for that step.
+pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
+    self.observed_ms = now_ms;
+    switch (self.state) {
+        .done => return .waiting,
+        .init_failed => |err| return self.deliveryLoss(if (trigger == .stop) .stop else .arrival, false, err),
+        .active => {},
+    }
+    const cause: Cause = if (trigger == .stop) .stop else if (now_ms >= self.deadline_ms) .timeout else .arrival;
+    switch (self.channel) {
+        .http => |*http| {
+            const sent = http.requestSent();
+            if (cause != .arrival) return self.deliveryLoss(cause, sent, error.ConnectionLost);
+            if (trigger != .write and (!sent or !ready(.{ .fd = http.fd(), .events = http.events(), .revents = 0 }))) return .waiting;
+            const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)
+                self.finishReply(http.answerPrefix(), .oversized)
+            else
+                self.deliveryLoss(.arrival, http.requestSent(), err);
+            return if (answer) |evidence| self.finishReply(evidence, .complete) else .waiting;
+        },
+        .stdio => |stream| {
+            if (stream.connection.take(stream.id)) |completion| return self.stdioCompletion(completion, if (cause == .stop) .stop else .arrival);
+            if (cause != .arrival) {
+                stream.connection.cancel(stream.id, now_ms);
+                return self.stdioCompletion(stream.connection.take(stream.id).?, cause);
+            }
+            const progress: Connection.WriteProgress = if (trigger == .write and cause == .arrival)
+                stream.connection.advanceCall(stream.id, now_ms)
+            else
+                .blocked;
+            if (stream.connection.take(stream.id)) |completion| return self.stdioCompletion(completion, .arrival);
+            return if (progress == .blocked) .waiting else .progress;
+        },
+    }
+}
+
+fn stdioCompletion(self: *Running, completion: Connection.Completion, cause: Cause) Step {
+    return switch (completion) {
+        .lost => |loss| self.deliveryLoss(cause, loss.delivery == .possibly_sent, error.StdioConnectionLost),
+        .reply => |answer| received: {
+            self.received = answer;
+            break :received self.finishReply(answer.answer(), answer.extent);
+        },
+    };
 }
 
 pub fn deadlineMs(self: *const Running) u64 {
@@ -124,28 +218,29 @@ pub fn deadlineMs(self: *const Running) u64 {
 }
 
 pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
-    switch (self.state) {
-        .done => return null,
-        .init_failed => |err| return self.finish(.{ .not_sent = err }),
-        .active => {},
-    }
-    if (now_ms >= self.deadline_ms) {
-        const sent = self.call.requestSent();
-        return self.finish(.{ .timed_out = .{ .after_ms = self.timeout_ms, .sent = sent } });
-    }
-    const outcome = self.call.advance() catch |err| {
-        const ending: result_text.Ending = if (err == error.AnswerTooLarge)
-            .{ .oversized = self.call.answerPrefix() }
-        else if (self.call.requestSent()) .{ .lost = err } else .{ .not_sent = err };
-        return self.finish(ending);
-    };
-    if (outcome == .waiting) return null;
-    return self.finish(.{ .outcome = outcome });
+    if (!@import("builtin").is_test) @compileError("test-only unguarded call driver");
+    const observed = self.step(now_ms, .observe);
+    if (observed == .ended) return observed.ended.answer;
+    if (!self.mayWrite()) return null;
+    const written = self.step(now_ms, .write);
+    return if (written == .ended) written.ended.answer else null;
 }
 
-fn finish(self: *Running, ending: result_text.Ending) result_text.Ended {
+fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
+    return self.finishAnswer(switch (extent) {
+        .complete => .{ .outcome = reply.readCallAnswer(answer) },
+        .truncated => .{ .truncated = answer },
+        .oversized => .{ .oversized = answer },
+    });
+}
+
+fn finishAnswer(self: *Running, ending: result_text.Ending) Step {
+    return self.finish(.{ .answer = .{ .server_name = self.server_name, .ended = ending } });
+}
+
+fn finish(self: *Running, ending: Ended) Step {
     self.transition(.ended);
-    return .{ .server_name = self.server_name, .ended = ending };
+    return .{ .ended = ending };
 }
 
 test "EXR-118 a call dropped while active is released: the peer sees it close and the stream is done" {
@@ -198,7 +293,7 @@ fn testInput(port: u16) Input {
     var target = http1.parseTarget("http://127.0.0.1:1/mcp") catch unreachable;
     target.port = port;
     return .{
-        .server = .{ .target = target, .bearer_token = "t" },
+        .target = .{ .http = .{ .target = target, .bearer_token = "t" } },
         .client = .{ .name = "rui", .version = "test" },
         .name = "search",
         .input_schema = "{\"properties\":{\"q\":{}}}",

@@ -1,11 +1,9 @@
 const std = @import("std");
 const Exchange = @import("Exchange.zig");
-const http1 = @import("http1").request;
 const EventStream = @import("EventStream.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
 const listen = @import("listen.zig");
-const Connection = @import("../server_mcp_settings.zig").Server;
 
 const Subscription = @This();
 
@@ -24,15 +22,14 @@ event: std.Io.Writer,
 event_buffer: [event_bytes]u8,
 rest: []const u8,
 
-pub fn open(allocator: std.mem.Allocator, server: *const Connection, client: post.Client, id: u64) ?*Subscription {
-    const target = http1.parseTarget(server.url.slice()) catch return null;
+pub fn open(allocator: std.mem.Allocator, target: post.Server, client: post.Client, id: u64) ?*Subscription {
     const self = allocator.create(Subscription) catch return null;
     var writer: std.Io.Writer = .fixed(&self.request);
-    post.writeListen(&writer, .{ .target = target, .bearer_token = server.bearer_token.slice(), .label = server.name.slice() }, client, id) catch {
+    post.writeListen(&writer, target, client, id) catch {
         allocator.destroy(self);
         return null;
     };
-    self.exchange.init(target, writer.buffered()) catch {
+    self.exchange.init(target.target, writer.buffered()) catch {
         allocator.destroy(self);
         return null;
     };
