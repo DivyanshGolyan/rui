@@ -288,7 +288,7 @@ pub const SavedConnections = struct {
 
 /// `dir` is the local Host settings directory selected by the caller.
 pub fn inspectSavedConnections(init: std.process.Init, dir: []const u8, failure: *start_report.Failure) !SavedConnections {
-    if (platform.resolveClientSelection(dir) == .mysql) return error.LocalSettingsRequired;
+    if (platform.resolveClientSelection(dir) == .mysql) return invalid(failure, "settings", "a local Host settings directory is required");
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
@@ -497,7 +497,7 @@ const NamedConnectionEdit = struct {
 };
 
 fn publishNamedConnection(init: std.process.Init, dir: []const u8, name: served_connection.Name, operation: NamedConnectionEdit.Operation, failure: *start_report.Failure, fault: ConnectionFault) !ConnectionPublication {
-    if (platform.resolveClientSelection(dir) == .mysql) return error.LocalSettingsRequired;
+    if (platform.resolveClientSelection(dir) == .mysql) return invalid(failure, "settings", "a local Host settings directory is required");
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
@@ -2543,11 +2543,11 @@ pub fn readSources(init: std.process.Init, request: Spawn, settings: *hs.Setting
         try input(init, settings, path, assignment[equals + 1 ..], failure);
         if (selects_providers) intent = .explicit;
     }
+    try hs.checkRetiredConnections(settings, failure);
     return intent;
 }
 
 pub fn finishSources(init: std.process.Init, settings: *hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !void {
-    try hs.checkRetiredConnections(settings, failure);
     if (intent == .automatic) try defaultProviders(init, settings, failure);
     suppressRetiredProviders(settings);
 }
