@@ -33,7 +33,7 @@ Check tool results after their stored output has loaded. The tool frames show tw
 
 Frame states: `markdown-links`
 
-Run `$V frames FULLSHA --only markdown-links --sizes 140x40,46x30`. Check that the local link shows `retry notes`, the linked image shows `Build badge details`, and the last link shows ``a]`b guide``. The titles and addresses stay out of the layout.
+Run `$V frames FULLSHA --only markdown-links --sizes 140x40,46x30`. Check that the local link shows `retry notes`, the image and linked image show ``Preview `badge status.`` and ``Build `badge details``, and the last link shows ``a]`b guide``. The titles and addresses stay out of the layout.
 
 Frame states: `markdown-fence`
 

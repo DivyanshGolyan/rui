@@ -914,6 +914,14 @@ fn showLabel(self: *Renderer, bytes: []const u8, in_alt: bool) !void {
     var index: usize = 0;
     while (index < bytes.len) {
         const byte = bytes[index];
+        // The complete alt label is available here, before an unmatched run can hide its nested labels.
+        if (in_alt and byte == '`') {
+            const width = try self.replayLiteralTicks(bytes[index..]);
+            if (width != 0) {
+                index += width;
+                continue;
+            }
+        }
         const image = byte == '!';
         if ((image or (in_alt and byte == '[')) and
             try self.applyInline(.{ .label_neighbor = if (image) .bang else .bracket }) == .label_opener)
@@ -1092,9 +1100,8 @@ fn replayUnmatchedCode(self: *Renderer, end_of_opener: usize, emit_prefix: bool)
     self.link_neighbor = @fromBackingInt(@intCast('`'));
     var index: usize = 0;
     while (index < suffix.len) {
-        const width = if (self.link == .none) self.inline_state.literalTicks(suffix[index..]) else 0;
+        const width = try self.replayLiteralTicks(suffix[index..]);
         if (width != 0) {
-            for (suffix[index..][0..width]) |tick| try self.proseWithLinks(.{ .byte = tick }, .literal_ticks);
             index += width;
         } else {
             try self.prose(suffix[index]);
@@ -1102,6 +1109,13 @@ fn replayUnmatchedCode(self: *Renderer, end_of_opener: usize, emit_prefix: bool)
         }
     }
     try self.endLink();
+}
+
+fn replayLiteralTicks(self: *Renderer, bytes: []const u8) !usize {
+    if (self.link != .none) return 0;
+    const width = self.inline_state.literalTicks(bytes);
+    for (bytes[0..width]) |tick| try self.proseWithLinks(.{ .byte = tick }, .literal_ticks);
+    return width;
 }
 
 fn safeSlice(self: *Renderer, bytes: []const u8) !void {
@@ -1593,6 +1607,33 @@ test "content_link_render SUI-26 image labels only inherit confirmed outer link 
         .{ .input = "![a \\[b\\](/p) [c](/q)](/i)", .expected = "a \\[b\\](/p) c" },
     };
     for (cases) |case| try expectSplitRendering(case.input, case.expected);
+}
+
+test "content_link_render SUI-26 alt links contribute only their label after an abandoned code run" {
+    const follow = " [next](/next)";
+    const next = " " ++ comptime linked("file:///next", "next");
+    const cases = .{
+        .{ "`open [ok](/p)", "`open ok" },
+        .{ "``open ` [ok](/p)", "``open ` ok" },
+        .{ "`open `` [ok](/p)", "`open `` ok" },
+        .{ "` *open [ok](/p)", "` *open ok" },
+        .{ "*open [ok](/p)", "*open ok" },
+        .{ "\\`open [ok](/p)", "\\`open ok" },
+        .{ "`open \\[plain\\] [ok](/p)", "`open \\[plain\\] ok" },
+        .{ "`open ![nested [ok](/p)](/nested)", "`open nested ok" },
+    };
+    inline for (cases) |case| {
+        try expectSplitRendering("![" ++ case[0] ++ "](/img)" ++ follow, case[1] ++ next);
+        try expectSplitRendering("[before ![" ++ case[0] ++ "](/img) after](/outer)" ++ follow, comptime linked("file:///outer", "before " ++ case[1] ++ " after") ++ next);
+    }
+
+    const address = TerminalText.link_open ++ "file:///outer" ++ TerminalText.link_end;
+    inline for (.{ "`", "``", "`````" }) |ticks| {
+        const alt = ticks ++ " [literal](/p) " ++ ticks ++ " [ok](/q)";
+        try expectSplitRendering("![" ++ alt ++ "](/img)" ++ follow, "\x1b[94m[literal](/p)\x1b[0m ok" ++ next);
+        try expectSplitRendering("[before ![" ++ alt ++ "](/img) after](/outer)" ++ follow, address ++ "\x1b[4mbefore \x1b[0m\x1b[4m\x1b[94m[literal](/p)\x1b[0m\x1b[4m ok after\x1b[0m" ++ TerminalText.link_close ++ next);
+    }
+    try expectSplitRendering("[before `open [plain]](/outer)" ++ follow, comptime linked("file:///outer", "before `open [plain]") ++ next);
 }
 
 test "content_link_render SUI-26 retained inline candidates preserve bytes across their bounds" {

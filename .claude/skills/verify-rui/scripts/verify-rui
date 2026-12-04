@@ -361,7 +361,9 @@ def fixture_answer(text, n, answers="echo"):
     if "inline link specimen" in text:
         return """See [retry notes](</tmp/Session retry.md:12> 'draft title').
 
-[![Build badge [details](/tmp/details)](img.svg)](https://example.com/a?x=1&amp;y=2 "Checks")
+![Preview `badge [status](/tmp/status)](img.svg).
+
+[![Build `badge [details](/tmp/details)](img.svg)](https://example.com/a?x=1&amp;y=2 "Checks")
 
 Read [`` a]`b `` guide](/tmp/guide).
 """
