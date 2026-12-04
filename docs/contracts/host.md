@@ -11,7 +11,6 @@ Minimum OS, kernel and libc follow build and API requirements; an incompatible s
 Platform-sensitive changes require the affected native checks on both supported systems before merge.
 Optional cross-compilation of Linux ARM64 and Intel macOS is experimental and does not extend support.
 
-HTTP/3 and QUIC are absent.
 Trust roots are read only when a peer's chain names one: a damaged root fails the first connection that needs it as `untrusted_peer`, while a missing store still fails startup (Divyansh, 2026-11-12).
 A provider-free Host with an unusable proxy only disables models.dev discovery.
 Stores live on local filesystems only: network or shared-mounted Stores are unsupported, and nothing detects them.

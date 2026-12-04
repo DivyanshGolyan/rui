@@ -613,6 +613,53 @@ test "an unserved connection name rejects mixed configuration atomically and rep
     }.run);
 }
 
+test "an omitted tool list offers skill with no skills, and an explicit list stays without it" {
+    try store_testing.forEachEngine(struct {
+        fn offersTool(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, name: []const u8) !bool {
+            const bytes = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            for (parsed.value.object.get("session").?.object.get("tools").?.array.items) |tool| {
+                if (std.mem.eql(u8, tool.string, name)) return true;
+            }
+            return false;
+        }
+
+        fn expectOfferedExactly(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, names: []const []const u8) !void {
+            const bytes = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            const offered = parsed.value.object.get("session").?.object.get("tools").?.array.items;
+            try std.testing.expectEqual(names.len, offered.len);
+            for (names, offered) |name, tool| try std.testing.expectEqualStrings(name, tool.string);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+
+            var defaulted = try completeConfiguration("skill-default", "", workspace, "model-a");
+            defaulted.configuration.tools.state = .omitted;
+            const defaulted_reply = try storage.configure(&defaulted, .{});
+            try std.testing.expect(defaulted_reply == .accepted);
+            try std.testing.expect(try offersTool(&storage, &tmp, defaulted_reply.accepted.session.slice(), "skill"));
+
+            var restricted = try completeConfiguration("skill-restricted", "", workspace, "model-a");
+            restricted.configuration.tools = try .of(&.{"bash"});
+            const restricted_reply = try storage.configure(&restricted, .{});
+            try std.testing.expect(restricted_reply == .accepted);
+            try expectOfferedExactly(&storage, &tmp, restricted_reply.accepted.session.slice(), &.{"bash"});
+        }
+    }.run);
+}
+
 test "creation accepts omitted Host settings and preserves its supplied Workspace without Bash" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
