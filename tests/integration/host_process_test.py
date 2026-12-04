@@ -97,7 +97,9 @@ def prove_wait_deadline():
                     value = wait_for(observe, "late evidence", clock=clock, ready=lambda found: found["ready"], **budget)
                 except host_process.WaitTimeout as error:
                     assert not (ready and (returned < deadline or "deadline" not in budget)), case
-                    assert str(error) == f"timed out waiting for late evidence; last observed {observed[-1]!r}", (case, error)
+                    assert len(observed) == 1, (case, observed)
+                    assert str(error) == (f"timed out waiting for late evidence after {now[0]:.3f}s; 1 observations, "
+                                          f"slowest {returned:.3f}s; last observed {observed[-1]!r}"), (case, error)
                 else:
                     assert ready and (returned < deadline or "deadline" not in budget), (case, value)
                     assert value == {"ready": True, "at": returned}, (case, value)
@@ -140,7 +142,7 @@ def prove_wait_hooks():
 
         for watched in ([123], []):
             events.clear()
-            with patch.object(host_process.time, "monotonic", side_effect=[0, 0, .09, .1]), \
+            with patch.object(host_process.time, "monotonic", side_effect=[0, .09, .1]), \
                  patch.object(host_process.select, "select", return_value=(watched, [], [])) as readable, \
                  patch.object(host_process.time, "sleep") as sleep:
                 try:
