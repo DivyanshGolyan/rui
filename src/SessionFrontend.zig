@@ -637,18 +637,18 @@ fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
     return out.buffered();
 }
 
-fn reserveConfigure(self: *Self, intent: []const u8, remember: enum { none, chat, slash_effort }) !overview_view.IntentAdmission {
+fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overview_view.IntentAdmission {
     var reservation: @import("configure_outcome.zig").Intent = .{ .text = intent };
-    if (remember != .none and self.app_hooks.defaults_revision != null) if (self.line.provider) |connection| {
-        reservation.remember = .{ .connection = connection, .revision = self.preferencesRevision(), .also_default_effort = remember == .slash_effort };
+    if (remember_chat and self.app_hooks.defaults_revision != null) if (self.line.provider) |connection| {
+        reservation.remember = .{ .connection = connection, .revision = self.preferencesRevision() };
     };
     return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = reservation } });
 }
 
-fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcome) !void {
+fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Completion) !void {
     if (self.info_effect != .configure) return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = outcome } } });
-    self.info_effect = info_save.step(self.info_effect, .{ .edit_done = switch (outcome) {
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = completion.outcome, .default_effort = completion.default_effort } } });
+    self.info_effect = info_save.step(self.info_effect, .{ .edit_done = switch (completion.outcome) {
         .accepted => .saved,
         .rejected, .not_sent => .failed,
         .unconfirmed => .unconfirmed,
@@ -671,7 +671,7 @@ fn configuresLine(text: []const u8) bool {
 }
 
 fn settleConfigure(self: *Self) !void {
-    return self.finishConfigure(self.job.result.info_outcome orelse .not_sent);
+    return self.finishConfigure(self.job.result.configure);
 }
 
 fn infoBackend(self: *Self) ChatInfo.Backend {
@@ -689,7 +689,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             try frontend.infoMaySave();
             const held = try edit.copiedInto(&frontend.info_bytes);
             var intent_buffer: [1024]u8 = undefined;
-            if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held), if (held == .model or held == .effort) .chat else .none) != .admitted) return error.Busy;
+            if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held), held == .model or held == .effort) != .admitted) return error.Busy;
             frontend.info_edit = held;
             frontend.info_effect = info_save.step(frontend.info_effect, .{ .started = .edit });
         }
@@ -2112,7 +2112,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
                 if (skills_error == null) skills_error = err;
             };
         } else {
-            self.finishConfigure(.not_sent) catch |err| {
+            self.finishConfigure(.{}) catch |err| {
                 if (skills_error == null) skills_error = err;
             };
         }
@@ -3508,7 +3508,7 @@ fn runLine(self: *Self) !void {
             return;
         }
         const remember = slash_commands.parse(text).command.name == .effort;
-        if (try self.reserveConfigure(intent, if (remember) .slash_effort else .none) != .admitted) {
+        if (try self.reserveConfigure(intent, remember) != .admitted) {
             self.notice = Say.attention("Configure not admitted; use /requests or exit for details.");
             return;
         }
@@ -3517,10 +3517,10 @@ fn runLine(self: *Self) !void {
     const held = self.upgradeHeld();
     defer if (!held) self.input.clear();
     self.slashCommand(text) catch |err| {
-        if (configure) try self.finishConfigure(.not_sent);
+        if (configure) try self.finishConfigure(.{});
         return err;
     };
-    if (configure and self.input.queuedCommand() == null) try self.finishConfigure(.not_sent);
+    if (configure and self.input.queuedCommand() == null) try self.finishConfigure(.{});
 }
 
 fn takeRow(self: *Self, shown: *const slash_commands_shared.Shown) !void {
@@ -4172,7 +4172,7 @@ fn queuedProjection() !void {
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.reading.phase == .inspection and self.inspection.kind == .command) {
-        if (size == 0 and self.job.result.info_outcome != null and self.job.result.info_outcome.? == .accepted) {
+        if (size == 0 and self.job.result.configure.outcome == .accepted) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
             if (line.notice) |notice| if (notice.tone == .attention) {
@@ -10956,7 +10956,7 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     self.line.effort = .high;
     try held.keys("next draft");
     self.info_effect = .configure;
-    try self.finishConfigure(.{ .unconfirmed = .{ .key = key, .store = try .from("/store-a") } });
+    try self.finishConfigure(.{ .outcome = .{ .unconfirmed = .{ .key = key, .store = try .from("/store-a") } } });
     try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
     try std.testing.expect(info_save.awaitingCurrent(self.info_effect) and self.inspection.status_requested);
     try std.testing.expectEqual(ChatInfo.SaveState.unconfirmed, self.infoBackend().state(self.infoBackend().context));
@@ -10993,10 +10993,10 @@ test "SUI-136 a configuring slash line never overwrites a save that awaits Curre
 test "chat info typed configure completion never parses a slash line and retains definite failure" {
     const Configure = struct {
         var accepted: bool = false;
-        fn run(init: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
+        fn run(init: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
             try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, attempt.edit);
             if (!accepted) try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Configuration not confirmed; inspect the saved request before retrying.\n");
-            return if (accepted) .{ .accepted = null } else .rejected;
+            return .{ .outcome = if (accepted) .{ .accepted = null } else .rejected };
         }
     };
     for ([_]bool{ true, false }) |accepted| {
@@ -11029,8 +11029,15 @@ test "chat info typed configure completion never parses a slash line and retains
     }
 }
 
-test "confirmed model edits are remembered before any status frame, including on departure" {
+test "confirmed model edits are remembered before any status frame with the effort intent intact on departure" {
     const wire = @import("testing/fake_host.zig");
+    const EffortEdit = @import("configure_outcome.zig").EffortEdit;
+    const cases = .{
+        .{ .edit = ChatInfo.Edit{ .model = "gpt-5.5" }, .default_effort = @as(EffortEdit, .keep) },
+        .{ .edit = ChatInfo.Edit{ .effort = null }, .default_effort = @as(EffortEdit, .keep) },
+        .{ .slash = "/effort high", .default_effort = EffortEdit{ .set = .high } },
+        .{ .slash = "/effort default", .default_effort = @as(EffortEdit, .clear) },
+    };
     const Host = struct {
         pub fn answer(_: *@This(), fd: std.posix.fd_t) !void {
             var buffer: [8192]u8 = undefined;
@@ -11055,12 +11062,21 @@ test "confirmed model edits are remembered before any status frame, including on
             }
             return effects.intent_admission;
         }
-        fn configure(_: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
-            try std.testing.expectEqualStrings("gpt-5.5", attempt.edit.model);
-            return .{ .accepted = .{ .store = try .from(store), .choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high } } };
+        fn configure(_: std.process.Init, _: client.ReadContext, store: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
+            const default_effort: EffortEdit = switch (attempt) {
+                .edit => |edit| switch (edit) {
+                    .model, .effort => .keep,
+                    else => return error.TestUnexpectedResult,
+                },
+                .slash => |line| if (std.mem.eql(u8, line, "/effort high")) .{ .set = .high } else edit: {
+                    try std.testing.expectEqualStrings("/effort default", line);
+                    break :edit .clear;
+                },
+            };
+            return .{ .outcome = .{ .accepted = .{ .store = try .from(store), .choice = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = try .from("gpt-5.5"), .effort = .high } } }, .default_effort = default_effort };
         }
         pub fn run(fixture: *@This(), _: *Host, dir: std.Io.Dir, store: []const u8) !void {
-            for ([_]bool{ true, false }) |departing| {
+            inline for (cases) |case| for ([_]bool{ true, false }) |departing| {
                 try fixture.overview.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
                 defer fixture.overview.deinit();
                 const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
@@ -11078,8 +11094,13 @@ test "confirmed model edits are remembered before any status frame, including on
                 self.app_hooks.defaults_revision = revision;
                 self.lender.context = fixture;
                 self.lender.step = step;
-                const backend = self.infoBackend();
-                try backend.configure(backend.context, .{ .model = "gpt-5.5" });
+                if (@hasField(@TypeOf(case), "edit")) {
+                    const backend = self.infoBackend();
+                    try backend.configure(backend.context, case.edit);
+                } else {
+                    try held.keys(case.slash);
+                    try self.runLine();
+                }
                 try self.startQueuedCommand();
                 try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), self, struct {
                     fn done(frontend: *Self) !bool {
@@ -11095,9 +11116,10 @@ test "confirmed model edits are remembered before any status frame, including on
                 try std.testing.expectEqualStrings(store, confirmed.accepted.store.slice());
                 try std.testing.expectEqualStrings("codex", confirmed.accepted.choice.connection.slice());
                 try std.testing.expectEqualStrings("gpt-5.5", confirmed.accepted.choice.model.slice());
-                try std.testing.expect(confirmed.accepted.choice.effort == .high and !confirmed.also_default_effort);
+                try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), confirmed.accepted.choice.effort);
+                try std.testing.expectEqualDeep(case.default_effort, confirmed.default_effort);
                 fixture.remembered = null;
-            }
+            };
         }
     };
     var host: Host = .{};
@@ -11165,10 +11187,10 @@ test "chat info retains Session stop and archive bindings in full-page and stand
 test "chat info typed configure supersedes every cancellable read without making cancellation fatal" {
     const Configure = struct {
         var calls: usize = 0;
-        fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
+        fn run(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8, attempt: reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
             try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, attempt.edit);
             calls += 1;
-            return .rejected;
+            return .{ .outcome = .rejected };
         }
         fn settled(self: *Self) !bool {
             _ = try self.update(.allow_margin);
