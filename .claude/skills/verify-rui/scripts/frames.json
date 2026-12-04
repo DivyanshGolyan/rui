@@ -18,7 +18,8 @@
         }
       ],
       "steps": [],
-      "expect": ["✓ 3 steps", "2 failed"],
+      "expect": ["✓ 3 steps"],
+      "absent_regex": ["[·] [0-9]+ failed"],
       "expect_next": {"✓ 3 steps": "╭"}
     },
     {
