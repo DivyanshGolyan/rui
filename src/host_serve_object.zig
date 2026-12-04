@@ -5,6 +5,8 @@ const entry = @import("host_serve_entry.zig");
 const runtime = @import("host_serve_runtime.zig");
 const self_executable = @import("self_executable.zig");
 
+pub const std_options = @import("runtime_options.zig").options;
+
 export fn rui_host_serve_linked(raw_input: *const anyopaque, raw_output: *anyopaque) void {
     const input: *const entry.Invocation = @ptrCast(@alignCast(raw_input));
     const output: *entry.Outcome = @ptrCast(@alignCast(raw_output));

@@ -506,7 +506,7 @@ RULES = (
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      ("test", "host-launch-integration", "descriptor-capacity-integration", "codex-h2-integration", "transport-h2-integration"),
      "Host launch adapters: every startup refusal boundary and managed transport"),
-    (("src/host_serve_*.zig",),
+    (("src/host_serve_*.zig", "src/runtime_options.zig"),
      ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
      ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
      "Host serving boundary: startup, caller traffic and upgrade"),

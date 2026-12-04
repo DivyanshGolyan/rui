@@ -59,13 +59,7 @@ const signal_stack = @import("signal_stack.zig");
 const product_defaults = @import("product_defaults.zig");
 const test_poll = @import("test_poll");
 
-// Zig otherwise reserves a 256 KiB alternate signal stack as static TLS, and
-// glibc zeroes every thread's TLS block, so each thread kept it resident.
-// signal_stack.zig gives each Rui thread one in fresh pages instead.
-pub const std_options: std.Options = .{
-    .signal_stack_size = null,
-    .log_scope_levels = &.{.{ .scope = .vaxis, .level = .err }},
-};
+pub const std_options = @import("runtime_options.zig").options;
 
 extern "c" fn rui_launch_detached(executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize) c_int;
 extern "c" fn rui_launch_detached_observed(executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize, startup_read: *c_int) c_int;
