@@ -536,7 +536,7 @@ jobs:
         id: policy
         with:
           skips: ${{ needs.plan.outputs.policy_skips }}
-          verified-formal: ${{ inputs.promotion && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'true' || 'false' }}
+          verified-results: ${{ inputs.promotion && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'true' || 'false' }}
       - name: Publish freshly verified formal results
         if: ${{ steps.policy.outputs.formal-artifact != '' }}
         continue-on-error: true
@@ -544,6 +544,15 @@ jobs:
         with:
           name: ${{ steps.policy.outputs.formal-artifact }}
           path: ${{ runner.temp }}/formal-result.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish freshly verified TypeScript policy results
+        if: ${{ steps.policy.outputs.typescript-artifact != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.policy.outputs.typescript-artifact }}
+          path: ${{ runner.temp }}/typescript-result.json
           if-no-files-found: error
           retention-days: 7
   pr_linux:
@@ -620,6 +629,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/actionlint"
           bash .github/scripts/install-actionlint.sh "$RUNNER_TEMP/actionlint"
           echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
+      - name: Verify earlier TypeScript policy evidence for this candidate
+        id: typescript-evidence
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 15s python3 -B tests/ci/typescript_policy.py --verify-pr
       - name: Check formatting
         run: |
           RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts"
@@ -650,6 +666,7 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
           SKIPS: ${{ needs.plan.outputs.policy_skips }}
+          RUI_VERIFIED_TYPESCRIPT_SOURCE: ${{ steps.typescript-evidence.outcome == 'success' && steps.typescript-evidence.outputs.reused-source || '' }}
         run: |
           bash .github/actions/policy/beside.sh -- bash -euo pipefail -c '
             if [ "$TARGETS" != "[]" ]; then
@@ -677,6 +694,7 @@ jobs:
           TARGETS: ${{ needs.plan.outputs.targets }}
           SKIPS: ${{ needs.plan.outputs.policy_skips }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
+          RUI_VERIFIED_TYPESCRIPT_SOURCE: ${{ steps.typescript-evidence.outcome == 'success' && steps.typescript-evidence.outputs.reused-source || '' }}
         run: |
           set -euo pipefail
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
