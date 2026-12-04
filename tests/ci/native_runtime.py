@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -15,7 +16,6 @@ import time
 import zipfile
 
 import build_artifact as compiled
-import release_under_test
 from select_tests import execution_batches
 import store_shards
 
@@ -64,7 +64,7 @@ def export_plans(binaries):
         placeholder = Path(directory)
         shutil.copyfile(binaries / "ci-runtime-cpu.json", placeholder / "ci-cpu.json")
         reader = placeholder / "read-plan"
-        subprocess.run([zig, "build-exe", "tests/ci/native_runtime_plan.zig", "-OReleaseSafe",
+        subprocess.run([zig, "build-exe", "tests/ci/native_runtime_plan.zig", "-ODebug", "-fno-llvm", "-fstrip",
                         f"-femit-bin={reader}"], check=True)
         plans = {}
         fixtures = set()
@@ -158,10 +158,13 @@ def run(plan_file, part):
     binaries = plan_file.parent.resolve()
     zig = shutil.which("zig")
     statuses = {}
+    failed = 0
+    skipped = 0
     for step in plan:
         if any(statuses[dependency] for dependency in step["dependencies"]):
             print("Native runtime skipped a command whose prerequisite failed.", flush=True)
             statuses[step["id"]] = 1
+            skipped += 1
             continue
         argv = [arg.replace(FIXTURES, f"{binaries}/").replace(ZIG, zig) for arg in step["argv"]]
         if step["test_protocol"]:
@@ -171,10 +174,16 @@ def run(plan_file, part):
             status = result.status
         else:
             status = subprocess.run(argv, check=False).returncode
-            if status:
-                print(f"error: native runtime command exited with {status}\nfailed command: {shlex.join(argv)}",
-                      file=sys.stderr, flush=True)
+        if status:
+            failed += 1
+            # Match the build runner's command and leaf-failure records consumed by
+            # quarantine.listed and report_issue.failure_causes.
+            how = f"exited with code {status}" if status > 0 else f"terminated with signal {signal.Signals(-status).name}"
+            print(f"error: process {how}\nfailed command: {shlex.join(argv)}", file=sys.stderr, flush=True)
         statuses[step["id"]] = status
+    if failed:
+        print(f"Build Summary: {len(plan) - failed - skipped}/{len(plan)} steps succeeded ({failed} failed)",
+              file=sys.stderr, flush=True)
     return next((status if status > 0 else 128 - status for status in statuses.values() if status), 0)
 
 
