@@ -8,8 +8,11 @@ inputs:
     description: Use genuinely empty build, package and global compiler caches
     default: 'false'
   compiled:
-    description: A verified same-run artifact supplies emitted executables and pinned package sources
+    description: Use the lightweight runner cache for verified same-run executables
     default: 'false'
+  packages-from-artifact:
+    description: A compiled handoff also includes pinned package sources
+    default: 'true'
   publish-caches:
     description: Allow the later save-only invocation to publish these restored keys
     default: 'false'
@@ -168,7 +171,7 @@ runs:
         fi
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: packages-cache
-      if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && steps.build-packages.outputs.present != 'true' }}
+      if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && steps.build-packages.outputs.present != 'true' }}
       with:
         path: zig-pkg
         key: rui-packages-v1-${{ hashFiles('build.zig.zon') }}
