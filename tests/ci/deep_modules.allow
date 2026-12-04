@@ -53,8 +53,6 @@ scattered-transition Overview.Overview.host_observation
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
 scattered-transition activity_facts.Item.value
-scattered-transition clipboard_paste.Transaction.Read.outcome
-scattered-transition clipboard_paste.Transaction.phase
 scattered-transition command_input.ToolsField.state
 scattered-transition host_launch.Result.outcome
 scattered-transition model_adapter.Preparation.MemoSpan.source
