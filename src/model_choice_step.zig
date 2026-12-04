@@ -11,6 +11,7 @@ pub const Context = struct {
     query: []const u8,
     provider: connection.Name,
     current: []const u8,
+    accept_typed: bool = false,
 };
 
 /// The row an entry makes for this context, or null when the picker does not list it.
@@ -54,7 +55,7 @@ pub const Decision = union(enum) {
 /// A focused entry stays focused while the replacement still lists its id; when the replacement drops it, the
 /// picker cancels so the user reopens onto the fresh list. With nothing focused, the first match takes focus.
 pub fn settle(held: Held, read: Read, context: Context) Decision {
-    if (read.released and !held.fallback) return .cancel;
+    if (read.released and !held.fallback and !context.accept_typed) return .cancel;
     if (read.revision == held.revision and read.menu == held.menu) return .keep;
     var first: ?usize = null;
     var kept: ?usize = null;
@@ -62,7 +63,7 @@ pub fn settle(held: Held, read: Read, context: Context) Decision {
         if (first == null) first = at;
         if (held.kept.len > 0 and std.mem.eql(u8, entry.id, held.kept)) kept = at;
     };
-    if (held.focused and kept == null) return .cancel;
+    if (held.focused and kept == null and !context.accept_typed) return .cancel;
     return .{ .bind = .{ .focus = kept orelse first, .no_match = first == null } };
 }
 
@@ -70,6 +71,7 @@ pub fn settle(held: Held, read: Read, context: Context) Decision {
 /// first match, and a focus it kept stays where it is.
 pub const Edit = union(enum) {
     revert,
+    clear,
     keep,
     select: usize,
 };
@@ -81,7 +83,7 @@ pub fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Ed
         if (first == null) first = at;
         if (focused == at) kept = true;
     };
-    const match = first orelse return .revert;
+    const match = first orelse return if (context.accept_typed) .clear else .revert;
     return if (kept) .keep else .{ .select = match };
 }
 

@@ -51,6 +51,7 @@ const fallback: picker.Menu = .{ .entries = &fallback_entries };
 
 props: Props = .{},
 active: bool = false,
+accept_typed: bool = false,
 source: ?Source = null,
 revision: u64 = 0,
 menu: *const picker.Menu = &fallback,
@@ -98,7 +99,7 @@ fn bind(self: *Self, menu: *const picker.Menu, revision: u64, bound: step.Bound)
 }
 
 fn context(self: *const Self) step.Context {
-    return .{ .query = self.editor.text(), .provider = self.provider, .current = self.current };
+    return .{ .query = self.editor.text(), .provider = self.provider, .current = self.current, .accept_typed = self.accept_typed };
 }
 
 fn held(self: *const Self) step.Held {
@@ -113,6 +114,7 @@ fn held(self: *const Self) step.Held {
 
 pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, current: []const u8) void {
     self.source = null;
+    self.accept_typed = false;
     self.menu = menu orelse &fallback;
     self.provider = provider;
     self.current = current;
@@ -134,6 +136,12 @@ pub fn openSource(self: *Self, source: Source, provider: connection.Name, curren
     self.open(snapshot.menu, provider, current);
     self.source = source;
     self.revision = snapshot.revision;
+}
+
+pub fn openStartup(self: *Self, source: Source, provider: connection.Name) void {
+    self.openSource(source, provider, "");
+    self.accept_typed = true;
+    self.active = true;
 }
 
 pub fn validate(self: *Self) bool {
@@ -188,7 +196,7 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const original = self.editor.text();
     const bytes = try Panel.displayText(ctx.arena, original, self.props.unicode);
     const cursor = (try Panel.displayText(ctx.arena, original[0..self.editor.cursor()], self.props.unicode)).len;
-    const tail = try Panel.displayText(ctx.arena, self.failure orelse if (self.no_match) " · no matches" else "", self.props.unicode);
+    const tail = try Panel.displayText(ctx.arena, self.failure orelse if (self.no_match and !self.accept_typed) " · no matches" else "", self.props.unicode);
     const tail_width: u16 = @intCast(@min(ctx.stringWidth(tail), size.width));
     const edit_width = size.width - tail_width;
     const edit = cell_line.viewport(ctx, bytes, cursor, edit_width, .grapheme);
@@ -220,8 +228,17 @@ fn move(self: *Self, down: bool) void {
 }
 
 fn pick(self: *Self, ctx: *vxfw.EventContext) !void {
-    const at = self.focus.selected() orelse return;
-    const id = self.menu.entries[at].id;
+    var typed: [catalog.max_model_bytes]u8 = undefined;
+    const use_input = self.accept_typed and self.filter_drawn and self.focus == .filter and (self.editor.text().len != 0 or self.focus.selected() == null);
+    const id = if (use_input) blk: {
+        const text = self.editor.text();
+        if (!@import("model_capability.zig").validModelSyntax(text)) {
+            self.failure = " · enter a model ID";
+            return;
+        }
+        @memcpy(typed[0..text.len], text);
+        break :blk typed[0..text.len];
+    } else self.menu.entries[self.focus.selected() orelse return].id;
     self.cancel();
     if (self.props.on_pick) |callback| try callback(self.props.userdata.?, ctx, id);
 }
@@ -284,15 +301,21 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     defer if (input == .paste_end) {
         self.pasting = false;
     };
+    const before = self.focus;
     self.focus.edit();
     const outcome = panel_editor.event(&self.editor, input, self.pasting, &self.failure);
     if (outcome == .submit) {
+        self.focus = before;
         try self.pick(ctx);
     } else if (outcome == .append or outcome == .redraw) {
         switch (step.edit(self.focus.selected(), self.menu.entries, self.context())) {
             .revert => {
                 self.no_match = true;
                 self.editor.revert(backup[0..length], cursor);
+            },
+            .clear => {
+                self.no_match = true;
+                self.focus.select(null);
             },
             .keep => self.no_match = false,
             .select => |at| {
@@ -418,6 +441,47 @@ const Second = struct {
         self.picked = id;
     }
 };
+
+test "startup model entry commits an exact typed ID or an explicitly selected row" {
+    const SourceFixture = struct {
+        menu: picker.Menu,
+        picked: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
+
+        fn read(raw: *anyopaque) Snapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .menu = &self.menu };
+        }
+
+        fn pickModel(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.picked.set(id);
+        }
+    };
+    const provider = connection.Name.parse("loopback").?;
+    const listed = [_]picker.Entry{.{ .id = "model-listed", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider}) }};
+    const cases = [_]struct { entries: []const picker.Entry, text: []const u8, row: bool, expected: []const u8 }{
+        .{ .entries = &.{}, .text = "model", .row = false, .expected = "model" },
+        .{ .entries = &.{}, .text = "two words", .row = false, .expected = "" },
+        .{ .entries = &listed, .text = "model", .row = false, .expected = "model" },
+        .{ .entries = &listed, .text = "model", .row = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "", .row = false, .expected = "model-listed" },
+    };
+    for (cases) |case| {
+        var fixture: SourceFixture = .{ .menu = .{ .entries = case.entries } };
+        var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = SourceFixture.pickModel } };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} };
+        choice.openStartup(.{ .context = &fixture, .read = SourceFixture.read }, provider);
+        _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+        for (case.text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+        if (case.row) try press(&choice, &ctx, vaxis.Key.down);
+        try press(&choice, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings(case.expected, fixture.picked.slice());
+        try std.testing.expectEqual(case.expected.len == 0, choice.active);
+    }
+}
 
 test "SUI-185 a model choice uses the inputs it was last given, all of them at once" {
     const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5.5" };

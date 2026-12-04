@@ -35,6 +35,7 @@ pub const Backend = struct {
     caps: *const fn (*anyopaque) Caps,
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
+    pick_startup_model: ?*const fn (*anyopaque, *vxfw.EventContext, connection.Name, []const u8) anyerror!void = null,
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
     ask_connections: ?*const fn (*anyopaque) void = null,
@@ -96,6 +97,7 @@ pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = 
 
 /// The Connections reference adds its one key to the Settings box's bottom edge.
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
+    if (self.model_choice.active and self.model_choice.accept_typed) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
 }
 
@@ -145,6 +147,12 @@ pub fn upgradeTakesEscape(self: *const Self) bool {
 pub fn select(self: *Self, row: Row) void {
     self.bind();
     self.panel.select(@backingInt(row));
+}
+
+pub fn openStartupModel(self: *Self, selected: connection.Name) void {
+    const backend = self.backend.?;
+    self.select(.model);
+    self.model_choice.openStartup(.{ .context = backend.context, .read = backend.models.? }, selected);
 }
 
 const unavailable_rows = [_]Panel.Field{.{ .label = "", .value = "unavailable: the Host cannot be read" }};
@@ -212,6 +220,7 @@ fn tail(self: *Self, row: Row) ?[]const u8 {
 fn bind(self: *Self) void {
     _ = self.model_choice.validate();
     const custom_choice = if (self.model_choice.active) self.model_choice.field(@backingInt(Row.model)) else null;
+    const startup_choice = custom_choice != null and self.model_choice.accept_typed;
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
             .model => "Model",
@@ -227,7 +236,7 @@ fn bind(self: *Self) void {
         .value = self.value(row),
         .tail = self.tail(row),
         .selectable = row != .memory,
-        .visible = row != .memory,
+        .visible = row != .memory and (!startup_choice or row == .model),
     };
     const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
     const look: @import("Dialog.zig").Look = .of(caps);
@@ -242,7 +251,7 @@ fn bind(self: *Self) void {
         .quiet = look.quiet,
     });
     self.panel.present(.{
-        .title = "Rui",
+        .title = if (startup_choice) self.model_choice.providerName() else "Rui",
         .top_rule = false,
         .natural_height = true,
         .unicode = caps.unicode,
@@ -351,6 +360,10 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.model_choice.accept_typed) {
+        const backend = self.backend.?;
+        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.provider, id);
+    }
     try self.save(ctx, .model, .{
         .provider = .{ .set = self.model_choice.providerName() },
         .model = .{ .set = id },

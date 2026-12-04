@@ -560,6 +560,9 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try ctx.requestFocus(self.widget());
             if (!self.signInIsFirstRun()) _ = try self.event(.{ .presentation_start = self.animationMs() });
             if (self.options.open) |reference| try self.appNext(ctx, try self.event(.{ .open = reference }));
+            if (self.state.default) |binding| if (binding.needsModel()) {
+                try self.appNext(ctx, .{ .choose_startup_model = binding.provider });
+            };
         },
         .focus_in => try ctx.requestFocus(self.widget()),
         .color_report => |report| if (report.kind == .bg) {
@@ -724,6 +727,11 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             ctx.quit = true;
         },
         .open_settings => try self.root.openSettings(ctx),
+        .choose_startup_model => |provider| {
+            try self.root.openSettings(ctx);
+            self.root.settings_page.openStartupModel(provider);
+            askModels(self);
+        },
         .focus_chat => try self.root.focusChat(ctx),
         .new_session => {
             try self.root.showMain(ctx);
@@ -1371,6 +1379,13 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn read(raw: *anyopaque) !preferences.Values {
             return preferences.load(owner(raw).options.home);
         }
+        fn pickStartupModel(raw: *anyopaque, ctx: *vxfw.EventContext, provider: view.Provider, id: []const u8) !void {
+            const overview = owner(raw);
+            const model = try protocol.Bounded(protocol.max_model_bytes).from(id);
+            const next = try overview.event(.{ .startup_model_picked = .{ .provider = provider, .model = model } });
+            try overview.root.showMain(ctx);
+            try overview.appNext(ctx, next);
+        }
         fn save(raw: *anyopaque, edit: preferences.Edit) !void {
             return owner(raw).saveDefaults(edit);
         }
@@ -1429,7 +1444,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1452,7 +1467,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, choose_startup_model: view.Provider, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -1475,6 +1490,7 @@ fn runEffects(self: *Self, effects: view.Effects) !EventResult {
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
+        .choose_startup_model => |provider| next = .{ .choose_startup_model = provider },
         .focus_chat => next = .focus_chat,
         .new_session => next = .new_session,
         .list => |request| {
@@ -1701,9 +1717,13 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const result: view.FirstLine = .{ .reference = read.reference, .admission = read.admission, .line = if (line.result == .line) line.bytes[0..line.len] else null, .unanswered = line.result == .unanswered };
             if (try self.event(.{ .first_line = result })) |next| return next;
         },
-        .create => {
-            if (answer.reply.outcome == .accepted) self.started = answer.reply.session;
-            return self.event(.{ .created = answer.reply.created() });
+        .create => |snapshot| {
+            var created = answer.reply.created();
+            if (created == .created) {
+                self.started = created.created.reference;
+                created.created.binding = snapshot.binding;
+            }
+            return self.event(.{ .created = created });
         },
         .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
         .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = switch (answer.reply.outcome) {
@@ -1893,7 +1913,7 @@ fn quiesceUpgrade(self: *Self) !bool {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
                 .open => |opening| self.started = opening.reference,
-                .open_settings, .focus_chat, .new_session => unreachable,
+                .open_settings, .choose_startup_model, .focus_chat, .new_session => unreachable,
             };
         }
     }
