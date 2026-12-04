@@ -15,10 +15,21 @@ const Invocation = entry.Invocation;
 const Outcome = entry.Outcome;
 
 export fn rui_host_serve_linked(raw_input: *const anyopaque, raw_output: *anyopaque) void {
-    const input: *const Invocation = @ptrCast(@alignCast(raw_input));
+    const incoming: *const Invocation = @ptrCast(@alignCast(raw_input));
     const output: *Outcome = @ptrCast(@alignCast(raw_output));
-    self_executable.adoptPinned(input.own_executable);
-    output.* = run(input);
+    self_executable.adoptPinned(incoming.own_executable);
+    var input = incoming.*;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    var io = std.Io.Threaded.init(std.heap.c_allocator, .{
+        .argv0 = .init(input.init.minimal.args),
+        .environ = input.init.minimal.environ,
+    });
+    defer io.deinit();
+    input.init.arena = &arena;
+    input.init.gpa = std.heap.c_allocator;
+    input.init.io = io.io();
+    output.* = run(&input);
 }
 
 fn run(input: *const Invocation) Outcome {
@@ -56,6 +67,7 @@ fn finish(lifetime: host_start.ShutdownPolicy, store: start_report.Store, failur
 }
 
 fn genericFailure(err: anyerror) Outcome {
+    std.debug.print("Host object diagnostic: {s} ({d})\n", .{ @errorName(err), @intFromError(err) });
     const code = caller_error.of(err);
     return .{ .failure = .{
         .code = code,
