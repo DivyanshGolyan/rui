@@ -19,6 +19,13 @@ class NativeRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_pack_starts_on_a_producer_without_site_packages(self):
+        result = subprocess.run([sys.executable, "-B", "-S", runtime.__file__, "pack",
+                                 str(self.root), str(self.root / "bundle")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Native runtime pack:", result.stderr)
+        self.assertIn("ci-runtime-cpu.json", result.stderr)
+
     def test_unpack_checks_fixture_bytes_before_install(self):
         files = self.root / "files"
         files.mkdir()

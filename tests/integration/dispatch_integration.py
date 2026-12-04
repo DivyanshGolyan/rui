@@ -1403,6 +1403,80 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
     print("Built-in instructions preserve exact models, provider routes, frozen retries, authored updates, replay and compaction")
 
 
+def failed_response_retention_cases(state, endpoint, processes):
+    # Inspect the first failure and its persisted retry across a restart.
+    # The production backoff can expire while a loaded runner inspects it.
+    diagnostic_retry_waits = ("--test-retry-waits-ms", "60000,60000,60000")
+    for path in ("/large-422", "/large-429", "/429", "/503", "/disconnect"):
+        case_state = state / (path[1:] + "-records")
+        case_state.mkdir(mode=0o700)
+        endpoint.requests.clear()
+        endpoint.release.set()
+        transient_store = state / (path[1:] + "-store")
+        host = start_host(
+            transient_store,
+            f"http://127.0.0.1:{endpoint.server_port}{path}",
+            *diagnostic_retry_waits,
+        )
+        processes.append(host)
+        transient_session = configure(case_state, transient_store, "config", None, "gpt-6-sol")
+        message(case_state, transient_store, "message", transient_session, "input")
+        wait_for(lambda: len(endpoint.requests) == 1, "one endpoint request")
+        resources = wait_for_execution_release(
+            lambda remaining: command(
+                "session", "inspect", "--store", transient_store, "--session", transient_session, timeout=remaining,
+            )["execution"],
+            time.monotonic() + 8,
+        )
+        observation = observe(transient_store, "message")
+        assert resources["scratch_used_bytes"] == "0", resources
+        if path == "/large-422":
+            assert observation["result"]["code"] == "provider_http_422", observation
+        else:
+            assert observation["state"] == "processing" and "result" not in observation, observation
+            assert observation["binding"]["attempt"] == "1", observation
+            message(case_state, transient_store, "later", transient_session, "later")
+            assert observe(transient_store, "later")["state"] == "queued"
+        retry_observed_at_ms = int(time.time() * 1000)
+        stop_host(host)
+        processes.remove(host)
+        with sqlite3.connect(transient_store / "rui.sqlite3") as database:
+            (operation_id,), = database.execute("SELECT operation_id FROM model_operation").fetchall()
+        if path == "/disconnect":
+            assert failed_response_records(transient_store) == []
+        else:
+            status = int(path.rsplit("-", 1)[-1].lstrip("/"))
+            assert_complete_failed_response(
+                transient_store,
+                b"x" * (128 * 1024) if path.startswith("/large-") else b'{"error":"deterministic permanent failure"}',
+                operation=str(operation_id),
+                code="provider_http_422" if status == 422 else f"provider_temporary_http_{status}",
+                http_status=status, request_id=None,
+            )
+        if path != "/large-422":
+            with sqlite3.connect(transient_store / "rui.sqlite3") as database:
+                retry = database.execute(
+                    "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,last_failure_code,retry_due_at_ms>? FROM model_operation",
+                    (retry_observed_at_ms,),
+                ).fetchall()
+                expected_code = (
+                    "provider_transport_failure"
+                    if path == "/disconnect"
+                    else f"provider_temporary_http_{path.rsplit('-', 1)[-1].lstrip('/')}"
+                )
+                assert retry == [(1, 0, None, expected_code, 1)], retry
+        host = start_host(
+            transient_store,
+            f"http://127.0.0.1:{endpoint.server_port}{path}",
+            *diagnostic_retry_waits,
+        )
+        processes.append(host)
+        assert observe(transient_store, "message") == observation
+        assert len(endpoint.requests) == 1, "restart recreated a consumed permit"
+        stop_host(host)
+        processes.remove(host)
+
+
 def main(mode="all", correlation_case="all"):
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-dispatch."))
     endpoint = FailureEndpoint()
@@ -1422,22 +1496,23 @@ def main(mode="all", correlation_case="all"):
     continuation_diagnostics = None
     completed = False
     try:
-        if mode in ("all", "read-image"):
+        independent = mode in ("all", "independent")
+        if independent or mode == "read-image":
             read_image_cases(state, processes, endpoints)
             if mode == "read-image":
                 completed = True
                 return
-        if mode in ("all", "builtin-instructions"):
+        if independent or mode == "builtin-instructions":
             builtin_instruction_cases(state, processes, endpoints, releases)
             if mode == "builtin-instructions":
                 completed = True
                 return
-        if mode in ("all", "sse-framing"):
+        if independent or mode == "sse-framing":
             sse_framing_cases(state, processes, endpoints)
             if mode == "sse-framing":
                 completed = True
                 return
-        if mode in ("all", "http-quota"):
+        if independent or mode == "http-quota":
             http_quota_cases(state, processes, endpoints)
             if mode == "http-quota":
                 completed = True
@@ -1446,33 +1521,39 @@ def main(mode="all", correlation_case="all"):
             failure_correlation_cases(state, processes, endpoints, correlation_case)
             completed = True
             return
-        if mode in ("all", "stream-failures"):
+        if independent or mode == "stream-failures":
             stream_failure_cases(state, processes, endpoints)
             if mode == "stream-failures":
                 completed = True
                 return
-        if mode in ("all", "empty-answers"):
+        if independent or mode == "empty-answers":
             empty_answer_cases(state, processes, endpoints)
             if mode == "empty-answers":
                 completed = True
                 return
-        if mode in ("all", "refusals"):
+        if independent or mode == "refusals":
             refusal_cases(state, processes, endpoints)
             if mode == "refusals":
                 completed = True
                 return
-        if mode in ("all", "failed-response-export"):
+        if mode == "failed-response-retention":
+            endpoint_thread.start()
+            failed_response_retention_cases(state, endpoint, processes)
+            completed = True
+            return
+        if independent or mode == "failed-response-export":
             failed_response_export_case(state, processes, endpoints)
             if mode == "failed-response-export":
                 completed = True
                 return
-        if mode in ("all", "held-message-denial"):
+        if independent or mode == "held-message-denial":
             held_message_denial_cases(state, processes, endpoints)
             if mode == "held-message-denial":
                 completed = True
                 return
-        phased_message_cases(state, processes, endpoints)
-        if mode == "phased-messages":
+        if mode != "core":
+            phased_message_cases(state, processes, endpoints)
+        if mode in ("phased-messages", "independent"):
             completed = True
             return
         for status in (400, 200):
@@ -5298,74 +5379,7 @@ def main(mode="all", correlation_case="all"):
             ).fetchall()
         assert retry == [(1, 0, None, "provider_transport_failure", 1)], retry
 
-        for path in ("/large-422", "/large-429", "/429", "/503", "/disconnect"):
-            case_state = state / (path[1:] + "-records")
-            case_state.mkdir(mode=0o700)
-            endpoint.requests.clear()
-            endpoint.release.set()
-            transient_store = state / (path[1:] + "-store")
-            host = start_host(
-                transient_store,
-                f"http://127.0.0.1:{endpoint.server_port}{path}",
-                accelerated_retries=False,
-            )
-            processes.append(host)
-            transient_session = configure(case_state, transient_store, "config", None, "gpt-6-sol")
-            message(case_state, transient_store, "message", transient_session, "input")
-            wait_for(lambda: len(endpoint.requests) == 1, "one endpoint request")
-            resources = wait_for_execution_release(
-                lambda remaining: command(
-                    "session", "inspect", "--store", transient_store, "--session", transient_session, timeout=remaining,
-                )["execution"],
-                time.monotonic() + 8,
-            )
-            observation = observe(transient_store, "message")
-            assert resources["scratch_used_bytes"] == "0", resources
-            if path == "/large-422":
-                assert observation["result"]["code"] == "provider_http_422", observation
-            else:
-                assert observation["state"] == "processing" and "result" not in observation, observation
-                assert observation["binding"]["attempt"] == "1", observation
-                message(case_state, transient_store, "later", transient_session, "later")
-                assert observe(transient_store, "later")["state"] == "queued"
-            retry_observed_at_ms = int(time.time() * 1000)
-            stop_host(host)
-            processes.remove(host)
-            with sqlite3.connect(transient_store / "rui.sqlite3") as database:
-                (operation_id,), = database.execute("SELECT operation_id FROM model_operation").fetchall()
-            if path == "/disconnect":
-                assert failed_response_records(transient_store) == []
-            else:
-                status = int(path.rsplit("-", 1)[-1].lstrip("/"))
-                assert_complete_failed_response(
-                    transient_store,
-                    b"x" * (128 * 1024) if path.startswith("/large-") else b'{"error":"deterministic permanent failure"}',
-                    operation=str(operation_id),
-                    code="provider_http_422" if status == 422 else f"provider_temporary_http_{status}",
-                    http_status=status, request_id=None,
-                )
-            if path != "/large-422":
-                with sqlite3.connect(transient_store / "rui.sqlite3") as database:
-                    retry = database.execute(
-                        "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code,last_failure_code,retry_due_at_ms>? FROM model_operation",
-                        (retry_observed_at_ms,),
-                    ).fetchall()
-                    expected_code = (
-                        "provider_transport_failure"
-                        if path == "/disconnect"
-                        else f"provider_temporary_http_{path.rsplit('-', 1)[-1].lstrip('/')}"
-                    )
-                    assert retry == [(1, 0, None, expected_code, 1)], retry
-            host = start_host(
-                transient_store,
-                f"http://127.0.0.1:{endpoint.server_port}{path}",
-                accelerated_retries=False,
-            )
-            processes.append(host)
-            assert observe(transient_store, "message") == observation
-            assert len(endpoint.requests) == 1, "restart recreated a consumed permit"
-            stop_host(host)
-            processes.remove(host)
+        failed_response_retention_cases(state, endpoint, processes)
 
         endpoint.requests.clear()
         endpoint.release.clear()
@@ -5639,8 +5653,8 @@ if __name__ == "__main__":
     host_process.enter()
     mode = sys.argv[2] if len(sys.argv) >= 3 else "all"
     correlation_case = sys.argv[3] if len(sys.argv) == 4 else "all"
-    if (len(sys.argv) not in (2, 3, 4) or mode not in ("all", "read-image", "builtin-instructions", "http-quota", "failure-correlation", "phased-messages", "held-message-denial", "failed-response-export", "empty-answers", "stream-failures", "refusals", "sse-framing")
+    if (len(sys.argv) not in (2, 3, 4) or mode not in ("all", "independent", "core", "read-image", "builtin-instructions", "http-quota", "failure-correlation", "phased-messages", "held-message-denial", "failed-response-export", "failed-response-retention", "empty-answers", "stream-failures", "refusals", "sse-framing")
             or correlation_case not in ("all", "rejected", "correlated", "exhausted")
             or (len(sys.argv) == 4 and mode != "failure-correlation")):
-        raise SystemExit("usage: dispatch_integration.py RUI [all|read-image|builtin-instructions|sse-framing|http-quota|stream-failures|empty-answers|refusals|failed-response-export|held-message-denial|phased-messages|failure-correlation [all|rejected|correlated|exhausted]]")
+        raise SystemExit("usage: dispatch_integration.py RUI [all|independent|core|read-image|builtin-instructions|sse-framing|http-quota|stream-failures|empty-answers|refusals|failed-response-export|failed-response-retention|held-message-denial|phased-messages|failure-correlation [all|rejected|correlated|exhausted]]")
     main(mode, correlation_case)

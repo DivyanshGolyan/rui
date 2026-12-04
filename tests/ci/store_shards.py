@@ -12,7 +12,7 @@ owner; this script owns process lifetimes and the Store dialect record join.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import fcntl
 import json
@@ -39,6 +39,8 @@ if SHARD_COUNT < 1:
     raise ValueError("RUI_UNIT_SHARD_COUNT must be a positive integer")
 MAX_OUTPUT = 64 * 1024 * 1024
 END = re.compile(rb"(?:^|\n)(OK|SKIP|FAIL[^\n]*)\r?\n")
+RAM_SCRATCH = Path("/dev/shm")
+MIN_RAM_SCRATCH = 1024 ** 3
 
 
 class TerminalTimes:
@@ -91,7 +93,7 @@ class Result:
     interrupted: bool = False
 
 
-def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=None, parallel_after=None, on_parallel=None):
+def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=None, parallel_after=None, on_parallel=None, *, cwd=None):
     start = time.monotonic()
     def on_start(index):
         if parallel_after is not None and index == parallel_after:
@@ -107,7 +109,7 @@ def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=
     active_failure = "failed"
     interrupted = False
     command = [str(Path(binary).resolve()), *arguments]
-    process = subprocess.Popen(command, env=environ,
+    process = subprocess.Popen(command, env=environ, cwd=cwd,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, start_new_session=True)
     try:
@@ -309,7 +311,7 @@ def run_scoped_engines(binary, arguments, timeout, sqlite, mysql, output):
     return 0
 
 
-def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
+def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cwd=None):
     if mode == "run" and (split := split_mysql(environ)):
         return run_scoped_engines(binary, arguments, timeout, *split, output)
     started = time.monotonic()
@@ -371,7 +373,7 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
             def first():
                 try:
                     result = execute(binary, arguments, jobs[0][0], timeout, jobs[0][1], stop, test_timeout,
-                                     exclusive_count, release if exclusive_count is not None else None)
+                                     exclusive_count, release if exclusive_count is not None else None, cwd=cwd)
                     if result.status:
                         stop.set()
                     return result
@@ -384,7 +386,7 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
                 released.wait()
                 if stop.is_set():
                     return Result(label, 130, 0, [], "cancelled before exclusive phase completed")
-                return execute(binary, arguments, child, timeout, label, stop, test_timeout)
+                return execute(binary, arguments, child, timeout, label, stop, test_timeout, cwd=cwd)
             futures = [pool.submit(first), *[pool.submit(peer, child, label) for child, label in jobs[1:]]]
             try:
                 for future in as_completed(futures):
@@ -421,7 +423,39 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
     return 0
 
 
-def main(argv=None, *, mysql_only=None):
+def workspace_eligible(mode, environ, *, hosted, platform, available_bytes):
+    return (hosted and platform == "linux" and mode == "run" and available_bytes >= MIN_RAM_SCRATCH
+            and not any(environ.get(name) for names in live_engines.ENGINES.values() for name in names)
+            and set(environ.get(live_engines.REQUIRE, "").split(",")) <= {"", "sqlite"})
+
+
+def select_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
+    try:
+        space = os.statvfs(scratch)
+    except OSError:
+        return None
+    if workspace_eligible(mode, environ, hosted=hosted, platform=sys.platform,
+                          available_bytes=space.f_bavail * space.f_frsize):
+        return scratch
+    return None
+
+
+def run_in_workspace(binary, arguments, timeout, mode, environ, output, scratch):
+    # Zig std.testing.tmpDir uses the child working directory. The hosted
+    # SQLite-only root is self-contained there and keeps its real sync calls.
+    workspace = nullcontext()
+    try:
+        if scratch is not None:
+            workspace = tempfile.TemporaryDirectory(prefix="rui-store-tests-", dir=scratch)
+    except OSError:
+        pass
+    with workspace as cwd:
+        if cwd is not None and scratch == RAM_SCRATCH:
+            print("Store scratch: hosted Linux tmpfs for the SQLite-only root", flush=True)
+        return run(binary, arguments, timeout, mode, environ, output, cwd=cwd)
+
+
+def main(argv=None, *, mysql_only=None, hosted=False):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -436,7 +470,8 @@ def main(argv=None, *, mysql_only=None):
     if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
         environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        return run(args.binary, arguments, args.timeout, args.mode, environ, args.output)
+        return run_in_workspace(args.binary, arguments, args.timeout, args.mode, environ, args.output,
+                                select_workspace(args.mode, environ, hosted))
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
@@ -446,5 +481,6 @@ if __name__ == "__main__":
     # Only this launcher needs the selection. Keep fixture sanitization at
     # the process boundary and pass the selection directly to its owner.
     mysql_only = os.environ.get(MYSQL_ONLY)
+    hosted = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     host_process.enter()
-    sys.exit(main(mysql_only=mysql_only))
+    sys.exit(main(mysql_only=mysql_only, hosted=hosted))
