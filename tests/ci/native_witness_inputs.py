@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 """Restore the exact release executable and observer for a named Mac replay."""
 
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
-import tarfile
 
 import build_artifact as compiled
-import release_under_test
 
 
 TARGET = "darwin-arm64"
 OBSERVER = "libghostty-vt.dylib"
-RELEASE = re.compile(r"rui-(0\.\d+\.\d+)-darwin-arm64\.tar\.gz")
 FIXTURES = re.compile(r"compiled-macos-([1-9]\d*)")
 
 
@@ -40,50 +36,18 @@ def inputs(run_id, repository, source):
     return release, observer, attempt
 
 
-def restore_observer(artifact, run_id, attempt, source, tree, destination):
-    member = f"binaries/{OBSERVER}"
-    with compiled.verified_zip(str(artifact["id"]), name=artifact["name"]) as (zipped, temporary):
-        if (sorted(zipped.namelist()) != ["compiled.json", "compiled.tar.gz"]
-                or zipped.getinfo("compiled.json").file_size > 2**20):
-            raise ValueError("Unexpected Mac fixture artifact contents")
-        receipt = json.loads(zipped.read("compiled.json"))
-        identity = receipt["inputs"]
-        if ((receipt["run_id"], receipt["run_attempt"], receipt["source_sha"]) != (int(run_id), attempt, source)
-                or (identity["tree"], identity["system"], identity["machine"]) != (tree, "Darwin", "arm64")):
-            raise ValueError("Observer origin differs from this checkout")
-        path = temporary / "compiled.tar.gz"
-        with zipped.open("compiled.tar.gz") as original, path.open("xb") as output:
-            shutil.copyfileobj(original, output)
-        if compiled.digest(path) != receipt["archive"]:
-            raise ValueError("Mac fixture archive digest differs")
-        observer = destination / OBSERVER
-        with tarfile.open(path, "r:gz") as bundle:
-            entry = bundle.getmember(member)
-            if not entry.isfile():
-                raise ValueError("Invalid observer entry")
-            with bundle.extractfile(entry) as original, observer.open("xb") as output:
-                shutil.copyfileobj(original, output)
-        if compiled.digest(observer) != receipt["executables"][member][0]:
-            raise ValueError("Mac observer digest differs")
-
-
 def restore(run_id, destination):
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("The Promote run must be a numeric Actions run ID")
-    source, tree = (compiled.git("rev-parse", ref) for ref in ("HEAD", "HEAD^{tree}"))
+    source = compiled.git("rev-parse", "HEAD")
     repository = os.environ["GITHUB_REPOSITORY"]
     release, observer, attempt = inputs(run_id, repository, source)
     destination.mkdir()
     # The standalone restore uses the producer's run as the existing verifier's boundary.
     os.environ["GITHUB_RUN_ID"] = run_id
-    restore_observer(observer, run_id, attempt, source, tree, destination)
-    with compiled.verified_zip(str(release["id"]), name=f"rui-{TARGET}") as (zipped, _):
-        filename, = zipped.namelist()
-        if not (version := RELEASE.fullmatch(filename)):
-            raise ValueError("Unexpected Mac release archive name")
-        with zipped.open(filename) as original, (destination / filename).open("xb") as output:
-            shutil.copyfileobj(original, output)
-    executable = release_under_test.extract(TARGET, version[1], source, destination)
+    compiled.restore_compiled_executable(str(observer["id"]), observer["name"], attempt,
+                                          f"binaries/{OBSERVER}", destination / OBSERVER)
+    executable = compiled.fetch_native_release(str(release["id"]), TARGET, None, destination)
     shutil.copy2(executable, destination / "rui")
     print(f"Verified archived release {release['id']} and observer {observer['id']} "
           f"from Promote {run_id}, commit {source}", flush=True)

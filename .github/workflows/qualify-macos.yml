@@ -60,7 +60,7 @@ jobs:
           persist-credentials: false
       - name: Stage the workflow's artifact verifier
         if: ${{ inputs.promotion_run != '' }}
-        run: cp tests/ci/native_witness_inputs.py "$RUNNER_TEMP/native_witness_inputs.py"
+        run: cp tests/ci/native_witness_inputs.py tests/ci/build_artifact.py "$RUNNER_TEMP/"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
