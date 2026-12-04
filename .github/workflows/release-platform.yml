@@ -52,7 +52,7 @@ jobs:
           reuse-release-maker: 'true'
       - uses: ./.github/actions/setup/transport-cache
         id: transport
-        if: ${{ inputs.platform == 'linux-x86_64' && runner.environment == 'github-hosted' }}
+        if: ${{ startsWith(inputs.platform, 'linux-') && runner.environment == 'github-hosted' }}
       - name: Build and check the tagged release
         env:
           VERSION: ${{ inputs.version }}

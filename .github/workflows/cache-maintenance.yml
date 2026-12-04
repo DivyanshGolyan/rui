@@ -229,7 +229,7 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
   stock_maker_arm:
-    # Release ARM64 has no shared project build to warm.
+    # Release ARM64 has no shared Rui build. Seed only its stable tool inputs.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
@@ -244,6 +244,20 @@ jobs:
           compiled: 'true'
           publish-caches: 'false'
           publish-maker: 'true'
+      - uses: ./.github/actions/setup/transport-cache
+        id: transport
+        if: ${{ runner.environment == 'github-hosted' }}
+      - name: Export the pinned Linux ARM64 transport inputs
+        id: transport-export
+        if: ${{ steps.transport.outputs.key != '' && steps.transport.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: zig build ci-export-linux-transport -Dcpu=baseline "-Dci-export-linux-transport=$RUNNER_TEMP/rui-linux-transport" --summary failures
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ steps.transport-export.outcome == 'success' }}
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/rui-linux-transport
+          key: ${{ steps.transport.outputs.key }}
   previous_release:
     # Only trusted main publishes this historical fixture executable.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}

@@ -48,14 +48,17 @@ pub fn build(b: *std.Build) void {
             @panic("Missing CI CPU identity");
         if (!std.mem.eql(u8, recorded, ci_cpu)) @panic("CI CPU identity mismatch");
     }
+    const native_linux_transport = b.graph.host.result.os.tag == .linux and
+        target.result.os.tag == .linux and target.result.cpu.arch == b.graph.host.result.cpu.arch and
+        (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64) and target.result.abi == .gnu;
     const pinned_transport = if (b.option([]const u8, "ci-linux-transport", "Verified Linux release transport libraries")) |directory| blk: {
-        if (ci_mode or optimize != .safe or target.result.os.tag != .linux or
-            target.result.cpu.arch != .x86_64 or target.result.abi != .gnu)
-            @panic("A verified transport bundle requires the x86_64 GNU/Linux ReleaseSafe build");
+        if (ci_mode or optimize != .safe or !native_linux_transport)
+            @panic("A verified transport bundle requires a native GNU/Linux ReleaseSafe build");
         break :blk product.PinnedTransport{ .output = .{ .cwd_relative = directory } };
     } else product.addPinnedTransport(b, target);
     product.addDependencyCacheSeed(b, target, pinned_transport);
     if (b.option([]const u8, "ci-export-linux-transport", "Export the trusted Linux transport bundle")) |destination| {
+        if (ci_mode or !native_linux_transport) @panic("Transport export requires its native GNU/Linux target");
         const runner = b.graph.environ_map.get("RUNNER_TEMP") orelse @panic("Export requires the CI native tools identity");
         const pack = b.addSystemCommand(&.{ "python3", "-B" });
         pack.addFileArg(b.path("tests/ci/native_transport_bundle.py"));

@@ -523,7 +523,9 @@ test('cleanup follows every cache producer, including failed workflows with succ
   assert.match(jobs.stock_maker_arm, /compiled: 'true'/);
   assert.match(jobs.stock_maker_arm, /publish-maker: 'true'/);
   assert.match(jobs.stock_maker_arm, /publish-caches: 'false'/);
-  assert.doesNotMatch(jobs.stock_maker_arm, /save-only|zig build/);
+  assert.doesNotMatch(jobs.stock_maker_arm, /save-only/);
+  assert.deepEqual([...jobs.stock_maker_arm.matchAll(/zig build ([\w-]+)/g)].map(([, target]) => target),
+    ['ci-export-linux-transport'], 'the ARM64 warmer compiles only the pinned transport libraries');
   assert.match(jobs.workflow_run, /types: \[completed\]/);
   assert.match(jobs.workflow_run, /branches: \[main\]/);
   assert.match(jobs.workflow_run, /workflows: \[Selected checks, Promote, Renderer contracts\]/);
@@ -561,7 +563,7 @@ test('cold release keeps project caches empty and verifies any restored library 
   assert.match(release, /cache-mode: read/);
   assert.match(release, /publish-caches: 'false'/);
   assert.match(release, /reuse-release-maker: 'true'/);
-  assert.match(release, /uses: \.\/\.github\/actions\/setup\/transport-cache\n\s+id: transport\n\s+if:.*inputs\.platform == 'linux-x86_64'/);
+  assert.match(release, /uses: \.\/\.github\/actions\/setup\/transport-cache\n\s+id: transport\n\s+if:.*startsWith\(inputs\.platform, 'linux-'\)/);
   assert.match(release, /TRANSPORT_BUNDLE: \$\{\{ steps\.transport\.outputs\.bundle \}\}/);
   assert.doesNotMatch(coldExecution, /reuse-release-maker|transport-cache/);
 });

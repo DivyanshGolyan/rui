@@ -17,11 +17,13 @@ ROOT = Path(__file__).resolve().parents[2]
 LIBRARIES = ("libcrypto.a", "libssl.a", "libnghttp2.a")
 HEADERS = {"openssl": ("ssl.h", "configuration.h"), "nghttp2": ("nghttp2.h", "nghttp2ver.h")}
 RECEIPT = "transport.json"
+NATIVE_TARGETS = {("Linux", "x86_64"): "x86_64-linux", ("Linux", "aarch64"): "aarch64-linux"}
 
 
 def identity(compiler, tools):
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        raise ValueError("This transport bundle requires its native Linux x86_64 build tools")
+    target = NATIVE_TARGETS.get((platform.system(), platform.machine()))
+    if target is None:
+        raise ValueError("This transport bundle requires its native Linux release build tools")
     manifest = (ROOT / "build.zig.zon").read_text()
     pins = {}
     for package in HEADERS:
@@ -29,7 +31,7 @@ def identity(compiler, tools):
         if len(entries) != 1:
             raise ValueError(f"Expected one pinned transport package: {package}")
         pins[package] = entries[0]
-    return {"format": 1, "target": "x86_64-linux", "compiler": digest(compiler), "tools": digest(tools),
+    return {"format": 1, "target": target, "compiler": digest(compiler), "tools": digest(tools),
             "packages": pins, "recipe": {name: digest(ROOT / "src" / name)
                                           for name in ("build_transport.sh", "build_transport_common.sh")}}
 
