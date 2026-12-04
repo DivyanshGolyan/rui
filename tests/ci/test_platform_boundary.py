@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from platform_boundary import (bind_sites, build_violations,  # noqa: E402
                                flag_violations, host_socket_unlink_violations, mac_path, pty_close_violations, python_sites,
                                quic_violations, scratch_sync_violations, self_executable_violations, shell_sites, sites,
-                               system_proxy_violations, typescript_sites, unlistened_binds, violations, zig_sites)
+                               system_proxy_violations, terminal_environment_violations, typescript_sites, unlistened_binds,
+                               violations, zig_sites)
 import build_files  # noqa: E402
 from select_tests import select  # noqa: E402
 
@@ -291,6 +292,24 @@ class PlatformBoundaryTest(unittest.TestCase):
             found = self_executable_violations(root)
         self.assertEqual(len(found), 1)
         self.assertTrue(found[0].startswith("src/os/spawn.zig: "), found)
+
+    def test_only_terminal_zig_reads_the_terminal_environment(self):
+        self.assertEqual(terminal_environment_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "terminal.zig").write_text('const c = variables.get("COLORTERM");\n')
+            (root / "src" / "Overview.zig").write_text(
+                'const s = env.get("WT_SESSION");\n'
+                '// variables.get("NO_COLOR")\n'
+                'test "x" {\n    _ = env.get("TERM");\n}\n'
+                'const d = "TERM_PROGRAM is read by terminal.zig";\n')
+            (root / "src" / "os").mkdir()
+            (root / "src" / "os" / "spawn.zig").write_text('const l = environ.get("LANG");\n')
+            found = terminal_environment_violations(root)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(found[0].startswith("src/Overview.zig:1: reads WT_SESSION "), found)
+        self.assertTrue(found[1].startswith("src/os/spawn.zig:1: reads LANG "), found)
 
     def test_only_the_endpoint_owner_unlinks_host_sockets(self):
         self.assertEqual(host_socket_unlink_violations(), [])
