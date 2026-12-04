@@ -1213,7 +1213,7 @@ test "native promotion Session stop reaches old background Actions through attac
             }
             try std.testing.expectEqual(admissions + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
             const wake = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try std.testing.expectEqual(bindings[3].action_id, try store_testing.queryU64(&storage, "SELECT source_action_id FROM message_admission WHERE turn_id=?1", .{wake.turn_id}));
+            try std.testing.expectEqual(bindings[3].action_id, try store_testing.queryU64(&storage, "SELECT m.source_action_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.turn_id=?1", .{wake.turn_id}));
         }
     }.run);
 }
@@ -1353,7 +1353,7 @@ test "background final input joins the next Turn boundary without changing an in
                 }
                 const text = "Final result \u{96ea}\nwith original bytes";
                 _ = try storage.settleActionAttempt(effect, .succeeded, text, .{});
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN action_operation a ON a.action_id=m.source_action_id WHERE a.action_id=?1 AND m.content_id=a.resolution_content_id AND m.turn_id IS NULL", .{action}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN action_operation a ON a.action_id=m.source_action_id JOIN session_admission d ON d.admission_id=m.admission_id WHERE a.action_id=?1 AND m.content_id=a.resolution_content_id AND d.turn_id IS NULL", .{action}));
                 try std.testing.expectEqual(cutoff, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_operation WHERE operation_id=?1", .{current.operation_id}));
                 if (timing == .running) {
                     try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
@@ -1379,8 +1379,8 @@ test "background final input joins the next Turn boundary without changing an in
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 if (timing == .running) {
                     try std.testing.expectEqual(current.turn_id, next.turn_id);
-                    try std.testing.expectEqual(current.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM message_admission WHERE source_action_id=?1", .{action}));
                 } else try std.testing.expect(current.turn_id != next.turn_id);
+                try std.testing.expectEqual(next.turn_id, try store_testing.queryU64(&storage, "SELECT a.turn_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.source_action_id=?1", .{action}));
                 var page: store_testing.TestingPage = undefined;
                 page.open(&storage, next);
                 defer page.close();
@@ -1535,7 +1535,7 @@ test "background final input admitted before Session stop remains admitted witho
             const position = try store_testing.queryU64(&storage, "SELECT admission_position FROM message_admission WHERE source_action_id=?1", .{action});
             var stop = try completeSessionStop("stop-after-admission", session.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE source_action_id=?1 AND admission_position=?2 AND turn_id IS NULL", .{ action, position }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.source_action_id=?1 AND m.admission_position=?2 AND a.turn_id IS NULL", .{ action, position }));
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -1691,7 +1691,7 @@ test "queue records source kinds and source predicates for person peer and actio
                         break :blk "";
                     },
                 };
-                const where = " FROM message_admission m WHERE m.session_ref=?1 AND (m.command_key=?2 OR m.source_action_id=?3)";
+                const where = " FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.session_ref=?1 AND (a.command_key=?2 OR m.source_action_id=?3)";
                 const args = .{ child.slice(), key, action };
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*)" ++ where, args));
                 const kind: u64 = switch (source) {
@@ -1704,7 +1704,7 @@ test "queue records source kinds and source predicates for person peer and actio
                 try std.testing.expectEqual(@as(u64, if (source != .action_final) 1 else 0), try store_testing.queryU64(&storage, "SELECT count(*)" ++ where ++ " AND " ++ rules.render(sourced_input.message("m")), args));
                 const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
                 const contradictory_kind: u64 = if (source == .person) 2 else 1;
-                try std.testing.expectError(constraint_error, store_testing.exec(&storage, "UPDATE message_admission SET source_kind=?4 WHERE session_ref=?1 AND (command_key=?2 OR source_action_id=?3)", .{ child.slice(), key, action, contradictory_kind }));
+                try std.testing.expectError(constraint_error, store_testing.exec(&storage, "UPDATE message_admission SET source_kind=?4 WHERE session_ref=?1 AND (admission_id=(SELECT admission_id FROM session_admission WHERE command_key=?2) OR source_action_id=?3)", .{ child.slice(), key, action, contradictory_kind }));
                 try std.testing.expectEqual(kind, try store_testing.queryU64(&storage, "SELECT m.source_kind" ++ where, args));
             }
         }
@@ -1744,7 +1744,7 @@ test "background owed stop excludes person peer and previously admitted final in
                         },
                         .action_final => _ = (try storage.settleActionAttempt(binding, .succeeded, "Final before stop", .{})).outcome,
                     }
-                    const admissions = try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()});
+                    const admissions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()});
                     try std.testing.expect(admissions > 0);
                     var stop = try completeSessionStop("stop-parent", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -1752,14 +1752,14 @@ test "background owed stop excludes person peer and previously admitted final in
                     try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
                     try std.testing.expect((try storage.admitModelAttempt(.open_turn_message, .{})) == null);
                     try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
-                    try std.testing.expectEqual(admissions, try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()}));
+                    try std.testing.expectEqual(admissions, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()}));
                     try std.testing.expectEqual(operations, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation", .{}));
                     const work = (try storage.nextCoreWork(.fromFree(2, true))).?.stop;
                     var owed: protocol.SessionStopCommand = .{ .key = work.key, .session = child };
                     try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
                     if (source != .action_final) _ = try storage.settleActionAttempt(binding, .succeeded, "Final after settled stop", .{});
                     try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-                    try std.testing.expectEqual(admissions, try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()}));
+                    try std.testing.expectEqual(admissions, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()}));
                 }
             }
         }
@@ -2351,7 +2351,7 @@ test "action value pages preserve delivery state" {
                     try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), k, t)) == .accepted);
                 }
                 const before = try ValueRowCounts.read(&storage);
-                const pending = try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN message_admission m ON m.admission_id=v.admission_id WHERE v.action_id=?1 AND m.turn_id IS NULL", .{action_id});
+                const pending = try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN session_admission a ON a.admission_id=v.admission_id WHERE v.action_id=?1 AND a.turn_id IS NULL", .{action_id});
                 try std.testing.expectEqual(@as(u64, if (background) 20 else 0), pending);
                 const result = try std.testing.allocator.create(action_read.Read);
                 defer std.testing.allocator.destroy(result);
@@ -2376,7 +2376,7 @@ test "action value pages preserve delivery state" {
                 try std.testing.expectEqual(after, result.values.next);
                 try std.testing.expect(!result.values.more);
                 try std.testing.expectEqual(before, try ValueRowCounts.read(&storage));
-                try std.testing.expectEqual(pending, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN message_admission m ON m.admission_id=v.admission_id WHERE v.action_id=?1 AND m.turn_id IS NULL", .{action_id}));
+                try std.testing.expectEqual(pending, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value v JOIN session_admission a ON a.admission_id=v.admission_id WHERE v.action_id=?1 AND a.turn_id IS NULL", .{action_id}));
                 const big = try std.testing.allocator.alloc(u8, action_read.page_bytes);
                 defer std.testing.allocator.free(big);
                 @memset(big, 'x');

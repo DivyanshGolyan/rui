@@ -18,9 +18,7 @@ class ChangedEntry:
     new_mode: str
 
 
-_ROOT_DOCS = {'README.md', 'ARCHITECTURE.md', 'CODING_STANDARDS.md',
-              'VERIFICATION.md', 'THIRD_PARTY_NOTICES.md', 'AGENTS.md', 'CLAUDE.md',
-              'DESIGN.md'}
+_ROOT_DOCS = {'README.md', 'CODING_STANDARDS.md', 'THIRD_PARTY_NOTICES.md', 'AGENTS.md', 'CLAUDE.md'}
 _HEADER = re.compile(rb':([0-7]{6}) ([0-7]{6}) (?:[0-9a-f]{40}|[0-9a-f]{64}) (?:[0-9a-f]{40}|[0-9a-f]{64}) ([AMD])')
 _MODES = {'A': ('000000', '100644'), 'M': ('100644', '100644'),
           'D': ('100644', '000000')}

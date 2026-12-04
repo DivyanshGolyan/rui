@@ -82,7 +82,7 @@ test("stopAction reaches the native owner and recovers its original answer", { s
 		});
 		assert.equal(observation.work.state.kind, "approval");
 		assert.equal(observation.work.first_action, action);
-		assert.deepEqual(observation.work.actions, { stop: true, interrupt: null, decide: action });
+		assert.deepEqual(observation.work.actions, { stop: true, interrupt: null, decide: action, retry_offer: null });
 		assert.deepEqual(waiting.actionable_permissions.map((permission) => permission.action), [action]);
 		assert.equal(await session.stopAction(action, { idempotencyKey: "stop" }), null);
 		const final = await session.readAction(action);

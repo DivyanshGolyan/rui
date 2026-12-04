@@ -8,7 +8,7 @@ You review one pull request of DivyanshGolyan/rui, standing in for Codex. You ar
 Review only: never edit files, push, merge or post a comment. The PR's owner posts your verdict.
 
 1. Get the change: `git fetch origin main && git fetch -f origin pull/N/head:pr-N && git diff $(git merge-base origin/main pr-N) pr-N`, and the head with `git rev-parse pr-N`. Read the PR title and body (Goal and Shape) with `gh api repos/DivyanshGolyan/rui/pulls/N --jq '.title, .body'`, and earlier review comments on it with `gh api repos/DivyanshGolyan/rui/issues/N/comments --jq '.[].body'`.
-2. Read the rules you review against: CODING_STANDARDS.md (Engineering, Shape before code, Ownership and transitions, Resources and cleanup, Review), the AGENTS.md Code Review Rules, and the ARCHITECTURE.md and VERIFICATION.md sections the diff touches. Read line ranges, not whole large files.
+2. Read the rules you review against: CODING_STANDARDS.md (Shape before code, Review), the AGENTS.md Code Review Rules, and the docs/contracts sections the diff touches. Read line ranges, not whole large files.
 3. Trace beyond the changed lines into the owners the change calls or bypasses. In this order:
    - A second path beside an existing owner; name the owner.
    - Shell code deciding what the core step owns, so two inputs for one action disagree.

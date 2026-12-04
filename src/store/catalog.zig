@@ -103,6 +103,7 @@ pub const Table = struct {
     uniques: []const []const []const u8 = &.{},
     foreign_keys: []const ForeignKey = &.{},
     checks: []const r.Expr = &.{},
+    relation_checks: []const struct { name: []const u8, rule: r.Expr } = &.{},
     without_rowid: bool = false,
     engines: Engines = .all,
 };
@@ -349,7 +350,7 @@ pub const tables = blk: {
             .name = "core_command",
             .columns = &.{
                 .{ .name = "command_key", .type = .{ .text = .{ .max = 128 } } },
-                .{ .name = "kind", .type = .int, .range = .{ .min = 1, .max = 9 } },
+                .{ .name = "kind", .type = .int, .range = .{ .min = 1, .max = 10 } },
                 .{ .name = "target", .type = .{ .text = .{ .max = 128 } } },
                 .{ .name = "input_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "primary_content_id", .type = .int, .nullable = true, .holds = .value },
@@ -446,6 +447,29 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
+            .name = "session_admission",
+            .columns = &.{
+                .{ .name = "admission_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "command_key", .type = .{ .text = null } },
+                .{ .name = "turn_id", .type = .int, .nullable = true },
+                .{ .name = "admitted_at", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "retry_turn_id", .type = .int, .nullable = true },
+            },
+            .primary_key = &.{"admission_id"},
+            .uniques = &.{ &.{"command_key"}, &.{"retry_turn_id"}, &.{ "session_ref", "admission_id" } },
+            .foreign_keys = &.{
+                references("session_ref", "session", session_reference),
+                references("command_key", "core_command", command_reference),
+                references("turn_id", "turn", &.{"turn_id"}),
+                references("retry_turn_id", "turn", &.{"turn_id"}),
+            },
+            .relation_checks = &.{
+                .{ .name = "cause", .rule = r.of("(retry_turn_id IS NULL)=EXISTS(SELECT 1 FROM message_admission m WHERE m.admission_id=session_admission.admission_id)", .{}) },
+                .{ .name = "failed_turn", .rule = r.of("retry_turn_id IS NULL OR EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=session_admission.retry_turn_id AND t.session_ref=session_admission.session_ref AND t.outcome_code IS NOT NULL AND t.outcome_code<>'completed' AND t.outcome_code<>'cancelled')", .{}) },
+            },
+        },
+        .{
             .name = "message_admission",
             .columns = &.{
                 .{ .name = "admission_id", .type = .int, .range = .{ .min = 1 }, .read_by = .both },
@@ -462,6 +486,7 @@ pub const tables = blk: {
             .primary_key = &.{"admission_id"},
             .uniques = &.{ &.{"command_key"}, &.{"source_action_id"}, &.{ "admission_id", "source_kind" } },
             .foreign_keys = &.{
+                .{ .columns = &.{ "session_ref", "admission_id" }, .references = "session_admission", .referenced = &.{ "session_ref", "admission_id" } },
                 references("session_ref", "session", session_reference),
                 references("command_key", "core_command", command_reference),
                 references("content_id", "content", content_reference),
@@ -511,7 +536,7 @@ pub const tables = blk: {
             .primary_key = &.{"turn_id"},
             .foreign_keys = &.{
                 references("session_ref", "session", session_reference),
-                references("first_admission_id", "message_admission", &.{"admission_id"}),
+                references("first_admission_id", "session_admission", &.{"admission_id"}),
                 references("outcome_content_id", "content", content_reference),
             },
             .checks = &.{
@@ -1026,6 +1051,10 @@ pub const indexes = [_]Index{
     .{ .name = "message_admission_session_order", .table = "message_admission", .columns = &.{ "session_ref", "turn_id", "admission_id" } },
     .{ .name = "message_admission_pending", .table = "message_admission", .columns = &.{ "admission_id", "session_ref" }, .where = "turn_id IS NULL" },
     .{ .name = "message_admission_session_pending", .table = "message_admission", .columns = &.{ "session_ref", "admission_id" }, .where = "turn_id IS NULL" },
+    .{ .name = "message_admission_session_id", .table = "message_admission", .columns = &.{ "session_ref", "admission_id" } },
+    .{ .name = "session_admission_session_order", .table = "session_admission", .columns = &.{ "session_ref", "turn_id", "admission_id" } },
+    .{ .name = "session_admission_pending", .table = "session_admission", .columns = &.{ "admission_id", "session_ref" }, .where = "turn_id IS NULL" },
+    .{ .name = "session_admission_session_pending", .table = "session_admission", .columns = &.{ "session_ref", "admission_id" }, .where = "turn_id IS NULL" },
     .{ .name = "message_admission_person", .table = "message_admission", .columns = &.{ "session_ref", "admission_position" }, .where = "source_kind=1" },
     .{ .name = "message_admission_unpositioned", .table = "message_admission", .columns = &.{"session_ref"}, .where = "admission_position IS NULL" },
     .{ .name = "message_admission_position", .table = "message_admission", .columns = &.{ "session_ref", "admission_position" } },

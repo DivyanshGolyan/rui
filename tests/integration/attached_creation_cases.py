@@ -291,7 +291,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                 replay = value("request", "recover", handle, expect=3)["answer"]
                 assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
                 assert session_refs() == before
-                expect_count(f"SELECT count(*) FROM message_admission WHERE command_key='{handle}'", 0)
+                expect_count(f"SELECT count(*) FROM session_admission WHERE command_key='{handle}'", 0)
                 rejected_records.append((handle, code))
         refused_update = invoke("session", "configure", "--store", directory, "--session", parent,
                                 "--parent", parent, "--permission-mode", "ask", expect=3)
@@ -328,7 +328,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                                        without_home=mode == "no-home", expect=3)["answer"]
                         assert replay["code"] == code and replay["replayed"], replay
                         assert session_refs() == before
-                        expect_count(f"SELECT count(*) FROM message_admission WHERE command_key='{key}'", 0)
+                        expect_count(f"SELECT count(*) FROM session_admission WHERE command_key='{key}'", 0)
         finally:
             preferences.write_bytes(saved_preferences)
 

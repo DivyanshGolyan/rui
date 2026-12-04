@@ -12,6 +12,7 @@ pub fn codeOf(kind: cli_value.CommandKind) u8 {
         .session_pin => 7,
         .action_background => 8,
         .action_stop => 9,
+        .session_retry => 10,
     };
 }
 pub fn kindOf(code: u8) ?cli_value.CommandKind {
@@ -105,7 +106,7 @@ test "SH-98 one key answers once" {
         try std.testing.expectEqual(Outcome.fresh, outcomeOf(classify(TestRejection, null, kind, target, digest)));
         fresh += 1;
     };
-    try std.testing.expectEqual(@as(usize, 54), fresh);
+    try std.testing.expectEqual(@as(usize, 60), fresh);
 
     const Tag = std.meta.Tag(Outcome);
     var tally: [std.enums.values(Tag).len]usize = @splat(0);
@@ -118,10 +119,10 @@ test "SH-98 one key answers once" {
                 tally[@backingInt(std.meta.activeTag(got))] += 1;
             };
         };
-    try std.testing.expectEqual(@as(usize, 11424), tally[@backingInt(Tag.conflict)]);
-    try std.testing.expectEqual(@as(usize, 120), tally[@backingInt(Tag.accepted)]);
-    try std.testing.expectEqual(@as(usize, 80), tally[@backingInt(Tag.rejected)]);
-    try std.testing.expectEqual(@as(usize, 40), tally[@backingInt(Tag.corrupt)]);
+    try std.testing.expectEqual(@as(usize, 14136), tally[@backingInt(Tag.conflict)]);
+    try std.testing.expectEqual(@as(usize, 132), tally[@backingInt(Tag.accepted)]);
+    try std.testing.expectEqual(@as(usize, 88), tally[@backingInt(Tag.rejected)]);
+    try std.testing.expectEqual(@as(usize, 44), tally[@backingInt(Tag.corrupt)]);
     try std.testing.expectEqual(@as(usize, 0), tally[@backingInt(Tag.fresh)]);
 
     const saved_configure: Saved = .{ .kind = .configure, .target = "session", .digest = digests[0], .accepted = true, .code = "" };
@@ -137,9 +138,9 @@ test "SH-98 one key answers once" {
             kind_count += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 9), kind_count);
+    try std.testing.expectEqual(@as(usize, 10), kind_count);
     try std.testing.expectEqual(@as(u8, 1), codeOf(.configure));
     try std.testing.expectEqual(@as(u8, 9), codeOf(.action_stop));
     try std.testing.expectEqual(@as(?cli_value.CommandKind, null), kindOf(0));
-    try std.testing.expectEqual(@as(?cli_value.CommandKind, null), kindOf(10));
+    try std.testing.expectEqual(@as(?cli_value.CommandKind, null), kindOf(11));
 }

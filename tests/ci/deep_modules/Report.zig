@@ -20,6 +20,15 @@ pub fn render(writer: *Writer, d: Diagnostic) Writer.Error!void {
     }
 }
 
+pub fn advice(writer: *Writer, lints: std.EnumSet(dg.Lint)) Writer.Error!void {
+    if (lints.count() == 0) return;
+    try writer.writeAll("\n");
+    var each = lints.iterator();
+    while (each.next()) |lint| try writer.print("help[{s}]: {s}\n", .{ lint.name(), lint.help() });
+    try writer.writeAll("Fix each finding from first principles, never by a move that only hides it, and draw the structure before and after. " ++
+        "tests/ci/deep_modules.allow holds old debt and only shrinks.\n");
+}
+
 pub fn summary(writer: *Writer, errors: usize, allowed: usize, stale: usize) Writer.Error!void {
     try writer.writeAll("deep-modules: ");
     try dg.counted(writer, errors, "error");
@@ -276,4 +285,17 @@ test "the summary counts errors and names the allowed and stale" {
         try summary(&out.writer, case.errors, case.allowed, case.stale);
         try std.testing.expectEqualStrings(case.want, out.written());
     }
+}
+
+test "advice asks one question per lint with a new finding" {
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try advice(&out.writer, .empty);
+    try std.testing.expectEqualStrings("", out.written());
+    try advice(&out.writer, .initMany(&.{ .tangle, .@"hand-set-flag" }));
+    const written = out.written();
+    try std.testing.expect(std.mem.startsWith(u8, written, "\nhelp[tangle]: what is the intended layer"));
+    try std.testing.expect(std.mem.indexOf(u8, written, "help[hand-set-flag]: which one place") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "help[field-leak]") == null);
+    try std.testing.expect(std.mem.endsWith(u8, written, "only shrinks.\n"));
 }

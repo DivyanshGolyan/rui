@@ -1,8 +1,5 @@
 # Conversation, settings, and skills
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Conversation and current settings
@@ -13,7 +10,7 @@
 No edit, deletion or compaction rewrites it.
 An admitted Message and its Conversation entry are distinct: **projection** appends the admitted message to the history, and admission can precede it.
 
-Messages are immutable admissions ordered within their Session.
+Message and retry admissions share one order within their Session. A Message supplies content. A retry identifies a failed Turn whose saved Conversation the Host will use for a fresh model request.
 A background Action's final input uses the same queue, with Host-recorded Action provenance and a reference to its sole Resolution.
 Session stop and per-Action stop win over their selected background Actions: their stopped Resolutions are recorded exactly once but admitted as no input and start no Turn. A final input admitted before the stop stays admitted.
 An unsettled owed stop from an attached parent already has stop authority before the child's `session_stop` row exists; one stopped predicate governs Action eligibility, final input admission, pending input selection and Tool Call continuation, and never changes an in-flight request.
@@ -21,6 +18,7 @@ Host death ends an unresolved background Action with a final Resolution, deliver
 
 During active work, later admissions wait for the next input boundary without changing Conversation or a frozen model request.
 At a boundary, one transaction selects all eligible pending messages through the observed cutoff, binds them to the Turn, appends their entries and admits the next model Operation; late selection cannot overwrite a saved stop, and input beyond the cutoff stays queued.
+When a retry is first, the scheduler binds it to a fresh Turn and admits its first Operation atomically. The Turn uses the settings selected at model admission. If it compacts first, it continues to the requested response. A later Message waits for the next eligible input boundary. The Conversation retains the original Messages and tool results, and the failed Turn retains its recorded outcome.
 A selected message's binding is final, with no automatic requeue.
 Stop or cancellation may instead exclude unselected input and supply cancellation without inventing a Turn.
 

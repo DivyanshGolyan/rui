@@ -1399,7 +1399,7 @@ fn sh109_the_touch_oracle_names_a_sender_whose(case: *store_testing.Case) !void 
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
         try touchForTesting(&storage, recipient.slice());
-        try store_testing.exec(&storage, "UPDATE message_admission SET sender_session_ref=?1,source_kind=2 WHERE command_key='oracle-message'", .{sender.slice()});
+        try store_testing.exec(&storage, "UPDATE message_admission SET sender_session_ref=?1,source_kind=2 WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='oracle-message')", .{sender.slice()});
         try std.testing.expectEqualStrings(sender.slice(), &store_core.untouchedForTesting(&storage).?);
         try touchForTesting(&storage, sender.slice());
         try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
@@ -1408,9 +1408,9 @@ fn sh109_the_touch_oracle_names_a_sender_whose(case: *store_testing.Case) !void 
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
         try touchForTesting(&storage, recipient.slice());
-        try store_testing.exec(&storage, "UPDATE message_admission SET turn_id=NULL WHERE command_key='oracle-message'", .{});
+        try store_testing.exec(&storage, "UPDATE session_admission SET turn_id=NULL WHERE command_key='oracle-message'", .{});
         try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
-        try store_testing.exec(&storage, "UPDATE message_admission SET admitted_at=admitted_at+1 WHERE command_key='oracle-message'", .{});
+        try store_testing.exec(&storage, "UPDATE message_admission SET content_id=CASE WHEN content_id=1 THEN 2 ELSE 1 END WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='oracle-message')", .{});
         try std.testing.expectEqualStrings(sender.slice(), &store_core.untouchedForTesting(&storage).?);
         try touchForTesting(&storage, sender.slice());
         try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
@@ -1741,6 +1741,13 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     _ = replies.keep(count);
     try std.testing.expect(view.page.message_cursor == null);
     try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
+    var retry: protocol.SessionRetryCommand = .{ .session = session, .retry_offer = binding.turn_id };
+    try retry.key.set("budget-retry");
+    meter.start();
+    try std.testing.expect(replies.keep(storage.retrySession(&retry, .{})) == .accepted);
+    try meter.stop(.retrySession);
+    const stop = try completeSessionStop("budget-retry-stop", session.slice());
+    try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
 }
 
 fn keepRequestPage(replies: *store_testing.ReplyDigest, page: *const historical_domain.RequestPage) void {

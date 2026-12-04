@@ -3902,6 +3902,7 @@ fn writeSavedRejection(out: *std.Io.Writer, reply: protocol_reply.MutationReply)
         .session_stop => "stop",
         .session_archive => |target| if (target.archived) "archive" else "unarchive",
         .session_pin => |target| if (target.pinned) "pin" else "unpin",
+        .session_retry => "retry",
         .model_interruption => "interrupt-model",
         .permission_decision => |target| if (target.decision == .allow_once) "allow" else "deny",
         .action_background => "background",
@@ -4012,6 +4013,7 @@ fn presentMutationReply(writer: *std.Io.Writer, reply: protocol_reply.MutationRe
         },
         .session_archive => |value| try writer.print("archived: {}; completion: {s}\n", .{ value.archived, @tagName(value.completion) }),
         .session_pin => |value| try writer.print("pinned: {}\n", .{value.pinned}),
+        .session_retry => |value| try writer.print("retry offer: {d}\n", .{value.retry_offer}),
         .action_stop => |position| {
             if (position) |p| try writer.print("Resolution position: {d}\n", .{p});
         },
@@ -4136,6 +4138,7 @@ fn writeMutationJson(writer: *std.Io.Writer, reply: protocol_reply.MutationReply
             },
             .session_archive => |value| try writer.print(",\"archived\":{}", .{value.archived}),
             .session_pin => |value| try writer.print(",\"pinned\":{}", .{value.pinned}),
+            .session_retry => |value| try writer.print(",\"retry_offer\":\"{d}\"", .{value.retry_offer}),
             .action_stop => |position| {
                 try writer.writeAll(",\"resolution_position\":");
                 if (position) |p| try writer.print("\"{d}\"", .{p}) else try writer.writeAll("null");
