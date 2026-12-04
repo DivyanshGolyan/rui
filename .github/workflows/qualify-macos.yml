@@ -12,6 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          persist-credentials: false
+      - name: Stage the revised fixture before switching to the pinned source
+        run: cp tests/integration/session_chrome_cases.py "$RUNNER_TEMP/revised-session-chrome-cases.py"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
           ref: a777597ccff3835f2ae51c6ede8ac7bf9dc8e0a1
           persist-credentials: false
       - name: Verify and extract only the exact archive executable and screen observer
@@ -54,7 +59,7 @@ jobs:
               assert digest(screen) == receipt['executables'][member][0]
               print(f'Verified observer {digest(screen)} for failed source {failed_sha}', flush=True)
           PY
-      - name: Replay the exact archived failure as a standalone fixture
+      - name: Prepare the standalone fixture runner
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/replay-python"
@@ -70,15 +75,24 @@ jobs:
           host_process.enter()
           configure_receipt_case()
           PY
-          base="$RUNNER_TEMP/configure-receipt"
-          export RUI_TEST_GHOSTTY_VT="$base/libghostty-vt.dylib"
-          status=0
-          "$RUNNER_TEMP/replay-python/bin/python3" -B "$base/probe.py" "$(cat "$base/executable")" || status=$?
-          echo "Historical failed candidate standalone status: $status"
-      - name: Run the corrected wait with the same archived binary and observer
+          cp tests/integration/session_chrome_cases.py "$RUNNER_TEMP/original-session-chrome-cases.py"
+      - name: Compare fixture waits using the same archived binary and observer
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/configure-receipt"
           export RUI_TEST_GHOSTTY_VT="$base/libghostty-vt.dylib"
-          git show "$GITHUB_SHA:tests/integration/session_chrome_cases.py" > tests/integration/session_chrome_cases.py
-          python3 -B "$base/probe.py" "$(cat "$base/executable")"
+          revised_failures=0
+          for round in 1 2 3; do
+            arms=(original revised)
+            if [ "$round" = 2 ]; then arms=(revised original); fi
+            for arm in "${arms[@]}"; do
+              cp "$RUNNER_TEMP/$arm-session-chrome-cases.py" tests/integration/session_chrome_cases.py
+              status=0
+              python3 -B "$base/probe.py" "$(cat "$base/executable")" || status=$?
+              echo "Configure receipt round $round, $arm status: $status"
+              if [ "$arm" = revised ] && [ "$status" != 0 ]; then
+                revised_failures=$((revised_failures + 1))
+              fi
+            done
+          done
+          test "$revised_failures" = 0
