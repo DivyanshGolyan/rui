@@ -4,34 +4,47 @@ const std = @import("std");
 
 /// How long the copy mark reads as done after a copy.
 pub const copied_ms: u64 = 1500;
+const double_click_ms: u64 = 300;
 
 /// The reveal machine over one feed's message keys.
 pub fn Reveal(comptime Key: type) type {
     return struct {
-        pub const State = union(enum) {
+        const Mark = union(enum) {
             hidden,
             shown: Key,
             /// The message's text went to the clipboard; its mark reads as done until `until_ms`.
             copied: struct { key: Key, until_ms: u64 },
 
             /// The message whose time and copy mark show, if any.
-            pub fn revealed(state: State) ?Key {
+            fn revealed(state: Mark) ?Key {
                 return switch (state) {
                     .hidden => null,
                     .shown => |key| key,
                     .copied => |copied| copied.key,
                 };
             }
+        };
 
-            /// Whether the copy mark reads as done.
+        pub const State = struct {
+            mark: Mark = .hidden,
+            previous: ?struct { key: Key, at_ms: u64 } = null,
+
+            pub fn revealed(state: State) ?Key {
+                return state.mark.revealed();
+            }
+
             pub fn done(state: State) bool {
-                return state == .copied;
+                return state.mark == .copied;
+            }
+
+            pub fn interrupt(state: *State) void {
+                state.previous = null;
             }
         };
 
         pub const Event = union(enum) {
             /// A plain click on a message.
-            message: Key,
+            message: struct { key: Key, copyable: bool },
             /// A click on the copy mark drawn for this message.
             copy: Key,
             /// A plain click anywhere else in the feed.
@@ -48,25 +61,36 @@ pub fn Reveal(comptime Key: type) type {
         pub const Step = struct { state: State, effect: Effect = .none };
 
         pub fn update(state: State, event: Event, now_ms: u64) Step {
-            return switch (event) {
-                .message => |key| .{ .state = if (same(state.revealed(), key)) .hidden else .{ .shown = key } },
-                // A mark is drawn only for the revealed message, so a copy for any other is stale and does nothing.
-                .copy => |key| if (same(state.revealed(), key))
-                    .{ .state = .{ .copied = .{ .key = key, .until_ms = now_ms +| copied_ms } }, .effect = .{ .copy = key } }
-                else
-                    .{ .state = state },
-                .elsewhere => .{ .state = .hidden },
-                .tick => .{ .state = switch (state) {
-                    .copied => |copied| if (now_ms >= copied.until_ms) .{ .shown = copied.key } else state,
-                    .hidden, .shown => state,
-                } },
-            };
+            switch (event) {
+                .message => |click| {
+                    if (click.copyable) if (state.previous) |previous| {
+                        if (same(previous.key, click.key) and now_ms >= previous.at_ms and now_ms - previous.at_ms <= double_click_ms)
+                            return copyStep(click.key, now_ms);
+                    };
+                    return .{ .state = .{
+                        .mark = if (same(state.revealed(), click.key)) .hidden else .{ .shown = click.key },
+                        .previous = if (click.copyable) .{ .key = click.key, .at_ms = now_ms } else null,
+                    } };
+                },
+                .copy => |key| return if (same(state.revealed(), key)) copyStep(key, now_ms) else .{ .state = .{ .mark = state.mark } },
+                .elsewhere => return .{ .state = .{} },
+                .tick => {
+                    var next = state;
+                    if (state.mark == .copied and now_ms >= state.mark.copied.until_ms)
+                        next.mark = .{ .shown = state.mark.copied.key };
+                    return .{ .state = next };
+                },
+            }
+        }
+
+        fn copyStep(key: Key, now_ms: u64) Step {
+            return .{ .state = .{ .mark = .{ .copied = .{ .key = key, .until_ms = now_ms +| copied_ms } } }, .effect = .{ .copy = key } };
         }
 
         /// The next instant `update(.tick)` must run, or null when nothing is timed.
         pub fn deadline(state: State) ?u64 {
-            return switch (state) {
-                .copied => |copied| copied.until_ms,
+            return switch (state.mark) {
+                .copied => |done| done.until_ms,
                 .hidden, .shown => null,
             };
         }
@@ -79,47 +103,74 @@ pub fn Reveal(comptime Key: type) type {
 
 const Test = Reveal(u64);
 
+fn message(key: u64, copyable: bool) Test.Event {
+    return .{ .message = .{ .key = key, .copyable = copyable } };
+}
+
 test "message reveal clicks show, move and hide the reveal over every state" {
     const a: u64 = 1;
     const b: u64 = 2;
-    const states = [_]Test.State{ .hidden, .{ .shown = a }, .{ .copied = .{ .key = a, .until_ms = 2500 } } };
-    for (states) |state| {
-        // A click on a message reveals it, unless it is the one revealed, which hides.
-        const own = Test.update(state, .{ .message = a }, 1000);
-        try std.testing.expectEqual(if (state == .hidden) Test.State{ .shown = a } else .hidden, own.state);
+    const marks = [_]Test.Mark{ .hidden, .{ .shown = a }, .{ .copied = .{ .key = a, .until_ms = 2500 } } };
+    for (marks) |mark| {
+        const state: Test.State = .{ .mark = mark };
+        const own = Test.update(state, message(a, true), 1000);
+        try std.testing.expectEqual(@as(?u64, if (mark == .hidden) a else null), own.state.revealed());
         try std.testing.expectEqual(Test.Effect.none, own.effect);
-        // A click on another message moves the reveal to it, and a copy confirmation does not follow.
-        const other = Test.update(state, .{ .message = b }, 1000);
-        try std.testing.expectEqual(Test.State{ .shown = b }, other.state);
+        const other = Test.update(state, message(b, true), 1000);
+        try std.testing.expectEqual(@as(?u64, b), other.state.revealed());
         try std.testing.expectEqual(@as(?u64, null), Test.deadline(other.state));
-        // A click anywhere else hides.
         const away = Test.update(state, .elsewhere, 1000);
-        try std.testing.expectEqual(Test.State.hidden, away.state);
+        try std.testing.expectEqual(@as(?u64, null), away.state.revealed());
         try std.testing.expectEqual(Test.Effect.none, away.effect);
     }
 }
 
-test "message reveal copy emits one effect for the revealed message and times its confirmation" {
+test "message reveal copies once per uninterrupted pair on the same complete message within 300 ms" {
     const a: u64 = 1;
-    const b: u64 = 2;
-    for ([_]Test.State{ .{ .shown = a }, .{ .copied = .{ .key = a, .until_ms = 1200 } } }) |state| {
-        const copied = Test.update(state, .{ .copy = a }, 1000);
-        try std.testing.expectEqual(Test.Effect{ .copy = a }, copied.effect);
+    const cases = [_]struct { first: Test.Event = message(a, true), second: Test.Event = message(a, true), at_ms: u64 = 1300, interrupt: bool = false, copies: bool = false }{
+        .{ .at_ms = 1000, .copies = true },
+        .{ .copies = true },
+        .{ .at_ms = 1301 },
+        .{ .at_ms = 999 },
+        .{ .second = message(2, true) },
+        .{ .first = message(a, false) },
+        .{ .second = message(a, false) },
+        .{ .interrupt = true },
+    };
+    for (cases) |case| {
+        const first = Test.update(.{}, case.first, 1000);
+        try std.testing.expectEqual(Test.Effect.none, first.effect);
+        var state = first.state;
+        if (case.interrupt) state.interrupt();
+        const second = Test.update(state, case.second, case.at_ms);
+        try std.testing.expectEqual(if (case.copies) Test.Effect{ .copy = a } else .none, second.effect);
+        try std.testing.expectEqual(case.copies, second.state.done());
+        if (case.copies) {
+            try std.testing.expectEqual(@as(?u64, a), second.state.revealed());
+            const third = Test.update(second.state, message(a, true), case.at_ms + 1);
+            try std.testing.expectEqual(Test.Effect.none, third.effect);
+        }
+    }
+}
+
+test "message reveal copy mark emits one effect only for the revealed message" {
+    const shown = Test.update(.{}, message(1, true), 1000).state;
+    const first = Test.update(shown, .{ .copy = 1 }, 1000);
+    for ([_]Test.State{ shown, first.state }) |state| {
+        const copied = Test.update(state, .{ .copy = 1 }, 1000);
+        try std.testing.expectEqual(Test.Effect{ .copy = 1 }, copied.effect);
         try std.testing.expect(copied.state.done());
         try std.testing.expectEqual(@as(?u64, 1000 + copied_ms), Test.deadline(copied.state));
-        // A copy for a message that is not revealed is stale: nothing changes and nothing is copied.
-        const stale = Test.update(state, .{ .copy = b }, 1000);
-        try std.testing.expectEqual(state, stale.state);
+        const stale = Test.update(state, .{ .copy = 2 }, 1000);
+        try std.testing.expectEqual(state.revealed(), stale.state.revealed());
         try std.testing.expectEqual(Test.Effect.none, stale.effect);
     }
-    const hidden = Test.update(.hidden, .{ .copy = a }, 1000);
-    try std.testing.expectEqual(Test.State.hidden, hidden.state);
-    try std.testing.expectEqual(Test.Effect.none, hidden.effect);
+    try std.testing.expectEqual(Test.Effect.none, Test.update(.{}, .{ .copy = 1 }, 1000).effect);
 }
 
 test "message reveal confirmation ends exactly at its deadline and untimed states ignore ticks" {
-    const a: u64 = 1;
-    const copied = Test.update(.{ .shown = a }, .{ .copy = a }, 1000).state;
+    const shown = Test.update(.{}, message(1, true), 1000).state;
+    const copied = Test.update(shown, .{ .copy = 1 }, 1000).state;
     const due = Test.deadline(copied).?;
     for ([_]u64{ 0, 1000, due - 1 }) |now| {
         const early = Test.update(copied, .tick, now);
@@ -128,14 +179,14 @@ test "message reveal confirmation ends exactly at its deadline and untimed state
     }
     for ([_]u64{ due, due + 1, std.math.maxInt(u64) }) |now| {
         const late = Test.update(copied, .tick, now);
-        try std.testing.expectEqual(Test.State{ .shown = a }, late.state);
-        try std.testing.expectEqual(@as(?u64, null), Test.deadline(late.state));
+        try std.testing.expectEqual(@as(?u64, 1), late.state.revealed());
+        try std.testing.expect(!late.state.done());
+        try std.testing.expectEqual(Test.Effect.none, late.effect);
     }
-    for ([_]Test.State{ .hidden, .{ .shown = a } }) |state| {
+    for ([_]Test.State{ .{}, shown }) |state| {
         try std.testing.expectEqual(state, Test.update(state, .tick, std.math.maxInt(u64)).state);
         try std.testing.expectEqual(@as(?u64, null), Test.deadline(state));
     }
-    // The deadline saturates instead of wrapping near the clock's end.
-    const end = Test.update(.{ .shown = a }, .{ .copy = a }, std.math.maxInt(u64) - 1).state;
+    const end = Test.update(shown, .{ .copy = 1 }, std.math.maxInt(u64) - 1).state;
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), Test.deadline(end));
 }

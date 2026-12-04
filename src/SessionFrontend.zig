@@ -399,8 +399,11 @@ fn viewCaps(self: *const Self) Caps {
 }
 
 /// Drops any pointer selection; true when one was dropped.
-fn cancelSelections(self: *Self) bool {
-    const content = self.app_content.cancelSelection();
+fn cancelSelections(self: *Self, scope: enum { selection, interaction }) bool {
+    const content = switch (scope) {
+        .selection => self.app_content.cancelSelection(),
+        .interaction => self.app_content.cancelInteraction(),
+    };
     const document = self.app_document.cancelSelection();
     const preview = self.app_preview.cancelSelection();
     return content or document or preview;
@@ -408,18 +411,18 @@ fn cancelSelections(self: *Self) bool {
 
 fn cancelPointerSelection(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    _ = self.cancelSelections();
+    _ = self.cancelSelections(.selection);
 }
 
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.app_content.retireFrame();
-    _ = self.cancelSelections();
+    _ = self.cancelSelections(.interaction);
 }
 
 fn focusChanged(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    _ = self.cancelSelections();
+    _ = self.cancelSelections(.selection);
     self.footer.pending = null;
     self.shown_notice.dismiss();
 }
@@ -805,7 +808,7 @@ fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .focus_out) {
-        if (self.cancelSelections()) ctx.redraw = true;
+        if (self.cancelSelections(.interaction)) ctx.redraw = true;
         return;
     }
     const mouse = if (event == .mouse) event.mouse else return;
@@ -1304,7 +1307,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const caps = self.viewCaps();
     self.screen.setWidth(caps.width);
     const screen = self.screen;
-    if (!self.selectionContextActive()) _ = self.app_content.cancelSelection();
+    if (!self.selectionContextActive()) _ = self.app_content.cancelInteraction();
     if (!self.quoteReady()) _ = self.app_content.cancelQuote();
     const normal = style.of(caps, .{});
     const quiet = style.of(caps, .{ .colour = .quiet });
@@ -4239,6 +4242,37 @@ fn screenTextPoint(surface: vxfw.Surface, text: []const u8, row: i32, col: i32) 
     return null;
 }
 
+test "Root routes message double-clicks to the clipboard across a redraw" {
+    const Clock = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .fromNanoseconds(0);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    const Pointer = @import("testing/app_events.zig");
+    const T = TerminalText;
+    for ([_]struct { bytes: []const u8, text: []const u8 }{
+        .{ .bytes = T.user_message_on ++ T.body_on ++ "User message" ++ T.body_off ++ "\n" ++ T.user_message_off, .text = "User message" },
+        .{ .bytes = T.body_on ++ "Assistant answer" ++ T.body_off ++ "\n", .text = "Assistant answer" },
+    }) |message| for ([_]u16{ 46, 140 }) |width| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = .{ .width = width, .height = 25 };
+        try seedFeed(held.screen, message.bytes);
+        var ctx = held.context();
+        ctx.io.vtable = &vtable;
+        const arena = held.arena.allocator();
+        for (0..3) |click| {
+            const frame = try held.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = held.size, .cell_size = .{} });
+            const at = screenTextPoint(frame, message.text, 0, 0) orelse return error.MissingMessageCell;
+            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try Pointer.mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
+            try std.testing.expectEqual(@as(usize, if (click == 0) 0 else 1), clipboardCount(&ctx));
+        }
+        try std.testing.expectEqualStrings(message.text, lastClipboard(&ctx).?);
+    };
+}
+
 fn clipboardCount(ctx: *const vxfw.EventContext) usize {
     var count: usize = 0;
     for (ctx.cmds.items) |command| {
@@ -4594,7 +4628,7 @@ test "Session deadlines advance only the live document surface and expire hidden
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 1, .button = .left, .type = .press, .mods = .{} } });
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .type = .drag, .mods = .{} } });
         const due = view.selection.?.scroll_at.?;
-        self.app_content.reveal = .{ .copied = .{ .key = .{ .position = 1 }, .until_ms = due } };
+        self.app_content.reveal = .{ .mark = .{ .copied = .{ .key = .{ .position = 1 }, .until_ms = due } } };
         switch (case) {
             .document, .preview => {},
             .settings => held.root.input.layer = .settings,
