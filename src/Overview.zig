@@ -447,6 +447,7 @@ opened: view.Reference = undefined,
 opening_notice: ?@import("marks.zig").Say = null,
 lent_failed: bool = false,
 started: ?view.Reference = null,
+initial_next: ?Next = null,
 screen_fresh: bool = true,
 screen_ready: bool = false,
 
@@ -490,7 +491,6 @@ test "launch intent maps the command line to one launch choice" {
 pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const self = try create(init, options, hooks, client_operations, &Signals.cancellation);
     defer self.destroy();
-    _ = try view.step(&self.state, .{ .launch_start = launchIntent(options) });
     try self.restoreRelaunch();
     const screen = try init.gpa.create(SessionScreen);
     defer init.gpa.destroy(screen);
@@ -506,12 +506,17 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     const ended = startup: {
+        self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget(), .{ .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake } });
     };
     self.stopApp();
     app.deinit();
     return self.finishApp(ended);
+}
+
+fn prepareLaunch(self: *Self, intent: view.LaunchIntent) !void {
+    self.initial_next = try self.event(.{ .launch_start = intent });
 }
 
 fn notifyReader(raw: *anyopaque, io: std.Io) void {
@@ -574,6 +579,10 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
+            if (self.initial_next) |next| {
+                self.initial_next = null;
+                return self.appNext(ctx, next);
+            }
             if (!self.signInIsFirstRun()) _ = try self.event(.{ .presentation_start = self.animationMs() });
             if (self.options.open) |reference| try self.appNext(ctx, try self.event(.{ .open = reference }));
         },
@@ -740,6 +749,10 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             ctx.quit = true;
         },
         .open_settings => try self.root.openSettings(ctx),
+        .choose_startup_model => |provider| {
+            try self.root.openStartupModel(ctx, provider);
+            askModels(self);
+        },
         .focus_chat => try self.root.focusChat(ctx),
         .new_session => {
             try self.root.showMain(ctx);
@@ -1388,6 +1401,13 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn read(raw: *anyopaque) !preferences.Values {
             return preferences.load(owner(raw).options.home);
         }
+        fn pickStartupModel(raw: *anyopaque, ctx: *vxfw.EventContext, provider: view.Provider, id: []const u8) !void {
+            const overview = owner(raw);
+            const model = try protocol.Bounded(protocol.max_model_bytes).from(id);
+            const next = try overview.event(.{ .startup_model_picked = .{ .provider = provider, .model = model } });
+            try overview.root.showMain(ctx);
+            try overview.appNext(ctx, next);
+        }
         fn save(raw: *anyopaque, edit: preferences.Edit) !void {
             return owner(raw).saveDefaults(edit);
         }
@@ -1446,7 +1466,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1469,7 +1489,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, choose_startup_model: view.Provider, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -1492,6 +1512,7 @@ fn runEffects(self: *Self, effects: view.Effects) !EventResult {
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
+        .choose_startup_model => |provider| next = .{ .choose_startup_model = provider },
         .focus_chat => next = .focus_chat,
         .new_session => next = .new_session,
         .list => |request| {
@@ -1718,9 +1739,13 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const result: view.FirstLine = .{ .reference = read.reference, .admission = read.admission, .line = if (line.result == .line) line.bytes[0..line.len] else null, .unanswered = line.result == .unanswered };
             if (try self.event(.{ .first_line = result })) |next| return next;
         },
-        .create => {
-            if (answer.reply.outcome == .accepted) self.started = answer.reply.session;
-            return self.event(.{ .created = answer.reply.created() });
+        .create => |snapshot| {
+            var created = answer.reply.created();
+            if (created == .created) {
+                self.started = created.created.reference;
+                created.created.binding = snapshot.binding;
+            }
+            return self.event(.{ .created = created });
         },
         .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
         .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = switch (answer.reply.outcome) {
@@ -1786,9 +1811,9 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 } else |err| return err;
             }
         },
-        .defaults => {
+        .defaults => |change| {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
-            const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault() }) else null;
+            const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
             if (outcome) |_| {
                 self.defaults_save = .saved;
@@ -1809,22 +1834,17 @@ fn servedNames(connections: protocol.Connections) connection_names.NameSet {
     return served;
 }
 
-fn savedDefault(self: *const Self) ?view.Default {
+fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
+    if (edit.provider == .keep and edit.model == .keep) return null;
     if (!self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
-    const snapshot: new_session_selection.Snapshot = .{
+    var snapshot: new_session_selection.Snapshot = .{
         .intent = self.options.selectors,
         .defaults = preferences.load(self.options.home) catch return null,
     };
+    snapshot.intent.provider = self.state.savedProvider(snapshot.intent.provider, if (snapshot.defaults.provider.len != 0) snapshot.defaults.provider.slice() else null);
     var usable: provider_selection.Readinesses = if (self.state.host == null) .initFill(.configured) else .{};
     if (self.state.host) |host| for (host.served.slice()) |name| usable.set(name, .configured);
-    return resolveDefault(&self.state, snapshot, &usable);
-}
-
-fn resolveDefault(state: *const view.State, saved: new_session_selection.Snapshot, usable: *const provider_selection.Readinesses) ?view.Default {
-    if (!saved.intent.needsPreferences()) return null;
-    var snapshot = saved;
-    snapshot.intent.provider = state.savedProvider(snapshot.intent.provider, if (snapshot.defaults.provider.len != 0) snapshot.defaults.provider.slice() else null);
-    const binding = (snapshot.resolve(usable) catch return null) orelse return null;
+    const binding = (snapshot.resolve(&usable) catch return null) orelse return null;
     return view.Default.of(binding.provider.slice(), binding.model.slice());
 }
 
@@ -1910,7 +1930,7 @@ fn quiesceUpgrade(self: *Self) !bool {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
                 .open => |opening| self.started = opening.reference,
-                .open_settings, .focus_chat, .new_session => unreachable,
+                .open_settings, .choose_startup_model, .focus_chat, .new_session => unreachable,
             };
         }
     }
@@ -2757,6 +2777,39 @@ const Rig = struct {
         return error.TestUnexpectedResult;
     }
 };
+
+test "startup model picker owns focus on its first frame and accepts a typed ID" {
+    for ([_]u16{ 46, 140 }) |width| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
+        defer rig.close();
+        const root = &rig.overview.root;
+        try rig.overview.prepareLaunch(launchIntent(rig.overview.options));
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try root.widget().handleEvent(&ctx, .init);
+        var focused: ?vxfw.Widget = null;
+        for (ctx.cmds.items) |command| if (command == .request_focus) {
+            focused = command.request_focus;
+        };
+        const page = focused orelse return error.TestUnexpectedResult;
+        try std.testing.expect(page.eql(root.settings_page.widget()));
+
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const draw: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} };
+        const surface = try root.widget().draw(draw);
+        var screen: vaxis.Screen = try .init(allocator, .{ .rows = 30, .cols = width, .x_pixel = 0, .y_pixel = 0 });
+        try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 30, .screen = &screen }, page);
+        try std.testing.expect(screen.cursor_vis);
+        try std.testing.expect(!rig.overview.state.creating());
+
+        try app_events.send(&ctx, "loopback-model\r", root.widget(), page);
+        try std.testing.expect(!root.input.layer.settingsOpen());
+        try std.testing.expect(rig.overview.state.creating());
+    }
+}
 
 test "the first tick dials the live line, and without one the roster is read once a Host read names the Host" {
     var cancellation: client.Cancellation = .{};
@@ -6643,6 +6696,39 @@ test "App settings typed saves own their strings and settle through the Overview
         try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.values.permission_mode);
         try std.testing.expectEqual(@as(?AppSettings.Row, null), page.saving_row);
         try std.testing.expectEqualStrings("gpt-5.5", overview.state.default.?.model.slice());
+    }
+}
+
+test "startup model survives unrelated Settings saves before and after choice" {
+    const unrelated = [_]preferences.Edit{
+        .{ .notifications = false },
+        .{ .permission_mode = .{ .set = .ask } },
+        .{ .reasoning_effort = .{ .set = .low } },
+    };
+    for ([_]bool{ false, true }) |chosen| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "openai", .model = "", .selectors = .{ .provider = "openai" } }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const expected = view.Default.of("openai", if (chosen) "local-model" else "").?;
+        if (chosen) {
+            _ = try overview.event(.{ .startup_model_picked = expected });
+            try std.testing.expect(try rig.settle() == null);
+            try std.testing.expectEqualStrings("local-model", Seen.now.creation.model.?.slice());
+        }
+        for (unrelated) |edit| {
+            try overview.saveDefaults(edit);
+            try overview.flushSaves();
+            try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaults_save);
+            try std.testing.expect(expected.eql(&overview.state.nextStart().?));
+        }
+        try overview.saveDefaults(.{ .provider = .{ .set = "openai" }, .model = .{ .set = "replacement-model" } });
+        try overview.flushSaves();
+        try std.testing.expectEqualStrings("replacement-model", overview.state.nextStart().?.model.slice());
     }
 }
 

@@ -233,6 +233,11 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .open_settings);
 }
 
+pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import("connection.zig").Name) !void {
+    try self.openSettings(ctx);
+    self.settings_page.openStartupModel(provider);
+}
+
 pub fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     self.closePresentations();
     try self.navigate(ctx, .open_sign_in);

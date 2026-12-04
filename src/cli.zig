@@ -1924,7 +1924,6 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
     const selectors: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
     const sign_in = entry.binding == null;
-    std.debug.assert(!selectors.namesBinding() or entry.binding != null or sign_in);
     return openOverview(init, .{
         .store = entry.store.slice(),
         .workspace = entry.workspace_buffer[0..entry.workspace_len],
@@ -2123,21 +2122,8 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     const destination = try snapshot.destination(home, &fallback);
     try preflightNewSession(init.io, destination.path, destination.saved);
     const served = storeReadiness(init, destination.path, localReadiness(init)).readiness;
-    var usable = served;
-    for (served.names()) |name| usable.set(name, .configured);
-    const selected = try snapshot.resolve(&usable);
-    var readiness = served;
-    entry.binding = try snapshot.resolve(&readiness);
-    if (selected != null and entry.binding != null) {
-        if (intent.model == null and std.mem.eql(u8, entry.binding.?.provider.slice(), "openai")) entry.binding = null;
-    } else {
-        const connection_info = try host_start.inspectConnection(init, destination.path);
-        if (connection_info.custom() and intent.model == null) {
-            if (entry.binding) |*binding| if (std.mem.eql(u8, binding.provider.slice(), "openai")) {
-                entry.binding = null;
-            };
-        }
-    }
+    entry.binding = try snapshot.resolve(&served);
+    if (entry.binding == null) _ = try host_start.inspectConnection(init, destination.path);
     entry.login_at = null;
     try entry.store.set(destination.path);
     entry.launch = null;
@@ -2147,8 +2133,10 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
         var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer memory.deinit();
         const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
-        startSelectedOverviewHost(init, destination.path, binding, &readiness, assignments, ops, &entry.launch.?);
+        startSelectedOverviewHost(init, destination.path, binding, &served, assignments, ops, &entry.launch.?);
         if (entry.launch.?.outcome == .ready) {
+            const connections = &entry.launch.?.outcome.ready.facts.capabilities.connections;
+            entry.binding = snapshot.startupBinding(binding, connections.route(binding.provider.slice()));
             var canonical: [protocol.max_store_bytes]u8 = undefined;
             const selection = platform.resolveClientSelection(destination.path);
             try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
@@ -5927,21 +5915,15 @@ test "Host launch chosen usable bindings attach before startup document admissio
             try std.testing.expectEqual(@as(usize, if (ready) 0 else 1), fixture.launches);
         }
         if (ready) try std.testing.expectEqual(@as(usize, 1), fixture.observations);
-        if (provider != .openai) {
-            fixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
-            try prepareOverviewUsing(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, fixture.ops(), null);
-            try std.testing.expectEqualStrings(if (saved_selector) "saved-model" else product_defaults.recommended_model, entry.binding.?.model.slice());
-            try std.testing.expectEqual(ready or !invalid, entry.launch.?.outcome == .ready);
-        } else {
-            fixture = .{ .scenario = if (ready) .already_ready else .success };
-            try prepareOverviewUsing(init, .{ .store = store, .provider = if (saved_selector) null else "openai" }, entry, fixture.ops(), null);
-            try std.testing.expect(entry.binding == null and entry.launch == null);
-            try std.testing.expectEqual(@as(usize, 0), fixture.launches);
-        }
+        fixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
+        try prepareOverviewUsing(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, fixture.ops(), null);
+        try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
+        try std.testing.expectEqualStrings(if (saved_selector) "saved-model" else if (provider == .openai and (ready or !invalid)) "" else product_defaults.recommended_model, entry.binding.?.model.slice());
+        try std.testing.expectEqual(ready or !invalid, entry.launch.?.outcome == .ready);
     };
 }
 
-test "Host launch scoped readiness still discovers selected private keys and requires custom models" {
+test "Host launch scoped private keys start the Host before choosing a model" {
     const Gate = struct {
         fn yes() bool {
             return true;
@@ -5966,7 +5948,9 @@ test "Host launch scoped readiness still discovers selected private keys and req
     var fixture: LaunchFixture = .{ .scenario = .already_ready };
     for ([_]?[]const u8{ null, "openai" }) |provider| {
         try prepareOverviewUsing(init, .{ .store = store, .provider = provider }, entry, fixture.ops(), null);
-        try std.testing.expect(entry.binding == null and entry.launch == null);
+        try std.testing.expectEqualStrings("openai", entry.binding.?.provider.slice());
+        try std.testing.expectEqualStrings("", entry.binding.?.model.slice());
+        try std.testing.expect(entry.launch.?.outcome == .ready);
         try prepareOverviewUsing(init, .{ .store = store, .provider = provider, .model = "custom-model" }, entry, fixture.ops(), null);
         try std.testing.expectEqualStrings("custom-model", entry.binding.?.model.slice());
         try std.testing.expect(entry.launch.?.outcome == .ready);

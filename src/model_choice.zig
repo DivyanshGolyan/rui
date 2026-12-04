@@ -51,6 +51,7 @@ const fallback: picker.Menu = .{ .entries = &fallback_entries };
 
 props: Props = .{},
 active: bool = false,
+accept_typed: bool = false,
 source: ?Source = null,
 revision: u64 = 0,
 menu: *const picker.Menu = &fallback,
@@ -98,7 +99,7 @@ fn bind(self: *Self, menu: *const picker.Menu, revision: u64, bound: step.Bound)
 }
 
 fn context(self: *const Self) step.Context {
-    return .{ .query = self.editor.text(), .provider = self.provider, .current = self.current };
+    return .{ .query = self.editor.text(), .provider = self.provider, .current = self.current, .accept_typed = self.accept_typed };
 }
 
 fn held(self: *const Self) step.Held {
@@ -113,6 +114,7 @@ fn held(self: *const Self) step.Held {
 
 pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, current: []const u8) void {
     self.source = null;
+    self.accept_typed = false;
     self.menu = menu orelse &fallback;
     self.provider = provider;
     self.current = current;
@@ -134,6 +136,12 @@ pub fn openSource(self: *Self, source: Source, provider: connection.Name, curren
     self.open(snapshot.menu, provider, current);
     self.source = source;
     self.revision = snapshot.revision;
+}
+
+pub fn openStartup(self: *Self, source: Source, provider: connection.Name) void {
+    self.openSource(source, provider, "");
+    self.accept_typed = true;
+    self.active = true;
 }
 
 pub fn validate(self: *Self) bool {
@@ -188,7 +196,7 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const original = self.editor.text();
     const bytes = try Panel.displayText(ctx.arena, original, self.props.unicode);
     const cursor = (try Panel.displayText(ctx.arena, original[0..self.editor.cursor()], self.props.unicode)).len;
-    const tail = try Panel.displayText(ctx.arena, self.failure orelse if (self.no_match) " · no matches" else "", self.props.unicode);
+    const tail = try Panel.displayText(ctx.arena, self.failure orelse if (self.no_match and !self.accept_typed) " · no matches" else "", self.props.unicode);
     const tail_width: u16 = @intCast(@min(ctx.stringWidth(tail), size.width));
     const edit_width = size.width - tail_width;
     const edit = cell_line.viewport(ctx, bytes, cursor, edit_width, .grapheme);
@@ -209,7 +217,10 @@ fn row(self: *const Self, entry: picker.Entry) ?picker.Row {
 
 fn move(self: *Self, down: bool) void {
     self.focus.browse();
-    var at = self.focus.selected() orelse return;
+    var at = self.focus.selected() orelse {
+        if (!self.no_match and self.hits.len != 0) self.focus = .{ .row = if (down) self.hits[0] else self.hits[self.hits.len - 1] };
+        return;
+    };
     while (if (down) at + 1 < self.menu.entries.len else at > 0) {
         at = if (down) at + 1 else at - 1;
         if (self.row(self.menu.entries[at]) != null) {
@@ -220,18 +231,30 @@ fn move(self: *Self, down: bool) void {
 }
 
 fn pick(self: *Self, ctx: *vxfw.EventContext) !void {
-    const at = self.focus.selected() orelse return;
-    const id = self.menu.entries[at].id;
+    var typed: [catalog.max_model_bytes]u8 = undefined;
+    const use_input = self.accept_typed and self.filter_drawn and self.focus == .filter and (self.editor.text().len != 0 or self.focus.selected() == null);
+    const id = if (use_input) blk: {
+        const text = self.editor.text();
+        if (!@import("model_capability.zig").validModelSyntax(text)) {
+            self.failure = " · enter a model ID";
+            return;
+        }
+        @memcpy(typed[0..text.len], text);
+        break :blk typed[0..text.len];
+    } else self.menu.entries[self.focus.selected() orelse return].id;
     self.cancel();
     if (self.props.on_pick) |callback| try callback(self.props.userdata.?, ctx, id);
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
+    if (input == .focus_in) return;
+    const focus_left = input == .focus_out;
     const self: *Self = @ptrCast(@alignCast(raw));
     defer self.keepFocus();
     if (!self.validate()) {
         try self.hover.handleEvent(ctx, .mouse_leave);
-        ctx.consumeAndRedraw();
+        ctx.redraw = true;
+        if (!focus_left) ctx.consumeEvent();
         return;
     }
     try self.hover.handleEvent(ctx, input);
@@ -284,8 +307,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     defer if (input == .paste_end) {
         self.pasting = false;
     };
-    self.focus.edit();
     const outcome = panel_editor.event(&self.editor, input, self.pasting, &self.failure);
+    if (outcome != .submit) switch (input) {
+        .key_press, .paste_start, .paste_end => self.focus.edit(),
+        else => {},
+    };
     if (outcome == .submit) {
         try self.pick(ctx);
     } else if (outcome == .append or outcome == .redraw) {
@@ -294,6 +320,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 self.no_match = true;
                 self.editor.revert(backup[0..length], cursor);
             },
+            .clear => {
+                self.no_match = true;
+                self.focus.select(null);
+            },
             .keep => self.no_match = false,
             .select => |at| {
                 self.no_match = false;
@@ -301,7 +331,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             },
         }
     }
-    ctx.consumeAndRedraw();
+    ctx.redraw = true;
+    if (!focus_left) ctx.consumeEvent();
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -343,7 +374,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const picked = self.row(entry).?;
         const facts: lit.Row = .{
             .live = .{
-                // Enter picks the selected row whether the keyboard is on the filter or on the list, so it is lit in both.
                 .cursor = if (self.focus.selected() == at) .enter else .none,
                 .hovered = self.hover.contains(targets[y]),
                 .current = picked.current,
@@ -418,6 +448,62 @@ const Second = struct {
         self.picked = id;
     }
 };
+
+test "startup model entry commits an exact typed ID or an explicitly selected row" {
+    const SourceFixture = struct {
+        menu: picker.Menu,
+        picked: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
+
+        fn read(raw: *anyopaque) Snapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .menu = &self.menu };
+        }
+
+        fn pickModel(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.picked.set(id);
+        }
+    };
+    const provider = connection.Name.parse("loopback").?;
+    const listed = [_]picker.Entry{.{ .id = "model-listed", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider}) }};
+    const cases = [_]struct { entries: []const picker.Entry, text: []const u8, row: bool, expected: []const u8 }{
+        .{ .entries = &.{}, .text = "model", .row = false, .expected = "model" },
+        .{ .entries = &.{}, .text = "two words", .row = false, .expected = "" },
+        .{ .entries = &listed, .text = "model", .row = false, .expected = "model" },
+        .{ .entries = &listed, .text = "model", .row = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "unlisted-id", .row = true, .expected = "unlisted-id" },
+        .{ .entries = &listed, .text = "", .row = false, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "", .row = true, .expected = "model-listed" },
+    };
+    const notifications = [_][]const vxfw.Event{
+        &.{},
+        &.{.focus_in},
+        &.{.focus_out},
+        &.{ .focus_out, .focus_in },
+        &.{ .mouse_enter, .mouse_leave },
+    };
+    for (cases) |case| for (notifications) |sequence| {
+        var fixture: SourceFixture = .{ .menu = .{ .entries = case.entries } };
+        var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = SourceFixture.pickModel } };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} };
+        choice.openStartup(.{ .context = &fixture, .read = SourceFixture.read }, provider);
+        _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+        _ = try choice.widget().draw(draw_ctx);
+        for (case.text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+        if (case.row) try press(&choice, &ctx, vaxis.Key.down);
+        for (sequence) |focus_event| {
+            ctx.consume_event = false;
+            try choice.widget().handleEvent(&ctx, focus_event);
+            if (focus_event == .focus_in or focus_event == .focus_out) try std.testing.expect(!ctx.consume_event);
+        }
+        try press(&choice, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings(case.expected, fixture.picked.slice());
+        try std.testing.expectEqual(case.expected.len == 0, choice.active);
+    };
+}
 
 test "SUI-185 a model choice uses the inputs it was last given, all of them at once" {
     const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5.5" };
@@ -697,17 +783,78 @@ const swap_removed = [_][]const picker.Entry{
     &.{ swap_new_a, swap_old[0] },
 };
 const Swap = struct {
-    menu: picker.Menu = .{ .entries = &swap_old },
+    menu: ?picker.Menu = .{ .entries = &swap_old },
     revision: u64 = 0,
     fn read(raw: *anyopaque) Snapshot {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        return .{ .menu = &self.menu, .revision = self.revision };
+        return .{ .menu = if (self.menu) |*menu| menu else null, .revision = self.revision };
     }
-    fn replace(self: *@This(), entries: []const picker.Entry) void {
-        self.menu = .{ .entries = entries };
+    fn replace(self: *@This(), entries: ?[]const picker.Entry) void {
+        self.menu = if (entries) |list| .{ .entries = list } else null;
         self.revision += 1;
     }
 };
+
+test "startup Model choice submits only the offered ID it held or the exact typed ID across a source change" {
+    const Picked = struct {
+        id: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
+        fn save(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.id.set(id);
+        }
+    };
+    const retained = [_]picker.Entry{ swap_new_a, swap_old[0] };
+    const removed = [_]picker.Entry{ swap_new_a, swap_old[1] };
+    const changes = [_]struct { entries: ?[]const picker.Entry, held_survives: bool }{
+        .{ .entries = &retained, .held_survives = true },
+        .{ .entries = &removed, .held_survives = false },
+        .{ .entries = &.{}, .held_survives = false },
+        .{ .entries = null, .held_survives = false },
+    };
+    const Focus = enum { row, empty_filter, typed_filter };
+    for (changes) |change| for (std.enums.values(Focus)) |focus| for ([_]bool{ false, true }) |validate_first| {
+        var live: Swap = .{};
+        var picked: Picked = .{};
+        var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+        choice.openStartup(.{ .context = &live, .read = Swap.read }, provider_route.nameOf(.codex));
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
+        _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+        _ = try choice.widget().draw(draw_ctx);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        switch (focus) {
+            .row => try press(&choice, &ctx, vaxis.Key.tab),
+            .empty_filter => {},
+            .typed_filter => for ("old") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } }),
+        }
+        live.replace(change.entries);
+        if (validate_first) try std.testing.expect(choice.validate());
+        try press(&choice, &ctx, vaxis.Key.enter);
+        if (focus == .typed_filter) {
+            try std.testing.expectEqualStrings("old", picked.id.slice());
+        } else if (change.held_survives) {
+            try std.testing.expectEqualStrings("old-a", picked.id.slice());
+        } else {
+            try std.testing.expectEqualStrings("", picked.id.slice());
+            try std.testing.expect(choice.active);
+            _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+            const drawn = try choice.widget().draw(draw_ctx);
+            if (drawn.size.height != 0) {
+                var first_row: std.Io.Writer.Allocating = .init(arena.allocator());
+                for (0..drawn.size.width) |column| try first_row.writer.writeAll(drawn.readCell(@intCast(column), 0).char.grapheme);
+                try press(&choice, &ctx, vaxis.Key.down);
+                try press(&choice, &ctx, vaxis.Key.enter);
+                try std.testing.expect(picked.id.slice().len != 0);
+                try std.testing.expect(std.mem.indexOf(u8, first_row.written(), picked.id.slice()) != null);
+            } else {
+                for ("exact-id") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+                try press(&choice, &ctx, vaxis.Key.enter);
+                try std.testing.expectEqualStrings("exact-id", picked.id.slice());
+            }
+        }
+    };
+}
 
 test "Model choice keeps a focused entry the replacement still lists, by keyboard and by mouse" {
     for (swap_retained) |entries| {
