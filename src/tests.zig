@@ -28,7 +28,6 @@ test {
     _ = @import("SignIn.zig");
     _ = @import("choice_row.zig");
     _ = @import("sign_in.zig");
-    _ = @import("widgets/Split.zig");
     _ = @import("widgets/Layer.zig");
     _ = @import("widgets/Footer.zig");
     _ = @import("widgets/cell_line.zig");

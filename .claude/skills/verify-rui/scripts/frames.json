@@ -6272,6 +6272,49 @@
       ]
     },
     {
+      "name": "sidebar-resize-start",
+      "note": "The open chat starts with a 40-column sidebar.",
+      "open": "Sidebar chat",
+      "sizes": ["140x40"],
+      "steps": [{"wait": "Check this sidebar."}],
+      "expect": ["Check this sidebar.", "Sidebar chat"],
+      "expect_regex": ["^[╭+](?=.{0,17}Chats).{38}[╮+](?: |$)"],
+      "expect_last": "gpt-6.1-sol"
+    },
+    {
+      "name": "sidebar-resize-wide",
+      "note": "Drag the gap into the chat and release at 65 columns.",
+      "open": "Sidebar chat",
+      "sizes": ["140x40"],
+      "steps": [
+        {"wait": "Check this sidebar."},
+        {"mouse": {"at": [40, 8], "do": "press"}, "repaint": false},
+        {"mouse": {"at": [65, 8], "do": "move"}},
+        {"mouse": {"at": [65, 8], "do": "release"}, "repaint": false}
+      ],
+      "expect": ["Check this sidebar.", "Sidebar chat"],
+      "expect_regex": ["^[╭+](?=.{0,17}Chats).{63}[╮+](?: |$)"],
+      "expect_last": "gpt-6.1-sol"
+    },
+    {
+      "name": "sidebar-resize",
+      "note": "Drag the wide sidebar gap across both panes, then release at the minimum width.",
+      "open": "Sidebar chat",
+      "sizes": ["140x40"],
+      "steps": [
+        {"wait": "Check this sidebar."},
+        {"mouse": {"at": [40, 8], "do": "press"}, "repaint": false},
+        {"mouse": {"at": [65, 8], "do": "move"}},
+        {"mouse": {"at": [65, 8], "do": "release"}, "repaint": false},
+        {"mouse": {"at": [65, 8], "do": "press"}, "repaint": false},
+        {"mouse": {"at": [8, 8], "do": "move"}},
+        {"mouse": {"at": [8, 8], "do": "release"}, "repaint": false}
+      ],
+      "expect": ["Check this sidebar.", "Sidebar chat"],
+      "expect_regex": ["^[╭+](?=.{0,17}Chats).{22}[╮+](?: |$)"],
+      "expect_last": "gpt-6.1-sol"
+    },
+    {
       "name": "day-start",
       "note": "70-light-overview",
       "open": "overview",
