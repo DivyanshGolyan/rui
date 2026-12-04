@@ -27,7 +27,10 @@ pub fn main() !void {
     try renderer.finish();
 
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), discard.fullCount());
-    for (0..256) |_| try renderer.feed("\n| `name` | 雪 |\n| --- | --- |\n| **value** | abc |\n\n```zig\ncode\n\n```\n");
+    for (0..256) |_| {
+        try renderer.feed("\nHeading about Ａ\n| pipe text\n===\n\n* * *\n\n");
+        try renderer.feed("| `name` | 雪 |\n| --- | --- |\n| **value** | abc |\n\n```zig\ncode\n\n```\n");
+    }
     try renderer.finish();
     try std.testing.expectEqual(@as(usize, 0), accounting.allocated_bytes - allocated_before);
     try std.testing.expectEqual(@as(usize, 0), accounting.allocations - allocations_before);

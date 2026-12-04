@@ -731,7 +731,6 @@ pub const Window = struct {
         const glyph: []const u8 = if (presentation.unicode) (if (open) "▾" else "✓") else (if (open) "v" else "+");
         appendFmt(&doc, "\x1b[90m{s} {d} steps", .{ glyph, group.count });
         if (timed) appendFmt(&doc, " · {s}", .{tool_fold.span(group.seconds, &seconds)});
-        if (group.failed != 0) appendFmt(&doc, "\x1b[91m · {d} failed", .{group.failed});
         doc.append("\x1b[0m\n") catch unreachable;
         doc.prepare() catch unreachable;
         return doc;
@@ -1761,7 +1760,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     var storage: [128]u8 = undefined;
     try window.drawWith(.{ .first = 0 }, screen.window(40, 6), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", screen.row(0, &storage));
-    try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", screen.row(1, &storage));
+    try testing.expectEqualStrings("✓ 3 steps · 1m", screen.row(1, &storage));
     try testing.expectEqualStrings("assistant", screen.row(2, &storage));
 
     // Clicking the header (or Ctrl-O on it) opens the group: one row per step, each with its own duration when it fits.
@@ -1769,7 +1768,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expect(window.groupOpen(.{ .position = 20 }));
     try window.drawWith(.{ .first = 0 }, screen.window(42, 7), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", screen.row(0, &storage));
-    try testing.expectEqualStrings("▾ 3 steps · 1m · 1 failed", screen.row(1, &storage));
+    try testing.expectEqualStrings("▾ 3 steps · 1m", screen.row(1, &storage));
     // A 42-cell view: 4 + 35 cells of heading and the 3-cell duration are 42, leaving no space before the duration,
     // so this row has no duration.
     try testing.expectEqualStrings("  › Read the project configuration file", screen.row(2, &storage));
@@ -1783,31 +1782,22 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expect(std.mem.endsWith(u8, edited, " 45s"));
     try testing.expectEqualStrings("assistant", screen.row(5, &storage));
 
-    // Narrow enough that the closed header loses its duration: it keeps the count and the failures.
+    // Narrow enough that the header loses its duration but keeps the count.
     var narrow: TestScreen = .{};
-    try window.drawWith(.{ .first = 0 }, narrow.window(20, 3), false, .{}, .{}, .{}, arena.allocator());
+    try window.drawWith(.{ .first = 0 }, narrow.window(12, 3), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", narrow.row(0, &storage));
-    try testing.expectEqualStrings("▾ 3 steps · 1 failed", narrow.row(1, &storage));
+    try testing.expectEqualStrings("▾ 3 steps", narrow.row(1, &storage));
 
     // Wide enough for every step's duration: each one ends in the last cell of the 84-cell view, and the header keeps its text.
     var wide: TestScreen = .{};
     try window.drawWith(.{ .first = 0 }, wide.window(84, 6), false, .{}, .{}, .{}, arena.allocator());
-    try testing.expectEqualStrings("▾ 3 steps · 1m · 1 failed", wide.row(1, &storage));
+    try testing.expectEqualStrings("▾ 3 steps · 1m", wide.row(1, &storage));
     const wide_read = wide.row(2, &storage);
     try testing.expect(std.mem.startsWith(u8, wide_read, "  › Read the project configuration file "));
     try testing.expect(std.mem.endsWith(u8, wide_read, " 10s"));
     const wide_run = wide.row(3, &storage);
     try testing.expectEqual(@as(usize, 84), try std.unicode.utf8CountCodepoints(wide_run));
     try testing.expect(std.mem.endsWith(u8, wide_run, " 5s"));
-
-    // Header colour: the grey count and the red failure part differ, so a failed run reads at a glance.
-    try window.toggleGroup(.{ .position = 20 });
-    var coloured: TestScreen = .{};
-    const header_colours: viewport.Colours = .{ .quiet = .{ .rgb = .{ 120, 120, 120 } }, .failure = .{ .rgb = .{ 230, 40, 40 } } };
-    try window.drawWith(.{ .first = 0 }, coloured.window(40, 3), true, .{}, header_colours, .{}, arena.allocator());
-    const grey = coloured.screen.readCell(0, 1).?;
-    const red = coloured.screen.readCell(14, 1).?;
-    try testing.expect(!std.meta.eql(grey.style.fg, red.style.fg));
 
     // The live run, with nothing after it yet, folds as soon as it has two steps, and a new step joins its row.
     var live: Window = .{};
@@ -1816,13 +1806,13 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     var running: TestScreen = .{};
     try live.drawWith(.{ .first = 0 }, running.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", running.row(0, &storage));
-    try testing.expectEqualStrings("✓ 2 steps · 15s · 1 failed", running.row(1, &storage));
+    try testing.expectEqualStrings("✓ 2 steps · 15s", running.row(1, &storage));
     try testing.expectEqualStrings("", running.row(2, &storage));
     try live.append(entries[3..4]);
     _ = live.heights(.{ .width = 40, .method = .unicode });
     var grown: TestScreen = .{};
     try live.drawWith(.{ .first = 0 }, grown.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
-    try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", grown.row(1, &storage));
+    try testing.expectEqualStrings("✓ 3 steps · 1m", grown.row(1, &storage));
     try testing.expectEqualStrings("", grown.row(2, &storage));
 }
 
@@ -1876,10 +1866,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             var screen: TestScreen = .{};
             try window.drawWith(.{ .first = 0 }, screen.window(width, @intCast(total)), false, .{}, .{}, presentation, arena.allocator());
             try testing.expectEqualStrings("user", screen.row(0, &storage));
-            const header = switch (width) {
-                20 => if (group_open) "▾ 3 steps · 1 failed" else "✓ 3 steps · 1 failed",
-                else => if (group_open) "▾ 3 steps · 1m · 1 failed" else "✓ 3 steps · 1m · 1 failed",
-            };
+            const header = if (group_open) "▾ 3 steps · 1m" else "✓ 3 steps · 1m";
             try testing.expectEqualStrings(header, screen.row(1, &storage));
             try testing.expectEqualStrings("assistant", screen.row(@intCast(total - 1), &storage));
             if (group_open and width == 42) {
@@ -2003,7 +1990,7 @@ test "feed_window group fold key survives trimming the rows above it" {
     var screen: TestScreen = .{};
     try window.drawWith(.{ .first = 0 }, screen.window(48, @intCast(total)), false, .{}, .{}, presentation, arena.allocator());
     // Top-edge group: its duration runs from its first step, 115 - 110 = 5s.
-    try testing.expectEqualStrings("▾ 2 steps · 5s · 1 failed", screen.row(0, &storage));
+    try testing.expectEqualStrings("▾ 2 steps · 5s", screen.row(0, &storage));
     try testing.expectEqualStrings("assistant", screen.row(3, &storage));
 }
 
@@ -2056,7 +2043,7 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
         if (pin.key.position != 20) try testing.expectEqualDeep(Feed.Anchor{ .at = .{ .key = .{ .position = 20 } } }, feed.anchor);
         var screen: TestScreen = .{};
         try window.drawWith(visible, screen.window(40, 2), false, .{}, .{}, presentation, arena.allocator());
-        try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", screen.row(0, &storage));
+        try testing.expectEqualStrings("✓ 3 steps · 1m", screen.row(0, &storage));
         try testing.expectEqualStrings("assistant", screen.row(1, &storage));
     }
 }

@@ -406,13 +406,8 @@ pub fn takeNotice(self: *Connection, ticket: Ticket) ?Notice {
 /// Cancel and release a ticket whose caller no longer needs its outcome.
 pub fn discard(self: *Connection, ticket: Ticket, now_ms: u64) void {
     self.cancel(ticket, now_ms);
-    if (self.take(ticket)) |completion| switch (completion) {
-        .reply => |answer| {
-            var owned = answer;
-            owned.deinit();
-        },
-        .lost => {},
-    };
+    var completion = self.take(ticket) orelse return;
+    if (completion == .reply) completion.reply.deinit();
 }
 
 pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
