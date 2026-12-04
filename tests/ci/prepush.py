@@ -226,6 +226,8 @@ PR_COMPILE_STEP = "Compile only the binaries the selected targets need"
 PR_RUN_STEP = "Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)"
 PR_FUSED_STEP = "Run selected targets and compile their prerequisites in one Zig graph"
 PR_RUN_STEPS = {PR_RUN_STEP, PR_FUSED_STEP, "Run selected targets on SQLite, stopping at the first failure"}
+LINUX_UNIT_GATE = "Linux full execution units"
+UNIT_COMPILE_STEP = "Compile the unit test roots once, never test acceptance"
 
 
 def red_command(job, cause, available, *, compile_targets=(), graph=None):
@@ -237,10 +239,10 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
         return Skipped("native macOS check requires a macOS runner")
     if "upgrade" in name.lower():
         return Skipped("Upgrade requires an exclusive ordinary hosted runner UID")
-    if name == "linux_build_unit":
+    failed = {step["name"] for step in job.get("steps", ()) if step.get("conclusion") in ("failure", "cancelled")}
+    if name == "linux_build_unit" or name == LINUX_UNIT_GATE and UNIT_COMPILE_STEP in failed:
         return unit_compile()
     if name == PR_JOB:
-        failed = {step["name"] for step in job.get("steps", ()) if step.get("conclusion") in ("failure", "cancelled")}
         if PR_COMPILE_STEP in failed:
             name = "linux_build"
         elif not PR_RUN_STEPS & failed:
@@ -251,6 +253,8 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
         return [*build_artifact.compile_command(compile_targets, jobs=1), "--summary", "line"]
     if name == PR_JOB:
         selected = tuple((target, "all") for target in compile_targets)
+    elif name == LINUX_UNIT_GATE:
+        selected = (("check-full", "execution"),)
     else:
         selected = matrix_targets(name.partition("(")[2].removesuffix(")"))
     targets = [target for target, _ in selected]

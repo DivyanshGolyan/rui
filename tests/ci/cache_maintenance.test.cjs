@@ -181,9 +181,9 @@ test('build restores keep each part apart and seed parts without snapshots from 
     assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
   }
   assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
-  const unitWorker = setupOf(job('linux_early_units'));
-  assert.match(unitWorker, /^ +compiled: 'true'$/m);
-  assert.match(unitWorker, /^ +packages-from-artifact: 'false'$/m);
+  const unitWorker = job('linux_build_unit');
+  assert.match(unitWorker, /--ci-artifacts "\$RUNNER_TEMP\/rui-compiled-build\/bin"/);
+  assert.doesNotMatch(unitWorker, /build_artifact\.py restore/);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
   const v4 = v2.replace('v2', 'v4');
   for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2.replace('v2', 'v5')]]) {
@@ -591,7 +591,7 @@ test('maintenance warms the qualification fixtures and the separate Linux unit p
   assert.match(consumers.linux_build, /check-part: compiled\s/);
   assert.match(consumers.linux_build_unit, /check-part: compiled-unit\s/);
   assert.match(consumers.linux_build, /^    timeout-minutes: 60$/m);
-  assert.match(consumers.linux_build_unit, /^    timeout-minutes: 15$/m);
+  assert.match(consumers.linux_build_unit, /^    timeout-minutes: \$\{\{ inputs\.promotion-head != '' && 60 \|\| 15 \}\}$/m);
   assert.match(consumers.macos_build, /build "\$TARGETS" --part all/);
   assert.match(consumers.macos_build, /check-part: compiled\s/);
   assert.match(consumers.macos_build, /^    timeout-minutes: 90$/m);
@@ -634,7 +634,7 @@ test('publishers save after work without capping setup or shard recovery', () =>
       }
       for (const [index, step] of steps.entries()) {
         if (index === compile || !step.includes('timeout-minutes:')) continue;
-        if (/name: Run (?:selected targets|required native targets)/.test(step)) {
+        if (/name: Run (?:selected targets|required native targets|the selected unit roots with the live databases)/.test(step)) {
           if (name === 'linux_suites') {
             assert.match(step, /timeout-minutes: \$\{\{ matrix\.groups && 160 \|\| 35 \}\}\n/, label);
             assert.match(step, /timeout --kill-after=15s 35m python3 -B tests\/ci\/run_selected\.py/, label);
@@ -953,11 +953,11 @@ test('prune retains newest partial per build or CPU prefix independently of comp
 test('existing job timeout budgets rise only in a job that absorbs the budgets it replaces', () => {
   const directory = `${__dirname}/../../.github/workflows`;
   const absorbed = {
-    'check.yml': {macos_build: 120, macos_suites: 105 /* the three former suite rows at 35 each */},
+    'check.yml': {linux_build_unit: 60, macos_build: 120, macos_suites: 105 /* the three former suite rows at 35 each */},
   };
   for (const [file, expected] of [
     ['cache-maintenance.yml', {baseline: '30', runner: '15', previous_release: '45'}],
-    ['check.yml', {linux_build: '60', linux_build_unit: '15', macos_build: '90', macos_typecheck: '15', cache_execution: '20', linux_suites: '${{ inputs.promotion && 300 || 35 }}', macos_suites: '${{ inputs.promotion && 300 || 60 }}'}],
+    ['check.yml', {linux_build: '60', linux_build_unit: "${{ inputs.promotion-head != '' && 60 || 15 }}", macos_build: '90', macos_typecheck: '15', cache_execution: '20', linux_suites: '${{ inputs.promotion && 300 || 35 }}', macos_suites: '${{ inputs.promotion && 300 || 60 }}'}],
     ['renderer-contracts.yml', {contracts: '${{ inputs.batch-base && 300 || 45 }}', mutations: '60'}],
   ]) {
     const jobs = workflowJobs(readFileSync(`${directory}/${file}`, 'utf8'));
@@ -965,7 +965,8 @@ test('existing job timeout budgets rise only in a job that absorbs the budgets i
       assert.equal(jobs[name].match(/^    timeout-minutes: (.*)$/m)[1], budget, `${file}/${name}`);
       const replaced = absorbed[file]?.[name];
       if (replaced !== undefined) {
-        const minutes = Number(budget.match(/\|\| (\d+) \}\}$/)?.[1] ?? budget);
+        const minutes = name === 'linux_build_unit' ? Number(budget.match(/&& (\d+) \|\|/)[1])
+          : Number(budget.match(/\|\| (\d+) \}\}$/)?.[1] ?? budget);
         assert.ok(minutes <= replaced, `${file}/${name} may not exceed the sum it absorbs (${replaced})`);
       }
     }

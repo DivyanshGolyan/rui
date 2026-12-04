@@ -184,7 +184,9 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn("    timeout-minutes: ${{ inputs.batch-base && 300 || 45 }}", upgrade)
         self.assertEqual(step_budget(upgrade, 'Start detached, then install, save real work, reinstall and '
                                      'restart the same Store'), 45)
-        self.assertEqual(budget(job(text, 'linux_build_unit')), 15)
+        units = job(text, 'linux_build_unit')
+        self.assertIn("    timeout-minutes: ${{ inputs.promotion-head != '' && 60 || 15 }}", units)
+        self.assertEqual(step_budget(units, 'Run the selected unit roots with the live databases'), 35)
         self.assertNotIn('macos_build_unit', text)
 
     def test_main_ruleset_requires_admission_and_prs_with_only_an_admin_pr_bypass(self):
@@ -1029,8 +1031,7 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
                                 scheduled = eval(expression, {'__builtins__': {}, 'needs': needs,
                                     'cancelled': lambda: cancelled, 'contains': lambda values, value: value in values,
                                     'fromJSON': json.loads})
-                                self.assertEqual(scheduled, bool(targets) and not cancelled
-                                                 and build == 'success' and unit in ('success', 'skipped'))
+                                self.assertEqual(scheduled, bool(targets) and not cancelled and build == 'success')
 
     def test_linux_producer_and_restore_share_compile_identity_not_execution_targets(self):
         workflow = CHECK.read_text()
@@ -1049,7 +1050,10 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
         fallback = job(workflow, 'linux_fallback')
         self.assertIn('linux_archive', job_needs(suites))
         self.assertIn('linux_fallback', job_needs(suites))
-        self.assertEqual(job_needs(job(workflow, 'linux_early_units')), ['plan', 'linux_build_unit'])
+        self.assertEqual(job_needs(job(workflow, 'linux_build_unit')), ['plan'])
+        self.assertNotIn('linux_build_unit', job_needs(suites))
+        self.assertIn('options+=(--rest-only)', suites)
+        self.assertIn('linux_build_unit', job_needs(job(workflow, 'linux')))
         self.assertNotIn('linux_arm_archive', job_needs(suites))
         self.assertNotIn('darwin_archive', job_needs(suites))
 
@@ -1488,7 +1492,7 @@ class ReleaseFlowTest(unittest.TestCase):
                 ('upgrade', job(UPGRADE.read_text(), 'upgrade'), 'steps.py'),
                 ('contracts', job(RENDERER.read_text(), 'contracts'), 'steps.py'),
                 ('memory', job(check, 'memory'), 'steps.py'),
-                ('linux_early_units', job(check, 'linux_early_units'), 'run_selected.py')]
+                ('linux_build_unit', job(check, 'linux_build_unit'), 'run_selected.py')]
         for name, body, recorder in jobs:
             with self.subTest(job=name):
                 self.assertNotIn('Bisect the promotion batch', body)

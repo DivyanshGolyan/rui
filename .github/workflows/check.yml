@@ -798,13 +798,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
   linux_build_unit:
-    # Unit roots compile in parallel without queueing behind other gates.
+    name: ${{ inputs.promotion-head != '' && 'Linux full execution units' || 'linux_build_unit' }}
+    # Promote runs fresh unit acceptance on the producer while the archive and
+    # the independent native process gates use their own runners.
     needs: plan
     if: ${{ needs.plan.outputs.linux_split == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      artifact: ${{ steps.publish.outputs.artifact-id }}
+    timeout-minutes: ${{ inputs.promotion-head != '' && 60 || 15 }}
+    env:
+      RUN_UNITS: ${{ inputs.promotion-head != '' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -828,6 +830,7 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.promotion-head == '' }}
         id: publish
         with:
           name: compiled-linux-unit-${{ github.run_attempt }}
@@ -835,6 +838,52 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - uses: ./.github/actions/setup/fixtures
+        if: ${{ env.RUN_UNITS == 'true' }}
+        with:
+          targets: '["check-full"]'
+          check-part: execution
+      - uses: ./.github/actions/linux-live-engines
+        if: ${{ env.RUN_UNITS == 'true' }}
+        with:
+          mysql: 'true'
+          postgres: 'true'
+      - uses: ./.github/actions/darwin-tmpdir
+        if: ${{ env.RUN_UNITS == 'true' }}
+      - name: Wait for MySQL 8.4
+        if: ${{ env.RUN_UNITS == 'true' }}
+        run: |
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
+            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
+      - name: Run the selected unit roots with the live databases
+        id: units
+        if: ${{ env.RUN_UNITS == 'true' }}
+        timeout-minutes: 35
+        env:
+          QUARANTINE: ${{ needs.plan.outputs.quarantine }}
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
+        run: |
+          set -euo pipefail
+          python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units --ci-artifacts "$RUNNER_TEMP/rui-compiled-build/bin" --quarantine "$QUARANTINE"
+      - name: Require that the live MySQL dialect check ran
+        if: ${{ !cancelled() && env.RUN_UNITS == 'true' && steps.units.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Retain bounded failed-fixture diagnostics
+        if: ${{ failure() && inputs.promotion-head != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-linux-full-execution-units-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-failure-artifacts
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Name the promotion suspects of each failed step
+        if: ${{ failure() && inputs.promotion-head != '' }}
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+        run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   linux_fallback:
     # A failed or missing archive keeps the release red. Compile once so the
     # selected Linux tests can still diagnose this checkout independently.
@@ -1016,72 +1065,12 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
-  linux_early_units:
-    name: Linux full execution units
-    needs: [plan, linux_build_unit]
-    if: ${{ !cancelled() && inputs.promotion-head != '' && needs.linux_build_unit.result == 'success' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.candidate_ref }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          targets: '["check-full"]'
-          check-part: execution
-          compiled: 'true'
-          packages-from-artifact: 'false'
-          publish-caches: 'false'
-      - uses: ./.github/actions/linux-live-engines
-        with:
-          mysql: 'true'
-          postgres: 'true'
-      - name: Restore the verified unit roots
-        env:
-          TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-          UNIT_ARTIFACT_ID: ${{ needs.linux_build_unit.outputs.artifact }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --unit-only --artifact-id "$UNIT_ARTIFACT_ID"
-      - uses: ./.github/actions/darwin-tmpdir
-      - name: Wait for MySQL 8.4
-        run: |
-          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
-            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
-      - name: Run the selected unit roots with the live databases
-        timeout-minutes: 35
-        env:
-          QUARANTINE: ${{ needs.plan.outputs.quarantine }}
-          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
-        run: |
-          set -euo pipefail
-          python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE"
-      - name: Require that the live MySQL dialect check ran
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Retain bounded failed-fixture diagnostics
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: failure-linux-full-execution-units-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rui-failure-artifacts
-          retention-days: 3
-          if-no-files-found: ignore
-      - name: Name the promotion suspects of each failed step
-        if: ${{ failure() }}
-        env:
-          BASE: ${{ inputs.base }}
-          HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
-        run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   linux_suites:
     name: linux suites (${{ matrix.name }})
-    needs: [plan, linux_build, linux_build_unit, linux_archive, linux_fallback]
-    # The unit producer is skipped when no selected target compiles it. A
-    # compile-only build stops at its producers.
-    if: ${{ !cancelled() && needs.plan.outputs.compile_only == 'false' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.targets != '' && needs.plan.outputs.targets != '[]' && needs.linux_build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.linux_build_unit.result) && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact != '') || needs.linux_fallback.result == 'success') }}
+    needs: [plan, linux_build, linux_archive, linux_fallback]
+    # Promote process gates and ordinary diagnostic gates acquire the artifact
+    # for their own compile selection. Compile-only runs stop at the producers.
+    if: ${{ !cancelled() && needs.plan.outputs.compile_only == 'false' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.targets != '' && needs.plan.outputs.targets != '[]' && needs.linux_build.result == 'success' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact != '') || needs.linux_fallback.result == 'success') }}
     runs-on: ubuntu-24.04
     # Ordinary shards take under ten minutes; a local rebuild after a rejected
     # handoff compiles without the producer's cache. A failed promotion shard
@@ -1115,7 +1104,7 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
           ARTIFACT_ID: ${{ needs.linux_fallback.outputs.artifact || needs.linux_build.outputs.artifact }}
-          UNIT_ARTIFACT_ID: ${{ needs.linux_build_unit.outputs.artifact }}
+          REST_ONLY: ${{ needs.plan.outputs.linux_split }}
           GH_TOKEN: ${{ github.token }}
           LINUX_RELEASE_ARTIFACT: ${{ needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact || '' }}
           LINUX_RELEASE_VERSION: ${{ inputs.release-version }}
@@ -1124,7 +1113,8 @@ jobs:
           if [ -n "$LINUX_RELEASE_ARTIFACT" ]; then
             options+=(--linux-release-artifact "$LINUX_RELEASE_ARTIFACT" --linux-release-version "$LINUX_RELEASE_VERSION")
           fi
-          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" --artifact-id "$UNIT_ARTIFACT_ID" "${options[@]}"
+          if [ "$REST_ONLY" = true ]; then options+=(--rest-only); fi
+          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" "${options[@]}"
       - name: Configure the build runner before acceptance
         id: compile
         # Restore/rebuild can consume the job budget; do not cap this follow-up either.
@@ -1206,7 +1196,7 @@ jobs:
           cc -shared -fPIC -pthread -Wall -Wextra -Werror tests/qualification/linux-memory/malloc_probe.c -o "$RUNNER_TEMP/rui-malloc-probe.so"
           rm "$RUNNER_TEMP/rui-malloc-probe.so"
   linux:
-    needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_early_units, linux_suites, macos_typecheck]
+    needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
     if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
@@ -1235,11 +1225,6 @@ jobs:
           TYPECHECK_RESULT: ${{ needs.macos_typecheck.result }}
           COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
         run: bash tests/ci/require_linux_parts.sh
-      - name: Require the release-independent unit gate
-        if: ${{ inputs.promotion-head != '' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
-        env:
-          RESULT: ${{ needs.linux_early_units.result }}
-        run: test "$RESULT" = success
       - name: Name each failed job and its cause
         if: ${{ failure() }}
         env:
