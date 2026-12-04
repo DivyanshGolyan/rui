@@ -66,7 +66,7 @@ def main():
                 if select.select([master], [], [], 0.05)[0]:
                     raw.extend(os.read(master, 65536))
 
-        def open_composer(expected, label, *args):
+        def open_terminal(expected, label, *args):
             nonlocal master, process
             if process is not None:
                 stop_process(process, timeout=5)
@@ -75,11 +75,19 @@ def main():
             raw.clear()
             master, slave = open_pty(columns=140, rows=28)
             try:
-                process = spawn([str(RUI), "--store", str(store), *args], env=env, cwd=workspace,
+                process = spawn([str(RUI), *args], env=env, cwd=workspace,
                                 stdin=slave, stdout=slave, stderr=slave)
             finally:
                 close_pty(slave)
-            pump_until(lambda: b"What shall we work on?" in raw and expected.encode() in raw, label)
+            pump_until(lambda: expected.encode() in raw, label)
+
+        def open_composer(expected, label, *args):
+            open_terminal(expected, label, "--store", str(store), *args)
+            pump_until(lambda: b"What shall we work on?" in raw, "new-chat composer placeholder")
+
+        def resume_chat(effort):
+            open_terminal(f"external-edit · {effort}", "the resumed chat has settled Current",
+                          "session", "resume", "--store", str(store), "--", session)
 
         try:
             proxy = ReplyProxy(host, "/v1/message", lose_first_reply, match_record={"session": ""})
@@ -133,11 +141,12 @@ def main():
             assert saved_preferences()["reasoning_effort"] == "", saved_preferences()
             assert saved_preferences()["last_chat_effort"] == "low", saved_preferences()
 
+            resume_chat("low")
             os.write(master, b"/effort high\r")
             pump_until(lambda: saved_preferences()["reasoning_effort"] == "high", "acknowledged effort becomes the default")
             assert saved_preferences()["last_chat_model"] == "external-edit"
             assert configure_receipts[-1]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "high"}
-            pump_until(lambda: b"high" in raw, "current effort redraw")
+            resume_chat("high")
 
             for command, before, after in ((b"/effort default\r", "high", ""), (b"/effort low\r", "", "low")):
                 raw.clear()
@@ -152,6 +161,8 @@ def main():
                 os.write(master, b"/requests\r")
                 pump_until(lambda: saved_preferences()["reasoning_effort"] == after, "recovery applies the explicit effort edit")
                 assert saved_preferences()["last_chat_effort"] == "low", saved_preferences()
+                if not after:
+                    resume_chat("low")
             assert saved_preferences()["last_chat_model"] == "external-edit", "the newer Current replaced the recovered choice"
             assert saved_preferences()["last_chat_effort"] == "low"
             assert call("session", "inspect", "--session", session)["session"]["model"] == "second-external-edit"
