@@ -201,7 +201,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
                 .mcp => .mcp,
                 .provider => .provider,
                 .app => .app,
-                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github_pr")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
+                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github_pr")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
             };
         }
 
@@ -244,6 +244,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                     .bash => .bash,
                     .read_image => .read_image,
                     .watch_github_pr => .github_pr_watch,
+                    .timer => .timer,
                     .web_search => .provider,
                     else => .core,
                 };
@@ -267,6 +268,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                     .bash => "{\"cmd\":\"true\",\"description\":\"Run table check\"}",
                     .read_image => "{\"path\":\"image.png\"}",
                     .watch_github_pr => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
+                    .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                     .message_agent => "{\"id\":\"zzzzzz\",\"text\":\"hi\"}",
                     .stop_action => "{\"action\":\"1\"}",
                     else => "{}",
@@ -286,23 +288,22 @@ test "core tool table routes every built-in and promotion excludes the full core
                 try settleCallsForTesting(&storage, &tmp, binding, "table-calls", &calls);
                 const core = try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true });
                 const bash = try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{});
-                try std.testing.expectEqual(expected == .core or expected == .read_image or expected == .github_pr_watch, core != null);
+                const local = expected == .read_image or expected == .github_pr_watch or expected == .timer;
+                try std.testing.expectEqual(expected == .core or local, core != null);
                 try std.testing.expectEqual(expected == .bash, bash != null);
-                if (expected == .read_image) {
-                    const call = core.?.read_image;
-                    try std.testing.expectEqual(records.Runner.read_image, call.runner);
-                    try std.testing.expectEqualDeep(call, (try storage.nextAction(.read_image, .fromFree(1, false))).?);
-                    const attempted = (try storage.admitActionAttempt(call, 1234, .{})).?.permit.binding;
-                    try std.testing.expectEqual(binding.operation_id, attempted.parent_operation_id);
-                    try std.testing.expectEqual(binding.turn_id, attempted.turn_id);
-                    try std.testing.expect((try storage.nextCoreWork(.fromFree(1, false))) == null);
-                } else if (expected == .github_pr_watch) {
-                    const call = core.?.github_pr_watch;
-                    try std.testing.expectEqual(records.Runner.github_pr_watch, call.runner);
-                    try std.testing.expectEqualDeep(call, (try storage.nextAction(.github_pr_watch, .fromFree(1, false))).?);
-                    const attempted = (try storage.admitActionAttempt(call, 1234, .{})).?.permit.binding;
-                    try std.testing.expectEqual(binding.operation_id, attempted.parent_operation_id);
-                    try std.testing.expect((try storage.nextCoreWork(.fromFree(1, false))) == null);
+                if (local) {
+                    switch (expected) {
+                        inline .read_image, .github_pr_watch, .timer => |runner| {
+                            const call = @field(core.?, @tagName(runner));
+                            try std.testing.expectEqual(runner, call.runner);
+                            try std.testing.expectEqualDeep(call, (try storage.nextAction(runner, .fromFree(1, false))).?);
+                            const attempted = (try storage.admitActionAttempt(call, 1234, .{})).?.permit.binding;
+                            try std.testing.expectEqual(binding.operation_id, attempted.parent_operation_id);
+                            try std.testing.expectEqual(binding.turn_id, attempted.turn_id);
+                            try std.testing.expect((try storage.nextCoreWork(.fromFree(1, false))) == null);
+                        },
+                        else => unreachable,
+                    }
                 } else if (core) |work| {
                     const call = work.action;
                     try std.testing.expectEqualStrings(@tagName(tool), @tagName(call.tool));
@@ -534,7 +535,7 @@ test "runner action seam covers selection admission input settlement stop and re
             };
             const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
             const write_rounds: u64 = if (case.rerun) 4 else 2;
-            inline for (.{ .bash, .mcp, .read_image, .github_pr_watch }) |runner| {
+            inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |runner| {
                 for (0..4) |scenario| {
                     var tmp = std.testing.tmpDir(.{});
                     defer tmp.cleanup();
@@ -549,12 +550,14 @@ test "runner action seam covers selection admission input settlement stop and re
                         .mcp => "fetch_page",
                         .read_image => "read_image",
                         .github_pr_watch => "watch_github_pr",
+                        .timer => "timer",
                         else => unreachable,
                     };
                     const arguments = switch (runner) {
                         .bash => "{\"cmd\":\"printf seam\",\"description\":\"Print seam\",\"timeout_ms\":5678}",
                         .read_image => "{\"path\":\"./image.png\"}",
                         .github_pr_watch => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
+                        .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                         else => "{}",
                     };
                     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
@@ -573,7 +576,7 @@ test "runner action seam covers selection admission input settlement stop and re
                     const selection_rounds = storage.testing_content_work.rounds;
                     const selected = (try storage.nextAction(runner, .{ .free_credit = .one, .mcp_open = true })).?;
                     if (runner == .bash) try std.testing.expectEqual(selection_rounds + 1, storage.testing_content_work.rounds);
-                    inline for (.{ .bash, .mcp, .read_image, .github_pr_watch }) |other| {
+                    inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |other| {
                         if (runner != other) {
                             var wrong = selected;
                             wrong.runner = other;
@@ -599,6 +602,7 @@ test "runner action seam covers selection admission input settlement stop and re
                             .mcp => "Outcome unknown: the Host stopped while this MCP call was running; it was not retried.",
                             .read_image => "The Host stopped before saving this image read result. The read may have completed; it was not automatically repeated.",
                             .github_pr_watch => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
+                            .timer => "The Host stopped while this timer was running. The timer was not automatically restarted.",
                             else => unreachable,
                         },
                         else => "Runner seam rejected before execution.",
@@ -625,7 +629,7 @@ test "runner action seam covers selection admission input settlement stop and re
                         try std.testing.expectEqual(@as(u64, if (runner == .bash) 5678 else 1234), input.timeout_ms);
                         try std.testing.expectEqual(@as(u64, arguments.len), input.arguments.length);
                         try std.testing.expectEqualSlices(u8, &protocol.contentDigest(arguments), &input.arguments.digest);
-                        inline for (.{ .bash, .mcp, .read_image, .github_pr_watch }) |other| {
+                        inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |other| {
                             if (runner != other) try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(other, binding, &input));
                         }
                         try storage.readActionExecutionInput(runner, binding, &input);
@@ -633,8 +637,8 @@ test "runner action seam covers selection admission input settlement stop and re
                             try std.testing.expectEqualStrings(workspace, input.runner.bash.workspace.slice());
                         } else if (runner == .read_image) {
                             try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
-                        } else if (runner == .github_pr_watch) {
-                            try std.testing.expectEqualStrings(workspace, input.runner.github_pr_watch.workspace.slice());
+                        } else if (runner == .github_pr_watch or runner == .timer) {
+                            try std.testing.expectEqualStrings(workspace, @field(input.runner, @tagName(runner)).workspace.slice());
                         } else {
                             try std.testing.expect(input.runner.mcp.parent == null);
                             try std.testing.expectEqualStrings(session.slice(), input.runner.mcp.root.slice());

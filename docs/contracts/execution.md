@@ -47,6 +47,13 @@ A replay returns the original receipt even after the handle retires, and a stopp
 Ordinary stdout and stderr are not publications.
 Limits: `src/action_value_limits.zig`.
 
+**Recurring timers.** The `timer` built-in accepts an integer `interval_minutes` from 1 to 720 and a nonempty `message` of up to 4,096 UTF-8 bytes.
+It holds ordinary Action custody with a 24-hour Attempt budget, using the Host's monotonic clock for the schedule and deadline.
+The first tick is due after a full interval. Each accepted tick publishes the supplied message under the same Action and a key for that interval.
+Missed intervals do not accumulate a catch-up burst. A full publication backlog skips the due tick and the timer tries again at a later interval.
+Ordinary promotion governs delivery. When the timer and other live work occupy every Active Capacity credit, the Session can queue a reminder while its model waits for capacity.
+Stop and deadline take precedence over a due tick. The schedule lives with the Host and an interrupted Attempt recovers as indeterminate.
+
 **Final input.** A promoted Action's final Resolution admits one sourced Session input in the same transaction, through the admission owner that serves person and peer Messages, so restart and replay cannot admit it twice.
 The input references the Resolution's content and never copies it, and it joins a running Turn at its next input boundary without touching an in-flight request.
 A Session stop suppresses final input from its selected Actions and keeps terminal evidence readable; archive uses the same selection.

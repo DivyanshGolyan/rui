@@ -205,9 +205,18 @@ Scripts use the same flags with `rui session configure`, and `rui session inspec
 If the retained input still cannot fit after compaction, the request fails with an error.
 Rui does not compact unchanged input again.
 
+### Recurring reminders
+
+Ask Rui to remind the Session at a regular interval, for example every 10 minutes to check a running job.
+The model can call `timer` with `interval_minutes` from 1 to 720 and a nonempty `message` of up to 4,096 UTF-8 bytes.
+The first tick is due after a full interval. Once the Action is in the background, later ticks deliver the message as new Session input.
+The timer runs for up to 24 hours on the current Host. Missed ticks may be skipped.
+Use the usual Action stop control to end it early.
+The timer holds one Active Capacity credit while it runs. If all credits are occupied, a reminder can queue until a credit frees up for the model.
+
 ### Loading tools on demand
 
-The built-in catalog, in name order, is `bash`, `find_tools`, `message_agent`, `read_image`, `read_transcript`, `skill`, `start_agent`, `stop_action`, `watch_github_pr`, `web_search`.
+The built-in catalog, in name order, is `bash`, `find_tools`, `message_agent`, `read_image`, `read_transcript`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github_pr`, `web_search`.
 Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when the model does not support images or the Host cannot read them.
 
 Set `--tools` to the tools a Session may use, and `--loaded-tools` to offer its model a smaller
