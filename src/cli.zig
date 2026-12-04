@@ -2243,7 +2243,7 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     defer std.heap.c_allocator.destroy(settings);
     settings.* = .{};
     defer settings.deinit();
-    var tuning = try server.Tuning.fromOptions(parsed);
+    var tuning = try @import("server_host.zig").Tuning.fromOptions(parsed);
     tuning.home = init.environ_map.get("HOME");
     tuning.github_environment = init.environ_map;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2264,6 +2264,24 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
+    if (@import("transport_options").linked_host_serve) {
+        const host_entry = @import("host_serve_entry.zig");
+        const own_executable = try @import("self_executable.zig").path(io);
+        return switch (host_entry.invoke(.{
+            .init = init,
+            .directory = selected,
+            .prepared = prepared,
+            .tuning = tuning,
+            .own_executable = own_executable,
+        })) {
+            .done => {},
+            .refusal => |rejected| writeRefusal(io, &rejected.failure, rejected.status),
+            .failure => |failed| failure: {
+                if (failed.report) reportCallerCode(failed.code) else if (exit_status == .done) recordExit(failed.status);
+                break :failure error.Reported;
+            },
+        };
+    }
     var startup: server.StartupLifetime = undefined;
     try startup.start(host_start.shutdownPolicy(settings));
     defer startup.deinit();

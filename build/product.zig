@@ -147,11 +147,12 @@ const BuildIdentity = struct {
     version: []const u8,
     revision: []const u8,
     linked: bool = false,
+    linked_host_serve: bool = false,
 };
 
 /// Both Linux PR actors use the same runtime and build configuration. Keep
 /// their executable identity in the separate object that the final link receives.
-pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) *std.Build.Step.Compile {
+pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport, linked_host_serve: bool) *std.Build.Step.Compile {
     const core = b.addObject(.{
         .name = "rui-pr-core",
         .root_module = b.createModule(.{
@@ -160,7 +161,7 @@ pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?
             .optimize = .ReleaseSafe,
         }),
     });
-    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false, .ReleaseSafe);
+    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true, .linked_host_serve = linked_host_serve }, false, .ReleaseSafe);
     return withX86Backend(core, true);
 }
 
@@ -321,6 +322,7 @@ fn configureTransportWithIdentity(
     const options = b.addOptions();
     options.addOption(bool, "enabled", transportEnabled(target));
     options.addOption(bool, "linked_identity", identity.linked);
+    options.addOption(bool, "linked_host_serve", identity.linked_host_serve);
     options.addOption([]const u8, "revision", identity.revision);
     options.addOption([]const u8, "version", identity.version);
     compile.root_module.addOptions("transport_options", options);

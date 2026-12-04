@@ -48,14 +48,13 @@ pub fn build(b: *std.Build) void {
             @panic("Missing CI CPU identity");
         if (!std.mem.eql(u8, recorded, ci_cpu)) @panic("CI CPU identity mismatch");
     }
-    const pinned_transport = product.addPinnedTransport(b, target);
-    product.addDependencyCacheSeed(b, target, pinned_transport);
-    const host_profile_dependencies = b.option([]const u8, "host-profile-dependencies", "Previously built pinned transport for the isolated Host profile");
-    const host_profile_pinned: product.PinnedTransport = if (host_profile_dependencies) |dir|
+    const host_profile_dependencies = b.option([]const u8, "host-profile-dependencies", "Previously built pinned transport for the local profile");
+    const pinned_transport: product.PinnedTransport = if (host_profile_dependencies) |dir|
         .{ .output = .{ .cwd_relative = dir } }
     else
-        pinned_transport;
-    const host_profile = product.addHostServeProfile(b, target, host_profile_pinned);
+        product.addPinnedTransport(b, target);
+    product.addDependencyCacheSeed(b, target, pinned_transport);
+    const host_profile = product.addHostServeProfile(b, target, pinned_transport);
     const host_profile_step = b.step("host-serve-profile", "Compile the isolated Host runtime for boundary measurements");
     host_profile_step.dependOn(&b.addInstallBinFile(host_profile.getEmittedBin(), "host-serve-profile.o").step);
 
@@ -151,12 +150,16 @@ pub fn build(b: *std.Build) void {
     product.configureTerminalEditor(b, terminal_notice);
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
+    const link_host_serve = b.option(bool, "ci-link-host-serve-prototype", "Link the Host profile into the Linux PR actor") orelse false;
+    if (link_host_serve and !(pr_ci and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64))
+        @panic("The linked Host prototype uses Linux x86 PR compilation");
     const pr_actor_core: ?*std.Build.Step.Compile = shared: {
         if (!pr_ci) break :shared null;
+        if (link_host_serve) break :shared product.addPrActorCore(b, target, pinned_transport, true);
         var selected = std.mem.splitScalar(u8, ci_targets orelse break :shared null, ',');
         while (selected.next()) |name| {
             if (std.mem.eql(u8, name, "upgrade-integration"))
-                break :shared product.addPrActorCore(b, target, pinned_transport);
+                break :shared product.addPrActorCore(b, target, pinned_transport, false);
         }
         break :shared null;
     };
@@ -166,6 +169,7 @@ pub fn build(b: *std.Build) void {
         product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b))
     else
         production_safe;
+    if (link_host_serve) release_safe_compile.root_module.addObject(host_profile);
     // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
@@ -407,6 +411,7 @@ pub fn build(b: *std.Build) void {
         product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity)
     else
         product.addIntegrationRui(b, target, "rui-upgrade-release-fixture", pinned_transport, pr_ci, upgrade_identity);
+    if (link_host_serve) upgrade_release.root_module.addObject(host_profile);
     // Keep PR archive work representative of stripped Linux release payloads.
     if (pr_ci) upgrade_release.root_module.strip = true;
     const upgrade_fixture_step = b.step("upgrade-fixture", "Build the same-source native actor with synthetic release identity for upgrade evidence");
