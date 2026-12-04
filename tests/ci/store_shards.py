@@ -423,23 +423,26 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, cw
     return 0
 
 
-def store_workspace(mode, environ, hosted):
+def workspace_eligible(mode, environ, *, hosted, platform, available_bytes):
+    return (hosted and platform == "linux" and mode == "run" and available_bytes >= MIN_RAM_SCRATCH
+            and not any(environ.get(name) for names in live_engines.ENGINES.values() for name in names)
+            and set(environ.get(live_engines.REQUIRE, "").split(",")) <= {"", "sqlite"})
+
+
+def store_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
     # Zig std.testing.tmpDir uses the child working directory. The hosted
     # SQLite-only root is self-contained there and keeps its real sync calls.
-    if (not hosted or sys.platform != "linux" or mode != "run"
-            or any(environ.get(name) for names in live_engines.ENGINES.values() for name in names)
-            or set(environ.get(live_engines.REQUIRE, "").split(",")) - {"", "sqlite"}):
-        return nullcontext()
     try:
-        space = os.statvfs(RAM_SCRATCH)
-        if space.f_bavail * space.f_frsize >= MIN_RAM_SCRATCH:
-            return tempfile.TemporaryDirectory(prefix="rui-store-tests-", dir=RAM_SCRATCH)
+        space = os.statvfs(scratch)
+        if workspace_eligible(mode, environ, hosted=hosted, platform=sys.platform,
+                              available_bytes=space.f_bavail * space.f_frsize):
+            return tempfile.TemporaryDirectory(prefix="rui-store-tests-", dir=scratch)
     except OSError:
         pass
     return nullcontext()
 
 
-def main(argv=None, *, mysql_only=None, hosted=False):
+def main(argv=None, *, mysql_only=None, hosted=False, scratch=RAM_SCRATCH):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -454,7 +457,7 @@ def main(argv=None, *, mysql_only=None, hosted=False):
     if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
         environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        with store_workspace(args.mode, environ, hosted) as cwd:
+        with store_workspace(args.mode, environ, hosted, scratch) as cwd:
             if cwd is not None:
                 print("Store scratch: hosted Linux tmpfs for the SQLite-only root", flush=True)
             return run(args.binary, arguments, args.timeout, args.mode, environ, args.output, cwd=cwd)
