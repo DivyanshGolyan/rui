@@ -144,6 +144,12 @@ pub fn build(b: *std.Build) void {
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
     const pr_actors = if (pr_ci) product.addPrActors(b, target, pinned_transport) else null;
+    if (pr_actors) |actors| {
+        const locations = b.addSystemCommand(&.{ "printf", "CI_PR_ACTOR_OBJECT=%s\n" });
+        locations.addFileArg(actors.cli.getEmittedBin());
+        locations.addFileArg(actors.host.getEmittedBin());
+        b.step("pr-actor-objects", "Build the reusable Linux PR objects").dependOn(&locations.step);
+    }
     const release_safe_compile = if (pr_actors) |actors|
         actors.link(b, "rui-pr-check", product.buildIdentity(b))
     else

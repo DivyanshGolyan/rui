@@ -1,15 +1,15 @@
-name: Host invocation dependency proof
+name: Cross-runner PR actor cache comparison
 'on': workflow_dispatch
 permissions:
   contents: read
   actions: read
 cache-mode: read
 jobs:
-  compare:
-    name: Build and test the Linux PR actor boundary
-    if: ${{ github.ref == 'refs/heads/codex/ci-host-interface-proof-20261204' }}
+  seed:
+    name: Produce PR compiler objects once
+    if: ${{ github.ref == 'refs/heads/codex/ci-pr-actor-cache-proof-20261204' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 24
+    timeout-minutes: 16
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -19,35 +19,102 @@ jobs:
         targets: '["public-parts-integration"]'
         check-part: baseline
         publish-caches: 'false'
-    - name: Replay a Host edit and exercise both PR executables
+    - name: Build and pack the cache seed
       run: |
         set -euo pipefail
-        prefix="$RUNNER_TEMP/actor-proof"
-        export prefix
+        logfile="$RUNNER_TEMP/actor-objects.log"
+        { /usr/bin/time -f 'elapsed producer compilation %e s' \
+          zig build pr-actor-objects -Dci-targets=public-parts-integration -Dpr-ci=true -j3 --summary all; } \
+          2>&1 | tee "$logfile"
+        /usr/bin/time -f 'elapsed producer packing %e s' python3 - "$logfile" <<'PYTHON'
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        base = Path('.zig-cache').resolve()
+        paths = []
+        for line in Path(sys.argv[1]).read_text().splitlines():
+            if line.startswith('CI_PR_ACTOR_OBJECT='):
+                path = Path(line.partition('=')[2]).resolve()
+                paths.append(path.relative_to(base))
+        assert {path.name for path in paths} == {'rui-pr-core.o', 'rui-pr-host.o'}, paths
+        assert all(path.parts[0] == 'o' and len(path.parts) == 3 for path in paths)
+        target = Path(os.environ['RUNNER_TEMP']) / 'actor-seed.tar.zst'
+        subprocess.run(['tar', '--zstd', '-cf', target, '-C', base, 'h', *paths], check=True)
+        print(f'actor seed {target.stat().st_size} bytes')
+        PYTHON
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: actor-seed
+        path: ${{ runner.temp }}/actor-seed.tar.zst
+        retention-days: 2
+        compression-level: 0
+        if-no-files-found: error
+  compare:
+    name: PR object reuse / ${{ matrix.first }} first
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - first: seeded
+          second: unseeded
+        - first: unseeded
+          second: seeded
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/setup
+      with:
+        targets: '["public-parts-integration"]'
+        check-part: baseline
+        publish-caches: 'false'
+    - name: Retrieve the trusted objects from the separate runner
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        /usr/bin/time -f 'elapsed seed download %e s' gh run download "$GITHUB_RUN_ID" \
+          --repo "$GITHUB_REPOSITORY" --name actor-seed --dir "$RUNNER_TEMP/actor-download"
+    - name: Compare fresh workers after the same frontend edit
+      env:
+        FIRST: ${{ matrix.first }}
+        SECOND: ${{ matrix.second }}
+      run: |
+        set -euo pipefail
+        cp -a --reflink=auto .zig-cache "$RUNNER_TEMP/original-local"
+        cp -a --reflink=auto "$ZIG_GLOBAL_CACHE_DIR" "$RUNNER_TEMP/original-global"
+        python3 - <<'PYTHON'
+        from pathlib import Path
+        path = Path('src/Overview.zig')
+        source = path.read_text()
+        old = '.words = "Host is a different Rui version"'
+        assert source.count(old) == 1
+        path.write_text(source.replace(old, '.words = "This Host runs a different Rui version"'))
+        PYTHON
         build() {
-          local phase=$1
-          { /usr/bin/time -f "elapsed $phase %e s; peak %M KiB" \
-              zig build ci-build upgrade-fixture -Dci-targets=public-parts-integration -Dpr-ci=true \
-                --prefix "$prefix" -j3 --summary all; } 2>&1 | tee "$RUNNER_TEMP/$phase.log"
+          local arm=$1
+          if [ "$arm" = seeded ]; then
+            /usr/bin/time -f 'elapsed seed extraction %e s' tar --zstd -xf \
+              "$RUNNER_TEMP/actor-download/actor-seed.tar.zst" -C .zig-cache
+            /usr/bin/time -f 'elapsed seed restat %e s' "$RUNNER_TEMP/zig-cache-restat" \
+              .zig-cache/h "$ZIG_GLOBAL_CACHE_DIR/h" -- \
+              "$PWD" "$RUNNER_TEMP/rui-zig/lib" "$PWD/.zig-cache" "$ZIG_GLOBAL_CACHE_DIR"
+          fi
+          local prefix="$RUNNER_TEMP/$arm"
+          /usr/bin/time -f "elapsed $arm compile %e s" zig build ci-build \
+            -Dci-targets=public-parts-integration -Dpr-ci=true --prefix "$prefix" -j3 --summary all
           test "$("$prefix/bin/rui-pr-check" --version)" = "rui unreleased ($(git rev-parse HEAD))"
-          test "$("$prefix/bin/rui-upgrade-release-fixture" --version | awk '{print $3}')" = "($(git rev-parse HEAD))"
-          "$prefix/bin/rui-upgrade-release-fixture" --version | grep -E '^rui 0\.[0-9]+\.10000 '
+          grep -aFq 'This Host runs a different Rui version' "$prefix/bin/rui-pr-check"
           python3 -B tests/integration/public_parts_integration.py \
             "$prefix/bin/rui-pr-check" "$prefix/bin/public-parts-seed-tests"
         }
-        build seed
-        python3 - <<'PYTHON'
-        from pathlib import Path
-        path = Path('src/server.zig')
-        source = path.read_text()
-        old = 'startup diagnostics unavailable'
-        assert source.count(old) == 1
-        path.write_text(source.replace(old, 'startup diagnostics are unavailable'))
-        PYTHON
-        build host-edit
-        grep -aFq 'startup diagnostics are unavailable' "$prefix/bin/rui-pr-check"
-        grep -aFq 'startup diagnostics are unavailable' "$prefix/bin/rui-upgrade-release-fixture"
-        grep -E 'compile obj rui-pr-(core|host) ' "$RUNNER_TEMP/host-edit.log"
-        for scenario in typed-refusal contention provider-policy; do
-          python3 -B tests/integration/host_launch_integration.py "$prefix/bin/rui-pr-check" "$scenario"
-        done
+        build "$FIRST"
+        mv .zig-cache "$RUNNER_TEMP/first-local"
+        mv "$ZIG_GLOBAL_CACHE_DIR" "$RUNNER_TEMP/first-global"
+        mv "$RUNNER_TEMP/original-local" .zig-cache
+        mv "$RUNNER_TEMP/original-global" "$ZIG_GLOBAL_CACHE_DIR"
+        build "$SECOND"
