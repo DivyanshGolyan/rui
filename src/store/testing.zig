@@ -841,6 +841,10 @@ pub fn logicalDigest(storage: *Store, mask_forward_id: bool) ![32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     inline for (comptime schema.objects(.sqlite)) |object| {
         if (object.kind != .table) continue;
+        const shared = comptime for (schema.objects(.mysql)) |other| {
+            if (other.kind == .table and std.mem.eql(u8, object.name, other.name)) break true;
+        } else false;
+        if (!shared) continue;
         const table = try tableRows(storage, arena, object.name);
         const kept = comptime sqliteColumns(object.sql);
         var encoded: std.ArrayList([]const u8) = .empty;
