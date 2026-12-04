@@ -1905,6 +1905,76 @@ test "SUI-50 queued reads preserve invisible replay identities in every work sta
     try std.testing.expect(seen.eql(.full));
 }
 
+const TestRowSink = struct {
+    out: *std.Io.Writer,
+
+    pub fn feed(self: *@This(), bytes: []const u8) !void {
+        try self.out.writeAll(bytes);
+    }
+
+    pub fn excluding(_: *@This(), _: u64) void {}
+};
+
+test "SUI-126 closed tool headings defer missing, truncated and corrupt output until expansion or plain rendering" {
+    const Failure = enum { missing, truncated, corrupt };
+    const padding: [tool_fold.max_bytes]u8 = @splat('x');
+    const prefix = "saved output\n" ++ padding;
+    const saved = prefix ++ "A";
+    const Host = struct {
+        failure: Failure,
+        requests: usize = 0,
+
+        pub fn answer(self: *@This(), fd: std.posix.fd_t) !void {
+            var buffer: [8192]u8 = undefined;
+            const request = try fake_host.readRequest(fd, &buffer) orelse return;
+            self.requests += 1;
+            try std.testing.expect(request.is("/v1/activity-content"));
+            switch (self.failure) {
+                .missing => fake_host.refuse(fd, .activity_unavailable, "ContentNotFound"),
+                .corrupt => fake_host.respondContent(fd, prefix ++ "B"),
+                .truncated => {
+                    const header = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {0d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\nX-Rui-Content-Bytes: {0d}\r\nX-Rui-Next-Offset: {0d}\r\n\r\n", .{saved.len});
+                    const peer: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+                    try peer.writeStreamingAll(std.testing.io, header ++ prefix);
+                },
+            }
+        }
+    };
+    const Render = struct {
+        fold: View.Fold,
+
+        pub fn run(self: *@This(), host: *Host, _: std.Io.Dir, root: []const u8) !void {
+            const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .tool_result = .{
+                .content = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } },
+                .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 },
+            } } };
+            var buffer: [512]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            var sink: TestRowSink = .{ .out = &writer };
+            const result = View.render(.{ .io = std.testing.io }, root, "k7m2qx", undefined, null, item, false, &sink, false, "", if (self.fold == .none) .terminal else .{ .viewport = .wcwidth }, self.fold);
+            if (self.fold == .closed) {
+                try std.testing.expect(!try result);
+                try std.testing.expectEqualStrings(tool_fold.heading_marker ++ "✓ Read file\n", row_text.visible(writer.buffered()));
+            } else {
+                try std.testing.expectError(switch (host.failure) {
+                    .missing => error.HostInvocationFailed,
+                    .truncated => error.TruncatedResponse,
+                    .corrupt => error.ContentBindingMismatch,
+                }, result);
+                try std.testing.expectEqualStrings("", writer.buffered());
+            }
+        }
+    };
+    var output: tool_fold.Output = undefined;
+    for (std.enums.values(Failure)) |failure| for ([_]View.Fold{ .closed, .{ .open = &output }, .none }) |fold| {
+        errdefer std.debug.print("failure={s} fold={s}\n", .{ @tagName(failure), @tagName(fold) });
+        var host: Host = .{ .failure = failure };
+        var render: Render = .{ .fold = fold };
+        try fake_host.withHost(&host, &render);
+        try std.testing.expectEqual(@as(usize, if (fold == .closed) 0 else 1), host.requests);
+    };
+}
+
 test "Session Activity draws zero-byte assistant items without a row and still verifies their content" {
     const Host = struct {
         text: []const u8,
@@ -1918,19 +1988,10 @@ test "Session Activity draws zero-byte assistant items without a row and still v
     };
     const Action = struct {
         pub fn run(_: *@This(), host: *Host, _: std.Io.Dir, root: []const u8) !void {
-            const Sink = struct {
-                out: *std.Io.Writer,
-
-                pub fn feed(self: *@This(), bytes: []const u8) !void {
-                    try self.out.writeAll(bytes);
-                }
-
-                pub fn excluding(_: *@This(), _: u64) void {}
-            };
             for ([_]bool{ false, true }) |final| for ([_]bool{ false, true }) |colour| {
                 var buffer: [256]u8 = undefined;
                 var writer = std.Io.Writer.fixed(&buffer);
-                var sink: Sink = .{ .out = &writer };
+                var sink: TestRowSink = .{ .out = &writer };
                 var item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{
                     .assistant = .{ .content = .{ .length = host.text.len, .digest = protocol.contentDigest(host.text) }, .final = final },
                 } };

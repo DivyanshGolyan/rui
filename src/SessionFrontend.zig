@@ -9674,11 +9674,11 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
             try frontend.settleReader();
             frontend.poll_at = std.math.maxInt(i96);
         }
-        fn toggle(frontend: *Self, server: *std.Io.net.Server, page: []const u8, tool_extra: ?[]const u8) !void {
+        fn toggle(frontend: *Self, server: *std.Io.net.Server, page: []const u8, body: ?struct { extra: []const u8, bytes: []const u8 }) !void {
             _ = try frontend.update();
             try std.testing.expectEqual(ReadPhase.tool, frontend.reading.phase);
             try FakeHost.respond(server, "/v1/activity-page", "application/json", "", page);
-            if (tool_extra) |extra| try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", extra, saved);
+            if (body) |reply| try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", reply.extra, reply.bytes);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), frontend, FakeHost.completed);
             try frontend.settleReader();
         }
@@ -9698,7 +9698,16 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.settle();
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.expansion.queued.ready.target);
     try std.testing.expect(!window.opened.has(key));
-    try Step.toggle(self, &listener, row.buffered(), saved_extra);
+    const resident = try std.testing.allocator.dupe(u8, window.text(key).bytes);
+    defer std.testing.allocator.free(resident);
+    var corrupt = saved.*;
+    corrupt[corrupt.len - 1] ^= 1;
+    try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = &corrupt });
+    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expectEqualStrings(resident, window.text(key).bytes);
+    try held.keys("\x0f");
+    try held.settle();
+    try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = saved });
     try std.testing.expect(window.opened.has(key));
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     const opened = try std.testing.allocator.dupe(u8, try held.shown());

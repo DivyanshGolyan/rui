@@ -1,6 +1,6 @@
 # Terminal line-editing sources
 
-Inspected 2026-09-25. This note is design research, not a contract change or platform qualification. Rui's current contract remains [Inspection and local protocol](../docs/contracts/inspection.md#inspection-and-local-protocol).
+Inspected 2026-09-25. This note is design research, not a contract change or platform qualification. Rui's current contract remains [Inspection and local protocol](../docs/contracts/inspection.md).
 
 ## Rui boundary
 

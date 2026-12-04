@@ -4,7 +4,6 @@
 
 ### Public operations
 
-The adapter exposes Session configuration and messages, keyed result reads, observations, history, wait, permission, exact Model Interruption and stops.
 Driving is internal, not a public `advance`.
 Commands are shallow and resource-first with one canonical spelling per operation; `--help` and `src/cli_args.zig` own the list.
 Renaming adds no runtime entity or authority, deeper hierarchy or compatibility alias.
@@ -51,12 +50,10 @@ It does not probe existence, inherit the configuring agent's settings or apply c
 `session start` is one Message mutation with fresh-Session configuration and an empty requested Session ID, not a configure/send wrapper.
 One Store transaction validates the configuration, allocates the ID through the configure allocator and admits the first Message; any canonical failure rolls all of it back and rejection creates no Session.
 Replay returns the original ID, admission and result even after cancellation or restart; changed settings or Message bytes conflict with the original key.
-Its stdout is the `session send` receipt, plus a `configuration` object (after `context`) only on an accepted start.
 For an attached start `connection` is null and `parent` is the captured parent, so the receipt never guesses the inherited binding.
 `effort_source` compares the captured saved preference with the Host's answer and does not infer support from a client catalog.
 The receipt comes from the saved creation answer for the immutable first revision, including on replay, and retrieving it is bounded independently of Session history.
 
-Message operands compose in the supplied order with exact bytes; `--text-file -` selects stdin once.
 With no operands the legacy stdin-only capture stays byte-identical.
 Instructions come only from stdin through `session configure --instructions -`; a start cannot read separate instructions, and explicit instruction changes need a separate configure.
 Unknown options, duplicate singleton options even when equal, conflicting selectors and two stdin consumers are refused before capture or transmission.
@@ -73,7 +70,6 @@ Failure after upload begins leaves admission unconfirmed; inspection or recovery
 
 #### Help and prerequisites
 
-Help at every scope succeeds with zero exit without a Host, credentials, preferences, TTY or state changes.
 Ordinary non-interactive calls never implicitly start a Host, sign in or enter setup.
 The receiving Host owns provider authentication and refresh; client-local credential readiness is not an admission prerequisite.
 Command/option definitions own syntax and scoped help; public types and goldens own semantic fields.
@@ -115,7 +111,6 @@ A partial approval decision or automatic tool completion does not advance it.
 `subtree_state_change_at` is the maximum over the Session and its eligible creator descendants.
 The workspace and archive filters apply at each creator link: an excluded Session cuts it, a pin does not.
 Page boundaries do not limit the descendants included in a row.
-The MySQL connection sets its recursive-query limit to one more than the number of valid Session IDs, including after reconnect.
 These facts join the existing row-settings read, adding no list-page round, stored copy, Host cache or write.
 Nothing is cached or persisted as a Session phase, and there is no mutable last-activity order or second Session registry.
 
@@ -140,15 +135,13 @@ Test builds record every Session an entry point changed and panic when it did no
 
 Each page is fully captured into charged, unlinked scratch under the Store lock, then delivered with no SQLite cursor or transaction held over a slow client.
 Concurrent captures follow the live-exchange resource contract.
-`rui session list` filters by canonical cwd unless `--all`, collects pages in scratch and prints one complete JSON value only after the last page; a failed page prints nothing and exits nonzero, and a changed traversal that restarts as `full` drops collected rows so each Session appears once.
+`rui session list` prints one complete JSON value only after the last page; a failed page prints nothing and exits nonzero, and a traversal that restarts as `full` drops collected rows so each Session appears once.
 This read never starts a Host, imports local records or selects a Session for resume.
 
 The client validates a whole page before any human or semantic JSON output uses it, never emitting raw Host spelling or unknown metadata; a failure is nonzero and cannot establish absence, rejection or noncommit.
 Unknown extensions are syntax-validated and discarded.
 `SessionTraversal` in `src/protocol_reply.zig` owns one traversal's cursor, ceiling and `since`.
 Non-null `next` requires a ninth matching row beyond the eighth; a full final page with `next:null` is valid.
-The typed decoder consumes exactly `[0, report.bytes)` of the offset-zero body and ignores backing-file bytes beyond it.
-Transport writes start at the destination's current offset without rewind or truncation; the CLI uses fresh scratch.
 Exhausting the fixed scratch fails explicitly, without truncation.
 There is no resident population cache, new transport exchange or successful partial page; Current/attention and Full remain separate report families.
 
@@ -158,13 +151,12 @@ Every destination-bearing command selects its Store by explicit `--store`, then 
 Explicit selection does not read preferences, so scripts can pin destinations with `--store`.
 A missing or invalid saved Store fails rather than selecting another; captured requests keep their recorded Store across preference edits.
 `host serve` may create a missing selected explicit or HOME Store.
-A saved Store is the global default, so `defaults configure --store` names it on stderr.
 Human `rui session resume` enters an already configured Session and retains its address within the interactive process.
 
-`/setup` in a conversation saves the same future-default capability; after a change it prints one line (`Saved defaults for future Sessions. Active Session unchanged.`) and the full Store, connection and sign-in report only when the next Session cannot start as saved.
+`/setup` in a conversation saves the same future-default capability and prints one short confirmation; the full Store, connection and sign-in report appears only when the next Session cannot start as saved.
 The overview's `/setup` keeps the full report and is chat-local, with no held per-start override.
 `/effort LEVEL` saves LEVEL as the next-Session default once the Session accepts it, because the effort a person picks is the one they want next time; chat info's Effort field changes only its Session.
-`--notifications on|off` saves whether an open overview or conversation sends [desktop notifications](session-ui.md#desktop-notifications); on by default.
+The notifications choice is saved too: whether an open overview or conversation sends [desktop notifications](session-ui.md#desktop-notifications), on by default.
 These edits never change an existing Session's binding or permission mode.
 
 Saved effort and Permission Mode apply to every fresh Session independently of explicit provider and model selectors; the client captures them as creation preferences.
@@ -179,14 +171,12 @@ An unchanged saved Store keeps syntax validation, but availability is checked on
 Inspection reports unavailable prospective destinations without selecting an alternate and writes nothing, except the one-time migration below.
 Interactive output escapes dynamic fields without changing stored bytes; `/setup` accepts double-quoted values and rejects invalid quoting before mutation.
 
-The versioned private file under `$HOME/.config/rui/preferences` holds only the Store, connection, model, notification choice, new-Session effort and permission mode, never credentials, Session lists or work status.
-Rui reads and saves only the current version, 4; `src/preference_document.zig` owns the format.
+The versioned private file under `$HOME/.config/rui/preferences` holds only saved defaults, never credentials, Session lists or work status.
+Rui reads and saves only the current version; `src/preference_document.zig` owns the format.
 Releases before 0.94 wrote versions 1-4 with `provider=` where the current document has `connection=`, and 0.94.0 also read versions 1-3 with `connection=`.
 The first read of any of these migrates it under the private lock, then uses it.
 A file that fails migration or the saved-value checks stays unchanged and is refused as `preferences_invalid`.
-Only `codex` is selectable as a connection in this slice.
-The file is bounded (1,024 bytes), validated for private ownership on read and updated under a private lock.
-Publication writes and syncs a same-directory temporary file before atomic rename and directory sync, including HOME and `.config` entries on first creation.
+The file is bounded, validated for private ownership on read and updated under a private lock.
 A failed pre-rename save retains the previous value; a post-rename sync failure reports uncertainty.
 
 ### Caller capture and recovery
@@ -210,7 +200,6 @@ No automatic retry or fresh-key replacement follows from a failed process exit.
 
 ### Client transport and observations
 
-Typed `Requests` borrows `std.Io` and an optional caller-pinned `Cancellation`.
 Stop ends only the local exchange with `Cancelled`; it never revokes Host-committed work, deletes captured intent or turns known acceptance into rejection.
 An already completely framed and delivered response stays complete without a retrospective stop check.
 Cancellation-aware waits poll in quanta of at most 100 ms; that is not an end-to-end return bound.
@@ -233,7 +222,7 @@ Semantic JSON trades roughly five input traversals for fixed storage and indepen
 
 ### Supported model IDs
 
-`model_catalog.shipped` is the single compiled-in catalog of model facts, generated from a models.dev snapshot; for duplicate IDs the OpenAI entry wins, otherwise the first provider's.
+`model_catalog.shipped` is the single compiled-in catalog; for duplicate IDs the OpenAI entry wins, otherwise the first provider's.
 There is no catalog default effort or per-Adapter context cap.
 For each Host consumer operation the Store selects the saved source's generation and facts together; only absence of a saved source selects shipped facts.
 A saved generation is authoritative even when empty or lacking the requested ID: it never merges in or resurrects a shipped entry.
@@ -254,35 +243,11 @@ See [model request compaction](model-io.md#model-requests-continuation-and-compa
 
 Live model lists (a Host's OpenAI key list and ChatGPT plan list behind [`/v1/model-list`](inspection.md#public-session-activity)) supply IDs only: windows and efforts always come from the selected catalog.
 ChatGPT device sign-in uses the selected catalog's OpenAI IDs because its backend publishes no list.
-The model-list source is `catalog` for a catalog list and `catalog_fallback` when a live fetch fails.
 The Host refreshes the models.dev catalog and saves it across runs; refreshes affect later configuration admissions, not existing Session settings or frozen Operations.
 Each new model Operation freezes the selected catalog's effective context window on its own row (D238), so a refresh between admission, overflow settlement and successor admission cannot make compaction escalation disagree with the failed Operation.
-`rui host reload-tools` asks the running Host to list one or every configured MCP server again (D110) and polls [`tools_status`](inspection.md#public-session-activity) every 250 ms for up to 60 seconds.
+`rui host reload-tools` asks the running Host to list one or every configured MCP server again (D110); its progress is reported by [`tools_status`](inspection.md#public-session-activity).
 There is no model-list command, and clients do not read credentials for peer configuration.
 
-## Required evidence
-
-### Interface and owner checks
-
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| [Mutation presentation](#public-operations) and canonical envelope | `canonical-failure-integration` | Negatives fail at the exact assertion, not setup. PTYs use one unrenewed ten-second exit deadline. No macOS, power-loss or aggregate claim |
-| CLI help and invocation refusals | `cli_invocation.zig` CLI-1 and CLI-2, `human_cli_integration.py:help_case` | The fixture checks an unwritable HOME and unread stdin |
-| [Caller capture and recovery](#caller-capture-and-recovery) | `human_cli_integration.py` | Uncertain Bash effect never replayed |
-| Attached CLI creation | `attached_creation_cases.py` | Omitted compactAt uses the inherited parent provider and resolved model; no parent preflight read |
-| Immutable creation receipts | `start_receipt_cases.py` through `human_cli_integration.py start-receipt` | Revision one survives a later configure and restart; bounded answer retrieval is exercised against large history and must not read a Full report |
-| [Saved defaults](#store-selection-and-defaults) | `'preference edits'`, `human_cli_integration.py` | Not credential, launch, Mac or power-loss |
-| One ChatGPT sign-in, last login wins; one logout ends both logins (Divyansh chose this on 2026-11-13) | `chatgpt_login_integration.py`, `chatgpt_plan_login.zig`, `cli.zig` auth tests | Synthetic issuer only; no live device-code or browser sign-in. The device-code token is removed locally, never revoked remotely. Failed local reads are unit-tested, not driven through the CLI |
-| Saved permission defaults and app settings | `preferences.zig` tests, `app_settings.zig`, `human_cli_integration.py` preference edits | Earlier-release files migrate to version 4 (CLI-37, CLI-38) |
-| Preference publication faults | `preference-policy-integration`, `zig test -lc src/preferences.zig --test-filter 'directory sync'` | Linux and macOS in `check`. No crash or power-loss durability |
-| Provider selection, credential status | `'installed local credential status'` | Selection does not prove remote acceptance |
-| Login chooser, keys and SIGINT | `'login owner'`, `human_cli_integration.py` | Full synthetic exchange and Mac PTY remain required |
-| Masked login signal installation | `login-signal-integration` | Linux only. Unfixed owner must fail |
-| [Session listing](#session-listing) | `session_list_integration.py`, `session_list_facts_integration.py` | A failed later page must exit nonzero with nothing on stdout. Interrupted delivery and Mac footprint unqualified |
-
-### CLI refusal and exit contract
-
-The exit table and aggregation order are in [Help and prerequisites](#help-and-prerequisites).
-Focused proof: `caller_error.zig` saved-rejection goldens, `caller_exit.zig` certainty/remedy and all-pairs aggregation, `cli.zig` saved-reply and uncertainty goldens; `human_cli_integration.py`, `peer_integration.py` and `admission_integration.sh` assert caller codes at the process boundary and require a non-root user.
-A fresh unsupported permission mode exits 2 before capture; a wire-created capture or saved replay reaches Host rejection and exits 3.
-Do not substitute current validators or live accepted sets for saved replay facts.
+One ChatGPT sign-in exists: the last login wins, and one logout ends both logins (Divyansh chose this on 2026-11-13).
+Logout removes the device-code token locally and never revokes it remotely.
+A fresh unsupported permission mode exits 2 before capture; a wire-created capture or saved replay reaches Host rejection and exits 3, judged by saved replay facts, never current validators.
