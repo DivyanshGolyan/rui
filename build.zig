@@ -50,7 +50,12 @@ pub fn build(b: *std.Build) void {
     }
     const pinned_transport = product.addPinnedTransport(b, target);
     product.addDependencyCacheSeed(b, target, pinned_transport);
-    const host_profile = product.addHostServeProfile(b, target, pinned_transport);
+    const host_profile_dependencies = b.option([]const u8, "host-profile-dependencies", "Previously built pinned transport for the isolated Host profile");
+    const host_profile_pinned: product.PinnedTransport = if (host_profile_dependencies) |dir|
+        .{ .output = .{ .cwd_relative = dir } }
+    else
+        pinned_transport;
+    const host_profile = product.addHostServeProfile(b, target, host_profile_pinned);
     const host_profile_step = b.step("host-serve-profile", "Compile the isolated Host runtime for boundary measurements");
     host_profile_step.dependOn(&b.addInstallBinFile(host_profile.getEmittedBin(), "host-serve-profile.o").step);
 
