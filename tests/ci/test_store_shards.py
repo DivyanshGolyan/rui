@@ -132,13 +132,14 @@ class LauncherTest(unittest.TestCase):
             with self.subTest(hosted=hosted, platform=platform, mode=mode, environ=environ, space=space):
                 self.assertEqual(shards.workspace_eligible(mode, environ, hosted=hosted, platform=platform,
                                                            available_bytes=space), expected)
-        with shards.store_workspace("run", sqlite, True, self.directory / "absent") as cwd:
-            self.assertIsNone(cwd)
+        self.assertIsNone(shards.select_workspace("run", sqlite, True, self.directory / "absent"))
 
     def test_workspace_cleanup_after_success_failure_and_cancellation(self):
         if sys.platform != "linux":
             self.skipTest("hosted Linux Store scratch is Linux-only")
-        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="store workspace tests", dir="/dev/shm")))
+        scratch = self.directory / "workspace"
+        scratch.mkdir()
+        wrapper = ROOT / "tests/integration/host_process.py"
         for status in (0, 1, 143):
             with self.subTest(status=status):
                 marker = self.directory / f"cwd-{status}"
@@ -151,13 +152,16 @@ class LauncherTest(unittest.TestCase):
                     "marker.with_suffix('.building').replace(marker)\n" + body,
                     names=["store.test.cwd"],
                 )
-                argv = ["run", str(self.binary), "--timeout", "15"]
                 code = (
-                    "from pathlib import Path\nimport store_shards as shards\n"
-                    f"raise SystemExit(shards.main({argv!r}, hosted=True, scratch=Path({str(scratch)!r})))\n"
+                    "import os, sys\nfrom pathlib import Path\n"
+                    "assert os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'\n"
+                    f"sys.path.insert(0, {str(Path(shards.__file__).parent)!r})\n"
+                    "import store_shards as shards\n"
+                    "environ = dict(os.environ, RUI_UNIT_ONLY='store.test.cwd')\n"
+                    f"raise SystemExit(shards.run_in_workspace({str(self.binary)!r}, [], 15, 'run', environ, None, Path({str(scratch)!r})))\n"
                 )
-                with subprocess.Popen([sys.executable, "-B", "-c", code],
-                                      env={"PYTHONPATH": str(Path(shards.__file__).parent), "RUI_UNIT_ONLY": "store.test.cwd"},
+                with subprocess.Popen([sys.executable, "-B", str(wrapper), "exec", sys.executable, "-B", "-c", code],
+                                      env=dict(os.environ, RUNNER_ENVIRONMENT="github-hosted"),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                     try:
                         if status == 143:

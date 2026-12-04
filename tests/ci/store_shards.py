@@ -429,20 +429,33 @@ def workspace_eligible(mode, environ, *, hosted, platform, available_bytes):
             and set(environ.get(live_engines.REQUIRE, "").split(",")) <= {"", "sqlite"})
 
 
-def store_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
-    # Zig std.testing.tmpDir uses the child working directory. The hosted
-    # SQLite-only root is self-contained there and keeps its real sync calls.
+def select_workspace(mode, environ, hosted, scratch=RAM_SCRATCH):
     try:
         space = os.statvfs(scratch)
-        if workspace_eligible(mode, environ, hosted=hosted, platform=sys.platform,
-                              available_bytes=space.f_bavail * space.f_frsize):
-            return tempfile.TemporaryDirectory(prefix="rui-store-tests-", dir=scratch)
+    except OSError:
+        return None
+    if workspace_eligible(mode, environ, hosted=hosted, platform=sys.platform,
+                          available_bytes=space.f_bavail * space.f_frsize):
+        return scratch
+    return None
+
+
+def run_in_workspace(binary, arguments, timeout, mode, environ, output, scratch):
+    # Zig std.testing.tmpDir uses the child working directory. The hosted
+    # SQLite-only root is self-contained there and keeps its real sync calls.
+    workspace = nullcontext()
+    try:
+        if scratch is not None:
+            workspace = tempfile.TemporaryDirectory(prefix="rui-store-tests-", dir=scratch)
     except OSError:
         pass
-    return nullcontext()
+    with workspace as cwd:
+        if cwd is not None and scratch == RAM_SCRATCH:
+            print("Store scratch: hosted Linux tmpfs for the SQLite-only root", flush=True)
+        return run(binary, arguments, timeout, mode, environ, output, cwd=cwd)
 
 
-def main(argv=None, *, mysql_only=None, hosted=False, scratch=RAM_SCRATCH):
+def main(argv=None, *, mysql_only=None, hosted=False):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -457,10 +470,8 @@ def main(argv=None, *, mysql_only=None, hosted=False, scratch=RAM_SCRATCH):
     if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
         environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        with store_workspace(args.mode, environ, hosted, scratch) as cwd:
-            if cwd is not None:
-                print("Store scratch: hosted Linux tmpfs for the SQLite-only root", flush=True)
-            return run(args.binary, arguments, args.timeout, args.mode, environ, args.output, cwd=cwd)
+        return run_in_workspace(args.binary, arguments, args.timeout, args.mode, environ, args.output,
+                                select_workspace(args.mode, environ, hosted))
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
