@@ -279,9 +279,9 @@ def clear(*, unit_only=False):
         root.mkdir(parents=True)
 
 
-def verify(receipts, *, unit_only=False):
+def verify(receipts, *, part="all"):
     parts = sorted(receipt["inputs"].get("part") for receipt in receipts)
-    valid_parts = (["unit"],) if unit_only else (["all"], ["rest", "unit"])
+    valid_parts = (["all"], ["rest", "unit"]) if part == "all" else ([part],)
     if parts not in valid_parts:
         raise ValueError(f"Compiled parts do not cover the selection: {parts}")
     expected = {}
@@ -291,7 +291,7 @@ def verify(receipts, *, unit_only=False):
         expected.update(receipt["executables"])
     actual = {}
     for label, root in roots().items():
-        if unit_only and label == "packages":
+        if part == "unit" and label == "packages":
             continue
         for directory, _, files in os.walk(root, followlinks=False):
             for name in files:
@@ -395,13 +395,20 @@ def rebuild(targets, *, external_release=False, part="all"):
     compile_here(targets, external_release=external_release, part=part)
 
 
-def restore(artifact_ids, targets, *, release_actor=None, unit_only=False):
+def restore(artifact_ids, targets, *, release_actor=None, unit_only=False, rest_only=False):
+    if unit_only and rest_only:
+        raise ValueError("Choose one isolated artifact part")
+    part = "unit" if unit_only else "rest" if rest_only else "all"
     named = ", ".join(artifact_ids)
+    binaries = roots()["binaries"]
+    rest_cpu = binaries / "ci-rest-cpu.json"
     try:
         clear(unit_only=unit_only)
         verify([fetch(artifact_id, targets, external_release=release_actor is not None) for artifact_id in artifact_ids],
-               unit_only=unit_only)
-        if release_actor is not None and (roots()["binaries"] / RELEASE_EXECUTABLE).exists():
+               part=part)
+        if rest_only and (not rest_cpu.is_file() or (binaries / "ci-cpu.json").exists()):
+            raise ValueError("Rest artifact lacks an independent CPU identity")
+        if release_actor is not None and (binaries / RELEASE_EXECUTABLE).exists():
             raise ValueError("Fixture artifact already contains a release executable")
         message = f"Using verified producer artifact {named}; compiled only, gate acceptance not yet established"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
@@ -410,8 +417,10 @@ def restore(artifact_ids, targets, *, release_actor=None, unit_only=False):
         print(f"Producer artifact {named} {kind}: {error}. Its bytes are not executed; "
               "compiling this checkout locally before gates.", flush=True)
         rebuild(["check-full"] if unit_only else targets, external_release=release_actor is not None,
-                part="unit" if unit_only else "all")
+                part=part)
         message = f"Compiled locally because producer artifact {named} {kind}: {error}"
+    if rest_only:
+        rest_cpu.replace(binaries / "ci-cpu.json")
     if release_actor is not None:
         linux = platform.system() == "Linux"
         install_release_actor(release_actor, roots()["binaries"], linux)
@@ -442,7 +451,9 @@ def main():
     parser.add_argument("--external-release", action="store_true", help="build fixtures that require a separately supplied release")
     parser.add_argument("--release-artifact", "--linux-release-artifact", help="immutable artifact ID of the native release")
     parser.add_argument("--release-version", "--linux-release-version", help="version that the native release executable must report")
-    parser.add_argument("--unit-only", action="store_true", help="restore only the verified full-execution unit roots")
+    restore_part = parser.add_mutually_exclusive_group()
+    restore_part.add_argument("--unit-only", action="store_true", help="restore only the verified full-execution unit roots")
+    restore_part.add_argument("--rest-only", action="store_true", help="restore a verified artifact for the other gates")
     args = parser.parse_args()
     target = release_under_test.PLATFORMS.get((platform.system(), platform.machine()))
     if args.release_executable and (args.operation != "build" or args.part == "unit" or not target):
@@ -454,6 +465,8 @@ def main():
         parser.error("Native release artifact and version must be supplied together on restore")
     if args.unit_only and (args.operation != "restore" or args.release_artifact):
         parser.error("--unit-only requires a fixture restore without a release executable")
+    if args.rest_only and args.operation != "restore":
+        parser.error("--rest-only requires an artifact restore")
     targets = json.loads(args.targets)
     if args.operation != "restore":
         refuse_stale_table()
@@ -470,9 +483,9 @@ def main():
             if args.release_artifact:
                 with tempfile.TemporaryDirectory(prefix="rui-native-release-") as directory:
                     release_actor = fetch_native_release(args.release_artifact, target, args.release_version, Path(directory))
-                    restore(artifact_ids, targets, release_actor=release_actor)
+                    restore(artifact_ids, targets, release_actor=release_actor, rest_only=args.rest_only)
             else:
-                restore(artifact_ids, targets, unit_only=args.unit_only)
+                restore(artifact_ids, targets, unit_only=args.unit_only, rest_only=args.rest_only)
     except subprocess.CalledProcessError as error:
         print(f"{' '.join(map(str, error.cmd))} failed with exit {error.returncode}; no gates executed.",
               file=sys.stderr)

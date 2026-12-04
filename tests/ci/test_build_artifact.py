@@ -406,6 +406,7 @@ fi
         (unit_root / 'ci-cpu.json').write_text('{}')
         (build_artifact.roots()['binaries'] / 'test-logic_tests').write_text('#!/bin/sh\n')
         (build_artifact.roots()['binaries'] / 'test-logic_tests').chmod(0o755)
+        (build_artifact.roots()['binaries'] / 'ci-rest-cpu.json').write_text('{}')
         for artifact, part, binaries in (('201', 'unit', unit_root), ('202', 'rest', None)):
             build_artifact.package(self.inputs['targets'], self.root / part, binaries, part)
             self.receipt = json.loads((self.root / part / 'compiled.json').read_text())
@@ -433,6 +434,16 @@ fi
         self.assertEqual({path.name for path in build_artifact.roots()['binaries'].iterdir()},
                          {'ci-cpu.json', 'unit-native-tests', 'unit-store-store_tests'})
         self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), 'downloaded source')
+        self.assertFalse((self.root / 'compiled').exists())
+
+    def test_rest_consumer_uses_its_own_cpu_record_and_has_no_unit_roots(self):
+        self.split_downloads()
+        build_artifact.restore(['202'], ['test'], rest_only=True)
+        binaries = build_artifact.roots()['binaries']
+        self.assertEqual((binaries / 'ci-cpu.json').read_text(), '{}')
+        self.assertFalse((binaries / 'ci-rest-cpu.json').exists())
+        self.assertTrue((binaries / 'test-logic_tests').exists())
+        self.assertFalse((binaries / 'unit-native-tests').exists())
         self.assertFalse((self.root / 'compiled').exists())
 
     def test_split_target_runs_its_restored_root(self):

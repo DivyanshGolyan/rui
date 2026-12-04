@@ -589,10 +589,10 @@ pub fn build(b: *std.Build) void {
 
     const ci_build = b.step("ci-build", "Compile selected CI gates without running tests");
     if (ci_targets) |selected| {
-        if (ci_part != .rest) {
-            const cpu_manifest = b.addWriteFiles().add("ci-cpu.json", ci_cpu);
-            ci_build.dependOn(&b.addInstallBinFile(cpu_manifest, "ci-cpu.json").step);
-        }
+        // Both parts can carry their CPU identity without a path collision.
+        const cpu_manifest = b.addWriteFiles().add("ci-cpu.json", ci_cpu);
+        const cpu_name = if (ci_part == .rest) "ci-rest-cpu.json" else "ci-cpu.json";
+        ci_build.dependOn(&b.addInstallBinFile(cpu_manifest, cpu_name).step);
         var collection: ci_module.CiCollection = .{ .b = b, .destination = ci_build, .part = ci_part, .screen = screen_emulator };
         for (unit_module.members("check-full", .execution)) |root| {
             if (unit_runs.get(root)) |run| collection.markUnit(run);
