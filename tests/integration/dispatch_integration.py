@@ -1496,22 +1496,23 @@ def main(mode="all", correlation_case="all"):
     continuation_diagnostics = None
     completed = False
     try:
-        if mode in ("all", "read-image"):
+        independent = mode in ("all", "independent")
+        if independent or mode == "read-image":
             read_image_cases(state, processes, endpoints)
             if mode == "read-image":
                 completed = True
                 return
-        if mode in ("all", "builtin-instructions"):
+        if independent or mode == "builtin-instructions":
             builtin_instruction_cases(state, processes, endpoints, releases)
             if mode == "builtin-instructions":
                 completed = True
                 return
-        if mode in ("all", "sse-framing"):
+        if independent or mode == "sse-framing":
             sse_framing_cases(state, processes, endpoints)
             if mode == "sse-framing":
                 completed = True
                 return
-        if mode in ("all", "http-quota"):
+        if independent or mode == "http-quota":
             http_quota_cases(state, processes, endpoints)
             if mode == "http-quota":
                 completed = True
@@ -1520,17 +1521,17 @@ def main(mode="all", correlation_case="all"):
             failure_correlation_cases(state, processes, endpoints, correlation_case)
             completed = True
             return
-        if mode in ("all", "stream-failures"):
+        if independent or mode == "stream-failures":
             stream_failure_cases(state, processes, endpoints)
             if mode == "stream-failures":
                 completed = True
                 return
-        if mode in ("all", "empty-answers"):
+        if independent or mode == "empty-answers":
             empty_answer_cases(state, processes, endpoints)
             if mode == "empty-answers":
                 completed = True
                 return
-        if mode in ("all", "refusals"):
+        if independent or mode == "refusals":
             refusal_cases(state, processes, endpoints)
             if mode == "refusals":
                 completed = True
@@ -1540,18 +1541,19 @@ def main(mode="all", correlation_case="all"):
             failed_response_retention_cases(state, endpoint, processes)
             completed = True
             return
-        if mode in ("all", "failed-response-export"):
+        if independent or mode == "failed-response-export":
             failed_response_export_case(state, processes, endpoints)
             if mode == "failed-response-export":
                 completed = True
                 return
-        if mode in ("all", "held-message-denial"):
+        if independent or mode == "held-message-denial":
             held_message_denial_cases(state, processes, endpoints)
             if mode == "held-message-denial":
                 completed = True
                 return
-        phased_message_cases(state, processes, endpoints)
-        if mode == "phased-messages":
+        if mode != "core":
+            phased_message_cases(state, processes, endpoints)
+        if mode in ("phased-messages", "independent"):
             completed = True
             return
         for status in (400, 200):
@@ -5651,8 +5653,8 @@ if __name__ == "__main__":
     host_process.enter()
     mode = sys.argv[2] if len(sys.argv) >= 3 else "all"
     correlation_case = sys.argv[3] if len(sys.argv) == 4 else "all"
-    if (len(sys.argv) not in (2, 3, 4) or mode not in ("all", "read-image", "builtin-instructions", "http-quota", "failure-correlation", "phased-messages", "held-message-denial", "failed-response-export", "failed-response-retention", "empty-answers", "stream-failures", "refusals", "sse-framing")
+    if (len(sys.argv) not in (2, 3, 4) or mode not in ("all", "independent", "core", "read-image", "builtin-instructions", "http-quota", "failure-correlation", "phased-messages", "held-message-denial", "failed-response-export", "failed-response-retention", "empty-answers", "stream-failures", "refusals", "sse-framing")
             or correlation_case not in ("all", "rejected", "correlated", "exhausted")
             or (len(sys.argv) == 4 and mode != "failure-correlation")):
-        raise SystemExit("usage: dispatch_integration.py RUI [all|read-image|builtin-instructions|sse-framing|http-quota|stream-failures|empty-answers|refusals|failed-response-export|failed-response-retention|held-message-denial|phased-messages|failure-correlation [all|rejected|correlated|exhausted]]")
+        raise SystemExit("usage: dispatch_integration.py RUI [all|independent|core|read-image|builtin-instructions|sse-framing|http-quota|stream-failures|empty-answers|refusals|failed-response-export|failed-response-retention|held-message-denial|phased-messages|failure-correlation [all|rejected|correlated|exhausted]]")
     main(mode, correlation_case)

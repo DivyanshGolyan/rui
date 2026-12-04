@@ -2062,9 +2062,9 @@ case "$fixture" in
     human_cli_integration.py|terminal_restoration_integration.py|canonical_failure_integration.py)
         test "$RUI_TEST_TERMINAL_NOTICE" = notice || exit 46 ;;
 esac
-if [ "$fixture" = human_cli_integration.py ]; then
-    fixture="$fixture${3:+:$3}"
-fi
+case "$fixture" in
+    human_cli_integration.py|dispatch_integration.py) fixture="$fixture${3:+:$3}" ;;
+esac
 identity="$fixture.$2"
 printf "%s %s\\n" "$identity" "$$" >> "$GATE_DIR/peer-pids"
 if [ "$CHECK_TIMING" = 1 ]; then
@@ -2080,7 +2080,8 @@ if [ "$CHECK_OVERLAP" = 1 ]; then
     case "$TEST_PART:$identity" in
         parallel-execution:admission_integration.sh.release|parallel-execution:peer_integration.py.release)
             touch "$GATE_DIR/isolated.started"
-            test -e "$GATE_DIR/dispatch_integration.py.release.done" || exit 44
+            test -e "$GATE_DIR/dispatch_integration.py:independent.release.done" &&
+                test -e "$GATE_DIR/dispatch_integration.py:core.release.done" || exit 44
             if [ "$base_fixture" = peer_integration.py ]; then
                 test -e "$GATE_DIR/admission_integration.sh.release.done" || exit 44
             fi ;;
@@ -2230,6 +2231,8 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                                     "native": "native",
                                     "admission_integration.sh": "admission",
                                     "dispatch_integration.py": "dispatch",
+                                    "dispatch_integration.py:core": "dispatch",
+                                    "dispatch_integration.py:independent": "dispatch-independent",
                                     "bash_owner_integration.py": "bash-owner",
                                     "bash_integration.py": "bash",
                                     "peer_integration.py": "peer",
@@ -2554,10 +2557,11 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "terminal_restoration_integration.py release", "canonical_failure_integration.py release",
         }
         self.assertEqual(outputs["parallel"], parallel_expected | {"native "})
-        self.assertEqual(outputs["parallel-execution"], outputs["execution"])
+        phases = {"dispatch_integration.py:independent release", "dispatch_integration.py:core release"}
+        self.assertEqual(outputs["parallel-execution"], outputs["execution"] - {"dispatch_integration.py release"} | phases)
         exclusive = {"admission_integration.sh release", "peer_integration.py release"}
         self.assertEqual(outputs["parallel-execution-exclusive"], exclusive)
-        self.assertEqual(outputs["parallel-execution-batch"], outputs["execution"] - exclusive)
+        self.assertEqual(outputs["parallel-execution-batch"], outputs["parallel-execution"] - exclusive)
         self.assertEqual(outputs["execution"] & outputs["callers"], set())
         self.assertEqual(outputs["execution"] | outputs["callers"], parallel_expected)
         self.assertIn("dispatch_integration.py release", outputs["execution"])
@@ -2593,9 +2597,9 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
 
     def test_parallel_execution_drains_failed_peers_before_stale_socket_fixtures(self):
         result, lines = self.run_part("parallel-execution", fail="dispatch_integration.py peer_integration.py",
-                                      overlap=True, hold="dispatch_integration.py")
+                                      overlap=True, hold="dispatch_integration.py:core dispatch_integration.py:independent")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(self.failed_records(result, lines), {"dispatch", "peer"})
+        self.assertEqual(self.failed_records(result, lines), {"dispatch", "dispatch-independent", "peer"})
         self.assertEqual(lines[-2:], ["admission_integration.sh release", "peer_integration.py release"])
 
     def test_failure_or_invalid_part_cannot_report_success(self):
