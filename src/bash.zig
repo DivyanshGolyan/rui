@@ -1228,6 +1228,7 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
                 execution.lifecycle = reapingLifecycle(started, reason);
                 execution.leader = 1;
                 execution.faults.lifecycle = .reap_watchdog;
+                execution.recordSignal(.failed);
             },
             .checking_group => {
                 execution.lifecycle = reapingLifecycle(started, reason);
@@ -1246,7 +1247,7 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
             try std.testing.expectEqual(reason, cleanup.reason);
             try std.testing.expectEqualStrings(@tagName(phase), @tagName(cleanup.phase));
             try std.testing.expectEqual(execution.pgid, cleanup.spawn_pgid);
-            try std.testing.expect(!cleanup.signal_failed);
+            try std.testing.expectEqual(phase == .reaping, cleanup.signal_failed);
             try std.testing.expect(result.fault.? == error.BashCleanupUnconfirmed);
             try std.testing.expectEqual(@as(isize, -1), std.c.write(stdout_fds[1], "x", 1));
             try std.testing.expectEqual(std.c.E.PIPE, std.c.errno(-1));

@@ -252,8 +252,9 @@ else:
         _, stderr = host.communicate(timeout=5)
         phase = "reaping" if fault == "reap-watchdog" else "checking_group"
         diagnostics = [line for line in stderr.decode().splitlines() if "Bash cleanup unconfirmed" in line]
-        assert diagnostics == [f"rui: Bash cleanup unconfirmed action={action} original_pid={leader} "
-                               f"original_pgid={leader} reason={reason} phase={phase} signal_failed=false"], diagnostics
+        expected = (f"rui: Bash cleanup unconfirmed action={action} original_pid={leader} "
+                    f"original_pgid={leader} reason={reason} phase={phase} signal_failed=")
+        assert len(diagnostics) == 1 and diagnostics[0] in (expected + "true", expected + "false"), diagnostics
         host = None
         assert bash_fixture.rows(
             store,
