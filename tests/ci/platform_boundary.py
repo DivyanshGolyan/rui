@@ -281,7 +281,7 @@ def host_socket_unlink_violations(root=ROOT):
     return found
 
 
-QUIC_WORDS = re.compile(r"quic|ngtcp2|nghttp3|msquic", re.I)
+QUIC_WORDS = re.compile(r"(?<![A-Za-z0-9])(?:quic|msquic|ngtcp2|nghttp3|http/?3)(?![A-Za-z0-9])", re.I)
 
 
 def quic_violations(root=ROOT):
@@ -315,7 +315,7 @@ def abstract_socket_violations(root=ROOT):
     return found
 
 
-# A new export here means lifecycle policy is moving into C; the C shim only observes children.
+# The C API is frozen here so a new export gets a deliberate look; it does not check what an export does.
 C_EXPORTS = {
     "src/bash_platform.c": {"rui_bash_observe", "rui_bash_reap", "rui_bash_pipe_queued_bytes", "rui_bash_group_absent",
                             "rui_bash_group_holds_only", "rui_bash_spawn", "rui_stdio_spawn"},
@@ -335,7 +335,7 @@ def c_export_violations(root=ROOT, expected=C_EXPORTS):
     found = []
     for path in sorted(set(actual) | set(expected)):
         exported, allowed = actual.get(path, set()), expected.get(path, set())
-        found += [f"{path}: exports {name}, which is not in C_EXPORTS; a new export means lifecycle policy is moving into C"
+        found += [f"{path}: exports {name}, which is not in C_EXPORTS; add it to C_EXPORTS once it is reviewed"
                   for name in sorted(exported - allowed)]
         found += [f"{path}: {name} is listed in C_EXPORTS but is no longer an export" for name in sorted(allowed - exported)]
     return found

@@ -320,7 +320,7 @@ class PlatformBoundaryTest(unittest.TestCase):
             (root / "build").mkdir()
             (root / "build.zig").write_text("const x = 1;\n")
             (root / "build.zig.zon").write_text('.{ .name = "rui" }\n')
-            (root / "build" / "unit.zig").write_text("const y = 2;\n")
+            (root / "build" / "unit.zig").write_text("const quick = 2; // nghttp2, http2\n")
             self.assertEqual(quic_violations(root), [])
             (root / "build.zig.zon").write_text(".{ .dependencies = .{ .ngtcp2 = .{} } }\n")
             (root / "build" / "unit.zig").write_text("// MsQuic\n")
@@ -355,8 +355,8 @@ class PlatformBoundaryTest(unittest.TestCase):
             self.assertEqual(c_export_violations(root, {"src/shim.c": {"rui_kept"}}), [])
             (root / "src" / "shim.c").write_text("int rui_kept(int x) {\n    return x;\n}\n\nint rui_new(void) {\n    return 0;\n}\n")
             found = c_export_violations(root, {"src/shim.c": {"rui_kept", "rui_gone"}})
-        self.assertEqual(found, ["src/shim.c: exports rui_new, which is not in C_EXPORTS; a new export means lifecycle policy "
-                                 "is moving into C",
+        self.assertEqual(found, ["src/shim.c: exports rui_new, which is not in C_EXPORTS; add it to C_EXPORTS once it "
+                                 "is reviewed",
                                  "src/shim.c: rui_gone is listed in C_EXPORTS but is no longer an export"], found)
 
     def test_sites_outside_mac_paths_are_violations(self):

@@ -18,6 +18,7 @@ macOS enables fullfsync.
 Credentials live in one Rui-owned file with no fallback to Codex CLI state or another backend.
 That file is readable by same-user programs, including authorized Bash; credentials never enter semantic data, logs or child environments.
 Known memory-backed scratch is incompatible with disk-first guarantees; unknown backing is a deployment assumption.
+The C shim only observes children; lifecycle policy stays in Zig.
 Process-group cleanup promises neither detached-descendant containment nor rollback.
 
 #### Exclusive Store ownership
