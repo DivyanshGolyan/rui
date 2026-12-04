@@ -114,6 +114,7 @@ An omitted account resolves only to the sole account of the Host's noninteractiv
 The watch is a signal to look, never a merge-readiness verdict.
 Its events carry typed values only: titles, bodies, review text, check output, headers, comment bodies, names, cursors and credentials never appear in them.
 The first complete read of each collection seeds it silently, so historical state is never published as new.
+One exception: when Actions discovery first becomes available after an incomplete open observation on a head, newly observed attributed workflow attempts are reported in their observed state, without inferring earlier states.
 An incomplete page keeps that collection's prior observations, and a poll whose head changes during the read is retried.
 Removal means the item left the account-visible collection, not that GitHub proved deletion; it needs two comparable complete observations under the bound account, and a visibility change, omitted scope, invalid page chain or incomplete read breaks that continuity.
 Optional GraphQL and Actions reads share the bound account, the poll deadline and the Host request bucket, with eight tokens reserved for mandatory REST reads.
