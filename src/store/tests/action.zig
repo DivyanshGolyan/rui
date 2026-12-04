@@ -333,6 +333,59 @@ test "core tool table routes every built-in and promotion excludes the full core
     }.run);
 }
 
+test "an authorized Action stopped before its Attempt is not admitted" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "authorized-stop");
+            const action_id = try NativePromotion.propose(&storage, &tmp, session.slice());
+            var allow: protocol.PermissionDecisionCommand = .{ .action_id = action_id, .decision = .allow_once };
+            try allow.key.set("authorized-stop-allow");
+            try allow.session.set(session.slice());
+            try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+            var stop = try completeSessionStop("authorized-stop-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
+            var read: @import("../../action_read.zig").Read = undefined;
+            try storage.readAction(&.{ .session = session, .action_id = action_id }, &read);
+            try std.testing.expect(read.status != .pending);
+        }
+    }.run);
+}
+
+test "a stop cancels an unattempted core tool" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var command = try completeConfiguration("core-cancel-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            command.configuration.tools = try .of(&.{"read_transcript"});
+            const configured = try storage.configure(&command, .{});
+            try std.testing.expect(configured == .accepted);
+            const session = configured.accepted.session;
+            try submitTestMessage(&storage, &tmp, "core-cancel-input", "core-cancel-input", session.slice(), "call");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const calls = [_]TestingCall{.{ .item_id = "core-cancel-item", .name = "read_transcript", .encoded_call_id = "core-cancel-call", .decoded_call_id = "core-cancel-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            try settleCallsForTesting(&storage, &tmp, binding, "core-cancel-calls", &calls);
+            const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            var stop = try completeSessionStop("core-cancel-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+            var read: @import("../../action_read.zig").Read = undefined;
+            try storage.readAction(&.{ .session = session, .action_id = action.binding.action_id }, &read);
+            try std.testing.expectEqualStrings("cancelled", read.status.resolved.resolution.code.slice());
+        }
+    }.run);
+}
+
 test "Bash proposals retain exact order permission provenance denial and stop terminality" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2209,6 +2262,31 @@ test "APV-12 publication receipts identify foreground and background values" {
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT c.form FROM action_value v JOIN content c ON c.content_id=v.content_id WHERE v.action_id=?1", .{action_id}));
                 try std.testing.expectEqual(@as(u64, if (background) 1 else 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1 AND admission_id IS NOT NULL", .{action_id}));
             }
+        }
+    }.run);
+}
+
+test "a publication never finishes the Action or changes its Resolution" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-status", "bypass");
+            const action_id = try NativePromotion.propose(&storage, &tmp, session.slice());
+            const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+            var input: action_domain.ActionExecutionInput = undefined;
+            try storage.readActionExecutionInput(.bash, binding, &input);
+            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "saved", "value")) == .accepted);
+            var read: @import("../../action_read.zig").Read = undefined;
+            try storage.readAction(&.{ .session = session, .action_id = action_id }, &read);
+            try std.testing.expect(read.status == .pending and read.status.pending == .attempted);
+            _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
+            try storage.readAction(&.{ .session = session, .action_id = action_id }, &read);
+            try std.testing.expectEqualStrings("succeeded", read.status.resolved.resolution.code.slice());
+            try std.testing.expectEqualStrings("done", read.status.resolved.window.text.slice());
         }
     }.run);
 }

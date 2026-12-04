@@ -7,6 +7,7 @@ const arguments = @import("timer_arguments.zig");
 const Interval = @import("timer_interval.zig").Interval;
 const Admission = @import("execution_turn.zig").Admission;
 const Timestamp = std.Io.Clock.Timestamp;
+const timeout_ms = 24 * std.time.ms_per_hour;
 
 const labels: action_attempt.Labels = .{
     .admission = "timer admission",
@@ -91,7 +92,7 @@ pub const Calls = struct {
         } else return .retry_later;
         const active = allocator.create(Active) catch return .retry_later;
         var installed = false;
-        active.attempt = switch (action_attempt.admit(parts, call, arguments.timeout_ms, labels)) {
+        active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
             .attempt => |attempt| attempt,
             .busy, .refused => {
                 allocator.destroy(active);

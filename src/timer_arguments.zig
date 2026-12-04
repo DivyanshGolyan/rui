@@ -4,7 +4,6 @@ pub const max_message_bytes = 4096;
 pub const max_argument_bytes = 32 * 1024;
 pub const min_minutes = 1;
 pub const max_minutes = 720;
-pub const timeout_ms = 24 * std.time.ms_per_hour;
 pub const input_schema = std.fmt.comptimePrint(
     "{{\"type\":\"object\",\"properties\":{{\"interval_minutes\":{{\"type\":\"integer\",\"minimum\":{d},\"maximum\":{d}}},\"message\":{{\"type\":\"string\",\"minLength\":1,\"maxLength\":{d},\"description\":\"Reminder text of at most {d} UTF-8 bytes.\"}}}},\"required\":[\"interval_minutes\",\"message\"],\"additionalProperties\":false}}",
     .{ min_minutes, max_minutes, max_message_bytes, max_message_bytes },

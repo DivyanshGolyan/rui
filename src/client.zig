@@ -5427,6 +5427,39 @@ test "stdin capture uses the same decoded bound before publication" {
         }
     }
 }
+test "stdin-only message capture keeps its record bytes" {
+    const Stdin = struct {
+        var sent: bool = false;
+        fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+            if (operation == .file_read_streaming and operation.file_read_streaming.file.handle == std.Io.File.stdin().handle) {
+                if (sent) return .{ .file_read_streaming = error.EndOfStream };
+                sent = true;
+                const input = "a\nb\x00€";
+                @memcpy(operation.file_read_streaming.data[0][0..input.len], input);
+                return .{ .file_read_streaming = input.len };
+            }
+            return std.testing.io.vtable.operate(userdata, operation);
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}/record", .{root});
+    var vtable = io.vtable.*;
+    vtable.operate = Stdin.operate;
+    const input_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    var captured = try captureMessage(input_io, .{ .store = root, .session = "k7m2qx", .text_path = "-" }, .{ .explicit = .{ .record = path, .key = "stdin-key" } }).get();
+    defer captured.close(io);
+    var expected_buffer: [1024]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buffer, "{{\"version\":\"{s}\",\"kind\":\"message\",\"store\":\"{s}\",\"key\":\"stdin-key\",\"session\":\"k7m2qx\",\"text\":{{\"state\":\"value\",\"value\":\"a\\nb\\u0000€\"}}}}", .{ protocol.wire_version, root });
+    var record: [1024]u8 = undefined;
+    const count = try captured.file.readPositionalAll(io, &record, 0);
+    try std.testing.expectEqualStrings(expected, record[0..count]);
+}
 fn testPipe() ![2]std.posix.fd_t {
     var descriptors: [2]std.posix.fd_t = undefined;
     if (std.c.pipe(&descriptors) != 0) return error.TestPipeFailed;
@@ -6977,6 +7010,8 @@ test "upgrade process retirement covers macOS zombie generations and living clea
 }
 
 test "client upgrade retirement observes a live tail then an unreaped exit" {
+    const poll = @import("test_poll");
+    const phase_timeout: std.Io.Duration = .fromSeconds(5);
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var child = try std.process.spawn(io, .{
@@ -6991,8 +7026,8 @@ test "client upgrade retirement observes a live tail then an unreaped exit" {
     try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
     const pid = child.id.?;
     const started = try @import("host_identity.zig").generation(pid);
-    const until = @import("test_poll").after(io, .fromSeconds(5));
-    try std.testing.expect(!try upgradeGenerationRetired(gpa, io, pid, started, until.raw.nanoseconds));
+    const live_deadline = poll.after(io, phase_timeout);
+    try std.testing.expect(!try upgradeGenerationRetired(gpa, io, pid, started, live_deadline.raw.nanoseconds));
     child.stdin.?.close(io);
     child.stdin = null;
     const Wait = struct {
@@ -7005,11 +7040,12 @@ test "client upgrade retirement observes a live tail then an unreaped exit" {
             return upgradeGenerationRetired(self.gpa, self.io, self.pid, self.started, self.until);
         }
     };
-    var wait: Wait = .{ .gpa = gpa, .io = io, .pid = pid, .started = started, .until = until.raw.nanoseconds };
-    try @import("test_poll").waitUntil(io, until, &wait, Wait.ready);
+    const exit_deadline = poll.after(io, phase_timeout);
+    var wait: Wait = .{ .gpa = gpa, .io = io, .pid = pid, .started = started, .until = exit_deadline.raw.nanoseconds };
+    try poll.waitUntil(io, exit_deadline, &wait, Wait.ready);
     try std.testing.expectEqual(started, try @import("host_identity.zig").generation(pid));
     _ = try child.wait(io);
-    try std.testing.expect(try upgradeGenerationRetired(gpa, io, pid, started, @import("test_poll").after(io, .fromSeconds(5)).raw.nanoseconds));
+    try std.testing.expect(try upgradeGenerationRetired(gpa, io, pid, started, poll.after(io, phase_timeout).raw.nanoseconds));
 }
 
 test "capture routing round trips six placements without conflating selector and wire identity" {

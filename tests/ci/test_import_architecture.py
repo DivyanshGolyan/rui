@@ -152,7 +152,8 @@ const y = @import("after.zig");
                 ("src/tests.zig", 'test { _ = @import("store/tests.zig"); }', "import src/store.zig instead"),
                 ("src/store/domain/a.zig", 'test { _ = @import("../../store.zig"); }', "import each other directly"),
                 ("src/store/schema.zig", 'const facade = @import("../store.zig");', "import each other directly"),
-                ("src/store/wire/mysql.zig", 'const s = @import("../Store.zig");', "imports only wire/")):
+                ("src/store/wire/mysql.zig", 'const s = @import("../Store.zig");', "imports only wire/"),
+                ("src/store/schema.zig", 'const h = @import("../http/Engine.zig");', "does not depend on HTTP")):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 root = self.store_tree(directory, files)
                 store_boundary(root)

@@ -764,6 +764,49 @@ test "MCP missing tools refuse create update creating Message and start_agent wi
     }.run);
 }
 
+test "a replayed missing-tool refusal keeps its code and reads the advisory from the current catalog" {
+    try store_testing.forEachEngine(struct {
+        fn messageText(allocator: std.mem.Allocator, reply: anytype) ![]u8 {
+            var text: std.Io.Writer.Allocating = .init(allocator);
+            defer text.deinit();
+            if (reply.rejected.message) |detail| try detail.write(&text.writer);
+            return text.toOwnedSlice();
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var host_tool_set = tool_defs.built_in_tool_set;
+            host_tool_set.configured_servers = &.{"notes"};
+            try opening.saveHostToolSet(&storage, &host_tool_set);
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("replay-catalog-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            create.configuration.tools = try .of(&.{ "bash", "lookup" });
+            try create.key.set("replay-catalog-create");
+            const first = try storage.configure(&create, .{});
+            try std.testing.expect(first == .rejected);
+            try std.testing.expectEqualStrings("mcp_server_unavailable", @tagName(first.rejected.code));
+            try std.testing.expect(!first.rejected.replayed);
+            const first_text = try messageText(std.testing.allocator, first);
+            defer std.testing.allocator.free(first_text);
+            try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP server notes is unavailable and may provide it", first_text);
+
+            host_tool_set.configured_servers = &.{};
+            try opening.saveHostToolSet(&storage, &host_tool_set);
+            const replay = try storage.configure(&create, .{});
+            try std.testing.expect(replay == .rejected);
+            try std.testing.expectEqualStrings("mcp_server_unavailable", @tagName(replay.rejected.code));
+            try std.testing.expect(replay.rejected.replayed);
+            const replay_text = try messageText(std.testing.allocator, replay);
+            defer std.testing.allocator.free(replay_text);
+            try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool", replay_text);
+        }
+    }.run);
+}
+
 test "a replaced Host tool set can be freed once the save returns" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

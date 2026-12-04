@@ -620,6 +620,10 @@ def fixture_main(args):
             elif user_text and "invalid output" in user_text:
                 kind = "invalid-output"
                 payload = b"data: {not json\n\n"
+            elif user_text and "timer consent check" in user_text:
+                kind = "timer-consent-call"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    ("timer", f"c{n}", json.dumps({"interval_minutes": 60, "message": "Check local CI."}))])
             elif user_text and "image consent check" in user_text:
                 kind = "image-consent-call"
                 payload = fixture.sse_tool_calls(f"r{n}", [
