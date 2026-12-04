@@ -63,6 +63,7 @@ const max_owned_bytes = 2 * max_frame_bytes;
 const io_chunk = 4096;
 const io_budget = 16;
 const probe_timeout_ms = 10_000;
+const exit_observation_ms = 1_000;
 const shutdown_grace_ms = 250;
 const reap_poll_ms = 50;
 
@@ -109,6 +110,7 @@ child: process.Child,
 generation: u64,
 client: message.Client,
 probe_due_ms: u64,
+child_check_due_ms: u64,
 status: State,
 retirement: ?Retirement,
 next_id: u64,
@@ -131,6 +133,7 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     self.generation = options.generation;
     self.client = .{ .name = name, .version = version };
     self.probe_due_ms = now_ms +| probe_timeout_ms;
+    self.child_check_due_ms = now_ms +| exit_observation_ms;
     self.status = .probing;
     self.retirement = null;
     self.next_id = 1;
@@ -186,7 +189,13 @@ pub fn hasTickets(self: *const Connection) bool {
 
 pub fn wakeAt(self: *const Connection) ?u64 {
     if (self.retirement) |retirement| return retirement.due_ms;
-    return if (self.status == .probing) self.probe_due_ms else null;
+    return switch (self.status) {
+        .probing => self.probe_due_ms,
+        // An inheriting descendant can keep both output pipes quiet and open
+        // after the leader exits. A caller without a SIGCHLD wake still polls.
+        .ready => self.child_check_due_ms,
+        .closed => null,
+    };
 }
 
 /// Snapshot for the event loop. A disabled slot has fd -1. Rebuild after each step.
@@ -453,6 +462,7 @@ fn reap(self: *Connection, now_ms: u64) void {
 /// The event loop supplies time and serializes all access to a generation.
 pub fn step(self: *Connection, now_ms: u64) void {
     if (self.status == .closed) return self.reap(now_ms);
+    self.child_check_due_ms = now_ms +| exit_observation_ms;
     self.readDiagnostics();
     self.readOutput(now_ms);
     if (self.status == .closed) return;
