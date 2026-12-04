@@ -209,7 +209,7 @@ Conversation text starts at the top of the screen, with tool rows and the live l
 CLI reads keep ANSI foreground codes matching the theme roles.
 Content cannot select a style; escaping, exact permission text and terminal cleanup guarantees are unchanged.
 The transcript is authoritative and the UI a projection of it (Divyansh, 2026-11-25).
-Normal tool presentation shows only the canonical outcome heading, yet the full Tool Result stream still drains and authenticates first.
+A collapsed TUI tool row takes its canonical outcome heading from Activity metadata. The saved output is first authenticated on expansion, so a failed read leaves the heading closed. Plain rendering authenticates the Tool Result before emitting its heading.
 Label-only observation uses admission-certified metadata under the public Session activity contract.
 Opening tool output reads only that row again, without moving the feed anchor or live scan cursor; older headings stay reachable by scrolling.
 A late content, integrity or rendering failure after visible output is fatal after terminal restoration, with no retry or rollback.
