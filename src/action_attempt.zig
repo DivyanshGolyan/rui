@@ -93,13 +93,13 @@ pub const Attempt = struct {
     pub fn launch(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, context: anytype, comptime begin: anytype) Launch {
         self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now) catch |err| return .{ .authority = err };
         self.parts.store.withActionLaunchHandoff(self.binding, .{ .attempt = self, .context = context }, struct {
-            fn handoff(handoff_context: anytype, cutoff: u64) !void {
+            fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;
                 switch (start) {
                     .effect => try attempt.parts.lifecycle.withEffectLaunch(handoff_context.context, begin),
                     .channel => try begin(handoff_context.context),
                 }
-                try attempt.parts.custody.watchMessages(attempt.token, cutoff);
+                try attempt.parts.custody.watchMessages(attempt.token, watch);
             }
         }.handoff) catch |err| return .{ .handoff = err };
         self.stage = switch (start) {
