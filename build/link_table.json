@@ -1,5 +1,5 @@
 {
-  "inputs": "22799f3f301a7e3478eb801f945a5638",
+  "inputs": "f687a46025920e401ec39180096a722c",
   "targets": {
     "activity-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "admission-debug-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
