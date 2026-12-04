@@ -10,7 +10,7 @@ pub const Error = Request.Error || post.Error || error{
     NoRoom,
 };
 
-pub const Outcome = reply.CallOutcome;
+const Outcome = reply.CallOutcome;
 
 current: Request,
 description: ?[]const u8,
@@ -18,30 +18,29 @@ description: ?[]const u8,
 pub const Input = struct {
     server: post.Server,
     client: post.Client,
-    name: []const u8,
-    input_schema: []const u8,
-    arguments: []const u8,
-    caller: post.Caller,
     id: u64,
-    scratch: []u8,
+    prepared: Prepared,
     request: []u8,
     answer: []u8,
 };
 
-pub fn init(self: *Call, input: Input) Error!void {
-    var filtered: std.Io.Writer = .fixed(input.scratch);
+const Prepared = struct { call: post.Call, description: ?[]const u8 };
+
+pub fn prepare(input: post.Call, scratch: []u8) error{NoRoom}!Prepared {
+    var filtered: std.Io.Writer = .fixed(scratch);
     const split = arguments.writeForServer(&filtered, input.input_schema, input.arguments) catch return error.NoRoom;
+    var call = input;
+    call.arguments = filtered.buffered();
+    return .{ .call = call, .description = split.description };
+}
+
+pub fn init(self: *Call, input: Input) Error!void {
     var writer: std.Io.Writer = .fixed(input.request);
-    post.writeCall(&writer, input.server, input.client, input.id, .{
-        .name = input.name,
-        .input_schema = input.input_schema,
-        .arguments = filtered.buffered(),
-        .caller = input.caller,
-    }) catch |err| switch (err) {
+    post.writeCall(&writer, input.server, input.client, input.id, input.prepared.call) catch |err| switch (err) {
         error.WriteFailed => return error.NoRoom,
         else => |other| return other,
     };
-    self.description = split.description;
+    self.description = input.prepared.description;
     try self.current.init(input.server.target, writer.buffered(), input.id, input.answer);
 }
 
@@ -65,10 +64,10 @@ pub fn answerPrefix(self: *const Call) reply.Answer {
     return self.current.answerEvidence(.cut);
 }
 
-pub fn advance(self: *Call) Error!Outcome {
+pub fn advance(self: *Call) Error!?reply.Answer {
     return switch (try self.current.advance()) {
-        .waiting => .waiting,
-        .failed, .answered => reply.readCallAnswer(self.current.answerEvidence(.complete)),
+        .waiting => null,
+        .failed, .answered => self.current.answerEvidence(.complete),
     };
 }
 
@@ -89,12 +88,13 @@ fn run(script: *Script, call: *Call, sent: *bool) !Outcome {
     try call.init(.{
         .server = .{ .target = target, .bearer_token = "t" },
         .client = .{ .name = "rui", .version = "test" },
-        .name = "search",
-        .input_schema = saved_schema,
-        .arguments = "{\"q\":\"x\",\"rui_call_description\":\"Find x\",\"extra\":true}",
-        .caller = caller,
         .id = 7,
-        .scratch = &scratch,
+        .prepared = try prepare(.{
+            .name = "search",
+            .input_schema = saved_schema,
+            .arguments = "{\"q\":\"x\",\"rui_call_description\":\"Find x\",\"extra\":true}",
+            .caller = caller,
+        }, &scratch),
         .request = &wire,
         .answer = &answer,
     });
@@ -105,7 +105,7 @@ fn run(script: *Script, call: *Call, sent: *bool) !Outcome {
             return err;
         };
         sent.* = call.requestSent();
-        if (outcome != .waiting) return keep(outcome);
+        if (outcome) |answer_evidence| return keep(reply.readCallAnswer(answer_evidence));
         var poll_fd = [_]std.c.pollfd{.{ .fd = call.fd(), .events = call.events(), .revents = 0 }};
         if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
     }

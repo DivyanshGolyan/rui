@@ -45,6 +45,15 @@ pub const Snapshot = struct {
         return self.resolveWith(self.intent.provider, readiness);
     }
 
+    /// Apply the running Host's route policy to the provisional model selected by resolve.
+    pub fn startupBinding(self: *const Snapshot, binding: Binding, route: provider_route.Route) Binding {
+        var startup = binding;
+        if (route == .chatgpt_device or route == .chatgpt_plan) return startup;
+        const saved = if (self.defaults.model.len == 0) null else self.defaults.model.slice();
+        if (provider_selection.modelFor(startup.provider.slice(), self.intent.model, self.defaults.provider.slice(), saved) == null) startup.model = .{};
+        return startup;
+    }
+
     pub fn resolveUnprompted(self: *const Snapshot, usable: *const provider_selection.Readinesses) !Binding {
         if (self.intent.provider) |name| if (provider_selection.passesThrough(name, usable)) return self.resolveUnknown(name);
         const provider = self.intent.provider orelse if (self.defaults.provider.len == 0) @as([]const u8, product_defaults.provider) else null;
@@ -232,4 +241,29 @@ test "CM-60 model precedence: a known or unknown name takes its explicit, saved-
             .saved_other, .absent => try std.testing.expectError(error.ConnectionModelRequired, snapshot.resolveUnprompted(&usable)),
         }
     };
+}
+
+test "startup model uses an explicit pin, a matching saved pin, or a recommendation for the served sign-in" {
+    for ([_][]const u8{ "openai", "chatgpt", "codex", "alpha" }) |name| {
+        var readiness: provider_selection.Readinesses = .initFill(.missing);
+        readiness.set(@import("connection.zig").Name.parse(name).?, .configured);
+        const Pin = enum { absent, other_connection, saved, explicit };
+        for (std.enums.values(Pin)) |pin| for (std.enums.values(provider_route.Route)) |route| {
+            if (route == .unserved) continue;
+            const snapshot: Snapshot = .{
+                .intent = .{ .provider = name, .model = if (pin == .explicit) "explicit-model" else null },
+                .defaults = .{
+                    .provider = try protocol.Bounded(16).from(if (pin == .other_connection) "other" else name),
+                    .model = try protocol.Bounded(protocol.max_model_bytes).from(if (pin == .absent) "" else "saved-model"),
+                },
+            };
+            const binding = snapshot.startupBinding((try snapshot.resolve(&readiness)).?, route);
+            try std.testing.expectEqualStrings(name, binding.provider.slice());
+            try std.testing.expectEqualStrings(switch (pin) {
+                .explicit => "explicit-model",
+                .saved => "saved-model",
+                .absent, .other_connection => if (route == .chatgpt_device or route == .chatgpt_plan) product_defaults.recommended_model else "",
+            }, binding.model.slice());
+        };
+    }
 }

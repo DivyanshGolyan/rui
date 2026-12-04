@@ -138,6 +138,16 @@ pub const State = struct {
     area: union(enum) { main, list, settings_row, button: Target } = .main,
 
     pasting: bool = false,
+    clipboard_generation: u64 = 0,
+
+    pub fn clipboardDestination(self: State) ?u64 {
+        if (self.layer != .main or !self.mainFocused() or self.field != .input or self.pasting) return null;
+        return self.clipboard_generation;
+    }
+
+    pub fn invalidateClipboardDestination(self: *State) void {
+        self.clipboard_generation += 1;
+    }
 
     pub fn listFocused(self: State) bool {
         return self.area == .list;
@@ -252,8 +262,10 @@ fn navigated(layer: Layer, page: Effects.Page) Effects {
 
 /// The one transition for the input state: every write to `area` and `layer` happens in `transition`.
 pub fn step(state: *State, facts: Facts, input: Input) Effects {
+    const could_paste = state.clipboardDestination() != null;
     const effects = transition(state, facts, input);
     if (effects.field) |field| state.field = field;
+    if (could_paste and state.clipboardDestination() == null) state.invalidateClipboardDestination();
     return effects;
 }
 

@@ -41,7 +41,7 @@ pub const Entry = struct {
     ended_turn: ?u64 = null,
     message_key: ?[36]u8 = null,
     at: u64 = 0,
-    step: ?tool_fold.Outcome = null,
+    joins_group: bool = false,
 };
 
 pub const row_capacity = 32 * 1024;
@@ -149,7 +149,7 @@ pub const Window = struct {
         ended_turn: ?u64 = null,
         message_key: ?[36]u8 = null,
         at: u64 = 0,
-        step: ?tool_fold.Outcome = null,
+        joins_group: bool = false,
     };
 
     document: Document = .{ .escaped = .{}, .quotes = true },
@@ -206,7 +206,7 @@ pub const Window = struct {
     pub fn replace(self: *Window, key: Key, new_text: Text) Error!void {
         const index = self.indexOf(key) orelse unreachable;
         const old = self.entries[index];
-        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .step = old.step }});
+        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group }});
     }
 
     pub fn replaceFrom(self: *Window, first: Key, entries: []const Entry) Error!void {
@@ -676,13 +676,13 @@ pub const Window = struct {
     fn foldRowAt(context: *const anyopaque, index: usize) tool_fold.Row {
         const window: *const Window = @ptrCast(@alignCast(context));
         const entry = window.entries[index];
-        return .{ .length = entry.length, .at = entry.at, .step = entry.step };
+        return .{ .length = entry.length, .at = entry.at, .joins_group = entry.joins_group };
     }
 
     /// What a row is in a fold run, derived from the window's facts at draw time.
     fn roleOf(self: *const Window, index: usize) Role {
         const entry = self.entries[index];
-        if (entry.length == 0 or entry.step == null) return .plain;
+        if (entry.length == 0 or !entry.joins_group) return .plain;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return .plain;
         const open = self.groupOpen(self.entries[group.first].key);
         if (index == group.first) return .{ .first = .{ .group = group, .open = open } };
@@ -739,12 +739,15 @@ pub const Window = struct {
     /// The step row that replaces a run member's first line: marker, heading, and the right-aligned duration when it fits.
     fn stepDoc(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) ?FoldLine {
         const entry = self.entries[index];
-        if (!self.document.toolHeading(entry.offset)) return null;
-        const start = entry.offset + tool_fold.heading_uri.len;
+        const start = self.document.activityTextStart(entry.offset) orelse entry.offset;
         const end = self.document.lineEnd(entry.offset);
         if (end < start or end - start > step_heading_limit) return null;
         const open = self.opened.has(entry.key);
-        const marker: []const u8 = if (presentation.unicode) (if (open) "  ▾ " else "  › ") else (if (open) "  v " else "  > ");
+        const marker: []const u8 = if (!self.document.toolHeading(entry.offset))
+            "    "
+        else if (presentation.unicode)
+            if (open) "  ▾ " else "  › "
+        else if (open) "  v " else "  > ";
         const timed = self.stepLine(index, start, end, marker, layout, true);
         if (timed.doc.lineRows(layout, 0) == 1) return timed;
         return self.stepLine(index, start, end, marker, layout, false);
@@ -760,7 +763,7 @@ pub const Window = struct {
         const pad = @as(usize, layout.width) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
         const tail: []const []const u8 = if (fits) &.{ fold_pad[0..pad], duration } else &.{};
-        const at = doc.copyHeading(&self.document, self.entries[index].offset, marker, tail);
+        const at = doc.copyActivity(&self.document, self.entries[index].offset, marker, tail);
         return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start } };
     }
 
@@ -783,15 +786,16 @@ pub const Window = struct {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.length == 0 or entry.offset != position.offset) continue;
             const fold = self.foldFor(i, layout, presentation);
+            const expandable = fold.first != null and self.document.toolHeading(entry.offset);
             switch (self.roleOf(i)) {
                 .first => |head| {
                     if (!head.open) return .{ .group = self.entries[head.group.first].key };
                     if (fold.prefix) |*prefix| {
                         if (@as(u32, position.row) < prefix.lineRows(layout, 0)) return .{ .group = self.entries[head.group.first].key };
                     }
-                    return if (fold.first != null) .{ .step = entry.key } else null;
+                    return if (expandable) .{ .step = entry.key } else null;
                 },
-                .member => return if (fold.first != null) .{ .step = entry.key } else null,
+                .member => return if (expandable) .{ .step = entry.key } else null,
                 .plain, .hidden => return null,
             }
         }
@@ -926,7 +930,7 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = entryPlan(entry);
-            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .step = entry.step };
+            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -1726,6 +1730,45 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
     }
 }
 
+test "grouped activities share a gutter and only rows with details can open" {
+    const protocol = @import("protocol.zig");
+    const Sink = struct {
+        document: *viewport.Sized(256, true),
+
+        pub fn feed(self: @This(), bytes: []const u8) !void {
+            try self.document.append(bytes);
+        }
+    };
+    var brief: viewport.Sized(256, true) = .{};
+    try brief.append(tool_fold.row_marker);
+    try View.toolResult(.{ .line = try protocol.ToolLine.plain("Open example.com"), .code = .succeeded, .sign = .finished, .publication_position = null }, Sink{ .document = &brief }, false);
+    try brief.prepare();
+    var expandable: viewport.Sized(256, true) = .{};
+    try expandable.append(tool_fold.heading_marker ++ "✓ Check local tools\n");
+    try expandable.prepare();
+
+    const layout: viewport.Layout = .{ .width = 28, .method = .unicode };
+    for ([_]bool{ false, true }) |reverse| {
+        var window: Window = .{};
+        const brief_entry: Entry = .{ .key = .{ .position = if (reverse) 2 else 1 }, .text = Text.fromDocument(&brief), .tight = true, .joins_group = true };
+        const expandable_entry: Entry = .{ .key = .{ .position = if (reverse) 1 else 2 }, .text = Text.fromDocument(&expandable), .tight = true, .joins_group = true };
+        try window.append(if (reverse) &.{ expandable_entry, brief_entry } else &.{ brief_entry, expandable_entry });
+        try window.toggleGroup(.{ .position = 1 });
+        _ = window.heights(layout);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var screen: TestScreen = .{};
+        try window.drawWith(.{ .first = 0 }, screen.window(layout.width, 4), false, .{}, .{}, .{}, arena.allocator());
+        var storage: [128]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, screen.row(if (reverse) 2 else 1, &storage), "    ✓ Open example.com"));
+        try testing.expect(std.mem.startsWith(u8, screen.row(if (reverse) 1 else 2, &storage), "  › ✓ Check local tools"));
+        const brief_index: usize = @intFromBool(reverse);
+        const with_details = 1 - brief_index;
+        try testing.expect(window.foldAt(.{ .offset = window.entries[brief_index].offset, .row = @intFromBool(brief_index == 0) }, .{}, layout) == null);
+        try testing.expectEqual(FoldHit{ .step = expandable_entry.key }, window.foldAt(.{ .offset = window.entries[with_details].offset, .row = @intFromBool(with_details == 0) }, .{}, layout).?);
+    }
+}
+
 test "feed_window tool steps fold to one group row and open to one row per step" {
     const fold = @import("tool_fold.zig");
     var read: viewport.Sized(256, true) = .{};
@@ -1743,9 +1786,9 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     // Seconds: the first step counts from the user row (110 - 100), the failed one 5s, the last 45s; the group 60s.
     const entries = [_]Entry{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
-        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&edit), .tight = true, .at = 160, .step = .ok },
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .joins_group = true },
+        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&edit), .tight = true, .at = 160, .joins_group = true },
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1832,9 +1875,9 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
     try edit.prepare();
     const entries = [_]Entry{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
-        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&edit), .tight = true, .at = 160, .step = .ok },
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .joins_group = true },
+        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&edit), .tight = true, .at = 160, .joins_group = true },
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1908,8 +1951,8 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         var window: Window = .{};
         try window.append(&.{
             .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-            .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-            .{ .key = edit_key, .text = edit, .tight = true, .at = 125, .step = .ok },
+            .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+            .{ .key = edit_key, .text = edit, .tight = true, .at = 125, .joins_group = true },
             .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
@@ -1966,8 +2009,8 @@ test "feed_window group fold key survives trimming the rows above it" {
     try build.prepare();
     const entries = [_]Entry{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .joins_group = true },
         .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     };
     var window: Window = .{};
@@ -2007,9 +2050,9 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
     try edit.prepare();
     const user: Entry = .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 };
     const steps = [_]Entry{
-        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
-        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
-        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&edit), .tight = true, .at = 160, .step = .ok },
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .joins_group = true },
+        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&edit), .tight = true, .at = 160, .joins_group = true },
     };
     const answer: Entry = .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 };
     const layout: viewport.Layout = .{ .width = 40, .method = .unicode };

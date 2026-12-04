@@ -76,11 +76,9 @@ The relaunch handoff is a cross-version contract: the departing binary writes it
 A valid handoff reenters through the startup owner `rui session resume` uses, and can trigger neither fresh-Session admission nor login.
 The handoff's `overview` field stays for compatibility and is emitted empty; `line` is kept so an incompatible old-client ending reads `Upgraded to <version>` rather than asking for another restart.
 Each eligible Host follows the [detached launch admission contract](host.md#detached-launch-admission), and the coordinator waits for process and runtime/Store lease retirement before starting the target.
-Only `host_start.spawn` constructs Host-child argv.
 Once accepted, a restart-all batch finishes even if the caller departs, and completes every target after the originating Host stops.
 The coordinator pins `self_executable` because Darwin's `std.process.executablePath` follows the launch path again on each call, usually the `~/.local/bin/rui` symlink that publication repoints.
 `runtime_directory` alone owns per-user runtime naming.
-Legacy flat `<hash>.sock` sockets are never removed.
 External historical installers have no serialization or no-downgrade guarantee.
 Retained executables keep running processes alive but do not guarantee rollback after Store migration.
 The `stable` branch is a compatibility pointer to the last successfully published release, not an integration branch.
@@ -88,7 +86,6 @@ Publication signs each release's SHA256SUMS with ML-DSA-87 ([release_signature.z
 The seed is held only by the `release` environment, which only `main` may deploy.
 [Issue #523](https://github.com/DivyanshGolyan/rui/issues/523) records the approved decision and unresolved conversion and relocation work; it does not authorize a new migration or reset policy.
 Development test Stores and configure captures are recreated for changed formats, not migrated; this does not authorize recreating user Stores.
-Pre-provider captures are not accepted or defaulted to Codex.
 
 #### Schema-change rules
 
@@ -146,7 +143,7 @@ Host availability takes priority over concurrent intake throughput.
 Excess classified requests receive their class-specific public busy response before content acquisition, so control and discovery progress without an unbudgeted socket or eviction of classified work.
 No descriptor-credit pool or future-owner reservation is introduced.
 
-Names, references and idempotency keys preserve exact text as specified in [admission terminology](admission.md#names-references-ids-and-idempotency-keys): no trimming, case folding, Unicode normalization or arbitrary whitelist.
+Names, references and idempotency keys preserve exact text as specified in [admission terminology](admission.md#names-references-ids-and-idempotency-keys): no trimming, case folding, Unicode normalization or filtering beyond each kind's documented grammar.
 The representation layer keeps those distinct scopes rather than treating all keys as one 128-byte class.
 Binding and content SHA-256 digests are domain-separated 32-byte values, not authentication.
 No generic identifier validator and no silent truncation.

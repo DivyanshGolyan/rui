@@ -19,8 +19,11 @@ inputs:
     description: Restore Zig's stock command driver before a cold release fetch
     default: 'false'
   compiled:
-    description: A verified same-run artifact supplies emitted executables and pinned package sources
+    description: Use the lightweight runner cache for verified same-run executables
     default: 'false'
+  packages-from-artifact:
+    description: A compiled handoff also includes pinned package sources
+    default: 'true'
   publish-maker:
     description: Seed the stock Zig command driver from a trusted maintenance runner
     default: 'false'
@@ -56,6 +59,7 @@ runs:
         check-part: ${{ inputs.cache-part || inputs.check-part }}
         cold: ${{ inputs.cold }}
         compiled: ${{ inputs.compiled }}
+        packages-from-artifact: ${{ inputs.packages-from-artifact }}
         publish-caches: ${{ inputs.publish-caches }}
     - uses: ./.github/actions/setup/zig
     - name: Point builds at the pinned compiler
@@ -84,7 +88,7 @@ runs:
     # read (tests/ci/cache_snapshot.py), so PRs restore one generation, not all.
     # Restat reads every manifest, so the mark must follow it.
     - name: Mark restored manifests unread for publication
-      if: ${{ inputs.cold != 'true' && inputs.compiled != 'true' && inputs.publish-caches == 'true' && inputs.check-part == 'compiled' && runner.os == 'Linux' }}
+      if: ${{ inputs.cold != 'true' && inputs.compiled != 'true' && inputs.publish-caches == 'true' && (inputs.check-part == 'compiled' || inputs.check-part == 'compiled-unit') && runner.os == 'Linux' && runner.arch == 'X64' }}
       shell: bash
       run: python3 -B tests/ci/cache_snapshot.py --mark
     - name: Select empty caches for scheduled acceptance
@@ -103,7 +107,7 @@ runs:
       with:
         publish: ${{ inputs.publish-maker }}
     - name: Fetch the existing pinned dependency graph
-      if: ${{ inputs.compiled != 'true' && (inputs.cold == 'true' || steps.caches.outputs.packages-hit != 'true') }}
+      if: ${{ (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && (inputs.cold == 'true' || steps.caches.outputs.packages-hit != 'true') }}
       shell: bash
       env:
         # GitHub-hosted archives come through the API, which anonymous load shedding spares.

@@ -16,6 +16,9 @@ module.exports = async function pruneCaches({github, context, core}) {
   candidates.sort((a, b) => b.created - a.created || b.cache.id - a.cache.id);
   const retained = new Set();
   const obsolete = [];
+  const compactedUnitTools = new Set(candidates
+    .filter(({cache, group}) => group === 'build/Linux-X64/compiled-unit' && cache.key.startsWith('rui-build-v5-'))
+    .map(({cache}) => toolIdentity(cache.key)));
   for (const {cache, pull, group} of candidates) {
     if (pull) {
       obsolete.push(cache);
@@ -26,6 +29,11 @@ module.exports = async function pruneCaches({github, context, core}) {
     // rolls out a runner image, jobs on either image restore only their own
     // identity.
     const tools = toolIdentity(cache.key);
+    if ((group === 'build/Linux-X64/compiled-unit' || group === 'partial/build/Linux-X64/compiled-unit')
+        && cache.key.startsWith('rui-build-v2-') && compactedUnitTools.has(tools)) {
+      obsolete.push(cache);
+      continue;
+    }
     const retentionGroup = tools === null ? group : `${group}@${tools}`;
     if (retained.has(retentionGroup)) obsolete.push(cache);
     retained.add(retentionGroup);
@@ -51,7 +59,7 @@ module.exports = async function pruneCaches({github, context, core}) {
 // The native tool identity that build and build-runner keys carry after the
 // compiler version (.github/actions/setup/caches/action.yml).
 function toolIdentity(key) {
-  const match = /^rui-(?:build-v[234]|runner-v2)-(?:Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-([a-f0-9]{64})-/.exec(key);
+  const match = /^rui-(?:build-v[2345]|runner-v2)-(?:Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-([a-f0-9]{64})-/.exec(key);
   return match ? match[1] : null;
 }
 
@@ -63,6 +71,9 @@ function mainGroup(key) {
   }
   if (/^rui-build-v4-Linux-X64-0\.17\.[0-9]+-[a-f0-9]{64}-compiled\.[a-f0-9]{64}-[a-f0-9]{64}$/.test(key)) {
     return 'build/Linux-X64/compiled';
+  }
+  if (/^rui-build-v5-Linux-X64-0\.17\.[0-9]+-[a-f0-9]{64}-compiled-unit\.[a-f0-9]{64}-[a-f0-9]{64}$/.test(key)) {
+    return 'build/Linux-X64/compiled-unit';
   }
   // macOS compiled moved to v3 when it began compiling every part in one producer; the
   // leftover v2 macOS snapshot maps to the same group through the reordered rule below.

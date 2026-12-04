@@ -12,21 +12,17 @@ Code and tests own admission and Session configuration; this file keeps only dec
 | Reference | Complete value that addresses an object. |
 | ID | Host-assigned identity of a durable object. |
 | Idempotency key | Identifies a submission across retries so its original committed answer can be recovered. It does not promise exactly-once external effects. |
-| Label | Never an address or model input; selects no work; two Sessions may share one. |
+| Label | Selects no work. |
 
 ### Naming and configuring a Session
 
 Possessing or guessing a Session ID grants no access.
-A Skills reload carrying a preset is refused `settings_on_reload`, as one carrying a setting is.
+A Skills reload carrying a preset is refused `preset_on_update` before the Store answers `settings_on_reload`, which still refuses one carrying a setting.
 A connection switch exists so a person can move a chat to another account (#2362).
 To use another wire format, create a new Session: V1 has no fork, history transfer or cross-provider handoff.
 `parent` is a Session ID relation, never a revisioned setting (D178).
 Message admission validates the command and immutable content without provider I/O; acceptance guarantees valid canonical Conversation input if later selected.
 No separate creation, reservation, attachment or must-be-new operation is selected.
-
-### Retrying a failed Session
-
-A configuration edit alone can leave the retry offer usable.
 
 ### Recovering a submission after a lost reply
 

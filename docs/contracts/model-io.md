@@ -18,6 +18,12 @@ MCP results:
 - Bash's confirmed local stop stays cancelled even when settlement races it.
 - An oversized or truncated answer keeps its raw JSON prefix as text, never interpreted as image parts, so it may contain base64.
 
+A named MCP server uses either loopback HTTP or one local stdio child shared by the Host.
+Stdio requires `server/discover` for MCP `2026-07-28`; there is no legacy fallback.
+Before starting a replacement, the Host reaps the old child and settles its outstanding requests.
+A complete final page received before exit can update the catalog; interrupted pagination leaves the saved catalog intact.
+Stopping a partially written call retires the connection. A definite reply already received takes precedence over stop, and Rui never replays an uncertain call.
+
 #### Agent identity and peer composition
 
 The address in each request derives from the originating Operation, so replacement Attempts, compaction and Host restart agree, and it stays apart from user instructions.
@@ -27,7 +33,6 @@ Shared instructions do not teach reaching other Sessions: the `start_agent` and 
 No identity tool, alternate CLI-path variable or bundled skill is required.
 
 `rui session start` and `rui session send` serve people and scripts; from a Session's Bash they send unsigned whatever `RUI_ADDRESS`, `RUI_STORE` or `RUI_SENDER_HANDLE` hold.
-A Session may message itself.
 The sender handle is private identity evidence, never model context or permission authority.
 The receiver uses the existing input boundaries; there is no inbox, callback or resident waiter for a future reply.
 
@@ -56,7 +61,6 @@ Provider caches and previous-response IDs are optional only when their loss perm
 User Messages have no token-admission quota and are never silently split or truncated.
 There is no separate compaction-attempt limit, aggregate Turn request allowance or whole-Turn deadline.
 
-Default trigger: the connection's provider trigger, capped at 90% of the selected catalog window and at 90% of the model's listed price step.
 Inspection's `context_estimate` is null unless the next call's purpose depends on it, and when shown it reaches the trigger exactly when a call admitted now compacts.
 No built-in instruction version is stored, so the pressure estimate cannot tell old wording after a binary upgrade.
 
@@ -84,8 +88,6 @@ Preparation is one shared owner across execution slots: resumable orchestration,
 History read for a view is held as plain heap values for the view's life; retention must preserve referenced versions through required recovery.
 Control publication is a hint: a lost or coalesced hint cannot delay cancellation past the next lifecycle service.
 An Action Attempt loses custody without a saved outcome only after dispatch is fenced or the Host is shutting down, so uncertain Actions come only from an earlier Host.
-
-TLS settings and trust loading live in `src/tls_client/`, so the Store does not depend on HTTP/2.
 
 - A request's scratch charge retires once its body is sent and the response started, since a refused stream may be resent before that.
 - A compaction transfer reserves its continuation workspace in its capture before launch; failure to reserve fails the capture before transfer.
@@ -139,18 +141,16 @@ Native same-model qualification exists for exact `gpt-6-luna` on Linux x86-64 an
 The model adapter owns Codex request grammar, output interpretation, managed-route headers and authentication policy; the shared transport owns the HTTP/2 Client and sealed bytes.
 Configuration and saved-result inspection need no credential.
 Live provider allowance-header availability and stderr delivery are unverified.
-Missing, malformed or conflicting allowance fields stay unavailable without refusing the stream, and an observation proves neither a current account nor usage availability.
-A signed-out connection keeps its reading until another request starts, since `host_info` reads no credentials.
+An observation proves neither a current account nor usage availability.
+A connection's reading survives requests under the same owner and clears when its owner changes.
 A failed usage read leaves the last reading and its age.
 Access tokens may be opaque: the pinned first-party login tests accept opaque tokens without `exp`, so mandatory `exp` would reject supported exchanges.
-Account IDs are opaque strings, not UUIDs.
 There is no JWT verification, JWKS/discovery or generic OAuth framework.
 
 Providers:
 
 - Offering the device-code route does not imply a request can succeed before sign-in.
 - Divyansh chose automatic omission on November 14, 2026, answering "yes, automatic" to automatic services from sign-ins and API keys versus none until explicit setup (#1461, under #1459); this supersedes the unresolved finding in #1452.
-- `--set` on `host start` does not materialize the automatic set.
 - Upgrade replay preserves the previously observed provider selection rather than re-evaluating against new defaults or credentials.
 - `codex` is one global account with no Session account binding.
 - The Host's one sign-in worker serves both ChatGPT sign-ins.

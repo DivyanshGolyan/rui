@@ -260,3 +260,12 @@ test "selected facts alone own capability effort context and help" {
     try writeEffortExceptions(&help.writer, &.{});
     try std.testing.expectEqualStrings("", help.written());
 }
+
+test "an unlisted model runs with the default context window and output limit" {
+    const listed: []const catalog.Entry = &.{.{ .id = "gpt-6-luna", .context_window = 123, .output_limit = 456, .efforts = .{}, .openai_listed = false }};
+    for ([_][]const catalog.Entry{ listed, &.{} }) |selected| {
+        try std.testing.expectEqual(product_defaults.unlisted_context_window, contextWindow(selected, "gpt-5.5"));
+        try std.testing.expectEqual(product_defaults.unlisted_output_limit, outputLimit(selected, "gpt-5.5"));
+    }
+    try std.testing.expectEqual(@as(u32, 456), outputLimit(listed, "gpt-6-luna"));
+}
