@@ -481,6 +481,15 @@ test "live /configure and /setup share the one-shot grammar" {
     try std.testing.expectError(error.DuplicateArgument, testParse(fresh_session, &.{ "--model", "m", "--model", "n" }, &storage));
 }
 
+test "bare rui refuses an initial positional operand" {
+    var storage: [256]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var refusal: Refusal = undefined;
+    if (fresh_session.parse(&.{"hello"}, fixed.allocator(), &refusal)) |_| return error.ExpectedRefusal else |_| {}
+    try std.testing.expectEqual(caller_error.Code.positional_unexpected, refusal.code);
+    try std.testing.expectEqualStrings("hello", refusal.token);
+}
+
 test "complete syntax still names the first missing requirement" {
     try std.testing.expectEqualStrings("session", (try expectMissing(.session_send, &.{})).?);
     try std.testing.expect(try expectMissing(.session_send, &.{ "--session", "a" }) == null);

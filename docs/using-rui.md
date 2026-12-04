@@ -70,6 +70,7 @@ When you exit, your shell's screen returns as it was, and conversation text does
 
 Scroll with PgUp, PgDn, the arrow keys or the mouse wheel.
 Keep scrolling up to read older conversation in the same feed.
+Rui loads rows needed for the visible feed and your scroll before fetching an optional title from the first message; it loads extra rows around the feed afterward.
 While you are scrolled up, `↓ N new` counts arriving rows; click it to return to the end.
 Esc or Ctrl-G returns to the latest messages, and from there to the overview.
 Ctrl-End, or End on an empty draft, returns to the latest messages and stays in the conversation.

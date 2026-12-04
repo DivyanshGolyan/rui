@@ -18,6 +18,12 @@ MCP results:
 - Bash's confirmed local stop stays cancelled even when settlement races it.
 - An oversized or truncated answer keeps its raw JSON prefix as text, never interpreted as image parts, so it may contain base64.
 
+A named MCP server uses either loopback HTTP or one local stdio child shared by the Host.
+Stdio requires `server/discover` for MCP `2026-07-28`; there is no legacy fallback.
+Before starting a replacement, the Host reaps the old child and settles its outstanding requests.
+A complete final page received before exit can update the catalog; interrupted pagination leaves the saved catalog intact.
+Stopping a partially written call retires the connection. A definite reply already received takes precedence over stop, and Rui never replays an uncertain call.
+
 #### Agent identity and peer composition
 
 The address in each request derives from the originating Operation, so replacement Attempts, compaction and Host restart agree, and it stays apart from user instructions.
@@ -27,7 +33,6 @@ Shared instructions do not teach reaching other Sessions: the `start_agent` and 
 No identity tool, alternate CLI-path variable or bundled skill is required.
 
 `rui session start` and `rui session send` serve people and scripts; from a Session's Bash they send unsigned whatever `RUI_ADDRESS`, `RUI_STORE` or `RUI_SENDER_HANDLE` hold.
-A Session may message itself.
 The sender handle is private identity evidence, never model context or permission authority.
 The receiver uses the existing input boundaries; there is no inbox, callback or resident waiter for a future reply.
 
