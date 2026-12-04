@@ -24,17 +24,6 @@ pub const Refresh = struct {
     cause: protocol.ModelRefreshCause = .none,
 };
 
-/// The one place a failed listing's error becomes what the person is told.
-fn causeOf(err: anyerror) protocol.ModelRefreshCause {
-    return switch (err) {
-        error.ListingTransportFailed, error.ListingUnavailable => .no_answer,
-        error.ListingUnauthorized => .unauthorized,
-        error.ListingNotFound => .not_found,
-        error.ListingRefused => .refused,
-        else => .unreadable,
-    };
-}
-
 /// Coalesce requests while a connection's discovery is queued or running.
 pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
     const name = selected orelse {
@@ -117,7 +106,7 @@ pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, b
         };
         if (self.refreshes.findMut(name)) |refresh| if (refresh.phase == .running) {
             refresh.phase = .failed;
-            refresh.cause = causeOf(err);
+            refresh.cause = @import("provider.zig").listingFailure(err);
         };
         return;
     };

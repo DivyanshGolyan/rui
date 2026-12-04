@@ -860,7 +860,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         const found = run.settings.providers.listed(kind) orelse continue;
         const served = found.served;
         const name = found.name;
-        listing_urls.set(kind, std.fmt.allocPrint(run.shared.allocator, "{s}/models", .{providers.responsesBase(served.endpoint).?}) catch |err| {
+        listing_urls.set(kind, served.modelListUrl(run.shared.allocator) catch |err| {
             if (run.shared.model_lists.request(name)) |_| {
                 if (run.shared.model_lists.startRefresh(name)) |generation|
                     run.shared.model_lists.publishGeneration(name, generation, err);
@@ -1516,17 +1516,11 @@ fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, er
 
 noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
     defer endListing(run, reactor, kind, work);
-    const stream = &reactor.finishedListing(kind).?.stream;
-    if (stream.end().?.cause != .complete) return listingFailed(run, kind, work.generation, error.ListingTransportFailed);
-    if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, switch (stream.status().?) {
-        401, 403 => error.ListingUnauthorized,
-        404 => error.ListingNotFound,
-        else => error.ListingRefused,
-    });
-    const body = work.response.?[0..@intCast(stream.responseLength())];
+    const fetch = reactor.finishedListing(kind).?;
+    const body = fetch.answer(work.response.?, kind == .catalog) catch |err| return listingFailed(run, kind, work.generation, err);
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
     if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, work.usage_account, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);
-    saveCatalogAnswer(run.shared.store, work, stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
+    saveCatalogAnswer(run.shared.store, work, fetch.stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
 }
 
 /// A usage read's windows are admitted exactly as a model call's usage headers are, under the epoch it was sent with.

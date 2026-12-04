@@ -76,6 +76,11 @@ input: app_input.State = .{},
 frames: u64 = 0,
 size: vxfw.Size = .{},
 
+pub fn deinit(self: *Self) void {
+    self.settings_page.closeConnectionEditor();
+    self.deinitClipboard();
+}
+
 pub fn deinitClipboard(self: *Self) void {
     self.clipboard.deinit(std.heap.page_allocator);
 }
@@ -231,6 +236,25 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.settings_page.refresh();
     self.closeMainPresentation();
     try self.navigate(ctx, .open_settings);
+}
+
+pub const ConnectionUpdate = union(enum) {
+    saved: ?@import("host_start.zig").SavedConnections,
+    detail: struct { request: AppSettings.DetailRequest, result: AppSettings.DetailRead },
+    checked: struct { ticket: u64, result: anyerror!AppSettings.DraftCheckOutcome },
+    edited: struct {
+        kind: std.meta.Tag(@import("host_start.zig").ConnectionChange),
+        result: @import("connection_edit_job.zig").Result,
+    },
+};
+
+pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
+    switch (update) {
+        .saved => |saved| self.settings_page.showSavedConnections(saved),
+        .detail => |detail| self.settings_page.connectionDetail(detail.request, detail.result),
+        .checked => |check| self.settings_page.connectionDraftChecked(check.ticket, check.result),
+        .edited => |edit| self.settings_page.connectionEdited(edit.kind, edit.result),
+    }
 }
 
 pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import("connection.zig").Name) !void {

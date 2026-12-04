@@ -43,6 +43,25 @@ pub const Connected = struct {
         record_path: [max_record_path_bytes]u8 = undefined,
         record_len: usize = 0,
         fixture: bool = false,
+
+        pub fn served(entry: *const Entry, policy: ?*const connection.Connection) Served {
+            return .{
+                .endpoint = entry.url[0..entry.url_len],
+                .credential = switch (entry.access) {
+                    .sign_in => |kind| switch (kind) {
+                        .plan => .{ .chatgpt_plan = .{ .path = entry.record_path[0..entry.record_len] } },
+                        .device => .{ .chatgpt_device = .{ .path = entry.record_path[0..entry.record_len], .refresh = if (entry.fixture) .synthetic else .issuer } },
+                    },
+                    .key => .{ .key_file = .{ .key = entry.key.slice(), .fixture = entry.fixture } },
+                    .none => .none,
+                },
+                .label = entry.label[0..entry.label_len],
+                .codec = entry.codec,
+                .web_search = entry.web_search,
+                .list = entry.list,
+                .policy = policy,
+            };
+        }
     };
 
     pub const SignInKind = connection.SignIn;
@@ -55,32 +74,42 @@ pub const Connected = struct {
         list: ?Listing = null,
     };
 
-    pub fn add(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, key: []const u8, fixture: bool) error{ServedFull}!*Entry {
-        if (self.len == self.entries.len) return error.ServedFull;
+    pub const Access = union(enum) {
+        key: []const u8,
+        sign_in: struct { kind: SignInKind, path: []const u8 },
+        none,
+    };
+
+    pub fn add(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, access: Access, fixture: bool) error{ ServedFull, InvalidCredentialPath }!void {
+        if (self.len == self.entries.len or presentation.label.len > connection.max_label_bytes or url.len > max_url_bytes) return error.ServedFull;
+        if (access == .sign_in and access.sign_in.path.len > max_record_path_bytes) return error.InvalidCredentialPath;
         const entry = &self.entries[self.len];
         entry.* = .{ .name = name, .codec = presentation.codec, .web_search = presentation.web_search, .list = presentation.list, .fixture = fixture };
-        if (presentation.label.len > connection.max_label_bytes or url.len > max_url_bytes) return error.ServedFull;
         @memcpy(entry.label[0..presentation.label.len], presentation.label);
         entry.label_len = presentation.label.len;
         @memcpy(entry.url[0..url.len], url);
         entry.url_len = url.len;
-        @memcpy(entry.key.bytes[0..key.len], key);
-        entry.key.len = key.len;
+        entry.access = switch (access) {
+            .key => |key| store: {
+                @memcpy(entry.key.bytes[0..key.len], key);
+                entry.key.len = key.len;
+                break :store .key;
+            },
+            .sign_in => |sign_in| store: {
+                @memcpy(entry.record_path[0..sign_in.path.len], sign_in.path);
+                entry.record_len = sign_in.path.len;
+                break :store .{ .sign_in = sign_in.kind };
+            },
+            .none => .none,
+        };
         self.len += 1;
-        return entry;
     }
 
-    pub fn addSignIn(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, kind: SignInKind, record_path: []const u8, fixture: bool) error{ ServedFull, InvalidCredentialPath }!void {
-        if (record_path.len > max_record_path_bytes) return error.InvalidCredentialPath;
-        const entry = try self.add(name, presentation, url, "", fixture);
-        entry.access = .{ .sign_in = kind };
-        @memcpy(entry.record_path[0..record_path.len], record_path);
-        entry.record_len = record_path.len;
-    }
-
-    pub fn addKeyless(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, fixture: bool) error{ServedFull}!void {
-        const entry = try self.add(name, presentation, url, "", fixture);
-        entry.access = .none;
+    pub fn served(self: *const Connected, policy: *const connection.Connection) ?Served {
+        for (self.entries[0..self.len]) |*entry| {
+            if (entry.name.eql(policy.name)) return entry.served(policy);
+        }
+        return null;
     }
 
     pub fn wipe(self: *Connected) void {
@@ -106,22 +135,7 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
                 break;
             }
         }
-        result.table.set(entry.name, .{
-            .endpoint = entry.url[0..entry.url_len],
-            .credential = switch (entry.access) {
-                .sign_in => |kind| switch (kind) {
-                    .plan => .{ .chatgpt_plan = .{ .path = entry.record_path[0..entry.record_len] } },
-                    .device => .{ .chatgpt_device = .{ .path = entry.record_path[0..entry.record_len], .refresh = if (entry.fixture) .synthetic else .issuer } },
-                },
-                .key => .{ .key_file = .{ .key = entry.key.slice(), .fixture = entry.fixture } },
-                .none => .none,
-            },
-            .label = entry.label[0..entry.label_len],
-            .codec = entry.codec,
-            .web_search = entry.web_search,
-            .list = entry.list,
-            .policy = policy,
-        }) catch unreachable;
+        result.table.set(entry.name, entry.served(policy)) catch unreachable;
     }
     inline for (std.enums.values(Provider)) |named| {
         if (connectedFind(connected, named)) {} else if (@field(settings.providers.entries, @tagName(named))) |*entry| {
@@ -396,6 +410,14 @@ pub const Served = struct {
     web_search: bool = false,
     list: ?Listing = null,
     policy: ?*const connection.Connection = null,
+
+    pub fn modelListUrl(self: Served, allocator: std.mem.Allocator) ![]u8 {
+        const base = responsesBase(self.endpoint) orelse if (self.policy) |configured|
+            std.mem.trimEnd(u8, configured.base_url, "/")
+        else
+            return error.ListingUnavailable;
+        return std.fmt.allocPrint(allocator, "{s}/models", .{base});
+    }
 
     /// Every header a request to this connection carries besides the codec's: the credential's, then the
     /// connection's own extras. Model calls and model listings both come through here.
@@ -847,8 +869,8 @@ test "fromSettings serves each key connection at its own URL with its own key, a
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
     var connected: Connected = .{};
     const presentation: Connected.Presentation = .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false, .list = .openai };
-    _ = try connected.add(connection.Name.parse("alpha").?, presentation, "https://alpha.example/v1/responses", "sk-alpha-key", false);
-    _ = try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/2", .web_search = false }, "https://beta.example/v1/responses", "sk-beta-key", false);
+    try connected.add(connection.Name.parse("alpha").?, presentation, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
+    try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/2", .web_search = false }, "https://beta.example/v1/responses", .{ .key = "sk-beta-key" }, false);
     defer connected.wipe();
     const served = fromSettings(&settings, &connected);
     try std.testing.expect(served.any() and served.serves(connection.Name.parse("alpha").?));
@@ -868,7 +890,7 @@ test "a keyless connected entry yields the none credential, which sends no heade
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
     var connected: Connected = .{};
     defer connected.wipe();
-    try connected.addKeyless(connection.Name.parse("gateway").?, .{ .label = "Gateway", .codec = .@"openai-responses/2", .web_search = false, .list = .openai }, "http://localhost:42069/v1/responses", false);
+    try connected.add(connection.Name.parse("gateway").?, .{ .label = "Gateway", .codec = .@"openai-responses/2", .web_search = false, .list = .openai }, "http://localhost:42069/v1/responses", .none, false);
     const served = fromSettings(&settings, &connected);
     const gateway = served.get(connection.Name.parse("gateway").?).?;
     try std.testing.expectEqual(@as(std.meta.Tag(Credential), .none), std.meta.activeTag(gateway.credential));
@@ -895,10 +917,10 @@ test "two named sign-ins serve their own records and routes, apart from a key co
     var connected: Connected = .{};
     defer connected.wipe();
     const presentation: Connected.Presentation = .{ .label = "Work", .codec = .@"openai-responses/3", .web_search = true, .list = .chatgpt_plan };
-    try connected.addSignIn(connection.Name.parse("work").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/work.json", false);
-    try connected.addSignIn(connection.Name.parse("personal").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/personal.json", false);
-    try connected.addSignIn(connection.Name.parse("device").?, .{ .label = "Device", .codec = .@"openai-responses/2", .web_search = false }, "https://chatgpt.example/backend-api/codex/responses", .device, "/records/device.json", true);
-    _ = try connected.add(connection.Name.parse("alpha").?, .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false }, "https://alpha.example/v1/responses", "sk-alpha-key", false);
+    try connected.add(connection.Name.parse("work").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .{ .sign_in = .{ .kind = .plan, .path = "/records/work.json" } }, false);
+    try connected.add(connection.Name.parse("personal").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/personal.json", false);
+    try connected.add(connection.Name.parse("device").?, .{ .label = "Device", .codec = .@"openai-responses/2", .web_search = false }, "https://chatgpt.example/backend-api/codex/responses", .device, "/records/device.json", true);
+    try connected.add(connection.Name.parse("alpha").?, .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
     const served = fromSettings(&settings, &connected);
     const table = served.served();
     try std.testing.expectEqual(protocol.Route.chatgpt_plan, table.route("work"));
@@ -916,8 +938,8 @@ test "a connection keeps its own facts under a built-in name, and a built-in ent
     settings.providers.entries.codex = .{ .credential_file = .{} };
     var connected: Connected = .{};
     defer connected.wipe();
-    _ = try connected.add(connection.Name.parse("openai").?, .{ .label = "Alpha", .codec = .@"openai-responses/3", .web_search = false }, "https://alpha.example/v1/responses", "sk-alpha-key", false);
-    _ = try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/1", .web_search = true }, "https://beta.example/v1/responses", "sk-beta-key", false);
+    try connected.add(connection.Name.parse("openai").?, .{ .label = "Alpha", .codec = .@"openai-responses/3", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
+    try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/1", .web_search = true }, "https://beta.example/v1/responses", .{ .key = "sk-beta-key" }, false);
     const served = fromSettings(&settings, &connected).served();
     try std.testing.expectEqual(provider_name.Codec.@"openai-responses/3", served.codecOf("openai").?);
     try std.testing.expect(!served.runsTool("openai", "web_search"));
@@ -938,7 +960,7 @@ test "the served set holds the longest connections list beside every built-in, a
         var names: [connection.max_list][4]u8 = undefined;
         for (0..connection.max_list) |index| {
             const name = if (replace_openai and index == 0) "openai" else std.fmt.bufPrint(&names[index], "c{d}", .{index}) catch unreachable;
-            _ = try connected.add(connection.Name.parse(name).?, .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false }, "https://alpha.example/v1/responses", "sk-alpha-key", false);
+            try connected.add(connection.Name.parse(name).?, .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
         }
         settings.providers.entries.codex.?.credential_file = .{};
         settings.providers.entries.chatgpt.?.credential_file = .{};
