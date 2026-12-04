@@ -38,19 +38,7 @@ fn restoreSignals(self: *Self, which: enum { all, keep_hangup }) void {
 }
 
 pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options) !void {
-    self.app.run(root, options) catch |err| if (!hungUp(err, self.app.tty.tty_writer.err)) return err;
-}
-
-fn hungUp(ended: anyerror, write: ?anyerror) bool {
-    return ended == error.WriteFailed and write != null and write.? == error.InputOutput;
-}
-
-test "a frame the closed terminal refused ends App as the end of input does; any other failure stays one" {
-    try std.testing.expect(hungUp(error.WriteFailed, error.InputOutput));
-    try std.testing.expect(!hungUp(error.WriteFailed, error.NoSpaceLeft));
-    try std.testing.expect(!hungUp(error.WriteFailed, null));
-    try std.testing.expect(!hungUp(error.OutOfMemory, error.InputOutput));
-    try std.testing.expect(!hungUp(error.InputOutput, null));
+    try self.app.run(root, options);
 }
 
 pub fn detached(store: []const u8, opened: ?[]const u8, action: ?u64) void {
