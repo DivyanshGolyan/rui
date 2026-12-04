@@ -10,8 +10,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).parent))
 from platform_boundary import (bind_sites, build_violations,  # noqa: E402
                                flag_violations, host_socket_unlink_violations, mac_path, pty_close_violations, python_sites,
-                               quic_violations, self_executable_violations, shell_sites, sites, typescript_sites,
-                               unlistened_binds, violations, zig_sites)
+                               quic_violations, scratch_sync_violations, self_executable_violations, shell_sites, sites,
+                               system_proxy_violations, typescript_sites, unlistened_binds, violations, zig_sites)
 import build_files  # noqa: E402
 from select_tests import select  # noqa: E402
 
@@ -313,6 +313,18 @@ class PlatformBoundaryTest(unittest.TestCase):
                          ["src/client.zig", "src/client.zig", "src/client.zig", "src/server.zig", "tests/integration/fixture.zig"])
         self.assertTrue(all("only src/host_endpoint.zig may unlink" in line for line in found), found)
 
+    def test_no_scratch_file_is_synced(self):
+        self.assertEqual(scratch_sync_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "named_scratch.zig").write_text("try file.sync(io);\n")
+            (root / "src" / "output_retention.zig").write_text(
+                '// fsync is not used here\nconst s = "F_FULLFSYNC";\n')
+            (root / "src" / "bash.zig").write_text("_ = std.c.fcntl(fd, F_FULLFSYNC);\n")
+            found = scratch_sync_violations(root)
+        self.assertEqual([line.split(":")[0] for line in found], ["src/named_scratch.zig", "src/bash.zig"])
+
     def test_build_inputs_name_no_http3_or_quic_dependency(self):
         self.assertEqual(quic_violations(), [])
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,6 +338,20 @@ class PlatformBoundaryTest(unittest.TestCase):
             (root / "build" / "unit.zig").write_text("// MsQuic\n")
             found = quic_violations(root)
         self.assertEqual([line.split(":")[0] for line in found], ["build.zig.zon", "build/unit.zig"], found)
+
+    def test_host_reads_no_system_proxy_configuration(self):
+        self.assertEqual(system_proxy_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "http.zig").write_text(
+                'const env = "https_proxy"; // SCDynamicStoreCopyProxies is not read here\n')
+            self.assertEqual(system_proxy_violations(root), [])
+            (root / "src" / "http.zig").write_text("const p = SCDynamicStoreCopyProxies(store);\n")
+            (root / "src" / "proxy.zig").write_text('const url = "http://x/wpad.dat";\nconst c = WinHttpGetIEProxyConfigForCurrentUser;\n')
+            found = system_proxy_violations(root)
+        self.assertEqual([line.split(":")[0] for line in found],
+                         ["src/http.zig", "src/proxy.zig", "src/proxy.zig"], found)
 
     def test_sites_outside_mac_paths_are_violations(self):
         self.assertEqual(violations({}), [])

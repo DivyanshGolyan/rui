@@ -12,7 +12,6 @@ Scanning the full custody array is an algorithm choice, not a ban on bounded ind
 Cross-Session winner order is not public.
 Approval, retry and restart preserve identity, authorization, deadlines and allowance, not scheduling rank.
 Discovery uses bounded storage queries, not per-Session resident tasks, and needs no SQLite watcher.
-Within a kind, try the oldest eligible identity first.
 A circular pointer that forgets skipped kinds does not satisfy the four-kind preference order.
 
 An eligible candidate is eventually admitted under sustained competition, given a healthy continuing Host, satisfied prerequisites, recurring matching capacity and finite effects that retire.
@@ -31,7 +30,6 @@ Any index or hint needs an owner, population bound, failure behavior and release
 At fixed capacity and live-exchange population, retained orchestration memory and open handles do not grow with durable history or payload item count.
 Large values travel through bounded windows, owned scratch stages or a read-only map of their capture's page cache, never a payload-sized copy.
 Dormant Sessions and terminal Turns retain no resident graph, worker, socket or credit.
-An open overview holds the Store's rows in the client process, not the Host.
 This is not a ban on allocation after startup; library and transport allocations are bounded separately.
 
 Release need not lower RSS immediately.
@@ -65,9 +63,8 @@ The [small Host memory trial](../../research/memory-trial/README.md) is a collec
 File roles may overlap; they derive accounting, not file quotas.
 Eviction takes the oldest eligible retained files, not LRU, a background expiry service or a per-tool pool.
 
-No scratch file is fsynced.
 Scratch never decides recovery and restart removes it, so a sync adds no crash durability, and on the execution loop it would stall every agent (a 200 MB Bash capture's fsync took about 250 ms, #2084).
-Durability lives in the Store.
+Durability lives in the Store, not in scratch files.
 
 Metadata ranges and Store imports address the decoded source; rejection offsets stay in the raw capture.
 Random metadata reads and terminal-item agreement outlive individual events, so a one-event buffer cannot replace the decoded validation file.
@@ -80,7 +77,6 @@ Logical bytes do not model block rounding, cache or compression, and reserve no 
 
 ##### Retained output and its queue
 
-Published spillover is an ordinary absolute path.
 External additions, links and external readers after removal are outside the allowance, and unknown readers neither pin FIFO eligibility nor require a registry.
 Optional retained files hold neither execution credits nor per-file handles.
 
@@ -135,7 +131,6 @@ Startup limit fit is verified only on native Linux and macOS; cross-compilation 
 Original result and release deadlines use one deadline per population, forwarded through reads and global release: a clean reply at or after the deadline fails, and held cleanup must refuse through the deadline.
 The repeat-work footprint measurement is not the Go repeat-work profile.
 Name resolution itself is not raced (RFC 8305 section 3).
-The Host reads no proxy auto-configuration or system proxy settings.
 
 #### Scratch and cleanup
 
