@@ -26,6 +26,7 @@ const idempotency_key = @import("idempotency_key.zig");
 const message_observation = @import("message_observation.zig");
 const conversation_read = @import("conversation_read.zig");
 const session_list = @import("session_list.zig");
+const session_search = @import("session_search.zig");
 const activity_read = @import("activity_read.zig");
 const activity_facts = @import("activity_facts.zig");
 
@@ -233,6 +234,7 @@ pub const Kind = enum {
     read_action_arguments,
     inspect_session,
     list_sessions,
+    session_search,
     activity_page,
     activity_search,
     activity_content,
@@ -834,6 +836,7 @@ fn RequestOf(comptime Custody: type) type {
         read_action_arguments: ReadActionArguments,
         inspect_session: InspectSession,
         list_sessions: ListSessions,
+        session_search: struct { store: Bounded(max_store_bytes) = .{}, request: session_search.Request = undefined },
         activity_page: ActivityPage,
         activity_search: ActivitySearch,
         activity_content: ReadActivityContent,
@@ -855,7 +858,7 @@ fn RequestOf(comptime Custody: type) type {
                 .configure => |*command| try command.removeTemporaryContent(io),
                 .message => |*command| try command.removeTemporaryContent(io),
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
-                .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
+                .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
             }
         }
 
@@ -1021,6 +1024,10 @@ fn ParserOf(comptime Custody: type) type {
                 .list_sessions => {
                     out.* = .{ .list_sessions = .{ .store = store } };
                     try self.parseListSessions(&out.list_sessions, &members);
+                },
+                .session_search => {
+                    out.* = .{ .session_search = .{ .store = store } };
+                    try self.parseSessionSearch(&out.session_search.request, &members);
                 },
                 .activity_search => {
                     out.* = .{ .activity_search = .{ .store = store } };
@@ -1790,6 +1797,44 @@ fn ParserOf(comptime Custody: type) type {
             try out.validate();
         }
 
+        fn parseSessionSearch(self: *Parser, out: *session_search.Request, members: *Members) !void {
+            const Field = enum { query, cursor, kinds, archive, limit };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            var start: session_search.Start = .{ .query = .{} };
+            var cursor: session_search.Cursor = .{};
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .query => try self.readSmallString(&start.query),
+                .cursor => try self.readSmallString(&cursor),
+                .archive => {
+                    var text: Bounded(16) = .{};
+                    try self.readSmallString(&text);
+                    start.archive = std.meta.stringToEnum(session_search.Archive, text.slice()) orelse return error.InvalidQuery;
+                },
+                .limit => start.limit = std.math.cast(u8, try self.readCanonicalU64()) orelse return error.InvalidCursor,
+                .kinds => {
+                    try self.expectByte('[');
+                    start.kinds = .empty;
+                    if (!try self.consumeIf(']')) while (true) {
+                        var name: Bounded(16) = .{};
+                        try self.readSmallString(&name);
+                        const kind = std.meta.stringToEnum(session_search.Kind, name.slice()) orelse return error.InvalidQuery;
+                        if (start.kinds.contains(kind)) return error.InvalidJsonShape;
+                        start.kinds.insert(kind);
+                        if (try self.consumeIf(']')) break;
+                        try self.expectByte(',');
+                    };
+                },
+            };
+            if (seen.contains(.cursor)) {
+                if (seen.count() != 1 or cursor.len == 0) return error.InvalidCursor;
+                out.* = .{ .continue_from = cursor };
+            } else {
+                if (!seen.contains(.query) or start.query.len == 0) return error.InvalidQuery;
+                if (start.limit == 0 or start.limit > session_search.max_hits or start.kinds.count() == 0) return error.InvalidQuery;
+                out.* = .{ .start = start };
+            }
+        }
+
         fn parseActivityPage(self: *Parser, out: *ActivityPage, members: *Members) !void {
             const Field = enum { session, end, position, ordinal, direction, kinds, limit, since };
             var seen: std.enums.EnumSet(Field) = .empty;
@@ -2401,6 +2446,16 @@ pub const read_action_request = struct {
 
 pub const read_action_arguments_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"read_action_arguments\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"}" };
 pub const read_action_call_id_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"read_action_call_id\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"}" };
+pub const session_search_request = struct {
+    pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"session_search\",\"store\":", store_hole };
+    pub const query = .{ ",\"query\":", Hole{ .string = session_search.max_query_bytes } };
+    pub const kinds = .{ ",\"kinds\":", Hole{ .tag_set = session_search.Kind } };
+    pub const archive = .{ ",\"archive\":\"", Hole{ .tag = session_search.Archive }, "\"" };
+    pub const limit = .{ ",\"limit\":\"", Hole.decimal, "\"" };
+    pub const start = query ++ kinds ++ archive ++ limit ++ .{"}"};
+    pub const continuation = .{ ",\"cursor\":", Hole{ .string = session_search.max_cursor_bytes }, "}" };
+    pub const all = head ++ start;
+};
 pub const activity_search_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"activity_search\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"query\":", Hole{ .string = 256 } };
     pub const kinds = .{ ",\"kinds\":", Hole{ .tag_set = ActivityItem.Kind } };
@@ -2600,7 +2655,8 @@ pub const max_read_action_arguments_request_bytes = shapeBytes(read_action_argum
 pub const max_read_action_call_id_request_bytes = shapeBytes(read_action_call_id_request);
 pub const max_activity_page_request_bytes = shapeBytes(activity_page_request.all);
 pub const max_activity_content_request_bytes = shapeBytes(activity_content_request.all);
-pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, maxShapeBytes(.{
+pub const max_session_search_request_bytes = maxShapeBytes(.{ session_search_request.all, session_search_request.head ++ session_search_request.continuation });
+pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, max_session_search_request_bytes, maxShapeBytes(.{
     observe_command_request.all,  host_info_request,                 host_stop_request,
     host_drain_request,           host_pause_request,                read_result_request,
     list_sessions_request.all,    read_action_request.all,           read_action_arguments_request,
@@ -4222,5 +4278,34 @@ test "model list refresh and observation require unambiguous selectors" {
         var source: MetadataSource = .{ .input = json };
         var parser = Tested.Parser{ .source = &source };
         if (case.failure) |err| try std.testing.expectError(err, parseForTest(&parser)) else _ = try parseForTest(&parser);
+    }
+}
+
+test "session search accepts a start or a cursor without mixing them" {
+    const cases = [_]struct { suffix: []const u8, failure: ?anyerror = null }{
+        .{ .suffix = ",\"limit\":\"3\",\"kinds\":[\"call\",\"user\"],\"query\":\"parser\"}" },
+        .{ .suffix = ",\"cursor\":\"opaque\"}" },
+        .{ .suffix = ",\"cursor\":\"opaque\",\"query\":\"parser\"}", .failure = error.InvalidCursor },
+        .{ .suffix = ",\"query\":\"parser\",\"limit\":\"0\"}", .failure = error.InvalidQuery },
+        .{ .suffix = ",\"query\":\"parser\",\"kinds\":[]}", .failure = error.InvalidQuery },
+        .{ .suffix = ",\"query\":\"parser\",\"kinds\":[\"user\",\"user\"]}", .failure = error.InvalidJsonShape },
+        .{ .suffix = ",\"query\":\"\"}", .failure = error.InvalidQuery },
+    };
+    for (cases) |case| {
+        var text: [1024]u8 = undefined;
+        const json = try std.fmt.bufPrint(&text, "{{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"session_search\",\"store\":\"s\"{s}", .{case.suffix});
+        var source: MetadataSource = .{ .input = json };
+        var parser = Tested.Parser{ .source = &source };
+        if (case.failure) |failure| try std.testing.expectError(failure, parseForTest(&parser)) else {
+            const request = (try parseForTest(&parser)).session_search.request;
+            switch (request) {
+                .start => |start| {
+                    try std.testing.expectEqualStrings("parser", start.query.slice());
+                    try std.testing.expect(start.kinds.eql(.initMany(&.{ .user, .call })));
+                    try std.testing.expectEqual(@as(u8, 3), start.limit);
+                },
+                .continue_from => |cursor| try std.testing.expectEqualStrings("opaque", cursor.slice()),
+            }
+        }
     }
 }

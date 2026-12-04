@@ -1077,6 +1077,40 @@ pub const Store = struct {
         return .read;
     }
 
+    pub fn registerCorpusPublication(self: *Store, session: []const u8, position: u64, search_kind: @import("../session_search.zig").Kind) !void {
+        if (self.engine != .sqlite) return;
+        try self.engine.sqlite.registerCorpusPublication(session, position, search_kind);
+    }
+
+    pub fn catchUpCorpus(self: *Store) !bool {
+        if (self.engine != .sqlite) return false;
+        return self.queue().run(catchUpCorpusHeld, .{self});
+    }
+
+    fn catchUpCorpusHeld(self: *Store) !bool {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, self.engine.sqlite.catchUpCorpus(&access, reads_domain.ItemRead.visitCorpus));
+    }
+
+    pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
+        return self.queue().run(searchSessionsHeld, .{ self, request, out });
+    }
+
+    fn searchSessionsHeld(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
+        if (self.engine != .sqlite) {
+            out.reset(.unsupported);
+            return;
+        }
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.corpus_search, self.engine.sqlite.searchCorpus(&access, reads_domain.ItemRead.visitCorpus, request, out));
+    }
+
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
         return self.queue().run(searchActivityHeld, .{ self, request, out });
     }
@@ -2112,6 +2146,7 @@ fn destroyRing(ring: *change_ring.Ring) void {
 pub const Ordinary = struct {
     pub const none = error{};
     const page = error{ SessionNotFound, InvalidCursor };
+    const corpus_search = error{ InvalidQuery, InvalidCursor };
     const content = error{ContentNotFound};
     const activity_content = content || error{ContentIsParts};
     const public_parts = error{ ContentNotFound, ContentIsText };

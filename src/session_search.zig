@@ -1,0 +1,69 @@
+//! Host corpus search requests and exact public Activity hits.
+const std = @import("std");
+const Bounded = @import("bounded.zig").Bounded;
+const session_id = @import("session_id.zig");
+
+pub const max_query_bytes = 256;
+pub const max_cursor_bytes = 512;
+pub const max_hits = 16;
+pub const max_snippet_bytes = 160;
+pub const max_terms = 8;
+
+pub const Kind = enum { user, assistant, call };
+pub const Kinds = std.enums.EnumSet(Kind);
+pub const Archive = enum { all, active, archived };
+pub const Query = Bounded(max_query_bytes);
+pub const Cursor = Bounded(max_cursor_bytes);
+
+pub const Request = union(enum) {
+    start: Start,
+    continue_from: Cursor,
+};
+
+pub const Start = struct {
+    query: Query,
+    kinds: Kinds = .full,
+    archive: Archive = .all,
+    limit: u8 = max_hits,
+};
+
+pub const Field = enum { text, name, description };
+
+pub const Highlight = struct {
+    offset: u16,
+    length: u16,
+};
+
+pub const Witness = struct {
+    field: Field,
+    part: ?u32 = null,
+    byte_offset: u64,
+    snippet: Bounded(max_snippet_bytes),
+    highlights: [1]Highlight,
+};
+
+pub const Hit = struct {
+    session: Bounded(session_id.bytes),
+    position: u64,
+    ordinal: u64,
+    kind: Kind,
+    session_label: ?Bounded(@import("tool_presentation.zig").max_label_bytes),
+    archived: bool,
+    witnesses: [max_terms]Witness,
+    witness_count: u8,
+};
+
+pub const Page = struct {
+    status: enum { ready, building, restart, unsupported },
+    hits: [max_hits]Hit,
+    count: u8,
+    next: ?Cursor,
+    catching_up: bool,
+
+    pub fn reset(self: *Page, status: @FieldType(Page, "status")) void {
+        self.status = status;
+        self.count = 0;
+        self.next = null;
+        self.catching_up = false;
+    }
+};

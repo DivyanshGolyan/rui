@@ -120,6 +120,12 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.write(S, args);
         }
 
+        pub fn registerCorpusPublication(r: *Self, session: []const u8, position: u64, search_kind: @import("../session_search.zig").Kind) !void {
+            transacts("registers search publications");
+            const writer = &r.get().writer;
+            if (writer.transactionOpen()) try writer.store.registerCorpusPublication(session, position, search_kind);
+        }
+
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {
             transacts("changes obligations");
             r.get().writer.obligationsChanged(head);
