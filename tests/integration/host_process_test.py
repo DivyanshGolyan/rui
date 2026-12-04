@@ -77,7 +77,8 @@ def assert_reaped(source, description, *, timeout=0.2, required_fields=None, obs
 
 
 def prove_wait_deadline():
-    """wait_for publishes only evidence that returned inside the budget, whether the budget is a timeout or a deadline."""
+    """An explicit deadline is a claim: only evidence returned before it counts. A timeout only bounds polling:
+    a ready result from an observation that started inside it counts, however late it returns."""
     for budget, deadline in (({}, 8), ({"timeout": 0.5}, 0.5), ({"deadline": 1}, 1)):
         for returned in (deadline - 0.001, deadline, deadline + 0.2):
             for ready in (True, False):
@@ -95,11 +96,12 @@ def prove_wait_deadline():
                 try:
                     value = wait_for(observe, "late evidence", clock=clock, ready=lambda found: found["ready"], **budget)
                 except host_process.WaitTimeout as error:
-                    assert not (ready and returned < deadline), case
+                    assert not (ready and (returned < deadline or "deadline" not in budget)), case
                     assert str(error) == f"timed out waiting for late evidence; last observed {observed[-1]!r}", (case, error)
                 else:
-                    assert ready and returned < deadline and value == {"ready": True, "at": returned}, (case, value)
-    print("wait_for deadline: ready evidence returned inside a timeout or deadline is kept; at or after it, refused with the last observation")
+                    assert ready and (returned < deadline or "deadline" not in budget), (case, value)
+                    assert value == {"ready": True, "at": returned}, (case, value)
+    print("wait_for budgets: a deadline refuses ready evidence returned at or after it; a timeout keeps a late ready result")
 
 
 def prove_wait_hooks():
