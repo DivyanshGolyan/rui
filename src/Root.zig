@@ -309,11 +309,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     };
     const key = if (routed == .key_press) routed.key_press else null;
     var input_facts = self.facts(key);
-    if (routed == .mouse and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
-        if (self.sidebar.geometry().regionAt(routed.mouse) == .divider) {
-            if (self.input.layer != .main or input_facts.frame.modal or self.input.pasting) ctx.consumeEvent();
-            return;
-        }
+    if (routed == .mouse and input.mouse != .divider_press and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
         for (self.focus_frame.slice(), 0..) |target, i| if (self.focus_rects[i]) |rect| {
             if (routed.mouse.row >= rect.row and routed.mouse.row < rect.row + rect.height and routed.mouse.col >= rect.col and routed.mouse.col < rect.col + rect.width) {
                 if (target == .settings_row) {
@@ -335,7 +331,7 @@ fn mouseInput(self: *const Self, mouse: vaxis.Mouse) app_input.Input.Mouse {
     if (mouse.type != .press or mouse.button != .left or mouse.mods.alt or mouse.row < 0 or mouse.col < 0 or mouse.row >= self.size.height or mouse.col >= self.size.width) return .click;
     if (self.sidebar.geometry().regionAt(mouse)) |region| return switch (region) {
         .lhs => .list_click,
-        .divider => .click,
+        .divider => .divider_press,
         .rhs => .chat_click,
     };
     return if (self.chooseLayout().pane == .overview) .list_click else .chat_click;
@@ -551,7 +547,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const child = if (layout.split) split: {
         self.sidebar.lhs = self.list;
         self.sidebar.rhs = pane;
-        self.sidebar.draggable = !covering and !self.input.pasting and !self.facts(null).frame.modal;
+        self.sidebar.draggable = app_input.sidebarResizeAllowed(self.input, self.facts(null));
         self.sidebar.divider = if (self.settings_page.backend != null) " " else "│";
         self.sidebar.style = if (self.settings_page.backend != null) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
         const surface = try self.sidebar.widget().draw(ctx);
@@ -1677,7 +1673,13 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
     root.input.area = .list;
     const press: vaxis.Mouse = .{ .row = 10, .col = list_width, .button = .left, .type = .press, .mods = .{} };
-    try @import("testing/app_events.zig").mouse(&ctx, frame, press);
+    const mouse = @import("testing/app_events.zig").mouse;
+    root.input.pasting = true;
+    try mouse(&ctx, frame, press);
+    try std.testing.expect(ctx.consume_event);
+    root.input.pasting = false;
+    try mouse(&ctx, frame, press);
+    try std.testing.expect(!ctx.consume_event);
     try std.testing.expect(root.input.listFocused());
     ctx.mouse_grabbed = true;
     try divider.surface.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 10, .col = 30, .button = .left, .type = .drag, .mods = .{} } });
