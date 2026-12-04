@@ -4714,13 +4714,9 @@
     {
       "name": "settings-connections-editor",
       "note": "The custom endpoint editor shows the stable route ID, endpoint and supported authentication without a search or candidate test.",
-      "open": "overview",
+      "open": "Fix retry deadline",
       "steps": [
-        {"wait": "Chats  Archived"},
-        {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["Esc"]},
-        {"gone": "What shall we work on?"},
-        {"keys": ["End", "Enter"]},
+        {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
@@ -4728,18 +4724,15 @@
         {"text": "a"},
         {"wait": "Add custom endpoint"}
       ],
-      "expect": ["Route ID", "Base URL", "No credentials", "Save connection"]
+      "expect": ["Route ID", "Base URL", "No credentials", "Save connection"],
+      "absent": ["Search connections", "Test connection"]
     },
     {
       "name": "settings-connections-saved",
       "note": "Saving a keyless endpoint adds its own pending row while leaving the running Host and its original connection in place.",
-      "open": "overview",
+      "open": "Fix retry deadline",
       "steps": [
-        {"wait": "Chats  Archived"},
-        {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["Esc"]},
-        {"gone": "What shall we work on?"},
-        {"keys": ["End", "Enter"]},
+        {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
@@ -4760,13 +4753,9 @@
     {
       "name": "settings-connections-edit",
       "note": "Edit prefills the saved endpoint and keeps the credential by default while the stable route ID remains visible.",
-      "open": "overview",
+      "open": "Fix retry deadline",
       "steps": [
-        {"wait": "Chats  Archived"},
-        {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["Esc"]},
-        {"gone": "What shall we work on?"},
-        {"keys": ["End", "Enter"]},
+        {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
@@ -4782,13 +4771,9 @@
     {
       "name": "settings-connections-remove",
       "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
-      "open": "overview",
+      "open": "Fix retry deadline",
       "steps": [
-        {"wait": "Chats  Archived"},
-        {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["Esc"]},
-        {"gone": "What shall we work on?"},
-        {"keys": ["End", "Enter"]},
+        {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
@@ -4810,13 +4795,9 @@
     {
       "name": "settings-connections-removed",
       "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
-      "open": "overview",
+      "open": "Fix retry deadline",
       "steps": [
-        {"wait": "Chats  Archived"},
-        {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["Esc"]},
-        {"gone": "What shall we work on?"},
-        {"keys": ["End", "Enter"]},
+        {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "no usage limits to show"},
