@@ -307,6 +307,39 @@ pub const ReadSpec = struct {
 };
 pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect };
 
+// Shadow a candidate invalidation rule while the full production projection still runs.
+pub fn changesObligationInputs(comptime S: type) bool {
+    if (!@hasDecl(S, "made_from") or @TypeOf(S.made_from) != WriteSpec) return false;
+    const statement = (comptime parse(S.made_from.sql)).accepted.statement;
+    const table = switch (statement) {
+        .insert => |insert| insert.table,
+        .update => |update| update.table,
+        .delete => |delete| delete.table,
+        .select => unreachable,
+    };
+    const projected_fields = .{
+        .session = .{ "session_ref", "parent_ref" },
+        .session_admission = .{ "session_ref", "admission_id", "turn_id", "admitted_at" },
+        .turn = .{ "turn_id", "session_ref", "first_admission_id", "outcome_code" },
+        .session_stop = .{ "session_ref", "admission_cutoff" },
+        .session_forward = .{ "target_ref", "child_ref", "kind", "source_id", "position", "message_delivered" },
+        .action_operation = .{ "action_id", "parent_operation_id" },
+        .model_operation = .{ "operation_id", "turn_id" },
+    };
+    inline for (@typeInfo(@TypeOf(projected_fields)).@"struct".field_names) |name| {
+        if (std.mem.eql(u8, table, name)) {
+            if (statement != .update) return true;
+            inline for (@field(projected_fields, name)) |column| {
+                for (statement.update.assigned) |assigned| {
+                    if (std.mem.eql(u8, assigned, column)) return true;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
 pub fn Read(comptime spec: ReadSpec) type {
     return ReadFrom(statement_table, spec);
 }

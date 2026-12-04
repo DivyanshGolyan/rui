@@ -47,6 +47,10 @@ const projection_sql = path_sql[0 .. path_sql.len - 1] ++ "," ++
 const Ref = Bounded(session_id.bytes);
 const Args = struct { one: Ref, two: Ref, three: Ref, four: Ref };
 const update = rsql.ObligationProjection(.{ .sql = projection_sql, .Args = Args });
+pub fn writesProjection(comptime Statement: type) bool {
+    return Statement == update;
+}
+
 const ancestors = rsql.Read(.{
     .sql = path_sql ++ "SELECT s.session_ref,s.workspace_key,s.next_position FROM session s JOIN obligation_path p ON p.session_ref=s.session_ref",
     .Args = Args,
