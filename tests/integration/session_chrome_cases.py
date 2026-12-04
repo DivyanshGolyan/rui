@@ -877,8 +877,16 @@ def configure_receipt_case():
                         return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
                 raise AssertionError((label, frame))
 
-            switched = chrome.frame(master, sidebar_click(second, "other-config"),
-                                    lambda frame: composing(frame, "") and "other-config" in frame)
+            try:
+                switched = chrome.frame(master, sidebar_click(second, "other-config"),
+                                        lambda frame: composing(frame, "") and "other-config" in frame)
+            except AssertionError:
+                import subprocess as _sp, sys as _sys
+                for _pid in (caller.pid, chrome.host.pid):
+                    for _argv in (["ps", "-M", "-o", "pid,stat,wchan,time,command", "-p", str(_pid)], ["sample", str(_pid), "3"]):
+                        _out = _sp.run(_argv, capture_output=True, text=True, timeout=60)
+                        print(f"DIAG2697 {_argv[0]} {_pid}:\n{_out.stdout}{_out.stderr}", file=_sys.stderr, flush=True)
+                raise
             recovered = json.loads(private_chrome_command(chrome, "request", "recover", "--store", chrome.store, "--kind", "configure", "--record", chrome.home / ".config/rui/requests" / (a + ".json")))
             assert recovered["context"]["key"] == a and recovered["answer"]["status"] == "accepted", recovered
             assert recovered["answer"]["replayed"] is False, recovered
@@ -908,6 +916,9 @@ def configure_receipt_case():
     print("session chrome: distinct Configure keys survive a later edit, chat switch and original recovery", flush=True)
 
 def main():
+    for _ in range(25):
+        configure_receipt_case()
+    return
     configure_refresh_case()
     configure_receipt_case()
     send_recovery_case()

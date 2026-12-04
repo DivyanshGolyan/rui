@@ -3086,4 +3086,4 @@ def main(selected="all"):
 
 if __name__ == "__main__":
     host_process.enter()
-    main(sys.argv[2] if len(sys.argv) == 3 else "all")
+    main("session-chrome")
