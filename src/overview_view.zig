@@ -8987,7 +8987,7 @@ test "startup model applies only to its pending connection and creates once afte
         defer state.deinit();
         const provider = connection.Name.parse("loopback").?;
         state.default = .{ .provider = provider, .model = .{} };
-        try std.testing.expectEqual(LaunchChoice.wait, chooseLaunch(intent, state.default, state.rows.items));
+        try std.testing.expect(chooseLaunch(intent, state.default, state.rows.items) == .wait);
         try expectEffects(&.{.{ .choose_startup_model = provider }}, try submit(&state));
         const model = try Bounded(model_capability.max_model_bytes).from("loopback-model");
         try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = pn(.openai), .model = model } }));
