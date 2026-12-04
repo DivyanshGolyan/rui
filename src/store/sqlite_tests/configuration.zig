@@ -89,7 +89,8 @@ test "a failed instruction revision write commits neither the revision nor its i
     defer tmp.cleanup();
     var session: protocol.Bounded(protocol.max_session_bytes) = .{};
     var revision: u64 = 0;
-    var instructions: u64 = 0;
+    var instructions_length: u64 = 0;
+    var instructions_digest: [32]u8 = @splat(0);
     {
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
@@ -98,8 +99,10 @@ test "a failed instruction revision write commits neither the revision nor its i
         var create = try completeConfiguration("instruction-atomic-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.2-astra");
         create.configuration.instructions = try testingBytesContent(&tmp, "instruction-atomic-create-text", "Be brief.");
         session = (try storage.configure(&create, .{})).accepted.session;
-        revision = (try storage.inspectSessionForTesting(session.slice())).revision;
-        instructions = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
+        const observed = try storage.inspectSessionForTesting(session.slice());
+        revision = observed.revision;
+        instructions_length = observed.instructions.length;
+        instructions_digest = observed.instructions.digest;
         try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER fail_instruction_revision BEFORE INSERT ON main.session_revision WHEN NEW.revision>1 AND NEW.instructions_updated=1 BEGIN SELECT RAISE(ABORT,'injected'); END");
         var update: wire_request.ConfigureCommand = .{};
         try update.key.set("instruction-atomic-update");
@@ -111,8 +114,10 @@ test "a failed instruction revision write commits neither the revision nor its i
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        try std.testing.expectEqual(revision, (try storage.inspectSessionForTesting(session.slice())).revision);
-        try std.testing.expectEqual(instructions, try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()}));
+        const after = try storage.inspectSessionForTesting(session.slice());
+        try std.testing.expectEqual(revision, after.revision);
+        try std.testing.expectEqual(instructions_length, after.instructions.length);
+        try std.testing.expectEqualSlices(u8, &instructions_digest, &after.instructions.digest);
         try std.testing.expect((try store_testing.observeCommandForTesting(&storage, "instruction-atomic-update")).status == .absent);
     }
 }

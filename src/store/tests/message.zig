@@ -487,6 +487,16 @@ test "refused creation and addressed sends keep their command identity and repla
     }.run);
 }
 
+fn expectOfferedToolNames(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, names: []const []const u8) !void {
+    const bytes = try shared_fixtures.testingSessionReport(storage, tmp, session, 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const offered = parsed.value.object.get("session").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(names.len, offered.len);
+    for (names, offered) |name, tool| try std.testing.expectEqualStrings(name, tool.string);
+}
+
 test "a refused Message leaves the configuration its Session already had" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -503,6 +513,7 @@ test "a refused Message leaves the configuration its Session already had" {
             try std.testing.expect(configured == .accepted);
             const session = configured.accepted.session;
             const before = try storage.inspectSessionForTesting(session.slice());
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
 
             storage.servedSet().* = protocol.Served{};
             const text = "refused after configure";
@@ -518,8 +529,12 @@ test "a refused Message leaves the configuration its Session already had" {
 
             const after = try storage.inspectSessionForTesting(session.slice());
             try std.testing.expectEqual(before.revision, after.revision);
-            try std.testing.expectEqual(before.tool_set_id, after.tool_set_id);
+            try std.testing.expectEqualStrings(before.model.slice(), after.model.slice());
+            try std.testing.expectEqualStrings(before.permission_mode.slice(), after.permission_mode.slice());
+            try std.testing.expectEqual(before.compaction_trigger, after.compaction_trigger);
+            try std.testing.expectEqual(before.reasoning_effort, after.reasoning_effort);
             try std.testing.expectEqual(@as(u64, 0), after.pending_messages);
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
         }
     }.run);
 }

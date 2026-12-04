@@ -615,6 +615,27 @@ test "an unserved connection name rejects mixed configuration atomically and rep
 
 test "an omitted tool list offers skill with no skills, and an explicit list stays without it" {
     try store_testing.forEachEngine(struct {
+        fn offersTool(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, name: []const u8) !bool {
+            const bytes = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            for (parsed.value.object.get("session").?.object.get("tools").?.array.items) |tool| {
+                if (std.mem.eql(u8, tool.string, name)) return true;
+            }
+            return false;
+        }
+
+        fn expectOfferedExactly(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, names: []const []const u8) !void {
+            const bytes = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer parsed.deinit();
+            const offered = parsed.value.object.get("session").?.object.get("tools").?.array.items;
+            try std.testing.expectEqual(names.len, offered.len);
+            for (names, offered) |name, tool| try std.testing.expectEqualStrings(name, tool.string);
+        }
+
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -628,15 +649,13 @@ test "an omitted tool list offers skill with no skills, and an explicit list sta
             defaulted.configuration.tools.state = .omitted;
             const defaulted_reply = try storage.configure(&defaulted, .{});
             try std.testing.expect(defaulted_reply == .accepted);
-            const observed = try storage.inspectSessionForTesting(defaulted_reply.accepted.session.slice());
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?1 AND tool.name=?2", .{ observed.tool_set_id, "skill" }));
+            try std.testing.expect(try offersTool(&storage, &tmp, defaulted_reply.accepted.session.slice(), "skill"));
 
             var restricted = try completeConfiguration("skill-restricted", "", workspace, "model-a");
             restricted.configuration.tools = try .of(&.{"bash"});
             const restricted_reply = try storage.configure(&restricted, .{});
             try std.testing.expect(restricted_reply == .accepted);
-            const narrowed = try storage.inspectSessionForTesting(restricted_reply.accepted.session.slice());
-            try expectToolSetNames(&storage, narrowed.tool_set_id, &.{"bash"});
+            try expectOfferedExactly(&storage, &tmp, restricted_reply.accepted.session.slice(), &.{"bash"});
         }
     }.run);
 }
