@@ -227,10 +227,9 @@ const ActorLink = struct {
             configureYaml(b, final, true);
             configureBashPlatform(b, final);
             configureHostLaunch(b, final);
-            for ([_][]const u8{ "lib/libssl.a", "lib/libcrypto.a", "lib/libnghttp2.a" }) |archive|
-                final.root_module.addObjectFile(host.transport.output.path(b, archive));
-            final.root_module.linkSystemLibrary("pthread", .{});
-            final.root_module.linkSystemLibrary("dl", .{});
+            linkOpenSsl(b, final.root_module, host.transport);
+            linkNghttp2(b, final.root_module, host.transport);
+            linkUnixTransport(final.root_module);
         }
         return withX86Backend(final, self.fast_backend);
     }
@@ -468,10 +467,7 @@ pub fn addTlsClient(
         return module;
     };
     addPinnedPaths(b, target, pinned, module, bindings);
-    if (pinned.link_objects) {
-        module.addObjectFile(pinned.output.path(b, "lib/libssl.a"));
-        module.addObjectFile(pinned.output.path(b, "lib/libcrypto.a"));
-    }
+    if (pinned.link_objects) linkOpenSsl(b, module, pinned);
     return module;
 }
 
@@ -504,9 +500,9 @@ pub fn addHttp(
         return module;
     };
     addPinnedPaths(b, target, pinned, module, bindings);
-    if (pinned.link_objects) module.addObjectFile(pinned.output.path(b, "lib/libnghttp2.a"));
-    if (target.result.os.tag == .macos) {
-        darwin.linkTrust(module);
+    if (pinned.link_objects) {
+        linkNghttp2(b, module, pinned);
+        if (target.result.os.tag == .macos) darwin.linkTrust(module);
     }
     return module;
 }
@@ -515,10 +511,23 @@ fn addPinnedPaths(b: *std.Build, target: std.Build.ResolvedTarget, pinned: Pinne
     bindings.addIncludePath(pinned.output.path(b, "include"));
     if (target.result.os.tag == .macos) {
         darwin.addSdkPaths(b, module, bindings, pinned.output);
-    } else {
-        module.linkSystemLibrary("pthread", .{});
-        module.linkSystemLibrary("dl", .{});
+    } else if (pinned.link_objects) {
+        linkUnixTransport(module);
     }
+}
+
+fn linkOpenSsl(b: *std.Build, module: *std.Build.Module, pinned: PinnedTransport) void {
+    module.addObjectFile(pinned.output.path(b, "lib/libssl.a"));
+    module.addObjectFile(pinned.output.path(b, "lib/libcrypto.a"));
+}
+
+fn linkNghttp2(b: *std.Build, module: *std.Build.Module, pinned: PinnedTransport) void {
+    module.addObjectFile(pinned.output.path(b, "lib/libnghttp2.a"));
+}
+
+fn linkUnixTransport(module: *std.Build.Module) void {
+    module.linkSystemLibrary("pthread", .{});
+    module.linkSystemLibrary("dl", .{});
 }
 
 pub fn addPg(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, tls_client: *std.Build.Module) *std.Build.Module {
