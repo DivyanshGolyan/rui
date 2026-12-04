@@ -59,13 +59,13 @@ type executionFacts struct {
 const executionAuditSQL = `WITH eligible_session(session_ref) AS (
  SELECT target FROM core_command WHERE kind=1 AND command_key GLOB 'e-config-[0-9]*'
 ), eligible_turn(turn_id) AS (
- SELECT turn_id FROM message_admission WHERE session_ref IN eligible_session AND turn_id IS NOT NULL
+ SELECT turn_id FROM session_admission WHERE session_ref IN eligible_session AND turn_id IS NOT NULL
  UNION SELECT turn_id FROM turn WHERE session_ref IN eligible_session
  UNION SELECT turn_id FROM model_operation WHERE session_ref IN eligible_session
 )
 SELECT row FROM (
- SELECT 1 AS kind,m.admission_id AS ordinal,'M|'||m.command_key||'|'||m.session_ref||'|'||coalesce(m.turn_id,'') AS row
- FROM message_admission m WHERE m.session_ref IN eligible_session OR m.turn_id IN eligible_turn
+ SELECT 1 AS kind,m.admission_id AS ordinal,'M|'||a.command_key||'|'||m.session_ref||'|'||coalesce(a.turn_id,'') AS row
+ FROM message_admission m JOIN session_admission a USING (admission_id) WHERE m.session_ref IN eligible_session OR a.turn_id IN eligible_turn
  UNION ALL
  SELECT 2,t.turn_id,'T|'||t.turn_id||'|'||t.session_ref||'|'||t.operation_id||'|'||coalesce(t.outcome_code,'')
  FROM turn t WHERE t.session_ref IN eligible_session OR t.turn_id IN eligible_turn
@@ -208,7 +208,7 @@ func initializeTemplate(binary, sqliteBinary, directory, store string, deadline 
 	if err := errors.Join(work, host.Stop(measurement.TeardownAllowance), e.server.Close()); err != nil {
 		return nil, err
 	}
-	_, err = sql(deadline, sqliteBinary, store, "BEGIN; PRAGMA defer_foreign_keys=ON; DELETE FROM conversation_entry; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM message_admission; DELETE FROM core_command WHERE command_key='template-message'; COMMIT;")
+	_, err = sql(deadline, sqliteBinary, store, "BEGIN; PRAGMA defer_foreign_keys=ON; DELETE FROM conversation_entry; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM core_command WHERE command_key='template-message'; COMMIT;")
 	return eligible, err
 }
 
@@ -220,12 +220,15 @@ WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[1]d>0 UNION ALL SELECT i+1 FROM n WHERE
 INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq)
  SELECT 'h-msg-'||i,2,(SELECT target FROM core_command WHERE command_key='template-configure'),randomblob(32),(SELECT v FROM q),NULL,1,'',1,0,(SELECT coalesce(max(command_seq),0) FROM core_command)+i FROM n;
 WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[1]d>0 UNION ALL SELECT i+1 FROM n WHERE i<%[1]d)
-INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,source_kind)
- SELECT 100+i,(SELECT target FROM core_command WHERE command_key='template-configure'),'h-msg-'||i,(SELECT v FROM q),4*i-3,NULL,unixepoch(),1 FROM n;
+INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at)
+ SELECT 100+i,(SELECT target FROM core_command WHERE command_key='template-configure'),'h-msg-'||i,unixepoch() FROM n;
+INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind)
+ SELECT admission_id,session_ref,command_key,(SELECT v FROM q),4*(admission_id-100)-3,admitted_at,1
+ FROM session_admission WHERE admission_id BETWEEN 100+1 AND 100+%[1]d;
 WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[1]d>0 UNION ALL SELECT i+1 FROM n WHERE i<%[1]d)
 INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at)
  SELECT 100+i,(SELECT target FROM core_command WHERE command_key='template-configure'),100+i,100+i,100+i,'provider_http_422',NULL,4*i,unixepoch() FROM n;
-UPDATE message_admission SET turn_id=admission_id WHERE admission_id BETWEEN 101 AND 100+%[1]d;
+UPDATE session_admission SET turn_id=admission_id WHERE admission_id BETWEEN 101 AND 100+%[1]d;
 WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[1]d>0 UNION ALL SELECT i+1 FROM n WHERE i<%[1]d)
 INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,attempt_ordinal,retry_due_at_ms,resolution_code,output_reservation,resolved_at,tool_set_id,context_window)
  SELECT 100+i,100+i,(SELECT target FROM core_command WHERE command_key='template-configure'),1,100+i,4*i-1,1,NULL,'provider_http_422',0,unixepoch(),(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=(SELECT target FROM core_command WHERE command_key='template-configure')),0 FROM n;
@@ -237,8 +240,11 @@ WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[2]d>0 UNION ALL SELECT i+1 FROM n WHERE
 INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq)
  SELECT 's-msg-'||i,2,(SELECT target FROM core_command WHERE command_key='s-config'),randomblob(32),(SELECT v FROM q),NULL,1,'',1,0,(SELECT coalesce(max(command_seq),0) FROM core_command)+i FROM n;
 WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[2]d>0 UNION ALL SELECT i+1 FROM n WHERE i<%[2]d)
-INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,source_kind)
- SELECT 1000100+i,(SELECT target FROM core_command WHERE command_key='s-config'),'s-msg-'||i,(SELECT v FROM q),i,NULL,unixepoch(),1 FROM n;
+INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at)
+ SELECT 1000100+i,(SELECT target FROM core_command WHERE command_key='s-config'),'s-msg-'||i,unixepoch() FROM n;
+INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind)
+ SELECT admission_id,session_ref,command_key,(SELECT v FROM q),admission_id-1000100,admitted_at,1
+ FROM session_admission WHERE admission_id BETWEEN 1000100+1 AND 1000100+%[2]d;
 INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq)
  SELECT 's-stop',3,(SELECT target FROM core_command WHERE command_key='s-config'),randomblob(32),NULL,NULL,1,'',1,0,(SELECT coalesce(max(command_seq),0)+1 FROM core_command) WHERE %[2]d>0;
 INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,position,stopped_at)
@@ -248,8 +254,11 @@ WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[3]d>0 UNION ALL SELECT i+1 FROM n WHERE
 INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq)
  SELECT 'e-msg-'||i,2,(SELECT target FROM core_command WHERE command_key='e-config-'||i),randomblob(32),(SELECT v FROM q),NULL,1,'',1,0,(SELECT coalesce(max(command_seq),0) FROM core_command)+i FROM n;
 WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[3]d>0 UNION ALL SELECT i+1 FROM n WHERE i<%[3]d)
-INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,source_kind)
- SELECT 2000100+i,(SELECT target FROM core_command WHERE command_key='e-config-'||i),'e-msg-'||i,(SELECT v FROM q),1,NULL,unixepoch(),1 FROM n;
+INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at)
+ SELECT 2000100+i,(SELECT target FROM core_command WHERE command_key='e-config-'||i),'e-msg-'||i,unixepoch() FROM n;
+INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind)
+ SELECT admission_id,session_ref,command_key,(SELECT v FROM q),1,admitted_at,1
+ FROM session_admission WHERE admission_id BETWEEN 2000100+1 AND 2000100+%[3]d;
 UPDATE session SET next_position=2 WHERE session_ref IN (SELECT target FROM core_command WHERE kind=1 AND command_key GLOB 'e-config-[0-9]*');
 DROP TABLE q; COMMIT;`, p.History, p.Ineligible, p.Eligible)
 	if _, err := sql(deadline, sqliteBinary, store, query); err != nil {

@@ -94,7 +94,7 @@ test "closed value columns accept exactly their values" {
     const not_efforts = [_][]const u8{ "'minimal'", "'Medium'", "''" };
     const Column = struct { update: []const u8, accepted: []const []const u8, rejected: []const []const u8 };
     const columns = [_]Column{
-        .{ .update = "UPDATE core_command SET kind={s}", .accepted = &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9" }, .rejected = &.{ "0", "10" } },
+        .{ .update = "UPDATE core_command SET kind={s}", .accepted = &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" }, .rejected = &.{ "0", "11" } },
         .{ .update = "UPDATE model_output_item SET item_kind=v.k,message_content_id=CASE WHEN v.k=2 THEN extras_content_id END,hosted_action=CASE WHEN v.k=5 THEN 0 END FROM (SELECT {s} AS k) v", .accepted = &.{ "1", "2", "3", "4", "5" }, .rejected = &.{ "0", "6" } },
         .{
             .update = "UPDATE conversation_entry SET entry_kind=v.k,source_admission_id=CASE WHEN v.k=1 THEN source_admission_id END,source_kind=CASE WHEN v.k=1 THEN source_kind END," ++
@@ -285,12 +285,13 @@ test "a reference is checked when its row is written, not at commit" {
     defer sqlite.exec(storage.sqliteDatabase(), "ROLLBACK") catch unreachable;
     const Admission = struct {
         fn insert(database: *c.sqlite3, session_ref: []const u8, command_key: []const u8) !void {
-            var sql: [320]u8 = undefined;
+            var sql: [560]u8 = undefined;
             try sqlite.exec(database, try std.fmt.bufPrintSentinel(
                 &sql,
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
-                    "SELECT 1000,session_ref,'{s}',instructions_content_id,1,1 FROM session WHERE session_ref='{s}'",
-                .{ command_key, session_ref },
+                "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at) VALUES(1000,'{0s}','{1s}',1); " ++
+                    "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
+                    "SELECT 1000,session_ref,'{1s}',instructions_content_id,1,1 FROM session WHERE session_ref='{0s}'",
+                .{ session_ref, command_key },
                 0,
             ));
         }

@@ -28,6 +28,8 @@ pub const Projection = struct { len: usize, modal: bool = false };
 pub const FocusOwner = struct {
     context: *anyopaque,
     changed: *const fn (*anyopaque) void,
+    /// The root committed a frame in which the Session pane is absent or covered.
+    hidden_frame: ?*const fn (*anyopaque) void = null,
     cancel_pointer: ?*const fn (*anyopaque) void = null,
     accepts_tab: ?*const fn (*anyopaque) bool = null,
     modal: ?*const fn (*anyopaque) bool = null,
@@ -557,6 +559,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;
+    var session_shown = false;
+    defer if (!session_shown) {
+        if (self.session_focus) |owner| if (owner.hidden_frame) |hidden| hidden(owner.context);
+    };
     self.bottom = @import("draft_layout.zig").fixedBottom(size.height, 0, .overview);
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
         return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
@@ -597,6 +603,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.projectFocus(child, layout);
     // A dialog clears the screen: the pane behind is still laid out for focus, but only the dialog is shown.
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
+    session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     self.frames += 1;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
 }

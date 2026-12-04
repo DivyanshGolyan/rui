@@ -114,6 +114,8 @@ export interface ServedWork {
 	canStop: boolean;
 	decide: string | null;
 	interruptTarget: InterruptTarget | null;
+	/** The Host-served retry offer for the observed failure. */
+	retryOffer: Schemas["WorkActionsJson"]["retry_offer"];
 }
 
 export interface SessionSummary extends ServedWork {

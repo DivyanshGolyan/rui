@@ -159,6 +159,7 @@ pub const routes = [_]Route{
     commandRoute(.configure),
     commandRoute(.message),
     commandRoute(.session_stop),
+    commandRoute(.session_retry),
     commandRoute(.session_archive),
     commandRoute(.session_pin),
     commandRoute(.model_interruption),
@@ -1949,6 +1950,16 @@ fn publishedReplyExamples() !void {
 
     const reply = @import("command_reply.zig");
     const host_reply = @import("host_reply.zig");
+    const renderRetry = host_reply.renderMutationReply(.session_retry);
+    for ([_]struct { reply: reply.SessionRetryReply, schema: []const u8 }{
+        .{ .reply = .{ .accepted = .{ .replayed = false, .retry_offer = std.math.maxInt(u64) } }, .schema = "SessionRetryReply" },
+        .{ .reply = .{ .rejected = .{ .replayed = false, .code = .retry_unavailable } }, .schema = "SessionRetryReply" },
+        .{ .reply = .conflict, .schema = "SessionRetryConflictReply" },
+    }) |retry| {
+        try renderRetry(.{ .writer = &out.writer }, "k7m2qx", retry.reply);
+        try Case.check(schemas, retry.schema, out.written(), a);
+        out.clearRetainingCapacity();
+    }
     const action_read = @import("action_read.zig");
     const action = try a.create(action_read.Read);
     action.* = .{ .session = .{}, .action_id = 1, .status = .{ .pending = .queued } };
@@ -2029,6 +2040,9 @@ fn publishedReplyExamples() !void {
     facts.items[2] = .{ .position = 3, .at = 8, .value = .{ .user = .{ .admission = 2, .key = .{}, .turn = 2, .state = .applied, .content = .{ .parts = .{ .identity = three, .owner = .{ .message = 2 } } }, .admitted_at = 8 } } };
     facts.items[3] = .{ .position = 4, .ordinal = 1, .at = 8, .value = .{ .tool_result = .{ .content = .{ .parts = .{ .identity = three, .owner = .{ .action = std.math.maxInt(i64) } } }, .presentation = .{ .line = read_image, .code = .succeeded, .sign = .finished, .publication_position = 4 } } } };
     facts.work.work.state = .{ .failed = .{ .since = 3, .code = .{}, .resets_at = 4 } };
+    facts.work.work.turn = std.math.maxInt(i64);
+    facts.work.work.operation = 1;
+    facts.work.work.actions.retry_offer = facts.work.work.turn;
     try activity_reply.writePage(&out.writer, &facts);
     try Case.check(schemas, "ActivityPageReply", out.written(), a);
     for ([_][]const u8{ "{\"type\":\"text\",\"bytes\":\"3\",", "\"owner\":{\"message\":\"2\"}}", "\"owner\":{\"action\":\"9223372036854775807\"}}" }) |member| {
@@ -2151,9 +2165,9 @@ test "Message observation schema requires Host state and bounds recovery" {
     const recovery = ",\"recovery\":{\"unknown_outcomes\":[{\"action\":\"5\",\"operation\":\"4\",\"call\":\"0\",\"description\":null,\"at\":\"6\"}],\"more\":false}";
     const cases = .{
         prefix ++ "\"status\":\"rejected\",\"kind\":\"message\",\"target\":\"k7m2qx\",\"code\":\"unknown_session\",\"state\":\"rejected\"}}",
-        head ++ "\"state\":\"queued\"," ++ input ++ ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"2\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null}}}}",
-        head ++ "\"state\":\"waiting_for_permission\"," ++ input ++ ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"2\"},\"first_action\":\"5\",\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":\"5\"}}}}",
-        head ++ "\"state\":\"processing\"," ++ input ++ binding ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"2\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null}}" ++ recovery ++ "}}",
+        head ++ "\"state\":\"queued\"," ++ input ++ ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"2\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}",
+        head ++ "\"state\":\"waiting_for_permission\"," ++ input ++ ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"2\"},\"first_action\":\"5\",\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":\"5\",\"retry_offer\":null}}}}",
+        head ++ "\"state\":\"processing\"," ++ input ++ binding ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"2\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" ++ recovery ++ "}}",
         head ++ "\"state\":\"completed\"," ++ input ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ "0000000000000000000000000000000000000000000000000000000000000000" ++ "\"}}" ++ recovery ++ "}}",
         head ++ "\"state\":\"failed\"," ++ input ++ binding ++ ",\"result\":{\"status\":\"failed\",\"code\":\"failed\"}" ++ recovery ++ "}}",
         head ++ "\"state\":\"cancelled\"," ++ input ++ binding ++ ",\"result\":{\"status\":\"cancelled\",\"code\":\"cancelled\"}" ++ recovery ++ "}}",
@@ -2203,7 +2217,7 @@ fn publishedResponseRoutes() !void {
     var document: Document = .init(arena.allocator());
     const built = try document.build();
     const paths = built.object.get("paths").?.object;
-    const mutations = [_]protocol.CommandKind{ .configure, .message, .session_stop, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop };
+    const mutations = [_]protocol.CommandKind{ .configure, .message, .session_stop, .session_retry, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop };
     for (mutations) |kind| {
         const responses = paths.get(kind.route()).?.object.get("post").?.object.get("responses").?.object;
         try std.testing.expect(responses.contains("409"));

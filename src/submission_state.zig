@@ -1,6 +1,18 @@
 const std = @import("std");
 
-pub const Kind = enum { message, decision };
+pub const Kind = enum {
+    message,
+    decision,
+    session_retry,
+
+    fn noun(self: Kind) []const u8 {
+        return switch (self) {
+            .message => "Message",
+            .decision => "Decision",
+            .session_retry => "Session retry",
+        };
+    }
+};
 pub const State = enum { not_started, submitting, unconfirmed, rejected };
 pub const Publication = enum { not_sent, unknown, published };
 pub const Accepted = struct { kind: Kind, key: [36]u8 };
@@ -24,17 +36,17 @@ pub fn recovery(original: ?Original, accepted: ?Accepted) Recovery {
 pub fn writeGuide(held: Recovery, out: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (held) {
         .none => {},
-        .not_sent => |kind| try out.print("rui: {s} was not sent: capture did not begin. You may submit it again; no recovery record was published for this attempt.\n", .{if (kind == .decision) "Decision" else "Message"}),
+        .not_sent => |kind| try out.print("rui: {s} was not sent: capture did not begin. You may submit it again; no recovery record was published for this attempt.\n", .{kind.noun()}),
         .uncertain => |key| try out.print("rui: Capture not confirmed. Inspect rui request list for reserved key {s}; reservation does not prove publication. Recover only that original, never replacement input.\n", .{key}),
         .saved => |saved| {
             if (saved.rejected) {
                 try out.print("rui: Original request rejected. Use rui request inspect {s} to inspect its saved outcome.\n", .{saved.original.key});
-            } else try out.print("rui: {s} not confirmed. Use rui request recover {s} to retry the exact original; do not resubmit it.\n", .{ if (saved.original.kind == .decision) "Decision" else "Message", saved.original.key });
+            } else try out.print("rui: {s} not confirmed. Use rui request recover {s} to retry the exact original; do not resubmit it.\n", .{ saved.original.kind.noun(), saved.original.key });
         },
         .accepted => |accepted| {
             if (accepted.kind == .message) {
                 try out.print("rui: Message accepted; do not resubmit it. Use rui request read-result {s} for the same Message's answer.\n", .{accepted.key});
-            } else try out.print("rui: Decision accepted; do not repeat it. Use rui request inspect {s} to inspect the same saved admission.\n", .{accepted.key});
+            } else try out.print("rui: {s} accepted; do not repeat it. Use rui request inspect {s} to inspect the same saved admission.\n", .{ accepted.kind.noun(), accepted.key });
         },
     }
 }

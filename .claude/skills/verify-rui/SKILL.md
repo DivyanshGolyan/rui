@@ -184,6 +184,7 @@ Fixture policy, chosen by the latest user text:
 - `slow`: the answer streams for about 10 s.
 - `rate limit`: HTTP 429 with `Retry-After: 8` the first time that text arrives, then an echo. The Session retries for 8 s.
 - `model gone`: HTTP 404 with a `model_not_found` error the first time that text arrives, so the Turn fails as `Model not served` and the Host records a refusal for that connection and model. Later text echoes normally.
+- `retry after refusal`: HTTP 422 on the first request for that text, then the normal answer when the Session retries.
 - `invalid output`: a stream that is not JSON, so the Turn fails.
 - `compact rich answer`: a short markdown answer that fits a heading, inline code, a fenced block (including a blank and wrapped row), table and link in both frame sizes; used by `markdown`, `day-chat` and `no-color`.
 - `rich answer`: a markdown answer with a heading, list, code block, table and link, in both answer modes.

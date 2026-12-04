@@ -4331,6 +4331,16 @@
           "wait": "\u00d7 The model's reply didn't come through \u00b7 ctrl+r retries"
         }
       ],
+      "expect_viewport": {
+        "46x30": {
+          "expect": [
+            "ctrl+r retries"
+          ],
+          "expect_regex": [
+            "\u00d7 The model's reply didn't come through \u00b7 *\\n +ctrl\\+r retries *$"
+          ]
+        }
+      },
       "absent": [
         "asks before Bash/MCP",
         "Type a message",
@@ -7291,6 +7301,32 @@
       ],
       "absent_sidebar_regex": [
         "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-retried",
+      "note": "Ctrl-R retries the failed chat and leaves its draft in the composer after the answer arrives",
+      "open": "Retry the upload test",
+      "cast": [
+        {
+          "label": "Retry the upload test",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["chat info specimen: retry after refusal"]
+        }
+      ],
+      "steps": [
+        {"wait": "ctrl+r"},
+        {"wait": "retries"},
+        {"text": "keep this draft"},
+        {"wait": "keep this draft"},
+        {"keys": ["C-r"]},
+        {"wait": "The retry draft is ready."}
+      ],
+      "expect": ["The retry draft is ready.", "keep this draft"],
+      "absent": ["ctrl+r"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {

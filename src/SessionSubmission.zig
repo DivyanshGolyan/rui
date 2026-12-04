@@ -10,6 +10,7 @@ const queue_lifecycle = @import("queue_lifecycle.zig");
 const Self = @This();
 
 pub const Intent = union(enum) {
+    session_retry: u64,
     message: Input.Ticket,
     message_then_deny: struct { ticket: Input.Ticket, action: u64 },
     decision: struct { action: u64, decision: protocol.PermissionDecision },
@@ -18,6 +19,7 @@ pub const Intent = union(enum) {
         return switch (self) {
             .message, .message_then_deny => .message,
             .decision => .decision,
+            .session_retry => .session_retry,
         };
     }
 
@@ -25,7 +27,7 @@ pub const Intent = union(enum) {
         return switch (self) {
             .message => |message| message,
             .message_then_deny => |reason| reason.ticket,
-            .decision => null,
+            .decision, .session_retry => null,
         };
     }
 };
@@ -473,6 +475,7 @@ fn submit(raw: *anyopaque, task: *Task) !void {
     self.publication = original_state.capturing(self.publication);
     self.captured = switch (self.intent.?) {
         .message, .message_then_deny => try self.captureDraft(task.io, self.intent.?.ticket().?),
+        .session_retry => |offer| try client.captureSessionRetry(task.io, .{ .store = self.store, .session = self.session, .retry_offer = offer }, self.target),
         .decision => |decision| try client.capturePermissionDecision(task.io, .{ .store = self.store, .session = self.session, .action_id = decision.action, .decision = decision.decision }, self.target),
     };
     self.markPublished();
@@ -708,6 +711,31 @@ test "SUI-114 clipboard image submission recovers the original multipart identit
     }
 }
 
+test "an unconfirmed Session retry recovers the original key, Session and offer" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    var input: Input = undefined;
+    input.init();
+    var self: Self = .{ .io = io, .store = root, .session = "k7m2qx", .directory = root, .input = &input, .environment = .empty };
+    defer self.close();
+    try self.begin(.{ .session_retry = 91 }, null);
+    try std.testing.expectEqual(error.FileNotFound, self.join().failed.err);
+    const key = self.key;
+    self.close();
+    _ = input.append("next draft");
+    try self.requestRecovery(&key);
+    _ = try self.advance();
+    try std.testing.expectEqual(error.FileNotFound, self.join().failed.err);
+    const recovered = self.captured orelse return error.MissingRetry;
+    try std.testing.expect(recovered.matchesBinding(.{ .store = root, .session = "k7m2qx", .key = &key, .target = .{ .session_retry = .{ .retry_offer = 91 } } }));
+    try std.testing.expectEqual(key, self.recovery().saved.original.key);
+    try std.testing.expectEqualStrings("next draft", input.composition().bytes);
+}
+
 test "submission recovery validates reopened originals and pins the saved reader through handoff" {
     const Failure = struct {
         fn sync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
@@ -794,6 +822,7 @@ fn resend(raw: *anyopaque, task: *Task) !void {
         }
         const original: protocol_reply.MutationTarget = switch (self.intent.?) {
             .message, .message_then_deny => try self.draftTarget(self.intent.?.ticket().?),
+            .session_retry => |offer| .{ .session_retry = .{ .retry_offer = offer } },
             .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.decision } },
         };
         const expected: client.Binding = .{ .store = self.store, .session = self.session, .key = &self.key, .target = original };
