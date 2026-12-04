@@ -850,7 +850,9 @@ def configure_receipt_case():
                 a = json.loads(attempts[0])["key"]
                 assert draft_visible(failed), failed
                 settled = chrome.frame(master, b"", lambda frame: "gpt-6.1-terra · high" in frame and "not confirmed" in frame.lower())
-                closed = chrome.frame(master, b"\x1b", lambda frame: "Effort" not in conversation_text(frame))
+                closed = settled
+                if "Effort" in conversation_text(closed):
+                    closed = chrome.frame(master, b"\x1b", lambda frame: "Effort" not in conversation_text(frame))
                 chrome.frame(master, footer_click(closed, marker="gpt-6.1-terra"), lambda frame: "✓" in frame)
                 second = chrome.frame(master, b"gpt-5.5\r", lambda frame:
                     (("Model" in conversation_text(frame) and
