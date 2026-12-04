@@ -25,18 +25,33 @@ pub const Command = struct {
 pub const StartError = error{ EmptyCommand, FileNotFound, AccessDenied, InvalidExecutable, SystemResources, SpawnFailed };
 pub const Stream = enum { input, output, diagnostic };
 
-pub const Child = struct {
-    pid: ?posix.pid_t = null,
-    fds: [3]posix.fd_t = @splat(-1),
+const exit_observation_ms = 1_000;
+const shutdown_grace_ms = 250;
+const reap_poll_ms = 50;
 
-    pub fn start(command: Command) StartError!Child {
+const Retirement = struct {
+    phase: enum { eof, term, kill } = .eof,
+    due_ms: u64,
+};
+const Lifecycle = union(enum) {
+    live: u64,
+    retiring: Retirement,
+    reaped,
+};
+
+pub const Child = struct {
+    pid: ?posix.pid_t,
+    fds: [3]posix.fd_t,
+    lifecycle: Lifecycle,
+
+    pub fn start(command: Command, now_ms: u64) StartError!Child {
         const path = command.argv[0] orelse return error.EmptyCommand;
         if (path[0] == 0) return error.EmptyCommand;
         var pid: posix.pid_t = undefined;
         var fds: [3]posix.fd_t = undefined;
         const code: posix.E = @fromBackingInt(@intCast(rui_stdio_spawn(command.argv, command.envp, command.cwd, &pid, &fds)));
         return switch (code) {
-            .SUCCESS => .{ .pid = pid, .fds = fds },
+            .SUCCESS => .{ .pid = pid, .fds = fds, .lifecycle = .{ .live = now_ms +| exit_observation_ms } },
             .NOENT, .NOTDIR => error.FileNotFound,
             .ACCES, .PERM => error.AccessDenied,
             .NOEXEC => error.InvalidExecutable,
@@ -45,13 +60,21 @@ pub const Child = struct {
         };
     }
 
-    pub fn close(self: *Child, stream: Stream) void {
+    fn close(self: *Child, stream: Stream) void {
         const fd = &self.fds[@backingInt(stream)];
         if (fd.* >= 0) _ = c.close(fd.*);
         fd.* = -1;
     }
 
-    pub fn pollfd(self: *const Child, stream: Stream, enabled: bool) posix.pollfd {
+    pub fn pollfds(self: *const Child, allow_write: bool) [3]posix.pollfd {
+        return .{
+            self.pollfd(.input, allow_write),
+            self.pollfd(.output, true),
+            self.pollfd(.diagnostic, true),
+        };
+    }
+
+    fn pollfd(self: *const Child, stream: Stream, enabled: bool) posix.pollfd {
         return .{
             .fd = if (enabled) self.fds[@backingInt(stream)] else -1,
             .events = if (stream == .input) posix.POLL.OUT else posix.POLL.IN,
@@ -59,18 +82,20 @@ pub const Child = struct {
         };
     }
 
-    pub const Read = union(enum) { bytes: []const u8, idle, eof, failed: posix.E };
+    pub const Read = union(enum) { bytes: []const u8, idle, interrupted, eof, failed: posix.E };
 
-    pub fn read(self: *const Child, stream: Stream, buffer: []u8) Read {
+    pub fn read(self: *Child, stream: Stream, buffer: []u8) Read {
         const fd = self.fds[@backingInt(stream)];
         if (fd < 0) return .eof;
         const count = c.read(fd, buffer.ptr, buffer.len);
         if (count > 0) return .{ .bytes = buffer[0..@intCast(count)] };
-        if (count == 0) return .eof;
-        return switch (posix.errno(count)) {
-            .AGAIN, .INTR => .idle,
+        const result: Read = if (count == 0) .eof else switch (posix.errno(count)) {
+            .AGAIN => .idle,
+            .INTR => .interrupted,
             else => |code| .{ .failed = code },
         };
+        if (stream == .diagnostic and (result == .eof or result == .failed)) self.close(.diagnostic);
+        return result;
     }
 
     pub const Write = union(enum) { bytes: usize, idle, failed: posix.E };
@@ -85,7 +110,55 @@ pub const Child = struct {
         };
     }
 
-    pub fn exited(self: *Child) bool {
+    pub const Event = union(enum) { poll: u64, retire: u64 };
+
+    /// Report observed leader exit while retaining custody through shutdown.
+    pub fn service(self: *Child, event: Event) bool {
+        var leader_exited = false;
+        self.lifecycle = switch (event) {
+            .poll => |now_ms| switch (self.lifecycle) {
+                .live => live: {
+                    leader_exited = self.exited();
+                    break :live .{ .live = now_ms +| exit_observation_ms };
+                },
+                .retiring => |retirement| self.advanceRetirement(retirement, now_ms),
+                .reaped => .reaped,
+            },
+            .retire => |now_ms| if (self.lifecycle == .live) close_fds: {
+                self.closeAll();
+                break :close_fds .{ .retiring = .{ .due_ms = now_ms +| shutdown_grace_ms } };
+            } else self.lifecycle,
+        };
+        return leader_exited;
+    }
+
+    pub fn wakeAt(self: *const Child) ?u64 {
+        return switch (self.lifecycle) {
+            // An inheriting worker can keep both output pipes quiet and open.
+            .live => |observe_at| observe_at,
+            .retiring => |retirement| retirement.due_ms,
+            .reaped => null,
+        };
+    }
+
+    fn advanceRetirement(self: *Child, retirement: Retirement, now_ms: u64) Lifecycle {
+        if (self.reap(retirement.phase == .kill)) return .reaped;
+        if (now_ms < retirement.due_ms) return .{ .retiring = retirement };
+        const next: Retirement = switch (retirement.phase) {
+            .eof => term: {
+                self.signal(.TERM);
+                break :term .{ .phase = .term, .due_ms = now_ms +| shutdown_grace_ms };
+            },
+            .term => kill: {
+                self.signal(.KILL);
+                break :kill .{ .phase = .kill, .due_ms = now_ms +| reap_poll_ms };
+            },
+            .kill => .{ .phase = .kill, .due_ms = now_ms +| reap_poll_ms },
+        };
+        return .{ .retiring = next };
+    }
+
+    fn exited(self: *Child) bool {
         const pid = self.pid orelse return true;
         var observation: Observation = undefined;
         const result = rui_bash_observe(pid, &observation);
@@ -93,7 +166,7 @@ pub const Child = struct {
         return result > 0 or self.pid == null;
     }
 
-    pub fn reap(self: *Child, escalated: bool) bool {
+    fn reap(self: *Child, escalated: bool) bool {
         if (!self.exited()) return false;
         const pid = self.pid orelse return true;
         // The unreaped leader reserves its PID and the group's ID. Keep that
@@ -104,15 +177,19 @@ pub const Child = struct {
         return self.pid == null;
     }
 
-    pub fn signal(self: *const Child, sig: posix.SIG) void {
+    fn signal(self: *const Child, sig: posix.SIG) void {
         const pid = self.pid orelse return;
         if (process.signalGroup(pid, sig) != .sent) _ = c.kill(pid, sig);
     }
 
-    pub fn deinit(self: *Child) void {
+    fn closeAll(self: *Child) void {
         self.close(.input);
         self.close(.output);
         self.close(.diagnostic);
+    }
+
+    pub fn deinit(self: *Child) void {
+        self.closeAll();
         if (self.reap(false)) return;
         self.signal(.KILL);
         // Emergency disposal. Normal shutdown reaps without a blocking wait.
