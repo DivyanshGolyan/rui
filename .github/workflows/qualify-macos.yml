@@ -1,4 +1,4 @@
-name: Check the production native runtime handoff with archived inputs
+name: Measure optimized shared runtime packaging
 'on': workflow_dispatch
 permissions:
   contents: read
@@ -9,10 +9,6 @@ jobs:
     if: ${{ github.ref == 'refs/heads/codex/ci-native-runtime-handoff-proof-20261204' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    outputs:
-      runtime: ${{ steps.runtime.outputs.artifact-id }}
-      release: ${{ steps.release.outputs.artifact-id }}
-      version: ${{ steps.pack.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -29,7 +25,6 @@ jobs:
           compiled: 'true'
           publish-caches: 'false'
       - name: Use the candidate pack command on verified historical producer outputs
-        id: pack
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -49,10 +44,6 @@ jobs:
           binaries = baseline.artifacts.roots()['binaries']
           (binaries / 'ci-runtime-cpu.json').write_bytes((binaries / 'ci-cpu.json').read_bytes())
           native_runtime.pack(binaries, base / 'native-runtime')
-          archive, = release.glob('rui-*-linux-x86_64.tar.gz')
-          version = archive.name.removeprefix('rui-').removesuffix('-linux-x86_64.tar.gz')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'version={version}', file=output)
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: runtime
@@ -62,69 +53,3 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: release
-        with:
-          name: rui-linux-x86_64
-          path: ${{ runner.temp }}/verified-release/*.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 3
-  native:
-    needs: package
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [callers, processes]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Stage the candidate launcher
-        run: cp tests/ci/native_runtime.py tests/ci/run_selected.py "$RUNNER_TEMP/"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: a777597ccff3835f2ae51c6ede8ac7bf9dc8e0a1
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          targets: '["check-full"]'
-          compiled: 'true'
-          publish-caches: 'false'
-      - uses: ./.github/actions/darwin-tmpdir
-      - name: Verify and run the same native partition through the candidate path
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUNTIME: ${{ needs.package.outputs.runtime }}
-          RELEASE: ${{ needs.package.outputs.release }}
-          VERSION: ${{ needs.package.outputs.version }}
-          PART: ${{ matrix.part }}
-          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
-        run: |
-          set -euo pipefail
-          cp "$RUNNER_TEMP/native_runtime.py" "$RUNNER_TEMP/run_selected.py" tests/ci/
-          python3 -B tests/ci/native_runtime.py restore "$RUNTIME" "$RELEASE" "$VERSION"
-          python3 -B tests/ci/run_selected.py '["check-full"]' --check-part "$PART" --ci-artifacts .zig-cache/o/ci-compiled --runtime-plan .zig-cache/o/ci-compiled/native-runtime.json 2>&1 | tee "$RUNNER_TEMP/selected-runtime.log"
-          python3 -B - <<'PY'
-          import os
-          from pathlib import Path
-          import re
-
-          log = (Path(os.environ['RUNNER_TEMP']) / 'selected-runtime.log').read_text()
-          passed = re.findall(r'(?m)^([\w-]+) passed: exit=0 elapsed=', log)
-          expected = 20 if os.environ['PART'] == 'callers' else 12
-          assert len(set(passed)) == expected, passed
-          if expected == 12:
-              assert 'unit-os-os: 6 passed, 0 skipped' in log, log[-2000:]
-          assert not Path('zig-pkg').exists(), 'runtime worker materialized compiler packages'
-          print(f'Verified {expected} named process cases for {os.environ["PART"]}')
-          PY
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ failure() }}
-        with:
-          name: runtime-diagnostics-${{ matrix.part }}
-          path: ${{ runner.temp }}/rui-failure-artifacts
-          retention-days: 3
-          if-no-files-found: ignore
