@@ -1172,15 +1172,19 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     };
     if (self.state.notice) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
     const notice = try view.noticeSegments(ctx.arena, &self.state, ctx.max.width.?, self.caps);
-    const Stack = @import("widgets/Stack.zig");
-    const footer_visible = view.footerShown(&self.state);
-    const children = try ctx.arena.alloc(Stack.Child, @as(usize, 1) + @intFromBool(footer_visible) + @intFromBool(notice != null));
-    if (notice) |text| children[0] = .{ .widget = try rich(ctx, self.caps, text) };
-    if (footer_visible) children[children.len - 2] = .{ .widget = footer.widget() };
-    children[children.len - 1] = .{ .widget = self.settingsWidget() };
-    const stack = try ctx.arena.create(Stack);
-    stack.* = .{ .children = children };
-    var surface = try stack.widget().draw(ctx);
+    var children: [3]vxfw.Widget = undefined;
+    var count: usize = 0;
+    if (notice) |text| {
+        children[count] = try rich(ctx, self.caps, text);
+        count += 1;
+    }
+    if (view.footerShown(&self.state)) {
+        children[count] = footer.widget();
+        count += 1;
+    }
+    children[count] = self.settingsWidget();
+    const column: vxfw.BoundedColumn = .{ .after = children[0 .. count + 1] };
+    var surface = try column.widget().draw(ctx);
     surface.widget = self.bottomWidget();
     return surface;
 }
@@ -1242,14 +1246,12 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card);
-    const Stack = @import("widgets/Stack.zig");
-    const header = try ctx.arena.create(Stack);
-    const header_rows: []const Stack.Child = &.{
-        .{ .widget = list_top_space.widget() },
-        .{ .widget = self.app_new_session.widget() },
-        .{ .widget = self.app_header.widget() },
+    const header = try ctx.arena.create(vxfw.BoundedColumn);
+    const header_rows = [_]vxfw.Widget{ list_top_space.widget(), self.app_new_session.widget(), self.app_header.widget() };
+    header.* = .{
+        .before = try ctx.arena.dupe(vxfw.Widget, if (card != null) header_rows[1..] else &header_rows),
+        .priority = .top,
     };
-    header.* = .{ .priority = .top, .children = try ctx.arena.dupe(Stack.Child, if (card != null) header_rows[1..] else header_rows) };
     self.app_screen.header = header.widget();
     defer {
         self.app_sessions.endFrame();
