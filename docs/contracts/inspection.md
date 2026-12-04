@@ -12,7 +12,6 @@ Capture releases each owner's DB resources before delivery, so a slow client hol
 Completeness covers the public profile, not every internal fact or one globally consistent instant.
 No report collection cap, pagination or cursor, hard capture deadline, section selector or successful partial report is permitted; scratch size is not a field limit.
 Slow delivery keeps its ordinary client capacity and scratch: no detached report queue, worker, payload copy or execution credit.
-Restart discards captures.
 Each reply window's socket-inactivity budget is 60 seconds.
 
 ### Public conversation content
@@ -73,7 +72,6 @@ Batches share one queued write transaction with source publication last, because
 
 ### Work state and wait conditions
 
-Only nonterminal accepted Messages carry `work`.
 An indexed `EXISTS` gates the `recovery` read, so a Message without recovery pays nothing and history never grows it.
 The Host serves the work state and the actions, nothing else about the work.
 A reader outside Zig derives what the state asks of the person from `actions.decide`, `state.kind` and, for `bash`, `approvals`.
@@ -126,7 +124,6 @@ If admission is unavailable or the reply is lost, recover core controls with the
 
 ### Live line
 
-A `X-Rui-Host-Instance` naming another instance is refused `host_instance_changed`.
 An idle line hears `failed` within a second.
 
 ### Live-control notification
