@@ -24,6 +24,7 @@ Process-group cleanup promises neither detached-descendant containment nor rollb
 #### Exclusive Store ownership
 
 On SQLite, `rui host serve` takes the exclusive Store lock before recovery, stale-endpoint reclamation or dispatch.
+No Linux abstract sockets.
 Clients never auto-start a Host or touch SQLite.
 For this release the residual race is a previous-release Host that creates `rui.lock` after the ownership check, since it does not take the directory's lock; so a previous-release Host must not share a MySQL Store with a current Host.
 Interface directories rely on OS temp cleaners deleting only regular files and old empty directories (macOS clean-tmps and tmp_cleaner; systemd-tmpfiles spares live sockets and, from v242, locked directories); a Host stalled between claim and bind for a cleaner's whole age fails with `EndpointLost`.

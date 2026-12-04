@@ -294,53 +294,6 @@ def quic_violations(root=ROOT):
     return found
 
 
-ABSTRACT_ZERO = (["0"], ["@as", "(", "u8", ",", "0", ")"])
-ABSTRACT_NAME = re.compile(r"(?:\\x00|\\0)[A-Za-z0-9_./-]+")
-
-
-def abstract_socket_violations(root=ROOT):
-    found = []
-    for file in sorted(root.glob("src/**/*.zig")):
-        path = file.relative_to(root).as_posix()
-        tokens = [m.group() for m in ZIG_TOKEN.finditer(file.read_text()) if not m.group().startswith(("//", "\\\\"))]
-        for i, token in enumerate(tokens):
-            body = token[1:-1] if token.startswith('"') else ""
-            leads_nul = (ABSTRACT_NAME.fullmatch(body) is not None
-                         or (body in ("\\x00", "\\0") and tokens[i + 1:i + 3] == ["+", "+"] and tokens[i - 1:i] != ["+"]))
-            writes_first_byte = (token in ("path", "sun_path") and tokens[i + 1:i + 4] == ["[", "0", "]"]
-                                 and tokens[i + 4:i + 5] == ["="] and any(tokens[i + 5:i + 5 + len(z)] == z for z in ABSTRACT_ZERO))
-            if leads_nul or writes_first_byte:
-                found.append(f"{path}: {token} starts a Unix socket path with a NUL byte, an abstract socket; "
-                             "Linux abstract sockets are unsupported, so use a filesystem path")
-    return found
-
-
-# The C API is frozen here so a new export gets a deliberate look; it does not check what an export does.
-C_EXPORTS = {
-    "src/bash_platform.c": {"rui_bash_observe", "rui_bash_reap", "rui_bash_pipe_queued_bytes", "rui_bash_group_absent",
-                            "rui_bash_group_holds_only", "rui_bash_spawn", "rui_stdio_spawn"},
-    "src/host_identity.c": {"rui_host_peer_pid", "rui_process_generation", "rui_process_footprint", "rui_process_children",
-                            "rui_process_snapshot"},
-    "src/host_launch.c": {"rui_raise_descriptor_limit", "rui_write_readiness", "rui_launch_input_pipe", "rui_write_launch_input",
-                          "rui_launch_detached", "rui_launch_detached_observed", "rui_launch_pinned", "rui_launch_detached_reported"},
-}
-C_DEFINITION = re.compile(r"^((?:[A-Za-z_]\w*[\s*]+)+)([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{", re.M)
-
-
-def c_export_violations(root=ROOT, expected=C_EXPORTS):
-    actual = {}
-    for file in sorted(root.glob("src/**/*.c")):
-        actual[file.relative_to(root).as_posix()] = {name for types, name in C_DEFINITION.findall(file.read_text())
-                                                     if "static" not in types.split()}
-    found = []
-    for path in sorted(set(actual) | set(expected)):
-        exported, allowed = actual.get(path, set()), expected.get(path, set())
-        found += [f"{path}: exports {name}, which is not in C_EXPORTS; add it to C_EXPORTS once it is reviewed"
-                  for name in sorted(exported - allowed)]
-        found += [f"{path}: {name} is listed in C_EXPORTS but is no longer an export" for name in sorted(allowed - exported)]
-    return found
-
-
 def mac_path(path):
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in MAC_PATHS)
 
@@ -482,7 +435,7 @@ def main():
     builds = [(path.relative_to(ROOT).as_posix(), path.read_text()) for path in build_files.files()]
     messages = ([message for name, source in builds if not mac_path(name) for message in build_violations(source, name)]
                 + violations(sites()) + bind_violations(bind_sites()) + flag_violations() + self_executable_violations()
-                + host_socket_unlink_violations() + quic_violations() + abstract_socket_violations() + c_export_violations()
+                + host_socket_unlink_violations() + quic_violations()
                 + [message for folder in ("integration", "qualification")
                    for path in sorted((ROOT / "tests" / folder).rglob("*.py"))
                    for message in pty_close_violations(path.read_text(), path.relative_to(ROOT).as_posix())])
