@@ -58,6 +58,7 @@ The macOS process-only gate runs independent fixtures concurrently on one worker
 On hosted promotion with the verified release executable, the independent process fixtures and ordinary selected integration targets share one execution batch. Admission and peer run after that batch drains, even when it reports a failure. Real-clock witnesses and other isolated targets keep their existing batch boundaries.
 
 Linux promotion runs the Store, native, H2 and PostgreSQL units as soon as their verified unit artifact is available. That lane owns the live MySQL dialect receipt. The other Linux workers wait for the fixture artifact and their x86 release archive, then verify the archive ID, run, digest, candidate version and SHA, and GNU debug companion. A missing or failed archive schedules one shared source build for diagnosis and still blocks publication when a release was planned. A worker can rebuild rejected fixtures against the verified release executable it already has.
+The unit worker uses the lightweight Zig build-runner cache and restores pinned sources separately, since the unit artifact carries executables and the CPU manifest.
 Go tests, the string sanitizer and fixture C helpers compile fresh in their worker.
 Every selected gate executes on the run's own revision; no earlier result substitutes for execution.
 
