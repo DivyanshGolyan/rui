@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
         artifact: *Step.Compile,
         mode: Mode = .ReleaseSafe,
         sqlite: Mode = .ReleaseSafe,
-        pauses: bool = true,
+        pauses: ?bool = true,
         llvm: ?bool = null,
     };
     const cases = [_]Case{
@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
         .{ .description = "local Debug product with pauses", .artifact = product.addPauseRui(b, mac, .Debug, "mac-explicit-pauses", null), .mode = .Debug, .sqlite = .Debug },
         .{ .description = "shipping macOS product", .artifact = product.addRui(b, mac, .ReleaseSafe, "mac-release", null), .pauses = false },
         .{ .description = "shipping Linux product", .artifact = product.addRui(b, linux, .ReleaseSafe, "linux-release", null), .pauses = false },
+        .{ .description = "split Linux release executable", .artifact = product.addSplitReleaseRui(b, linux, .{ .output = b.path("src") }), .pauses = null },
         .{ .description = "Linux PR product", .artifact = product.addIntegrationRui(b, linux, "linux-pr-product", null, true, product.buildIdentity(b)), .pauses = false, .llvm = false },
     };
     for (cases) |case| {
@@ -38,9 +39,11 @@ pub fn build(b: *std.Build) void {
                 case.description, module.optimize, sqlite, artifact.use_llvm,
             })).step);
         }
-        const options = module.import_table.get("build_options").?.root_source_file.?;
-        const pause_option = b.fmt("pub const test_pauses: bool = {s};", .{if (case.pauses) "true" else "false"});
-        verify.dependOn(&b.addCheckFile(options, .{ .expected_matches = &.{pause_option} }).step);
+        if (case.pauses) |pauses| {
+            const options = module.import_table.get("build_options").?.root_source_file.?;
+            const pause_option = b.fmt("pub const test_pauses: bool = {s};", .{if (pauses) "true" else "false"});
+            verify.dependOn(&b.addCheckFile(options, .{ .expected_matches = &.{pause_option} }).step);
+        }
     }
 }
 

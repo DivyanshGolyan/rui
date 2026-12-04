@@ -1357,6 +1357,14 @@ class SelectionTest(unittest.TestCase):
                 result = select([path], "review", AVAILABLE)
                 self.assertTrue({"public-parts-integration", "check"} & set(result["targets"]))
 
+    def test_host_serve_boundary_keeps_its_product_acceptance(self):
+        for name in ("entry", "object", "runtime"):
+            with self.subTest(name=name):
+                result = select([f"src/host_serve_{name}.zig"], "review", AVAILABLE)
+                for platform in ("targets", "native_targets"):
+                    self.assertTrue({"host-launch-integration", "public-parts-integration", "upgrade-integration"}
+                                    <= set(result[platform]))
+
     def test_shared_fixture_helpers_keep_composed_and_separate_consumers(self):
         for name in ("host_process.py",):
             path = f"tests/integration/{name}"
