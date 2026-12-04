@@ -32,7 +32,13 @@ class GeneratedRunnerTest(unittest.TestCase):
         self.assertIn("unit_environ = init.environ;", generated)
 
     def test_filtered_runner_refuses_a_run_without_named_tests(self):
-        generated = runner.generate_filtered("const a = builtin.test_functions;\n")
+        branch = "                    error.SkipZigTest => .skip,\n                    else => s: {\n"
+        source = "const a = builtin.test_functions;\n"
+        generated = runner.generate_filtered(source + branch)
+        self.assertIn(branch + '                        std.debug.print("FAIL ({t})\\n", .{err});', generated)
+        for copies in (0, 2):
+            with self.subTest(copies=copies), self.assertRaisesRegex(ValueError, "server failure diagnostics"):
+                runner.generate_filtered(source + branch * copies)
         self.assertTrue(generated.startswith("const a = filteredTests();\n"))
         self.assertIn('".test."', generated)
         self.assertIn('".decltest."', generated)
