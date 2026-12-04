@@ -75,11 +75,13 @@ class Login:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment,
         )
         self.lines = []
-        self.reader = threading.Thread(target=self.read, daemon=True)
+        # communicate() reads every pipe Popen still holds, so it would race this reader for stderr's last lines.
+        stderr, self.process.stderr = self.process.stderr, None
+        self.reader = threading.Thread(target=self.read, args=(stderr,), daemon=True)
         self.reader.start()
 
-    def read(self):
-        for line in self.process.stderr:
+    def read(self, stderr):
+        for line in stderr:
             self.lines.append(line)
 
     def link(self, base, authorize="/oauth/authorize?"):

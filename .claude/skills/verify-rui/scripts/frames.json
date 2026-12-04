@@ -6,6 +6,26 @@
   ],
   "states": [
     {
+      "name": "fold-mixed-activity",
+      "note": "The hosted web action and the local Bash call share the grouped row gutter",
+      "open": "Mixed activity witness",
+      "cast": [
+        {
+          "label": "Mixed activity witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["Run the hosted and local activity specimen."]
+        }
+      ],
+      "steps": [
+        {"wait": "2 steps"},
+        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"wait": "Run local fixture"}
+      ],
+      "expect": ["▾ 2 steps", "✓ Open example.com/fixture", "› ✓ Run local fixture"],
+      "expect_regex": ["(?m)^.* {4}✓ Open example\\.com/fixture"]
+    },
+    {
       "name": "empty-answer-after-tools",
       "note": "A completed zero-byte answer takes no row after the closed tool group",
       "open": "Check empty answer spacing",
@@ -4828,6 +4848,69 @@
         "codex",
         "not in host.json; can't move",
         "c check · u/d move"
+      ],
+      "absent": [
+        "Browsing",
+        "earlier message",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-restart",
+      "note": "Settings Connections reference after r asks to restart the Host: a Host line under the connections says what the restart came to, and the bottom edge names the key",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "text": "r"
+        },
+        {
+          "wait": "Host:"
+        }
+      ],
+      "expect": [
+        "codex",
+        "Host:",
+        "r restart"
       ],
       "absent": [
         "Browsing",

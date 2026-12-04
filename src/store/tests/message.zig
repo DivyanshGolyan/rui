@@ -388,6 +388,29 @@ test "a peer Message is recorded with the sender Session of the Action that deli
     }.run);
 }
 
+test "a Session may message itself: its own message_agent Action is admitted and delivers to it" {
+    try store_testing.forEachEngine(struct {
+        fn run(store_case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const self_id = try configureTestSession(&storage, "configure-self-message");
+            var tools: wire_request.ConfigureCommand = .{};
+            try tools.key.set("self-message-tools");
+            try tools.session.set(self_id.slice());
+            tools.configuration.tools = try .of(&.{"message_agent"});
+            tools.configuration.permission_mode.state = .value;
+            try tools.configuration.permission_mode.value.set("bypass");
+            try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
+            const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, self_id.slice(), self_id.slice(), "note to self");
+            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(action, self_id.slice(), "note to self", .{}));
+            try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(self_id.slice())).pending_messages);
+        }
+    }.run);
+}
+
 test "refused creation and addressed sends keep their command identity and replay" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -483,6 +506,58 @@ test "refused creation and addressed sends keep their command identity and repla
             const original_digest = message.semanticDigest();
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1 AND target='' AND input_digest=?2 AND kind=2 AND accepted=0 AND code='unsupported_reasoning_effort' AND created=0 AND revision=0", .{ message.key.slice(), store_testing.Blob{ .bytes = &original_digest } }));
             try std.testing.expectEqual(@as(usize, 1), commits.count);
+        }
+    }.run);
+}
+
+fn expectOfferedToolNames(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, names: []const []const u8) !void {
+    const bytes = try shared_fixtures.testingSessionReport(storage, tmp, session, 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const offered = parsed.value.object.get("session").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(names.len, offered.len);
+    for (names, offered) |name, tool| try std.testing.expectEqualStrings(name, tool.string);
+}
+
+test "a refused Message leaves the configuration its Session already had" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var configure = try completeConfiguration("configured-then-refused", "", workspace, "model-a");
+            configure.configuration.tools = try .of(&.{"bash"});
+            const configured = try storage.configure(&configure, .{});
+            try std.testing.expect(configured == .accepted);
+            const session = configured.accepted.session;
+            const before = try storage.inspectSessionForTesting(session.slice());
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
+
+            storage.servedSet().* = protocol.Served{};
+            const text = "refused after configure";
+            const file = try tmp.dir.createFile(std.testing.io, "configured-then-refused-message", .{ .read = true });
+            try file.writeStreamingAll(std.testing.io, text);
+            try file.sync(std.testing.io);
+            var message = try completeMessage("configured-then-refused-message", session.slice(), file, text);
+            message.require_model = true;
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            const reply = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expect(reply == .rejected);
+            try std.testing.expectEqual(protocol.MessageRejection.model_capability_unavailable, reply.rejected.code);
+
+            const after = try storage.inspectSessionForTesting(session.slice());
+            try std.testing.expectEqual(before.revision, after.revision);
+            try std.testing.expectEqualStrings(before.model.slice(), after.model.slice());
+            try std.testing.expectEqualStrings(before.permission_mode.slice(), after.permission_mode.slice());
+            try std.testing.expectEqual(before.compaction_trigger, after.compaction_trigger);
+            try std.testing.expectEqual(before.reasoning_effort, after.reasoning_effort);
+            try std.testing.expectEqual(@as(u64, 0), after.pending_messages);
+            try expectOfferedToolNames(&storage, &tmp, session.slice(), &.{"bash"});
         }
     }.run);
 }
