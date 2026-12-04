@@ -215,7 +215,8 @@ pub fn hasTickets(self: *const Connection) bool {
 }
 
 pub fn wakeAt(self: *const Connection) ?u64 {
-    return if (self.status == .probing) self.probe_due_ms else self.child.wakeAt();
+    const child_due = self.child.wakeAt();
+    return if (self.status == .probing) @min(self.probe_due_ms, child_due.?) else child_due;
 }
 
 /// Snapshot for the event loop. A disabled slot has fd -1. Rebuild after each step.
@@ -225,7 +226,7 @@ pub fn pollfds(self: *const Connection) [3]std.posix.pollfd {
 
 /// Queueing copies the wire bytes. Call arguments are the validated, split MCP tool arguments.
 pub fn queue(self: *Connection, request: Request) !Ticket {
-    if (self.status != .ready) return error.ConnectionNotReady;
+    if (self.status != .ready or !self.child.acceptsWrites()) return error.ConnectionNotReady;
     if (self.next_id > max_request_id) return error.RequestIdsExhausted;
     const slot = for (&self.exchanges) |*entry| {
         if (entry.* == null) break entry;
@@ -320,7 +321,7 @@ const Output = union(enum) { cancel, exchange: usize };
 /// A partly written frame cannot be overtaken. A cancellation can pass frames
 /// that have never reached stdin, including an Action awaiting authorization.
 fn nextWrite(self: *const Connection) ?Output {
-    if (self.status == .closed) return null;
+    if (!self.child.acceptsWrites()) return null;
     var oldest: ?usize = null;
     for (&self.exchanges, 0..) |*slot, index| if (slot.*) |*exchange| {
         if (exchange.wait != .outgoing) continue;
@@ -449,7 +450,7 @@ fn transition(self: *Connection, next: State, now_ms: u64) void {
     if (self.status == .closed) return;
     self.status = next;
     if (next != .closed) return;
-    _ = self.child.service(.{ .retire = now_ms });
+    self.child.service(.{ .retire = now_ms });
     self.cancels = .{};
     self.inbound.clearAndFree(self.gpa);
     for (&self.exchanges) |*slot| if (slot.*) |*exchange| {
@@ -461,10 +462,10 @@ fn transition(self: *Connection, next: State, now_ms: u64) void {
 /// Advance bounded read work, one eligible control write, and child timers.
 /// The event loop supplies time and serializes all access to a generation.
 pub fn step(self: *Connection, now_ms: u64) void {
-    const exited = self.child.service(.{ .poll = now_ms });
+    self.child.service(.{ .poll = now_ms });
     if (self.status == .closed) return;
     self.readDiagnostics();
-    self.readOutput(now_ms, exited);
+    self.readOutput(now_ms);
     if (self.status == .closed) return;
     if (self.status == .probing and now_ms >= self.probe_due_ms) return self.retire(.probe_timeout, now_ms);
     switch (self.nextWrite() orelse return) {
@@ -490,14 +491,11 @@ fn readDiagnostics(self: *Connection) void {
     };
 }
 
-fn readOutput(self: *Connection, now_ms: u64, exited: bool) void {
+fn readOutput(self: *Connection, now_ms: u64) void {
     var scratch: [io_chunk]u8 = undefined;
     for (0..io_budget) |_| switch (self.child.read(.output, &scratch)) {
         .bytes => |bytes| if (!self.readLines(bytes, now_ms)) return,
-        .idle => {
-            if (exited) self.endRead(.eof, now_ms);
-            return;
-        },
+        .idle => return,
         .interrupted => continue,
         .eof => return self.endRead(.eof, now_ms),
         .failed => |code| return self.endRead(.{ .read_error = code }, now_ms),

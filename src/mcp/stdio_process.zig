@@ -6,6 +6,7 @@ const process = @import("../os/process.zig");
 const Observation = extern struct { kind: c_int, value: c_int };
 extern fn rui_bash_observe(posix.pid_t, *Observation) c_int;
 extern fn rui_bash_group_holds_only(posix.pid_t, posix.pid_t) c_int;
+extern fn rui_bash_pipe_queued_bytes(posix.fd_t, *u64) c_int;
 
 extern fn rui_stdio_spawn(
     argv: [*:null]const ?[*:0]const u8,
@@ -28,13 +29,16 @@ pub const Stream = enum { input, output, diagnostic };
 const exit_observation_ms = 1_000;
 const shutdown_grace_ms = 250;
 const reap_poll_ms = 50;
+const tail_fallback_bytes = 64 * 1024;
 
 const Retirement = struct {
     phase: enum { eof, term, kill } = .eof,
     due_ms: u64,
 };
+const Tail = struct { remaining: usize, deadline_ms: u64 };
 const Lifecycle = union(enum) {
     live: u64,
+    tail: Tail,
     retiring: Retirement,
     reaped,
 };
@@ -66,6 +70,10 @@ pub const Child = struct {
         fd.* = -1;
     }
 
+    pub fn acceptsWrites(self: *const Child) bool {
+        return self.lifecycle == .live;
+    }
+
     pub fn pollfds(self: *const Child, allow_write: bool) [3]posix.pollfd {
         return .{
             self.pollfd(.input, allow_write),
@@ -87,10 +95,16 @@ pub const Child = struct {
     pub fn read(self: *Child, stream: Stream, buffer: []u8) Read {
         const fd = self.fds[@backingInt(stream)];
         if (fd < 0) return .eof;
-        const count = c.read(fd, buffer.ptr, buffer.len);
-        if (count > 0) return .{ .bytes = buffer[0..@intCast(count)] };
+        const tail = stream == .output and self.lifecycle == .tail;
+        const limit = if (tail) @min(buffer.len, self.lifecycle.tail.remaining) else buffer.len;
+        if (limit == 0) return .eof;
+        const count = c.read(fd, buffer.ptr, limit);
+        if (count > 0) {
+            if (tail) self.service(.{ .drained = @intCast(count) });
+            return .{ .bytes = buffer[0..@intCast(count)] };
+        }
         const result: Read = if (count == 0) .eof else switch (posix.errno(count)) {
-            .AGAIN => .idle,
+            .AGAIN => if (tail) .eof else .idle,
             .INTR => .interrupted,
             else => |code| .{ .failed = code },
         };
@@ -110,35 +124,51 @@ pub const Child = struct {
         };
     }
 
-    pub const Event = union(enum) { poll: u64, retire: u64 };
+    const Event = union(enum) { poll: u64, drained: usize, retire: u64 };
 
-    /// Report observed leader exit while retaining custody through shutdown.
-    pub fn service(self: *Child, event: Event) bool {
-        var leader_exited = false;
+    pub fn service(self: *Child, event: Event) void {
         self.lifecycle = switch (event) {
             .poll => |now_ms| switch (self.lifecycle) {
-                .live => live: {
-                    leader_exited = self.exited();
-                    break :live .{ .live = now_ms +| exit_observation_ms };
-                },
+                .live => if (self.exited()) .{ .tail = self.snapshotOutput(now_ms) } else .{ .live = now_ms +| exit_observation_ms },
+                .tail => |tail| .{ .tail = .{
+                    .remaining = if (now_ms >= tail.deadline_ms) 0 else tail.remaining,
+                    .deadline_ms = tail.deadline_ms,
+                } },
                 .retiring => |retirement| self.advanceRetirement(retirement, now_ms),
                 .reaped => .reaped,
             },
-            .retire => |now_ms| if (self.lifecycle == .live) close_fds: {
-                self.closeAll();
-                break :close_fds .{ .retiring = .{ .due_ms = now_ms +| shutdown_grace_ms } };
-            } else self.lifecycle,
+            .drained => |count| .{ .tail = .{
+                .remaining = self.lifecycle.tail.remaining - count,
+                .deadline_ms = self.lifecycle.tail.deadline_ms,
+            } },
+            .retire => |now_ms| switch (self.lifecycle) {
+                .live, .tail => close_fds: {
+                    self.closeAll();
+                    break :close_fds .{ .retiring = .{ .due_ms = now_ms +| shutdown_grace_ms } };
+                },
+                .retiring, .reaped => self.lifecycle,
+            },
         };
-        return leader_exited;
     }
 
     pub fn wakeAt(self: *const Child) ?u64 {
         return switch (self.lifecycle) {
             // An inheriting worker can keep both output pipes quiet and open.
             .live => |observe_at| observe_at,
+            .tail => |tail| if (tail.remaining == 0) 0 else tail.deadline_ms,
             .retiring => |retirement| retirement.due_ms,
             .reaped => null,
         };
+    }
+
+    fn snapshotOutput(self: *Child, now_ms: u64) Tail {
+        // The leader is waitable. Preserve the bytes already in the pipe and
+        // reach EOF even if an inheriting worker keeps adding more output.
+        var queued: u64 = undefined;
+        const output = self.fds[@backingInt(Stream.output)];
+        const remaining = if (rui_bash_pipe_queued_bytes(output, &queued) == 0) @as(usize, @intCast(queued)) else tail_fallback_bytes;
+        self.close(.input);
+        return .{ .remaining = remaining, .deadline_ms = now_ms +| shutdown_grace_ms };
     }
 
     fn advanceRetirement(self: *Child, retirement: Retirement, now_ms: u64) Lifecycle {
