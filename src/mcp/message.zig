@@ -25,6 +25,27 @@ fn writeMeta(writer: *std.Io.Writer, client: Client) std.Io.Writer.Error!void {
     try writer.writeByte('}');
 }
 
+pub const Discover = struct {
+    client: Client,
+    id: u64,
+
+    pub fn write(self: Discover, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"server/discover\",\"params\":{{", .{self.id});
+        try writeMeta(writer, self.client);
+        try writer.writeAll("}}}");
+    }
+
+    pub fn length(self: Discover) usize {
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        self.write(&counter.writer) catch unreachable;
+        return @intCast(counter.fullCount());
+    }
+};
+
+pub fn writeCancellation(writer: *std.Io.Writer, id: u64) std.Io.Writer.Error!void {
+    try writer.print("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d}}}}}", .{id});
+}
+
 pub const List = struct {
     client: Client,
     id: u64,

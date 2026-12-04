@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #endif
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -174,8 +175,51 @@ static int make_pipe(int fds[2]) {
 #endif
 }
 
-int rui_bash_spawn(const char *path, char *const argv[], char *const envp[], const char *cwd,
-                   pid_t *pid, int *stdout_read, int *stderr_read, int stdin_read) {
+static int nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ? errno : 0;
+}
+
+static int child_fd(int *fd) {
+    if (*fd >= 3) return 0;
+    int duplicate = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+    if (duplicate < 0) return errno;
+    close(*fd);
+    *fd = duplicate;
+    return 0;
+}
+
+/* posix_spawnp searches ambient PATH. A configured child uses its own PATH. */
+static int spawn_from_environment(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
+                                  const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
+    if (strchr(path, '/') != NULL) return posix_spawn(pid, path, actions, attributes, argv, envp);
+    const char *search = "/usr/bin:/bin";
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        if (strncmp(envp[i], "PATH=", 5) != 0) continue;
+        search = envp[i] + 5;
+        break;
+    }
+    int failure = ENOENT;
+    size_t name_bytes = strlen(path);
+    char candidate[PATH_MAX];
+    for (;;) {
+        size_t dir_bytes = strcspn(search, ":");
+        if (dir_bytes < sizeof(candidate) && name_bytes < sizeof(candidate) - dir_bytes - (dir_bytes != 0)) {
+            size_t prefix = dir_bytes;
+            memcpy(candidate, search, dir_bytes);
+            if (dir_bytes != 0) candidate[prefix++] = '/';
+            memcpy(candidate + prefix, path, name_bytes + 1);
+            int result = posix_spawn(pid, candidate, actions, attributes, argv, envp);
+            if (result == EACCES) failure = EACCES;
+            else if (result != ENOENT && result != ENOTDIR) return result;
+        }
+        if (search[dir_bytes] == '\0') return failure;
+        search += dir_bytes + 1;
+    }
+}
+
+static int spawn_redirected(const char *path, char *const argv[], char *const envp[], const char *cwd,
+                            pid_t *pid, int *stdout_read, int *stderr_read, int stdin_read, int stdio_only) {
     int out[2], err_pipe[2];
     int result = make_pipe(out);
     if (result != 0) return result;
@@ -185,27 +229,41 @@ int rui_bash_spawn(const char *path, char *const argv[], char *const envp[], con
         close(out[1]);
         return result;
     }
+    if (stdio_only) {
+        result = nonblocking(out[0]);
+        if (result == 0) result = nonblocking(err_pipe[0]);
+        if (result == 0) result = child_fd(&out[1]);
+        if (result == 0) result = child_fd(&err_pipe[1]);
+    }
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
     sigset_t empty, all;
     sigemptyset(&empty);
     sigfillset(&all);
     int have_actions = 0, have_attributes = 0;
-    result = posix_spawn_file_actions_init(&actions);
+    if (result == 0) result = posix_spawn_file_actions_init(&actions);
     if (result == 0) have_actions = 1;
-    if (result == 0) result = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+    if (result == 0 && cwd != NULL) result = posix_spawn_file_actions_addchdir_np(&actions, cwd);
     if (result == 0) result = stdin_read < 0
         ? posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDWR, 0)
         : posix_spawn_file_actions_adddup2(&actions, stdin_read, 0);
     if (result == 0) result = posix_spawn_file_actions_adddup2(&actions, out[1], 1);
     if (result == 0) result = posix_spawn_file_actions_adddup2(&actions, err_pipe[1], 2);
+#ifndef __APPLE__
+    if (result == 0 && stdio_only) result = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+#endif
     if (result == 0) result = posix_spawnattr_init(&attributes);
     if (result == 0) have_attributes = 1;
-    if (result == 0) result = posix_spawnattr_setflags(&attributes,
-        POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#ifdef __APPLE__
+    if (stdio_only) flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    if (result == 0) result = posix_spawnattr_setflags(&attributes, flags);
     if (result == 0) result = posix_spawnattr_setsigmask(&attributes, &empty);
     if (result == 0) result = posix_spawnattr_setsigdefault(&attributes, &all);
-    if (result == 0) result = posix_spawnp(pid, path, &actions, &attributes, argv, envp);
+    if (result == 0) result = stdio_only
+        ? spawn_from_environment(pid, path, &actions, &attributes, argv, envp)
+        : posix_spawnp(pid, path, &actions, &attributes, argv, envp);
     if (have_attributes) posix_spawnattr_destroy(&attributes);
     if (have_actions) posix_spawn_file_actions_destroy(&actions);
     close(out[1]);
@@ -217,5 +275,27 @@ int rui_bash_spawn(const char *path, char *const argv[], char *const envp[], con
     }
     *stdout_read = out[0];
     *stderr_read = err_pipe[0];
+    return 0;
+}
+
+int rui_bash_spawn(const char *path, char *const argv[], char *const envp[], const char *cwd,
+                   pid_t *pid, int *stdout_read, int *stderr_read, int stdin_read) {
+    return spawn_redirected(path, argv, envp, cwd, pid, stdout_read, stderr_read, stdin_read, 0);
+}
+
+int rui_stdio_spawn(char *const argv[], char *const envp[], const char *cwd,
+                    pid_t *pid, int fds[3]) {
+    int input[2];
+    int result = make_pipe(input);
+    if (result != 0) return result;
+    result = child_fd(&input[0]);
+    if (result == 0) result = nonblocking(input[1]);
+    if (result == 0) result = spawn_redirected(argv[0], argv, envp, cwd, pid, &fds[1], &fds[2], input[0], 1);
+    close(input[0]);
+    if (result != 0) {
+        close(input[1]);
+        return result;
+    }
+    fds[0] = input[1];
     return 0;
 }
