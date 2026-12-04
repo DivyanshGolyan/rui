@@ -21,6 +21,9 @@ test {
     _ = @import("relaunch_handoff.zig");
     _ = @import("widgets/Panel.zig");
     _ = @import("app_settings.zig");
+    _ = @import("ConnectionEditor.zig");
+    _ = @import("connection_edit_job.zig");
+    _ = @import("connection_settings_rows.zig");
     _ = @import("chat_info.zig");
     _ = @import("model_choice.zig");
     _ = @import("panel_editor.zig");
