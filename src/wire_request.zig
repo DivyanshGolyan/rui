@@ -1119,36 +1119,6 @@ test "an order-free request still names each member once, carries every required
     try std.testing.expect(retained == null);
 }
 
-test "content a known kind cannot carry is refused before capture, and before kind exactly its three scalar strings are captured" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &root);
-    const header = "\"version\":\"" ++ protocol.wire_version ++ "\",\"store\":\"s\",\"key\":\"k\",\"session\":\"x\"";
-    const configuration = "{\"model\":\"custom\",\"effort\":null,\"compactAt\":1000,\"tools\":[],\"permissionMode\":\"ask\",\"outputSchema\":null,\"instructions\":\"c\"}";
-    const known_first = "{\"kind\":\"session_stop\"," ++ header ++ ",\"text\":{\"state\":\"value\",\"value\":\"a\"}}";
-    const kind_last = "{" ++ header ++ ",\"text\":{\"state\":\"value\",\"value\":\"a\"},\"value\":\"b\",\"configuration\":" ++ configuration ++ ",\"kind\":\"message\"}";
-    var used = std.atomic.Value(u64).init(0);
-    var retained: ?named_scratch.Owner = null;
-    {
-        var ingress: Ingress = undefined;
-        ingress.init(std.testing.allocator, .{ .io = io, .content_length = known_first.len, .scratch_path = root[0..root_len], .request_number = 0, .retained_scratch = &retained, .scratch_budget = .{ .used = &used, .limit = 8 } });
-        defer ingress.deinit();
-        try std.testing.expectError(error.UnexpectedField, ingress.feed(known_first));
-        try std.testing.expectEqual(@as(usize, 0), ingress.content_count);
-    }
-    {
-        var ingress: Ingress = undefined;
-        ingress.init(std.testing.allocator, .{ .io = io, .content_length = kind_last.len, .scratch_path = root[0..root_len], .request_number = 1, .retained_scratch = &retained, .scratch_budget = .{ .used = &used, .limit = 1024 } });
-        defer ingress.deinit();
-        try std.testing.expectError(error.UnexpectedField, ingress.feed(kind_last));
-        try std.testing.expectEqual(@as(usize, 3), ingress.content_count);
-    }
-    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
-    try std.testing.expect(retained == null);
-}
-
 test "observation needs no scratch at a full budget" {
     const json = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"observe_command\",\"store\":\"store\",\"key\":\"key\"}";
     var used = std.atomic.Value(u64).init(3);

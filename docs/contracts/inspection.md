@@ -120,6 +120,7 @@ Intake's ownership scales with simultaneous live exchanges, not dormant Sessions
 The former connection quotas and thread-per-connection model are not constraints; any cap, buffering or isolation machinery needs demonstrated resource and progress justification.
 Demand scaling promises neither unlimited memory nor throughput; genuine resource failures preserve exact uncertainty recovery.
 One local-work stack serves ordinary capture, reply production and cleanup; the other is reserved for stateful control service, and ordinary work cannot borrow it.
+Once `kind` is known, content the kind cannot carry fails before capture; before `kind`, at most three scalar content strings are captured.
 Control service permits admission and durable acknowledgment, not a connection held until stop or cancellation completes.
 If admission is unavailable or the reply is lost, recover core controls with the original idempotency key and inputs.
 
