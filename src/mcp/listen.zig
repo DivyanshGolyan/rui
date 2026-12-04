@@ -26,11 +26,12 @@ pub const State = enum {
         switch (event) {
             .begin => return if (self == .off) .{ .state = .opening, .opened = true } else .{ .state = self },
             .reprobe => return if (self == .unsupported) .{ .state = .off, .reset = true } else .{ .state = self },
+            .reconnect => return .{ .state = .off, .reset = true },
             else => {},
         }
         if (!self.holds()) return .{ .state = self };
         switch (event) {
-            .begin, .reprobe, .ignored => return .{ .state = self },
+            .begin, .reprobe, .reconnect, .ignored => return .{ .state = self },
             .acknowledged => |ack| {
                 if (self == .open) return .{ .state = .open };
                 if (foreign(ack.subscription, line.opens)) return .{ .state = .off, .backoff = true };
@@ -67,6 +68,7 @@ const method_not_found: i64 = -32601;
 pub const Event = union(enum) {
     begin,
     reprobe,
+    reconnect,
     acknowledged: struct { subscription: ?u64, tools: bool },
     tools_changed: ?u64,
     ignored,
@@ -173,6 +175,7 @@ const events = [_]Event{
     .timed_out,
     .begin,
     .reprobe,
+    .reconnect,
 };
 
 /// What a caller can see of a line after one event: whether it holds the stream, whether a timer is armed, what the step reported.
@@ -191,21 +194,25 @@ const table = [_][events.len]Seen{
         waiting, waiting, waiting, waiting, waiting, waiting, waiting,
         waiting, waiting, waiting, waiting, waiting, waiting, waiting,
         waiting, waiting, waiting, waiting, waiting, pending, waiting,
+        waiting,
     },
     .{
         streaming_ask, parked,      streaming_ask, backing_off, pending,     pending, pending,
         pending,       backing_off, pending,       parked,      parked,      parked,  parked,
         backing_off,   backing_off, backing_off,   backing_off, backing_off, pending, pending,
+        waiting,
     },
     .{
         streaming,   streaming,   streaming,   streaming,   streaming_ask, streaming_ask, streaming,
         streaming,   backing_off, streaming,   backing_off, backing_off,   backing_off,   backing_off,
         backing_off, backing_off, backing_off, backing_off, streaming,     streaming,     streaming,
+        waiting,
     },
     .{
-        parked, parked, parked, parked, parked, parked, parked,
-        parked, parked, parked, parked, parked, parked, parked,
-        parked, parked, parked, parked, parked, parked, waiting,
+        parked,  parked, parked, parked, parked, parked, parked,
+        parked,  parked, parked, parked, parked, parked, parked,
+        parked,  parked, parked, parked, parked, parked, waiting,
+        waiting,
     },
 };
 
@@ -249,6 +256,10 @@ test "EXR-119 a listen line answers each event by its table row, seen through ho
             }
             if (want.backoff) {
                 try expectBackoff(&line, now, failures + 1);
+            } else if (event == .reconnect) {
+                try std.testing.expect(line.due(now));
+                try std.testing.expectEqual(opens, line.opens);
+                try std.testing.expectEqual(@as(u32, 0), line.failures);
             } else {
                 try std.testing.expectEqual(failures, line.failures);
             }

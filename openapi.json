@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Rui Host",
-    "version": "42",
+    "version": "43",
     "description": "The Rui Host's local protocol: HTTP/1.1 over the Unix socket of a running Host, one POST per request, generated from the Host's own wire types.\n\nRequest bodies list their fields in the order this document lists them; the Host refuses another order. Numbers that may exceed 2^53 travel as decimal strings. String bounds are in UTF-8 bytes (`x-rui-max-bytes`)."
   },
   "paths": {
@@ -1578,7 +1578,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "action_background_reply"
@@ -1627,7 +1627,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "action_background_reply"
@@ -1691,7 +1691,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "action_background_reply"
@@ -1750,7 +1750,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "action_background"
@@ -1819,7 +1819,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "action_publish"
@@ -1859,7 +1859,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "action_stop_reply"
@@ -1908,7 +1908,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "action_stop_reply"
@@ -1962,7 +1962,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "action_stop_reply"
@@ -2021,7 +2021,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "action_stop"
@@ -2059,7 +2059,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "activity_content"
@@ -3287,7 +3287,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "activity_page"
@@ -3358,7 +3358,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "activity_page"
@@ -3386,7 +3386,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "activity_page"
@@ -3585,7 +3585,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "activity_search"
@@ -3619,7 +3619,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "activity_search"
@@ -4095,7 +4095,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "configuration_reply"
@@ -4157,7 +4157,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4221,7 +4221,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4366,7 +4366,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4438,7 +4438,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4581,7 +4581,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "configure"
@@ -4758,7 +4758,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "type": "string",
@@ -4869,7 +4869,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "host_info"
@@ -4950,7 +4950,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "host_info"
@@ -4972,7 +4972,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "host_pause_reply"
@@ -4992,7 +4992,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "host_pause"
@@ -5725,13 +5725,190 @@
                             }
                           ],
                           "format": "credential-source",
-                          "description": "Bearer-token source."
+                          "description": "HTTP bearer-token source."
                         },
                         {
                           "type": "null"
                         }
                       ],
                       "x-rui-kind": "secret"
+                    },
+                    "stdio": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "command": {
+                              "type": "string",
+                              "maxLength": 1023,
+                              "x-maxBytes": 1023,
+                              "description": "Executable name or path, passed directly to the operating system."
+                            },
+                            "args": {
+                              "type": "array",
+                              "maxItems": 32,
+                              "items": {
+                                "type": "string",
+                                "maxLength": 2048,
+                                "x-maxBytes": 2048
+                              },
+                              "description": "Arguments passed directly to the executable, in order."
+                            },
+                            "cwd": {
+                              "anyOf": [
+                                {
+                                  "oneOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "hex": {
+                                          "type": "string",
+                                          "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                        }
+                                      },
+                                      "required": [
+                                        "hex"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  ],
+                                  "x-rui-kind": "bytes",
+                                  "x-rui-native-path-limit": true,
+                                  "format": "absolute-path",
+                                  "description": "Absolute working directory. Default: the Host directory."
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "x-rui-kind": "bytes",
+                              "x-rui-native-path-limit": true
+                            },
+                            "env": {
+                              "type": "object",
+                              "additionalProperties": {
+                                "anyOf": [
+                                  {
+                                    "oneOf": [
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "env": {
+                                            "oneOf": [
+                                              {
+                                                "type": "string",
+                                                "maxLength": 128,
+                                                "x-maxBytes": 128
+                                              },
+                                              {
+                                                "type": "object",
+                                                "properties": {
+                                                  "hex": {
+                                                    "type": "string",
+                                                    "maxLength": 256,
+                                                    "x-maxBytes": 256,
+                                                    "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                                  }
+                                                },
+                                                "required": [
+                                                  "hex"
+                                                ],
+                                                "additionalProperties": false
+                                              }
+                                            ],
+                                            "x-rui-kind": "bytes"
+                                          }
+                                        },
+                                        "required": [
+                                          "env"
+                                        ],
+                                        "additionalProperties": false
+                                      },
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "file": {
+                                            "oneOf": [
+                                              {
+                                                "type": "string"
+                                              },
+                                              {
+                                                "type": "object",
+                                                "properties": {
+                                                  "hex": {
+                                                    "type": "string",
+                                                    "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                                  }
+                                                },
+                                                "required": [
+                                                  "hex"
+                                                ],
+                                                "additionalProperties": false
+                                              }
+                                            ],
+                                            "x-rui-kind": "bytes",
+                                            "x-rui-native-path-limit": true
+                                          }
+                                        },
+                                        "required": [
+                                          "file"
+                                        ],
+                                        "additionalProperties": false
+                                      },
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "value": {
+                                            "type": "string",
+                                            "maxLength": 1024,
+                                            "x-maxBytes": 1024
+                                          }
+                                        },
+                                        "required": [
+                                          "value"
+                                        ],
+                                        "additionalProperties": false,
+                                        "description": "Literal secret; accepted only from a pipe, never from a settings file."
+                                      },
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "owner": {
+                                            "const": true
+                                          }
+                                        },
+                                        "required": [
+                                          "owner"
+                                        ],
+                                        "additionalProperties": false
+                                      }
+                                    ],
+                                    "format": "credential-source",
+                                    "description": "Named sources for child environment variables."
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ],
+                                "x-rui-kind": "secret"
+                              },
+                              "propertyNames": {
+                                "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+                              },
+                              "maxProperties": 16,
+                              "description": "Named sources for child environment variables."
+                            }
+                          },
+                          "additionalProperties": false,
+                          "description": "Local MCP process. Select either stdio or the HTTP URL and token."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "callTimeoutMs": {
                       "type": "integer",
@@ -5853,6 +6030,16 @@
             },
             "format": "connection-list",
             "description": "Key connections this Host serves, each by its name."
+          },
+          "retiredConnections": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "string",
+              "maxLength": 16,
+              "x-maxBytes": 16
+            },
+            "description": "Removed connection names reserved from reuse."
           }
         },
         "additionalProperties": false,
@@ -5864,7 +6051,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "host_stop_reply"
@@ -5884,7 +6071,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "host_stop_reply"
@@ -5912,7 +6099,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "host_stop"
@@ -5934,7 +6121,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "host_stop"
@@ -6052,7 +6239,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_report"
@@ -6162,7 +6349,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_report"
@@ -6268,7 +6455,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_report"
@@ -6321,7 +6508,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_report"
@@ -6370,7 +6557,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "inspect_session"
@@ -6410,7 +6597,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "inspect_session"
@@ -6442,7 +6629,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "inspect_session"
@@ -6490,7 +6677,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_list"
@@ -6544,7 +6731,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_list"
@@ -6600,7 +6787,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_list"
@@ -6641,7 +6828,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_list"
@@ -6719,7 +6906,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "list_sessions"
@@ -6782,7 +6969,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "list_sessions"
@@ -6842,7 +7029,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "message_reply"
@@ -7071,7 +7258,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "message_reply"
@@ -7148,7 +7335,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "message_reply"
@@ -7306,7 +7493,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "message_reply"
@@ -7467,7 +7654,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "message_reply"
@@ -7632,7 +7819,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "message"
@@ -7690,7 +7877,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "message"
@@ -7741,7 +7928,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "model_interruption_reply"
@@ -7803,7 +7990,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "model_interruption_reply"
@@ -7859,7 +8046,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "model_interruption_reply"
@@ -7929,7 +8116,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "model_interruption"
@@ -8037,7 +8224,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "model_list"
@@ -8060,7 +8247,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "model_refresh"
@@ -8122,7 +8309,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "model_list"
@@ -8144,7 +8331,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "model_list"
@@ -8176,7 +8363,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "model_list"
@@ -8248,7 +8435,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -8291,7 +8478,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -8473,7 +8660,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -8588,7 +8775,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -8724,7 +8911,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -8864,7 +9051,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -8992,7 +9179,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9141,7 +9328,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9294,7 +9481,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9400,7 +9587,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9543,7 +9730,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9690,7 +9877,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9817,7 +10004,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9948,7 +10135,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10075,7 +10262,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10206,7 +10393,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "42"
+                    "const": "43"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10280,7 +10467,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -10526,7 +10713,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -10732,7 +10919,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -10942,7 +11129,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -11148,7 +11335,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -11320,7 +11507,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -11578,7 +11765,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -11816,7 +12003,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -11988,7 +12175,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "command_observation"
@@ -12022,7 +12209,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "observe_command"
@@ -12200,7 +12387,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "permission_decision_reply"
@@ -12257,7 +12444,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "permission_decision_reply"
@@ -12308,7 +12495,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "permission_decision_reply"
@@ -12373,7 +12560,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "permission_decision"
@@ -12525,7 +12712,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "public_part_content"
@@ -12568,7 +12755,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "public_parts"
@@ -12601,7 +12788,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "public_parts"
@@ -12668,7 +12855,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "read_action_arguments"
@@ -12700,7 +12887,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "read_action_call_id"
@@ -12734,7 +12921,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "action_read"
@@ -12824,7 +13011,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "action_read"
@@ -12955,7 +13142,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "action_read"
@@ -13065,7 +13252,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "read_action"
@@ -13103,7 +13290,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "read_result"
@@ -13131,7 +13318,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "session_archive_reply"
@@ -13189,7 +13376,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_archive_reply"
@@ -13249,7 +13436,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_archive_reply"
@@ -13312,7 +13499,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "session_archive"
@@ -13349,7 +13536,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "session_pin_reply"
@@ -13394,7 +13581,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_pin_reply"
@@ -13437,7 +13624,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_pin_reply"
@@ -13488,7 +13675,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "session_pin"
@@ -13526,7 +13713,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "session_retry_reply"
@@ -13571,7 +13758,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_retry_reply"
@@ -13614,7 +13801,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_retry_reply"
@@ -13664,7 +13851,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "session_retry"
@@ -13875,7 +14062,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "session_stop_reply"
@@ -13933,7 +14120,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_stop_reply"
@@ -14013,7 +14200,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "type": {
                 "const": "session_stop_reply"
@@ -14075,7 +14262,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "session_stop"
@@ -14158,7 +14345,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "skill_suggestions"
@@ -14210,7 +14397,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "skill_suggestions"
@@ -14244,7 +14431,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "skill_suggestions"
@@ -14430,7 +14617,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "tools_reload_reply"
@@ -14477,7 +14664,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "tools_reload"
@@ -14499,7 +14686,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "42"
+                "const": "43"
               },
               "kind": {
                 "const": "tools_reload"
@@ -14529,7 +14716,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "type": {
             "const": "tools_status"
@@ -14610,7 +14797,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "42"
+            "const": "43"
           },
           "kind": {
             "const": "tools_status"
@@ -16748,7 +16935,7 @@
         "description": "The wire version this document describes. Any other version is refused.",
         "schema": {
           "type": "string",
-          "const": "42"
+          "const": "43"
         }
       },
       "HostInstance": {

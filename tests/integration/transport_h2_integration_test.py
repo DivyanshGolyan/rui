@@ -1088,11 +1088,11 @@ class ObservationDeadlineTests(unittest.TestCase):
 
                 with patch.object(transport.dispatch.time, "monotonic", side_effect=lambda: clock[0]):
                     if completed_at < 8:
-                        self.assertEqual(transport.dispatch.wait_for(inspect, "physical cleanup"),
+                        self.assertEqual(transport.dispatch.wait_for(inspect, "physical cleanup", deadline=8),
                                          {"custody_occupied": "0", "scratch_used_bytes": "0"})
                     else:
                         with self.assertRaisesRegex(AssertionError, "physical cleanup"):
-                            transport.dispatch.wait_for(inspect, "physical cleanup")
+                            transport.dispatch.wait_for(inspect, "physical cleanup", deadline=8)
 
 
 if __name__ == "__main__":

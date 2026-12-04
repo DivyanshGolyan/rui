@@ -623,7 +623,7 @@ const SettingsSchema = struct {
                         .additionalProperties = try self.child(fact.pattern, "*"),
                         .propertyNames = try d.object(.{
                             .pattern = Value{ .string = try std.fmt.allocPrint(d.arena, "^[{s}]{{1,{d}}}(?![\\s\\S])", .{
-                                if (fact.name_format.? == .mcp) "A-Za-z0-9_-" else "a-z0-9_-", fact.name_max_bytes.?,
+                                if (fact.name_format.? == .preset) "a-z0-9_-" else "A-Za-z0-9_-", fact.name_max_bytes.?,
                             }) },
                         }),
                     });
@@ -855,6 +855,12 @@ pub const Document = struct {
             value = try d.object(.{ .oneOf = Value{ .array = alternatives } });
         } else if (fact.hex_object) |hex| {
             value = try d.osBytes(if (fact.native_path_limit) null else fact.max_bytes.?, hex.pattern, if (fact.native_path_limit) null else hex.max_length);
+        } else if (fact.type == .array) {
+            value = try d.object(.{
+                .type = Value{ .string = "array" },
+                .maxItems = try d.unsigned(fact.max_items.?),
+                .items = try d.boundedString(fact.item_max_bytes.?),
+            });
         } else if (fact.format != null and std.mem.eql(u8, fact.format.?, "agent-spec")) {
             value = try d.ref("AgentSpec");
         } else if (fact.format != null and std.mem.eql(u8, fact.format.?, "connection-list")) {

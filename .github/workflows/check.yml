@@ -1031,7 +1031,8 @@ jobs:
         with:
           targets: '["check-full"]'
           check-part: execution
-          cache-part: compiled-unit
+          compiled: 'true'
+          packages-from-artifact: 'false'
           publish-caches: 'false'
       - uses: ./.github/actions/linux-live-engines
         with:
@@ -1316,6 +1317,9 @@ jobs:
           fi
           echo "Native execution CPUs: $(sysctl -n hw.logicalcpu); memory bytes: $(sysctl -n hw.memsize)"
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B tests/ci/stall_witness.py "$RUI_FAILURE_ARTIFACTS/host-stalls.log" &
+          witness=$!
+          trap 'kill "$witness" 2>/dev/null || true' EXIT
           python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled \
             --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES $EXECUTION_PROCESSES_ONLY $OVERLAP_DARWIN_EXECUTION
       - name: Retain bounded failed-fixture diagnostics

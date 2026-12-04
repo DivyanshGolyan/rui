@@ -12,7 +12,8 @@ pub fn Feed(comptime Key: type) type {
         };
         pub const Event = union(enum) { follow, pin: Pin };
         pub const Edges = struct { start: bool, end: bool };
-        pub const Need = enum { none, above, below };
+        pub const Side = enum { above, below };
+        pub const Need = union(enum) { none, viewport: Side, margin: Side };
         pub const Visible = struct {
             first: usize,
             line: u32 = 0,
@@ -55,15 +56,20 @@ pub fn Feed(comptime Key: type) type {
         pub fn need(self: Self, entries: []const Entry, height: u32, edges: Edges) Need {
             if (height == 0) return .none;
             const layout = self.measure(entries, height);
+            if (self.banked_rows < 0 and !edges.start) return .{ .viewport = .above };
+            if (self.banked_rows > 0 and !edges.end) return .{ .viewport = .below };
+            if (layout.total - layout.top < height) {
+                // Older rows fill the padding above a following feed. A pin holds its top row through a prepend.
+                if ((self.following() or layout.total == 0) and !edges.start) return .{ .viewport = .above };
+                if (!edges.end) return .{ .viewport = .below };
+            }
             const above = layout.top;
             const below = layout.total -| (layout.top + height);
             const margin = margin_screens * @as(u64, height);
             const want_above = above < margin and !edges.start;
             const want_below = below < margin and !edges.end;
-            if (self.banked_rows < 0 and want_above) return .above;
-            if (self.banked_rows > 0 and want_below) return .below;
-            if (want_above and (!want_below or above <= below)) return .above;
-            return if (want_below) .below else .none;
+            if (want_above and (!want_below or above <= below)) return .{ .margin = .above };
+            return if (want_below) .{ .margin = .below } else .none;
         }
 
         pub fn scroll(self: *Self, entries: []const Entry, height: u32, rows: i32, edges: Edges) void {
@@ -117,7 +123,7 @@ pub fn Feed(comptime Key: type) type {
             return result;
         }
 
-        fn spend(self: *Self, entries: []const Entry, height: u32, edges: Edges, side: Need) void {
+        fn spend(self: *Self, entries: []const Entry, height: u32, edges: Edges, side: Side) void {
             if (height == 0 or self.banked_rows == 0) return;
             if ((self.banked_rows < 0) != (side == .above)) return;
             self.move(entries, height, self.banked_rows, edges);
@@ -242,10 +248,15 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
     };
     const cases = [_]Case{
         .{ .name = "empty", .entries = &.{}, .key = null, .pad = 4 },
-        .{ .name = "empty missing both edges", .entries = &.{}, .edges = neither, .key = null, .pad = 4, .need = .above },
-        .{ .name = "empty missing newest", .entries = &.{}, .edges = .{ .start = true, .end = false }, .key = null, .pad = 4, .need = .below },
+        .{ .name = "empty missing both edges", .entries = &.{}, .edges = neither, .key = null, .pad = 4, .need = .{ .viewport = .above } },
+        .{ .name = "empty missing newest", .entries = &.{}, .edges = .{ .start = true, .end = false }, .key = null, .pad = 4, .need = .{ .viewport = .below } },
         .{ .name = "empty keeps keyed anchor", .entries = &.{}, .anchor = middle, .move = 50, .key = null, .following = false },
         .{ .name = "short bottom alignment", .height = 10, .key = 20, .pad = 2 },
+        .{ .name = "short following feed needs older rows", .height = 10, .edges = neither, .key = 20, .pad = 2, .need = .{ .viewport = .above } },
+        .{ .name = "pin needs newer rows before older margin", .anchor = .{ .at = .{ .key = 20 } }, .height = 10, .edges = neither, .key = 20, .following = false, .need = .{ .viewport = .below } },
+        .{ .name = "older rows cannot fill below a pin at the true end", .anchor = middle, .height = 10, .edges = .{ .start = false, .end = true }, .key = 20, .line = 1, .row = 1, .following = false, .need = .{ .margin = .above } },
+        .{ .name = "pinned gap despite enough rows above", .anchor = .{ .at = .{ .key = 30 } }, .edges = neither, .key = 30, .following = false, .need = .{ .viewport = .below } },
+        .{ .name = "banked up before pinned gap", .entries = base, .height = 10, .edges = neither, .move = -3, .key = 20, .following = false, .bank = -3, .need = .{ .viewport = .above } },
         .{ .name = "exact screen", .height = 8, .key = 20 },
         .{ .name = "following before append", .key = 20, .line = 1, .row = 3 },
         .{ .name = "following after append", .entries = appended, .key = 40, .row = 2 },
@@ -255,18 +266,18 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         .{ .name = "both edits preserve key line row", .entries = both, .anchor = middle, .key = 20, .line = 1, .row = 1, .following = false },
         .{ .name = "up leaves follow", .move = -1, .key = 20, .line = 1, .row = 2, .following = false },
         .{ .name = "down resumes follow", .anchor = middle, .move = 2, .key = 20, .line = 1, .row = 3 },
-        .{ .name = "exact unknown newest does not follow or bank", .anchor = middle, .move = 2, .edges = .{ .start = true, .end = false }, .key = 20, .line = 1, .row = 3, .following = false, .need = .below },
-        .{ .name = "unknown newest stops without following", .anchor = middle, .move = 100, .edges = .{ .start = true, .end = false }, .key = 20, .line = 1, .row = 3, .following = false, .need = .below, .bank = 16 },
-        .{ .name = "unknown oldest banks above", .move = -100, .edges = .{ .start = false, .end = true }, .key = 20, .following = false, .need = .above, .bank = -16 },
+        .{ .name = "exact unknown newest does not follow or bank", .anchor = middle, .move = 2, .edges = .{ .start = true, .end = false }, .key = 20, .line = 1, .row = 3, .following = false, .need = .{ .margin = .below } },
+        .{ .name = "unknown newest stops without following", .anchor = middle, .move = 100, .edges = .{ .start = true, .end = false }, .key = 20, .line = 1, .row = 3, .following = false, .need = .{ .viewport = .below }, .bank = 16 },
+        .{ .name = "unknown oldest banks above", .move = -100, .edges = .{ .start = false, .end = true }, .key = 20, .following = false, .need = .{ .viewport = .above }, .bank = -16 },
         .{ .name = "known oldest just stops", .move = -100, .key = 20, .following = false },
         .{ .name = "maximum up page", .move = std.math.minInt(i32), .key = 20, .following = false },
         .{ .name = "maximum down page", .anchor = middle, .move = std.math.maxInt(i32), .key = 20, .line = 1, .row = 3 },
-        .{ .name = "both short nearer top", .anchor = .{ .at = .{ .key = 20, .line = 1 } }, .edges = neither, .key = 20, .line = 1, .following = false, .need = .above },
-        .{ .name = "both short nearer bottom", .anchor = .{ .at = .{ .key = 20, .line = 1, .row = 2 } }, .edges = neither, .key = 20, .line = 1, .row = 2, .following = false, .need = .below },
-        .{ .name = "both short tie", .anchor = middle, .edges = neither, .key = 20, .line = 1, .row = 1, .following = false, .need = .above },
-        .{ .name = "one screen is not enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .edges = .{ .start = false, .end = true }, .key = 2, .following = false, .need = .above },
+        .{ .name = "both short nearer top", .anchor = .{ .at = .{ .key = 20, .line = 1 } }, .edges = neither, .key = 20, .line = 1, .following = false, .need = .{ .margin = .above } },
+        .{ .name = "both short nearer bottom", .anchor = .{ .at = .{ .key = 20, .line = 1, .row = 2 } }, .edges = neither, .key = 20, .line = 1, .row = 2, .following = false, .need = .{ .margin = .below } },
+        .{ .name = "both short tie", .anchor = middle, .edges = neither, .key = 20, .line = 1, .row = 1, .following = false, .need = .{ .margin = .above } },
+        .{ .name = "one screen is not enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .edges = .{ .start = false, .end = true }, .key = 2, .following = false, .need = .{ .margin = .above } },
         .{ .name = "three screens is enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 4 } }, .edges = neither, .key = 4, .following = false },
-        .{ .name = "below three screens requests newer", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 8 } }, .edges = .{ .start = true, .end = false }, .key = 8, .following = false, .need = .below },
+        .{ .name = "below three screens requests newer", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 8 } }, .edges = .{ .start = true, .end = false }, .key = 8, .following = false, .need = .{ .margin = .below } },
         .{ .name = "trim far back", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .limit = 6, .key = 2, .following = false, .drops = .{ .drop_back = 4 } },
         .{ .name = "trim far front", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 9 } }, .limit = 6, .key = 9, .following = false, .drops = .{ .drop_front = 4 } },
         .{ .name = "trim follows newest", .entries = long, .height = 2, .limit = 6, .key = 10, .drops = .{ .drop_front = 4 } },
@@ -291,7 +302,7 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         try std.testing.expectEqual(case.pad, view.pad);
         try std.testing.expectEqual(case.following, feed.following());
         try std.testing.expectEqual(case.bank, feed.banked_rows);
-        try std.testing.expectEqual(case.need, feed.need(case.entries, case.height, case.edges));
+        try std.testing.expectEqualDeep(case.need, feed.need(case.entries, case.height, case.edges));
         const drops = feed.trim(case.entries, case.height, case.limit);
         try std.testing.expectEqualDeep(case.drops, drops);
         const retained = case.entries[drops.drop_front .. case.entries.len - drops.drop_back];

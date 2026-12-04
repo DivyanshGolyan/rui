@@ -304,7 +304,7 @@ pub noinline fn savedPlacement(io: std.Io, dir: []const u8) !Paths {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const host = try canonicalStoreDestination(io, dir, &canonical);
     var failure: start_report.Failure = undefined;
-    _ = try @import("host_settings_file.zig").read(io, arena.allocator(), arena.allocator(), host, settings, .{ .preset = @import("host_settings_file.zig").checkPreset, .host_field = @import("host_headers.zig").reservedForConnection }, &failure);
+    _ = try @import("host_settings_file.zig").read(io, arena.allocator(), arena.allocator(), host, settings, .{ .preset = @import("host_settings_file.zig").checkPreset, .host_field = @import("host_headers.zig").reservedForConnection }, &failure, null);
     try anchorPlacement(io, settings, host, &failure);
     var paths = try placementPaths(io, settings);
     try paths.host_directory.set(host);
@@ -974,6 +974,16 @@ test "Store target paths keep SQLite routing with a separately launched runtime"
     try std.testing.expectEqual(@as(?[]const u8, null), lease.paths.runtimeHint());
     try std.testing.expectEqualStrings(lease.paths.store_identity.slice(), lease.paths.diagnosticsDirectory());
     try std.testing.expectEqualStrings(socket, lease.paths.socket.slice());
+}
+
+test "Host scratch path is absolute, so spill footers name absolute files" {
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    var lease = try StoreLease.acquire(std.testing.io, tmp.root[0..tmp.root_len]);
+    defer lease.release();
+    const scratch = lease.paths.scratch.slice();
+    try std.testing.expect(std.fs.path.isAbsolute(scratch));
+    try std.testing.expect(std.mem.endsWith(u8, scratch, scratch_suffix));
 }
 
 test "Store target paths refuse invalid runtime hints without SQLite fallback" {

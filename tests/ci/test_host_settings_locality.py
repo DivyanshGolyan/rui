@@ -81,6 +81,19 @@ fn read(session: Session, parsed: Parsed, host: HostInfo) void {
 fn start(started: Timestamp, timeout_ms: u64) void { _ = timeout_ms; }
 '''))
 
+    def test_process_words_need_host_settings_context(self):
+        for key in ("args", "command", "cwd"):
+            with self.subTest(key=key):
+                self.assertEqual([], self.check(f"const child = .{{ .{key} = value }};"))
+                path = f"tools.mcp.sample.stdio.{key}"
+                doc = {"tools": {"mcp": {"sample": {"stdio": {key: "value"}}}}}
+                for source, reason in (
+                    (f'const path = "{path}";', "names setting path"),
+                    (f"fn f(h: *host_settings.Settings) void {{ _ = h.{path}; }}", "accesses setting path"),
+                    ("const doc = " + json.dumps(json.dumps(doc)) + ";", "names setting JSON key"),
+                ):
+                    self.assertIn(f"src/cli.zig:1: {reason} {path}", self.check(source))
+
     def test_shared_words_fail_in_host_paths_and_typed_accesses(self):
         for code in ('const x = "store.sqlite.dir";',
                      'const x = host.tools.bash.path;',

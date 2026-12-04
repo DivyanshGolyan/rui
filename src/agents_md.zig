@@ -586,7 +586,80 @@ test "agents md changed re-reads captured files: edited ones and removed ones co
     try std.testing.expectEqual(null, try changed(arena, std.testing.allocator, io, &database, "zzzzzz"));
 }
 
-test "agents md changed holds one file at a time while it skips unchanged ones" {
+test "agents md changed omits a captured file it cannot read and keeps the others" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules");
+    try writeFixture(tmp.dir, "gone/AGENTS.md", "gone rules");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const sub = try std.fs.path.join(arena, &.{ root, "sub" });
+    const gone = try std.fs.path.join(arena, &.{ root, "gone" });
+
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    var create = try store.testingCompleteConfiguration("agents-unreadable", "", root, "model-a");
+    const session = (try database.configure(&create, .{})).accepted.session;
+    const found = try candidates(arena, io, &.{ sub, gone }, .{});
+    try store.testing.submitTestMessageBound(&database, &tmp, "agents-unreadable-text", "agents-unreadable-message", session.slice(), "hello", .{ .agents_md = found });
+
+    // A self-referential symlink fails to open with ELOOP, so the file is unreadable, not removed.
+    try tmp.dir.deleteFile(io, "sub/AGENTS.md");
+    try tmp.dir.symLink(io, "AGENTS.md", "sub/AGENTS.md", .{});
+    try tmp.dir.deleteFile(io, "gone/AGENTS.md");
+    const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
+    try std.testing.expectEqual(@as(usize, 1), edits.len);
+    try std.testing.expectEqualStrings(gone, edits[0].directory);
+    try std.testing.expect(std.mem.indexOf(u8, edits[0].text, "was removed. Its earlier instructions for ") != null);
+}
+
+test "agents md changed keeps an unreadable file's earlier text, so restoring that text leaves nothing to reload" {
+    const wire_request = @import("wire_request.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules");
+    try writeFixture(tmp.dir, "gone/AGENTS.md", "gone rules");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const sub = try std.fs.path.join(arena, &.{ root, "sub" });
+    const gone = try std.fs.path.join(arena, &.{ root, "gone" });
+
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    var create = try store.testingCompleteConfiguration("agents-restored", "", root, "model-a");
+    const session = (try database.configure(&create, .{})).accepted.session;
+    const found = try candidates(arena, io, &.{ sub, gone }, .{});
+    try store.testing.submitTestMessageBound(&database, &tmp, "agents-restored-text", "agents-restored-message", session.slice(), "hello", .{ .agents_md = found });
+
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules, edited");
+    try tmp.dir.deleteFile(io, "gone/AGENTS.md");
+    try tmp.dir.deleteFile(io, "sub/AGENTS.md");
+    try tmp.dir.symLink(io, "AGENTS.md", "sub/AGENTS.md", .{});
+    const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
+    try std.testing.expectEqual(@as(usize, 1), edits.len);
+    try std.testing.expectEqualStrings(gone, edits[0].directory);
+
+    var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+    try reload.key.set("agents-restored-reload");
+    const capture: store.CapturedSkill = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = edits } };
+    try std.testing.expect(try database.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{}) == .accepted);
+
+    try tmp.dir.deleteFile(io, "sub/AGENTS.md");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules");
+    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
+}
+
+test "agents md changed holds one file at a time and charges only changed files to the byte limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -622,4 +695,14 @@ test "agents md changed holds one file at a time while it skips unchanged ones" 
     try std.testing.expect(scratch.peak < places.len * size / 2);
     try std.testing.expect(kept.peak < size);
     try std.testing.expectEqual(@as(usize, 0), scratch.live);
+
+    // 768 KiB of unchanged files ahead of two small edits: had they been charged, only the first edit would come back.
+    try writeFixture(tmp.dir, "d14/AGENTS.md", "small edit");
+    try writeFixture(tmp.dir, "d15/AGENTS.md", "another small edit");
+    try std.testing.expectEqual(@as(usize, 2), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
+    // Edits that together pass the limit stop the reload early; the rest wait for the next one.
+    @memset(body, 's');
+    for (0..8) |index| try writeFixture(tmp.dir, try std.fmt.allocPrint(arena, "d{d}/AGENTS.md", .{index}), body);
+    const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
+    try std.testing.expect(edits.len > 1 and edits.len < 8);
 }
