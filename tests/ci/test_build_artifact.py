@@ -135,6 +135,43 @@ else:
         self.assertEqual(self.receipt['runner'], ['ubuntu24', '20261012.334.1'])
         self.assertIn('Using verified producer artifact 101', (self.root / 'summary').read_text())
 
+    def test_single_executable_and_full_restore_share_origin_and_content_checks(self):
+        archived = build_artifact.roots()['binaries'] / 'test-tests'
+        original = archived.read_bytes()
+        member = 'binaries/test-tests'
+        executable = self.root / 'only-executable'
+        self.inputs.update(tree=build_artifact.git('rev-parse', 'HEAD^{tree}'),
+                           system=build_artifact.platform.system(), machine=build_artifact.platform.machine())
+        receipt = copy.deepcopy(self.receipt)
+        receipt['inputs'].update(self.inputs)
+        for mismatch in ('', 'origin', 'tree', 'archive', 'executable'):
+            with self.subTest(mismatch=mismatch):
+                self.receipt = copy.deepcopy(receipt)
+                if mismatch == 'origin':
+                    self.receipt['source_sha'] = 'wrong-source'
+                elif mismatch == 'tree':
+                    self.receipt['inputs']['tree'] = 'wrong-tree'
+                elif mismatch == 'archive':
+                    self.receipt['archive'] = 'wrong-archive'
+                elif mismatch == 'executable':
+                    self.receipt['executables'][member][0] = 'wrong-executable'
+                self.refresh_download()
+                self.metadata['name'] = 'compiled-macos-2'
+                executable.unlink(missing_ok=True)
+                build_artifact.clear()
+                if mismatch:
+                    with self.assertRaises(ValueError):
+                        build_artifact.restore_compiled_executable('101', self.metadata['name'], 2, member, executable)
+                    self.assertFalse(executable.exists())
+                    with self.assertRaises(ValueError):
+                        build_artifact.verify([build_artifact.fetch('101', ['test'])])
+                else:
+                    build_artifact.restore_compiled_executable('101', self.metadata['name'], 2, member, executable)
+                    self.assertEqual(executable.read_bytes(), original)
+                    self.assertFalse(archived.exists())
+                    build_artifact.verify([build_artifact.fetch('101', ['test'])])
+                    self.assertEqual(archived.read_bytes(), original)
+
     def test_producer_uses_candidate_release_or_compiles_on_mismatch(self):
         target = build_artifact.release_under_test.PLATFORMS.get((build_artifact.platform.system(), build_artifact.platform.machine()))
         if target is None:
@@ -267,7 +304,7 @@ fi
                                                 digest='sha256:' + hashlib.sha256(download).hexdigest()))
         destination = self.root / 'extracted'
         destination.mkdir()
-        actor = build_artifact.fetch_native_release('345', 'darwin-arm64', '0.80.0', destination)
+        actor = build_artifact.fetch_native_release('345', 'darwin-arm64', None, destination)
         binaries = build_artifact.roots()['binaries']
         build_artifact.install_release_actor(actor, binaries, linux=False)
         self.assertEqual((binaries / build_artifact.RELEASE_EXECUTABLE).read_bytes(), release.read_bytes())

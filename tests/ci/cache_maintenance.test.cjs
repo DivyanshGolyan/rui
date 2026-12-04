@@ -635,9 +635,11 @@ test('publishers save after work without capping setup or shard recovery', () =>
       const save = steps.findIndex(step => /save-only: 'true'/.test(step));
       const label = `${file}/${name}`;
       assert.ok(save > setup, `${label} must save after setup and work`);
-      assert.match(steps[save], name === 'previous_release'
-        ? /if: \$\{\{ success\(\) && steps\.setup\.outcome == 'success' \}\}/
-        : /if: \$\{\{ always\(\) \}\}/, label);
+      const saveCondition = {
+        previous_release: /if: \$\{\{ success\(\) && steps\.setup\.outcome == 'success' \}\}/,
+        linux_suites: /if: \$\{\{ always\(\) && steps\.restore\.outputs\.runtime != 'true' \}\}/,
+      };
+      assert.match(steps[save], saveCondition[name] ?? /if: \$\{\{ always\(\) \}\}/, label);
       assert.match(steps[save], /uses: \.\/\.github\/actions\/setup\/caches\n/, label);
       assert.doesNotMatch(steps[save], /timeout-minutes:/, `${label} uploads retain the save window`);
       assert.doesNotMatch(steps[setup], /timeout-minutes:/, `${label} must not cap cold setup`);
