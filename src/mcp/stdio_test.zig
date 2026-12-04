@@ -358,24 +358,36 @@ test "MCP stdio terminates an inheriting worker after its wrapper exits with std
     const cwd = try testing.allocator.dupeSentinel(u8, path[0..len], 0);
     defer testing.allocator.free(cwd);
     const connection = try begin(probe_script ++
-        \\IFS= read -r list || exit 13
+        \\IFS= read -r list && IFS= read -r marker || exit 13
         \\(
         \\  trap 'printf stopped > status.tmp; mv status.tmp status; exit 0' TERM
-        \\  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+        \\  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}' '{"jsonrpc":"2.0","id":3,"result":{"marker":true}}'
         \\  while :; do :; done
         \\) &
+        \\IFS= read -r second || exit 14
         \\exit 0
     , cwd, 1);
     defer connection.deinit();
     try ready(connection);
     const list = try connection.queue(.{ .list = null });
-    try expectReply(connection, list, "{\"tools\":[]}");
+    const marker = try connection.queue(.{ .list = null });
+    try expectReply(connection, marker, "{\"marker\":true}");
+    try testing.expectEqual(Connection.State.ready, connection.state());
+    const pending = try connection.queue(.{ .list = null });
+    var now_ms: u64 = 0;
+    connection.step(now_ms);
     const watchdog = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
     while (connection.state() != .closed) {
-        connection.step(0);
+        const due = connection.wakeAt() orelse return error.NoExitWake;
+        var fds = connection.pollfds();
+        const polled = c.poll(&fds, fds.len, @intCast(due -| now_ms));
+        if (polled == 0) now_ms = due;
+        if (polled < 0 and std.posix.errno(polled) != .INTR) return error.FixturePoll;
+        connection.step(now_ms);
         if (std.Io.Clock.awake.now(testing.io).nanoseconds >= watchdog.nanoseconds) return error.FixtureWatchdog;
-        try std.Thread.yield();
     }
+    try expectLoss(connection, pending, .possibly_sent, .eof);
+    try expectReply(connection, list, "{\"tools\":[]}");
     try testing.expect(!connection.isReaped());
     const term_due = connection.wakeAt().?;
     connection.step(term_due);
