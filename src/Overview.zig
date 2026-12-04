@@ -445,6 +445,7 @@ opened: view.Reference = undefined,
 opening_notice: ?@import("marks.zig").Say = null,
 lent_failed: bool = false,
 started: ?view.Reference = null,
+initial_next: ?Next = null,
 screen_fresh: bool = true,
 screen_ready: bool = false,
 
@@ -488,7 +489,6 @@ test "launch intent maps the command line to one launch choice" {
 pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const self = try create(init, options, hooks, client_operations, &Signals.cancellation);
     defer self.destroy();
-    _ = try view.step(&self.state, .{ .launch_start = launchIntent(options) });
     try self.restoreRelaunch();
     const screen = try init.gpa.create(SessionScreen);
     defer init.gpa.destroy(screen);
@@ -504,12 +504,17 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     const ended = startup: {
+        self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget());
     };
     self.stopApp();
     app.deinit();
     return self.finishApp(ended);
+}
+
+fn prepareLaunch(self: *Self, intent: view.LaunchIntent) !void {
+    self.initial_next = try self.event(.{ .launch_start = intent });
 }
 
 fn stopApp(self: *Self) void {
@@ -558,9 +563,10 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
-            if (self.options.open == null) if (self.state.default) |binding| if (binding.needsModel()) {
-                return self.appNext(ctx, .{ .choose_startup_model = binding.provider });
-            };
+            if (self.initial_next) |next| {
+                self.initial_next = null;
+                return self.appNext(ctx, next);
+            }
             if (!self.signInIsFirstRun()) _ = try self.event(.{ .presentation_start = self.animationMs() });
             if (self.options.open) |reference| try self.appNext(ctx, try self.event(.{ .open = reference }));
         },
@@ -2762,7 +2768,7 @@ test "startup model picker owns focus on its first frame and accepts a typed ID"
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
         defer rig.close();
         const root = &rig.overview.root;
-        _ = try view.step(&rig.overview.state, .{ .launch_start = launchIntent(rig.overview.options) });
+        try rig.overview.prepareLaunch(launchIntent(rig.overview.options));
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try root.widget().handleEvent(&ctx, .init);

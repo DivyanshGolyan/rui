@@ -52,8 +52,8 @@ pub const Decision = union(enum) {
 };
 
 /// The single decision for a read: keep the picker as it is, cancel it, or bind it to the replacement.
-/// A focused entry stays focused while the replacement still lists its id; when the replacement drops it, the
-/// picker cancels so the user reopens onto the fresh list. With nothing focused, the first match takes focus.
+/// A focused entry stays focused while the replacement still offers its id. An ordinary picker cancels if that
+/// entry disappears. A picker that accepts a typed ID stays open and requires a fresh row selection.
 pub fn settle(held: Held, read: Read, context: Context) Decision {
     if (read.released and !held.fallback and !context.accept_typed) return .cancel;
     if (read.revision == held.revision and read.menu == held.menu) return .keep;
@@ -64,7 +64,8 @@ pub fn settle(held: Held, read: Read, context: Context) Decision {
         if (held.kept.len > 0 and std.mem.eql(u8, entry.id, held.kept)) kept = at;
     };
     if (held.focused and kept == null and !context.accept_typed) return .cancel;
-    return .{ .bind = .{ .focus = kept orelse first, .no_match = first == null } };
+    const focus = if (context.accept_typed) (if (read.released) null else kept) else kept orelse first;
+    return .{ .bind = .{ .focus = focus, .no_match = first == null } };
 }
 
 /// What a filter edit does. A zero-match edit reverts the editor; otherwise a focus the edit dropped moves to the

@@ -217,7 +217,10 @@ fn row(self: *const Self, entry: picker.Entry) ?picker.Row {
 
 fn move(self: *Self, down: bool) void {
     self.focus.browse();
-    var at = self.focus.selected() orelse return;
+    var at = self.focus.selected() orelse {
+        if (!self.no_match and self.hits.len != 0) self.focus = .{ .row = if (down) self.hits[0] else self.hits[self.hits.len - 1] };
+        return;
+    };
     while (if (down) at + 1 < self.menu.entries.len else at > 0) {
         at = if (down) at + 1 else at - 1;
         if (self.row(self.menu.entries[at]) != null) {
@@ -370,7 +373,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const picked = self.row(entry).?;
         const facts: lit.Row = .{
             .live = .{
-                // Enter picks the selected row whether the keyboard is on the filter or on the list, so it is lit in both.
                 .cursor = if (self.focus.selected() == at) .enter else .none,
                 .hovered = self.hover.contains(targets[y]),
                 .current = picked.current,
@@ -468,6 +470,7 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         .{ .entries = &.{}, .text = "two words", .row = false, .expected = "" },
         .{ .entries = &listed, .text = "model", .row = false, .expected = "model" },
         .{ .entries = &listed, .text = "model", .row = true, .expected = "model-listed" },
+        .{ .entries = &listed, .text = "unlisted-id", .row = true, .expected = "unlisted-id" },
         .{ .entries = &listed, .text = "", .row = false, .expected = "model-listed" },
     };
     for (cases) |case| {
@@ -479,6 +482,7 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} };
         choice.openStartup(.{ .context = &fixture, .read = SourceFixture.read }, provider);
         _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+        _ = try choice.widget().draw(draw_ctx);
         for ([_]vxfw.Event{ .focus_in, .focus_out, .focus_in }) |focus_event| {
             try choice.widget().handleEvent(&ctx, focus_event);
             try std.testing.expect(!ctx.consume_event);
@@ -769,17 +773,78 @@ const swap_removed = [_][]const picker.Entry{
     &.{ swap_new_a, swap_old[0] },
 };
 const Swap = struct {
-    menu: picker.Menu = .{ .entries = &swap_old },
+    menu: ?picker.Menu = .{ .entries = &swap_old },
     revision: u64 = 0,
     fn read(raw: *anyopaque) Snapshot {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        return .{ .menu = &self.menu, .revision = self.revision };
+        return .{ .menu = if (self.menu) |*menu| menu else null, .revision = self.revision };
     }
-    fn replace(self: *@This(), entries: []const picker.Entry) void {
-        self.menu = .{ .entries = entries };
+    fn replace(self: *@This(), entries: ?[]const picker.Entry) void {
+        self.menu = if (entries) |list| .{ .entries = list } else null;
         self.revision += 1;
     }
 };
+
+test "startup Model choice submits only the offered ID it held or the exact typed ID across a source change" {
+    const Picked = struct {
+        id: @import("protocol.zig").Bounded(catalog.max_model_bytes) = .{},
+        fn save(raw: *anyopaque, _: *vxfw.EventContext, id: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.id.set(id);
+        }
+    };
+    const retained = [_]picker.Entry{ swap_new_a, swap_old[0] };
+    const removed = [_]picker.Entry{ swap_new_a, swap_old[1] };
+    const changes = [_]struct { entries: ?[]const picker.Entry, held_survives: bool }{
+        .{ .entries = &retained, .held_survives = true },
+        .{ .entries = &removed, .held_survives = false },
+        .{ .entries = &.{}, .held_survives = false },
+        .{ .entries = null, .held_survives = false },
+    };
+    const Focus = enum { row, empty_filter, typed_filter };
+    for (changes) |change| for (std.enums.values(Focus)) |focus| for ([_]bool{ false, true }) |validate_first| {
+        var live: Swap = .{};
+        var picked: Picked = .{};
+        var choice: Self = .{ .props = .{ .userdata = &picked, .on_pick = Picked.save } };
+        choice.openStartup(.{ .context = &live, .read = Swap.read }, provider_route.nameOf(.codex));
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
+        _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+        _ = try choice.widget().draw(draw_ctx);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        switch (focus) {
+            .row => try press(&choice, &ctx, vaxis.Key.tab),
+            .empty_filter => {},
+            .typed_filter => for ("old") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } }),
+        }
+        live.replace(change.entries);
+        if (validate_first) try std.testing.expect(choice.validate());
+        try press(&choice, &ctx, vaxis.Key.enter);
+        if (focus == .typed_filter) {
+            try std.testing.expectEqualStrings("old", picked.id.slice());
+        } else if (change.held_survives) {
+            try std.testing.expectEqualStrings("old-a", picked.id.slice());
+        } else {
+            try std.testing.expectEqualStrings("", picked.id.slice());
+            try std.testing.expect(choice.active);
+            _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+            const drawn = try choice.widget().draw(draw_ctx);
+            if (drawn.size.height != 0) {
+                var first_row: std.Io.Writer.Allocating = .init(arena.allocator());
+                for (0..drawn.size.width) |column| try first_row.writer.writeAll(drawn.readCell(@intCast(column), 0).char.grapheme);
+                try press(&choice, &ctx, vaxis.Key.down);
+                try press(&choice, &ctx, vaxis.Key.enter);
+                try std.testing.expect(picked.id.slice().len != 0);
+                try std.testing.expect(std.mem.indexOf(u8, first_row.written(), picked.id.slice()) != null);
+            } else {
+                for ("exact-id") |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
+                try press(&choice, &ctx, vaxis.Key.enter);
+                try std.testing.expectEqualStrings("exact-id", picked.id.slice());
+            }
+        }
+    };
+}
 
 test "Model choice keeps a focused entry the replacement still lists, by keyboard and by mouse" {
     for (swap_retained) |entries| {

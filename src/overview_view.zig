@@ -886,8 +886,7 @@ const Models = struct {
 };
 
 const StartupEvent = union(enum) {
-    /// `free`: no conversation is open and the Overview has not been left, so a bare start may hold the screen back.
-    start: struct { intent: LaunchIntent, free: bool },
+    start: LaunchIntent,
     sized: struct { width: u16, wide: bool },
     /// What `chooseLaunch` found once a trusted listing was read; `create` says whether the create request is now pending.
     polled: union(enum) { wait, reopen, create: bool },
@@ -919,12 +918,9 @@ const Startup = struct {
     fn apply(self: *Startup, event: StartupEvent) bool {
         var release = false;
         switch (event) {
-            .start => |start| switch (start.intent) {
-                .defaults, .named => if (start.free) {
-                    self.launch = .sizing;
-                    self.intent = start.intent;
-                },
-                .explicit_session, .restoring => {},
+            .start => |intent| {
+                self.launch = .sizing;
+                self.intent = intent;
             },
             .sized => |frame| if (self.launch == .sizing and frame.width != 0) {
                 self.launch = if (frame.wide) .waiting else .done;
@@ -2428,9 +2424,11 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
         .presentation_presented => state.started(.presented),
         .presentation_tick => |frame| state.started(.{ .presentation_tick = .{ .now_ms = frame.now_ms, .list_visible = frame.list_visible, .host_unavailable = frame.host_unavailable } }),
-        .launch_start => |intent| {
-            const needs_model = if (state.default) |binding| binding.needsModel() else false;
-            state.started(.{ .start = .{ .intent = intent, .free = !state.left and state.conversing == null and !needs_model } });
+        .launch_start => |intent| switch (intent) {
+            .defaults, .named => if (!state.left and state.conversing == null) {
+                if (!offerModelChoice(state.nextStart(), &effects)) state.started(.{ .start = intent });
+            },
+            .explicit_session, .restoring => {},
         },
         .launch_size => |frame| {
             state.size = frame.size;
@@ -3604,11 +3602,14 @@ fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutO
 
 fn startNewSession(state: *State, effects: *Effects) void {
     const binding = state.nextStart();
-    if (binding) |selected| if (selected.needsModel()) {
-        effects.add(.{ .choose_startup_model = selected.provider });
-        return;
-    };
-    requestCreation(state, effects, binding);
+    if (!offerModelChoice(binding, effects)) requestCreation(state, effects, binding);
+}
+
+fn offerModelChoice(binding: ?Default, effects: *Effects) bool {
+    const selected = binding orelse return false;
+    if (!selected.needsModel()) return false;
+    effects.add(.{ .choose_startup_model = selected.provider });
+    return true;
 }
 
 fn requestCreation(state: *State, effects: *Effects, binding: ?Default) void {
@@ -8983,17 +8984,32 @@ test "New Session Enter and click create exactly once with a copied default" {
     }
 }
 
+test "startup offers its pending Model choice only before a default or named launch" {
+    const provider = connection.Name.parse("loopback").?;
+    for (std.enums.values(LaunchIntent)) |intent| for ([_]bool{ false, true }) |conversing| {
+        var state = try opened(&.{});
+        defer state.deinit();
+        if (conversing) _ = try step(&state, .{ .conversation = "b0pen1".* });
+        state.default = .{ .provider = provider, .model = .{} };
+        const expected: []const Effect = if (!conversing and (intent == .defaults or intent == .named))
+            &.{.{ .choose_startup_model = provider }}
+        else
+            &.{};
+        try expectEffects(expected, try step(&state, .{ .launch_start = intent }));
+        try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
+        try expectEffects(&.{}, try step(&state, .launch_poll));
+        try std.testing.expect(!state.hidesOverview());
+        try std.testing.expect(!state.creating());
+    };
+}
+
 test "startup model applies only to its pending connection and creates once after choice" {
     for ([_]LaunchIntent{ .defaults, .named }) |intent| {
         var state = try opened(&.{});
         defer state.deinit();
         const provider = connection.Name.parse("loopback").?;
         state.default = .{ .provider = provider, .model = .{} };
-        try expectEffects(&.{}, try step(&state, .{ .launch_start = intent }));
-        try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
-        try expectEffects(&.{}, try step(&state, .launch_poll));
-        try std.testing.expect(!state.hidesOverview());
-        try expectEffects(&.{.{ .choose_startup_model = provider }}, try submit(&state));
+        try expectEffects(&.{.{ .choose_startup_model = provider }}, try step(&state, .{ .launch_start = intent }));
         const model = try Bounded(model_capability.max_model_bytes).from("loopback-model");
         try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = pn(.openai), .model = model } }));
         try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = provider, .model = .{} } }));
