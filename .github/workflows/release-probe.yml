@@ -1,0 +1,58 @@
+name: ARM64 transport bundle comparison
+on:
+  push:
+    branches: [codex/ci-transport-arm64-proof-20261204]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cold: 'true'
+          reuse-release-maker: 'true'
+      - name: Build the standard release from source and export its exact libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          time zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-gnu.2.34 --prefix "$RUNNER_TEMP/control" --summary all
+          time zig build ci-export-linux-transport -Dcpu=baseline "-Dci-export-linux-transport=$RUNNER_TEMP/published" --summary all
+          mv "$RUNNER_TEMP/published" "$RUNNER_TEMP/relocated"
+          time python3 -B tests/ci/native_transport_bundle.py --compiler "$RUNNER_TEMP/rui-zig/zig" --tools "$RUNNER_TEMP/rui-native-tools.txt" verify "$RUNNER_TEMP/relocated"
+          du -sb "$RUNNER_TEMP/relocated"
+          readelf -h "$RUNNER_TEMP/control/bin/rui"
+      - name: Relink a fresh project with the verified relocated bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          time zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-gnu.2.34 "-Dci-linux-transport=$RUNNER_TEMP/relocated" \
+            --cache-dir "$RUNNER_TEMP/reuse-cache" --prefix "$RUNNER_TEMP/reuse" --summary all
+          for arm in control reuse; do
+            binary="$RUNNER_TEMP/$arm/bin/rui"
+            "$binary" --version > "$RUNNER_TEMP/$arm.version"
+            "$binary" --help > "$RUNNER_TEMP/$arm.help"
+            objcopy --only-keep-debug "$binary" "$binary.debug"
+            objcopy --strip-all --add-gnu-debuglink="$binary.debug" "$binary"
+            objcopy --dump-section ".text=$RUNNER_TEMP/$arm.text" "$binary"
+            readelf -x .gnu_debuglink "$binary"
+            ldd "$binary"
+          done
+          cmp "$RUNNER_TEMP/control.version" "$RUNNER_TEMP/reuse.version"
+          cmp "$RUNNER_TEMP/control.help" "$RUNNER_TEMP/reuse.help"
+          cmp "$RUNNER_TEMP/control.text" "$RUNNER_TEMP/reuse.text"
+      - name: Exercise both packaged binaries against real TLS and HTTP/2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/integration-venv"
+          "$RUNNER_TEMP/integration-venv/bin/pip" install -r tests/integration/requirements.txt
+          for arm in control reuse; do
+            "$RUNNER_TEMP/integration-venv/bin/python" -B tests/integration/transport_h2_integration.py "$RUNNER_TEMP/$arm/bin/rui" --case=flow
+          done
