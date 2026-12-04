@@ -718,6 +718,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       artifact: ${{ steps.publish.outputs.artifact-id }}
+      runtime_artifact: ${{ steps.runtime_upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -797,6 +798,27 @@ jobs:
         with:
           name: compiled-linux-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rui-compiled
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Pack the shared native runtime fixtures
+        id: native_runtime
+        if: ${{ inputs.promotion-head != '' && inputs.release-version != '' && needs.plan.outputs.linux_split == 'true' }}
+        continue-on-error: true
+        env:
+          LINUX_MATRIX: ${{ needs.plan.outputs.linux_matrix }}
+        run: |
+          if jq -e 'any(.include[]; .targets == ["check-full"] and (.groups // []) == [] and (.part == "callers" or .part == "execution"))' <<< "$LINUX_MATRIX"; then
+            python3 -B tests/ci/native_runtime.py pack "$RUNNER_TEMP/rui-compiled-build/bin" "$RUNNER_TEMP/rui-native-runtime"
+            echo 'packed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: runtime_upload
+        if: ${{ steps.native_runtime.outputs.packed == 'true' }}
+        continue-on-error: true
+        with:
+          name: linux-native-runtime-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-native-runtime
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -1119,10 +1141,22 @@ jobs:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
           ARTIFACT_ID: ${{ needs.linux_fallback.outputs.artifact || needs.linux_build.outputs.artifact }}
           UNIT_ARTIFACT_ID: ${{ needs.linux_build_unit.outputs.artifact }}
+          RUNTIME_ARTIFACT_ID: ${{ needs.linux_build.outputs.runtime_artifact }}
+          SELECTED_TARGETS: ${{ toJSON(matrix.targets) }}
+          PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
           GH_TOKEN: ${{ github.token }}
           LINUX_RELEASE_ARTIFACT: ${{ needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact || '' }}
           LINUX_RELEASE_VERSION: ${{ inputs.release-version }}
         run: |
+          if [ -n "$RUNTIME_ARTIFACT_ID" ] && [ -n "$LINUX_RELEASE_ARTIFACT" ] &&
+             jq -e '. == ["check-full"]' <<< "$SELECTED_TARGETS" >/dev/null && jq -e '. == []' <<< "$PACKED_GROUPS" >/dev/null &&
+             { [ "$RUN_PART" = callers ] || [ "$RUN_PART" = processes ]; }; then
+            if python3 -B tests/ci/native_runtime.py restore "$RUNTIME_ARTIFACT_ID" "$LINUX_RELEASE_ARTIFACT" "$LINUX_RELEASE_VERSION"; then
+              echo 'runtime=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo '::warning::Native runtime handoff did not verify. Restoring the normal build artifacts.'
+          fi
           options=()
           if [ -n "$LINUX_RELEASE_ARTIFACT" ]; then
             options+=(--linux-release-artifact "$LINUX_RELEASE_ARTIFACT" --linux-release-version "$LINUX_RELEASE_VERSION")
@@ -1130,10 +1164,11 @@ jobs:
           python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" --artifact-id "$UNIT_ARTIFACT_ID" "${options[@]}"
       - name: Configure the build runner before acceptance
         id: compile
+        if: ${{ steps.restore.outputs.runtime != 'true' }}
         # Restore/rebuild can consume the job budget; do not cap this follow-up either.
         run: zig build --fetch=all
       - name: Save reusable caches even after failure
-        if: ${{ always() }}
+        if: ${{ always() && steps.restore.outputs.runtime != 'true' }}
         uses: ./.github/actions/setup/caches
         with:
           save-only: 'true'
@@ -1157,6 +1192,7 @@ jobs:
           PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
+          RUNTIME_PLAN: ${{ steps.restore.outputs.runtime == 'true' && '.zig-cache/o/ci-compiled/native-runtime.json' || '' }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
         run: |
           set -euo pipefail
@@ -1164,7 +1200,9 @@ jobs:
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
           zig fmt --check --ast-check build.zig build src
           if [ "$PACKED_GROUPS" = "[]" ]; then
-            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
+            options=()
+            if [ -n "$RUNTIME_PLAN" ]; then options+=(--runtime-plan "$RUNTIME_PLAN"); fi
+            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" "${options[@]}" $RETRY $CLOCK_WITNESSES
             exit
           fi
           groups=$(jq -ce '.[]' <<<"$PACKED_GROUPS")
