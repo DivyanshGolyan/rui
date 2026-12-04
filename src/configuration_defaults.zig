@@ -203,6 +203,11 @@ test "CM-39 default compaction trigger" {
     try std.testing.expectEqual(@as(u64, 900), compactionTrigger(&narrow, testName("codex"), "gpt-6.1-sol"));
 }
 
+test "default compaction trigger is the provider trigger when the window and price step allow more" {
+    const wide = [_]catalog.Entry{.{ .id = "unpriced-model", .context_window = 1000000, .efforts = .empty, .openai_listed = true }};
+    try std.testing.expectEqual(@as(u64, 244800), compactionTrigger(&wide, testName("codex"), "unpriced-model"));
+}
+
 fn creationFieldCases() !void {
     const models = [_]struct { id: []const u8, effort: ?[]const u8, compact: [3][]const u8 }{
         .{ .id = "gpt-6.1-sol", .effort = "low", .compact = .{ "244800", "244800", "244800" } },
