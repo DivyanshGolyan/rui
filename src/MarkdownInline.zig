@@ -254,55 +254,90 @@ fn expectBytes(self: *Inline, bytes: []const u8, expected: Effect) !void {
     }
 }
 
-test "matching widths settle at the retained bound and stream beyond it" {
+test "inline delimiter recovery settles equal widths on both boundaries without consuming the next input" {
     for ("*_`") |marker| {
         const widest: usize = if (marker == '`') (limit - 1) / 2 else 3;
         for (1..widest + 1) |width| {
-            for ([_]bool{ false, true }) |overflow| {
-                var source: [limit + 1]u8 = @splat('a');
-                const bytes = source[0..if (overflow) limit + 1 else limit];
+            for ([_]usize{ limit - 1, limit, limit + 1, limit + width }) |length| {
+                var source: [limit + (limit - 1) / 2]u8 = @splat('a');
+                const bytes = source[0..length];
                 @memset(bytes[0..width], marker);
                 @memset(bytes[bytes.len - width ..], marker);
-                var state: Inline = .{};
-                try expectBytes(&state, bytes[0..limit], .append);
-                if (overflow) {
-                    const input: Input = .{ .byte = .{ .value = marker, .literal_ticks = false } };
-                    try std.testing.expectEqualDeep(Step{ .effect = .overflow }, state.step(input, bytes[0..limit]));
+                for ([_]Boundary{ .prose, .label }) |boundary| {
+                    var state: Inline = .{};
+                    const retained = bytes[0..@min(limit, length)];
+                    try expectBytes(&state, retained, .append);
+                    for (bytes[retained.len..], 0..) |byte, index| {
+                        const input: Input = .{ .byte = .{ .value = byte, .literal_ticks = false } };
+                        const effect: Effect = if (index == 0) .overflow else .text;
+                        try std.testing.expectEqualDeep(Step{ .effect = effect }, state.step(input, if (index == 0) retained else ""));
+                    }
+                    const effect: Effect = if (length > limit) .emit_literal else if (marker == '`')
+                        .{ .render_code = width }
+                    else
+                        .{ .render_emphasis = @intCast(width) };
+                    try std.testing.expectEqualDeep(Step{ .effect = effect, .again = marker == '`' }, state.step(.{ .span_end = boundary }, if (length > limit) "" else retained));
+                    const next: Input = .{ .byte = .{ .value = 'x', .literal_ticks = false } };
+                    try std.testing.expectEqualDeep(Step{ .effect = .prose }, state.step(next, ""));
                 }
-                const retained = if (overflow) "" else bytes;
-                const effect: Effect = if (overflow) .emit_literal else if (marker == '`')
-                    .{ .render_code = width }
-                else
-                    .{ .render_emphasis = @intCast(width) };
-                try std.testing.expectEqualDeep(Step{ .effect = effect, .again = marker == '`' }, state.step(.{ .span_end = .prose }, retained));
-                const next: Input = .{ .byte = .{ .value = '[', .literal_ticks = false } };
-                try std.testing.expectEqualDeep(Step{ .effect = .prose }, state.step(next, ""));
             }
         }
     }
 }
 
-test "the byte following a delimiter can render a span before link or image parsing" {
-    var state: Inline = .{};
-    try expectBytes(&state, "_a\\_b_", .append);
-    try std.testing.expectEqualDeep(Step{ .effect = .{ .render_emphasis = 1 }, .again = true }, state.step(.{ .label_neighbor = .bang }, "_a\\_b_"));
-    try std.testing.expectEqualDeep(Step{ .effect = .label_opener }, state.step(.{ .label_neighbor = .bang }, ""));
+test "inline delimiter recovery settles a complete span before handing an unescaped neighbor to label parsing" {
+    const cases = [_]struct { span: []const u8, effect: Effect }{
+        .{ .span = "_a\\_b_", .effect = .{ .render_emphasis = 1 } },
+        .{ .span = "**a\\*b**", .effect = .{ .render_emphasis = 2 } },
+        .{ .span = "***a***", .effect = .{ .render_emphasis = 3 } },
+        .{ .span = "``a`]``", .effect = .{ .render_code = 2 } },
+    };
+    for (cases) |case| {
+        for ([_]LabelNeighbor{ .bang, .bracket, .alt_end }) |neighbor| {
+            const input: Input = .{ .label_neighbor = neighbor };
+            const next: Effect = if (neighbor == .alt_end) .done else .label_opener;
+            var state: Inline = .{};
+            try expectBytes(&state, case.span, .append);
+            try std.testing.expectEqualDeep(Step{ .effect = case.effect, .again = true }, state.step(input, case.span));
+            try std.testing.expectEqualDeep(Step{ .effect = next }, state.step(input, ""));
 
-    const slash: Input = .{ .byte = .{ .value = '\\', .literal_ticks = false } };
-    try std.testing.expectEqualDeep(Step{ .effect = .text }, state.step(slash, ""));
-    try std.testing.expectEqualDeep(Step{ .effect = .done }, state.step(.{ .label_neighbor = .bang }, ""));
-    const bang: Input = .{ .byte = .{ .value = '!', .literal_ticks = false } };
-    try std.testing.expectEqualDeep(Step{ .effect = .text }, state.step(bang, ""));
+            const slash: Input = .{ .byte = .{ .value = '\\', .literal_ticks = false } };
+            try std.testing.expectEqualDeep(Step{ .effect = .text }, state.step(slash, ""));
+            try std.testing.expectEqualDeep(Step{ .effect = .done }, state.step(input, ""));
+            const escaped: Input = .{ .byte = .{ .value = @backingInt(neighbor), .literal_ticks = false } };
+            try std.testing.expectEqualDeep(Step{ .effect = .text }, state.step(escaped, ""));
+        }
+    }
 }
 
-test "end of prose retries link recovery after replay exposes a candidate" {
-    const bytes = "` _x [ok](/p)";
-    const end: Input = .{ .span_end = .prose };
-    var state: Inline = .{};
-    try expectBytes(&state, bytes, .append);
-    try std.testing.expectEqualDeep(Step{ .effect = .{ .replay_code = .{ .end_of_opener = 1, .emit_prefix = true } }, .again = true }, state.step(end, bytes));
-    const space: Input = .{ .byte = .{ .value = ' ', .literal_ticks = false } };
-    try std.testing.expectEqualDeep(Step{ .effect = .prose }, state.step(space, ""));
-    try expectBytes(&state, bytes[2..], .append);
-    try std.testing.expectEqualDeep(Step{ .effect = .{ .replay_links = 1 }, .again = true }, state.step(end, bytes[2..]));
+test "inline delimiter recovery retries abandoned code and replays link candidates only in prose" {
+    const cases = [_]struct { suffix: []const u8, has_link_candidate: bool }{
+        .{ .suffix = "plain text", .has_link_candidate = false },
+        .{ .suffix = "[ok](/p)", .has_link_candidate = true },
+        .{ .suffix = "![ok](/p)", .has_link_candidate = true },
+        .{ .suffix = "<https://x.test>", .has_link_candidate = true },
+        .{ .suffix = "\\[ok](/p)", .has_link_candidate = true },
+    };
+    inline for (.{ "`", "``", "`````" }) |ticks| {
+        inline for (.{ "*", "__", "***", "___" }) |emphasis| {
+            inline for (cases) |case| {
+                const span = ticks ++ " " ++ emphasis ++ "x " ++ case.suffix;
+                for ([_]Boundary{ .prose, .label }) |boundary| {
+                    const end: Input = .{ .span_end = boundary };
+                    var state: Inline = .{};
+                    try expectBytes(&state, span, .append);
+                    try std.testing.expectEqualDeep(Step{ .effect = .{ .replay_code = .{ .end_of_opener = ticks.len, .emit_prefix = true } }, .again = true }, state.step(end, span));
+                    const space: Input = .{ .byte = .{ .value = ' ', .literal_ticks = false } };
+                    try std.testing.expectEqualDeep(Step{ .effect = .prose }, state.step(space, ""));
+                    const replayed = span[ticks.len + 1 ..];
+                    try expectBytes(&state, replayed, .append);
+                    const expected: Step = if (boundary == .prose and case.has_link_candidate)
+                        .{ .effect = .{ .replay_links = emphasis.len }, .again = true }
+                    else
+                        .{ .effect = .emit_unmatched_emphasis };
+                    try std.testing.expectEqualDeep(expected, state.step(end, replayed));
+                }
+            }
+        }
+    }
 }

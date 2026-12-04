@@ -1112,115 +1112,6 @@ fn safe(self: *Renderer, byte: u8) !void {
     try self.terminal_text.feed(self.out, &.{byte});
 }
 
-test "outer code closer owns its complete run at retained and streaming bounds" {
-    inline for (.{ 5, 254, 255 }) |payload| {
-        inline for (.{ 1, 2, 17 }) |ticks| {
-            inline for (.{ "", "\n", " then `ok`", "\n`ok`" }) |tail| {
-                var input: [1 + payload + ticks + tail.len]u8 = undefined;
-                input[0] = '`';
-                @memset(input[1..][0..payload], 'x');
-                @memset(input[1 + payload ..][0..ticks], '`');
-                @memcpy(input[1 + payload + ticks ..], tail);
-                var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-                defer expected.deinit();
-                const end = 1 + payload + ticks;
-                const fresh_line = comptime tail.len > 0 and tail[0] == '\n';
-                const next_span = comptime std.mem.endsWith(u8, tail, "`ok`");
-                if (ticks == 1 and payload < 255) {
-                    try expected.writer.writeAll("\x1b[94m");
-                    try expected.writer.writeAll(input[1..][0..payload]);
-                    try expected.writer.writeAll("\x1b[0m");
-                } else if (ticks != 1 and payload == 5 and next_span and !fresh_line) {
-                    try expected.writer.writeAll("\x1b[94m");
-                    try expected.writer.writeAll(input[1 .. input.len - 4]);
-                    try expected.writer.writeAll("\x1b[0mok`");
-                    try expectSplitRendering(&input, expected.written());
-                    continue;
-                } else try expected.writer.writeAll(input[0..end]);
-                if (comptime next_span and (ticks == 1 or fresh_line)) {
-                    try expected.writer.writeAll(tail[0 .. tail.len - 4]);
-                    try expected.writer.writeAll("\x1b[94mok\x1b[0m");
-                } else try expected.writer.writeAll(tail);
-                for (0..input.len + 1) |split| {
-                    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-                    defer output.deinit();
-                    var renderer: Renderer = .{ .out = &output.writer };
-                    try renderer.feed(input[0..split]);
-                    for (input[split..]) |byte| try renderer.feed(&.{byte});
-                    try renderer.finish();
-                    try std.testing.expectEqualStrings(expected.written(), output.written());
-                    try std.testing.expect(@sizeOf(Renderer) < 5 * 1024);
-                }
-            }
-        }
-    }
-}
-
-test "overflow consumes only an exact closer before resuming inline markup" {
-    const prefix = " ``" ++ @as([span_limit]u8, @splat('x'));
-    try expectSplitRendering(prefix ++ "` **literal** ``` `` then `ok`", prefix ++ "` **literal** ``` `` then \x1b[94mok\x1b[0m");
-}
-
-test "provisional closer at exact and overflowing bounds owns all run bytes" {
-    inline for (.{ "*", "**" }) |marker| {
-        inline for (.{ 0, 1 }) |overflow| {
-            inline for (.{ 0, 1 }) |extra_star| {
-                const payload = span_limit - 2 * marker.len + overflow;
-                const tail = marker ++ (if (extra_star == 1) "*" else "") ++ " then `ok`";
-                var input: [marker.len + payload + tail.len]u8 = undefined;
-                @memcpy(input[0..marker.len], marker);
-                @memset(input[marker.len..][0..payload], 'a');
-                @memcpy(input[marker.len + payload ..], tail);
-                var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-                defer expected.deinit();
-                const fits = overflow == 0 and extra_star == 0;
-                try expected.writer.writeAll(if (fits) (if (marker.len == 1) "\x1b[3m" else "\x1b[1m") else marker);
-                for (0..payload) |_| try expected.writer.writeByte('a');
-                try expected.writer.writeAll(if (fits) "\x1b[0m" else marker ++ (if (extra_star == 1) "*" else ""));
-                try expected.writer.writeAll(" then \x1b[94mok\x1b[0m");
-                for (0..input.len + 1) |split| {
-                    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-                    defer output.deinit();
-                    var renderer: Renderer = .{ .out = &output.writer };
-                    try renderer.feed(input[0..split]);
-                    for (input[split..]) |byte| try renderer.feed(&.{byte});
-                    try renderer.finish();
-                    try std.testing.expectEqualStrings(expected.written(), output.written());
-                }
-            }
-        }
-    }
-}
-
-test "long unsupported delimiter runs stream literally and recover locally" {
-    inline for (.{ '*', '`' }) |marker| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed("text ");
-        for (0..100_000) |_| try renderer.feed(&.{marker});
-        try renderer.feed(" then **ok**");
-        try renderer.finish();
-        try std.testing.expectEqualStrings("text ", output.written()[0..5]);
-        for (output.written()[5..100_005]) |byte| try std.testing.expectEqual(marker, byte);
-        try std.testing.expectEqualStrings(" then \x1b[1mok\x1b[0m", output.written()[100_005..]);
-        try std.testing.expect(@sizeOf(Renderer) < 5 * 1024);
-    }
-}
-
-test "chunked subset, malformed markup and terminal controls" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .destination = .{ .viewport = .wcwidth }, .out = &output.writer };
-    const input = "# Heading\n- *item* and `code`\n**bold**\n```zig\n  x\t= 1\n```\nunfinished *mark\n\\*literal*\n" ++
-        "bad \x1b]2;title\x07 \r \x7f \xe2\x80\xae café\n";
-    for (input) |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1mHeading\x1b[0m\n" ++ TerminalText.leader_on ++ "\x1b[1m-" ++ TerminalText.leader_off ++ "\x1b[0m \x1b[3mitem\x1b[0m and \x1b[94mcode\x1b[0m\n" ++
-        "\x1b[1mbold\x1b[0m\n" ++ TerminalText.full_width_on ++ "\x1b[40m  x\t= 1\n\x1b[0m" ++ TerminalText.full_width_off ++ "unfinished *mark\n\\*literal*\n" ++
-        "bad \\x1b]2;title\\x07 \\x0d \\x7f \\u202e café\n", output.written());
-}
-
 test "ordered markers retain complete bounded prefix across one-byte feeds" {
     for (0..4) |indent| {
         var output = std.Io.Writer.Allocating.init(std.testing.allocator);
@@ -1239,172 +1130,6 @@ test "ordered markers retain complete bounded prefix across one-byte feeds" {
     for ("   123456. item\n") |byte| try renderer.feed(&.{byte});
     try renderer.finish();
     try std.testing.expectEqualStrings("   123456. item\n", output.written());
-}
-
-test "bold candidate overflow preserves the first closing star" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    var input: [2 + 254 + 2 + 1]u8 = undefined;
-    @memcpy(input[0..2], "**");
-    @memset(input[2 .. 2 + 254], 'a');
-    @memcpy(input[2 + 254 ..], "**\n");
-    for (input) |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualSlices(u8, &input, output.written());
-}
-
-test "inline closing delimiter counts toward the 256-byte candidate bound" {
-    inline for (.{
-        .{ .marker = "*", .payload = 254, .style = "\x1b[3m", .fits = true },
-        .{ .marker = "*", .payload = 255, .style = "\x1b[3m", .fits = false },
-        .{ .marker = "`", .payload = 254, .style = "\x1b[94m", .fits = true },
-        .{ .marker = "`", .payload = 255, .style = "\x1b[94m", .fits = false },
-        .{ .marker = "**", .payload = 252, .style = "\x1b[1m", .fits = true },
-        .{ .marker = "**", .payload = 253, .style = "\x1b[1m", .fits = false },
-    }) |case| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        for (case.marker) |byte| try renderer.feed(&.{byte});
-        for (0..case.payload) |_| try renderer.feed("a");
-        for (case.marker) |byte| try renderer.feed(&.{byte});
-        try renderer.finish();
-
-        var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer expected.deinit();
-        try expected.writer.writeAll(if (case.fits) case.style else case.marker);
-        for (0..case.payload) |_| try expected.writer.writeByte('a');
-        try expected.writer.writeAll(if (case.fits) "\x1b[0m" else case.marker);
-        try std.testing.expectEqualSlices(u8, expected.written(), output.written());
-    }
-}
-
-test "strong overflow boundaries retain their closer and resume after every closer split" {
-    inline for (.{ 253, 254 }) |payload| {
-        var input: [2 + 254 + "** then `ok`\n".len]u8 = undefined;
-        @memcpy(input[0..2], "**");
-        @memset(input[2 .. 2 + payload], 'a');
-        @memcpy(input[2 + payload ..][0.."** then `ok`\n".len], "** then `ok`\n");
-        const source = input[0 .. 2 + payload + "** then `ok`\n".len];
-        for (2 + payload..2 + payload + 3) |split| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            try renderer.feed(source[0..split]);
-            try renderer.feed(source[split..]);
-            try renderer.finish();
-
-            var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer expected.deinit();
-            try expected.writer.writeAll(source[0 .. 2 + payload]);
-            try expected.writer.writeAll("** then \x1b[94mok\x1b[0m\n");
-            try std.testing.expectEqualSlices(u8, expected.written(), output.written());
-        }
-    }
-}
-
-test "overlong closer stays literal rather than opening markup in the suffix" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("*");
-    for (0..255) |_| try renderer.feed("a");
-    try renderer.feed("*tail*\n");
-    try renderer.finish();
-    var expected: [1 + 255 + 7]u8 = undefined;
-    expected[0] = '*';
-    @memset(expected[1..256], 'a');
-    @memcpy(expected[256..], "*tail*\n");
-    try std.testing.expectEqualSlices(u8, &expected, output.written());
-}
-
-test "payload overflow does not turn its closer into an opener" {
-    inline for (.{ .{ "*", 255 }, .{ "`", 255 }, .{ "**", 254 } }) |case| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(case[0]);
-        for (0..case[1]) |_| try renderer.feed("a");
-        try renderer.feed(case[0]);
-        try renderer.feed(" then *ok*\n");
-        try renderer.finish();
-
-        var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer expected.deinit();
-        try expected.writer.writeAll(case[0]);
-        for (0..case[1]) |_| try expected.writer.writeByte('a');
-        try expected.writer.writeAll(case[0] ++ " then \x1b[3mok\x1b[0m\n");
-        try std.testing.expectEqualSlices(u8, expected.written(), output.written());
-    }
-}
-
-test "unclosed nested code stays literal and oversized emphasis preserves every byte" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("**before `unclosed**\n");
-    try renderer.feed("**");
-    for (0..span_limit - 2) |_| try renderer.feed("a");
-    try renderer.feed("**\n");
-    try renderer.finish();
-    const recovered = "\x1b[1mbefore `unclosed\x1b[0m\n";
-    try std.testing.expect(std.mem.startsWith(u8, output.written(), recovered ++ "**"));
-    try std.testing.expectEqual(recovered.len + span_limit + 2 + 1, output.written().len);
-    try std.testing.expect(std.mem.endsWith(u8, output.written(), "aa**\n"));
-}
-
-test "overflow closing backtick stays literal and later code resumes after outer closer" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("**`");
-    for (0..span_limit - 2) |_| try renderer.feed("a");
-    try renderer.feed("`** then `ok`\n");
-    try renderer.finish();
-    var expected: [span_limit + 32]u8 = undefined;
-    @memcpy(expected[0..3], "**`");
-    @memset(expected[3 .. span_limit + 1], 'a');
-    @memcpy(expected[span_limit + 1 ..][0.."`** then \x1b[94mok\x1b[0m\n".len], "`** then \x1b[94mok\x1b[0m\n");
-    try std.testing.expectEqualStrings(expected[0 .. span_limit + 1 + "`** then \x1b[94mok\x1b[0m\n".len], output.written());
-}
-
-test "overflow before nested opener preserves both abandoned delimiter pairs" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("**");
-    for (0..span_limit - 2) |_| try renderer.feed("a");
-    for ("`x`** then `ok`\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-
-    var expected: [span_limit + "`x`** then ".len + "\x1b[94mok\x1b[0m\n".len]u8 = undefined;
-    @memcpy(expected[0..2], "**");
-    @memset(expected[2..span_limit], 'a');
-    @memcpy(expected[span_limit..][0.."`x`** then ".len], "`x`** then ");
-    @memcpy(expected[span_limit + "`x`** then ".len ..], "\x1b[94mok\x1b[0m\n");
-    try std.testing.expectEqualStrings(&expected, output.written());
-}
-
-test "overflow recovery requires adjacent unescaped strong closer" {
-    const suffix = "*\\*** then **ok**";
-    var input: [span_limit + suffix.len]u8 = undefined;
-    @memcpy(input[0..2], "**");
-    @memset(input[2..span_limit], 'a');
-    @memcpy(input[span_limit..], suffix);
-    const rendered_suffix = "*\\*** then \x1b[1mok\x1b[0m";
-    var expected: [span_limit + rendered_suffix.len]u8 = undefined;
-    @memcpy(expected[0..span_limit], input[0..span_limit]);
-    @memcpy(expected[span_limit..], rendered_suffix);
-    for (0..input.len + 1) |split| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(input[0..split]);
-        try renderer.feed(input[split..]);
-        try renderer.finish();
-        try std.testing.expectEqualStrings(&expected, output.written());
-    }
 }
 
 test "bounded complete top-level fences render literal deindented rows at every feed split" {
@@ -1827,6 +1552,11 @@ test "content_link_render SUI-26 link targets and labels" {
 
 test "content_link_render SUI-26 inline destinations resolve labels and validated targets" {
     const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "see https://x.y.\n", .expected = "see \x1b]8;;https://x.y\x1b\\\x1b[4mhttps://x.y\x1b[0m\x1b]8;;\x1b\\.\n" },
+        .{ .input = "[t](u)\n", .expected = "[t](u)\n" },
+        .{ .input = "[t](\n", .expected = "[t](\n" },
+        .{ .input = "/tmp/x\n", .expected = "\x1b]8;;file:///tmp/x\x1b\\\x1b[4m/tmp/x\x1b[0m\x1b]8;;\x1b\\\n" },
+        .{ .input = "~x\n", .expected = "~x\n" },
         .{ .input = "[web]( https://x.test/a&amp;b \"title\" )", .expected = comptime linked("https://x.test/a&b", "web") },
         .{ .input = "[here](</tmp/My [draft].md:12:3> 'title')", .expected = comptime linked("file:///tmp/My%20%5Bdraft%5D.md", "here") },
         .{ .input = "[here](/tmp/a\\(b\\)&#58;12)", .expected = comptime linked("file:///tmp/a%28b%29", "here") },
@@ -2021,17 +1751,24 @@ test "tables exactly at the held bound format but the next byte falls back witho
     };
 }
 
-test "NO_COLOR keeps terminal escaping boundaries around hidden inline code syntax" {
-    for ([_]bool{ false, true }) |colour| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer, .colour = colour };
-        for ("\xe2`\x82`\xac") |byte| try renderer.feed(&.{byte});
-        try renderer.finish();
-        var shown = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer shown.deinit();
-        try visible(output.written(), &shown.writer);
-        try std.testing.expectEqualStrings("\\xe2\\x82\\xac", shown.written());
+test "inline style changes keep unsafe terminal bytes and partial UTF-8 escaped" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\xe2`\x82`\xac", .expected = "\\xe2\\x82\\xac" },
+        .{ .input = "**v**\x1b\xe2\x82", .expected = "v\\x1b\\xe2\\x82" },
+        .{ .input = "*bad \x1b]2;title\x07 \r \x7f \xe2\x80\xae café*\n", .expected = "bad \\x1b]2;title\\x07 \\x0d \\x7f \\u202e café\n" },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |colour| {
+            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer output.deinit();
+            var renderer: Renderer = .{ .out = &output.writer, .colour = colour };
+            for (case.input) |byte| try renderer.feed(&.{byte});
+            try renderer.finish();
+            var shown = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer shown.deinit();
+            try visible(output.written(), &shown.writer);
+            try std.testing.expectEqualStrings(case.expected, shown.written());
+        }
     }
 }
 
@@ -2084,56 +1821,51 @@ fn expectSplitRendering(input: []const u8, expected: []const u8) !void {
 test "SUI-214 single-line code spans match complete runs and normalize only surrounding spaces" {
     const code = "\x1b[94m";
     const reset = "\x1b[0m";
-    const cases = .{
-        .{ "` x `", code ++ "x" ++ reset },
-        .{ "``  x  y  ``", code ++ " x  y " ++ reset },
-        .{ "`   `", code ++ "   " ++ reset },
-        .{ "` x` `y `", code ++ " x" ++ reset ++ " " ++ code ++ "y " ++ reset },
-        .{ "`\t x\t`", code ++ "\t x\t" ++ reset },
-        .{ "`` ` ``", code ++ "`" ++ reset },
-        .{ "`` a`b```c ``", code ++ "a`b```c" ++ reset },
-        .{ "text ````` x `````", "text " ++ code ++ "x" ++ reset },
-        .{ "``open ` x `", "``open " ++ code ++ "x" ++ reset },
-        .{ "`a\n b`", "`a\n b`" },
-        .{ "**a `` b`c***d``` `` e**", "\x1b[1ma " ++ reset ++ "\x1b[1m" ++ code ++ "b`c***d```" ++ reset ++ "\x1b[1m e" ++ reset },
-        .{ "**a `   ` b**", "\x1b[1ma " ++ reset ++ "\x1b[1m" ++ code ++ "   " ++ reset ++ "\x1b[1m b" ++ reset },
-        .{ "**a ``open ` x ` e**", "\x1b[1ma ``open " ++ reset ++ "\x1b[1m" ++ code ++ "x" ++ reset ++ "\x1b[1m e" ++ reset },
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "` x `", .expected = code ++ "x" ++ reset },
+        .{ .input = "``  x  y  ``", .expected = code ++ " x  y " ++ reset },
+        .{ .input = "`   `", .expected = code ++ "   " ++ reset },
+        .{ .input = "` x` `y `", .expected = code ++ " x" ++ reset ++ " " ++ code ++ "y " ++ reset },
+        .{ .input = "`\t x\t`", .expected = code ++ "\t x\t" ++ reset },
+        .{ .input = "`` ` ``", .expected = code ++ "`" ++ reset },
+        .{ .input = "`` a`b```c ``", .expected = code ++ "a`b```c" ++ reset },
+        .{ .input = "text ````` x `````", .expected = "text " ++ code ++ "x" ++ reset },
+        .{ .input = "``open ` x `", .expected = "``open " ++ code ++ "x" ++ reset },
+        .{ .input = "`a\n b`", .expected = "`a\n b`" },
+        .{ .input = "**a `` b`c***d``` `` e**", .expected = "\x1b[1ma " ++ reset ++ "\x1b[1m" ++ code ++ "b`c***d```" ++ reset ++ "\x1b[1m e" ++ reset },
+        .{ .input = "**a `   ` b**", .expected = "\x1b[1ma " ++ reset ++ "\x1b[1m" ++ code ++ "   " ++ reset ++ "\x1b[1m b" ++ reset },
+        .{ .input = "**a ``open ` x ` e**", .expected = "\x1b[1ma ``open " ++ reset ++ "\x1b[1m" ++ code ++ "x" ++ reset ++ "\x1b[1m e" ++ reset },
+        .{ .input = "`\\`\n", .expected = "\x1b[94m\\\x1b[0m\n" },
+        .{ .input = "`value`` then `ok`", .expected = "\x1b[94mvalue`` then \x1b[0mok`" },
+        .{ .input = "``value`` then `ok`", .expected = "\x1b[94mvalue\x1b[0m then \x1b[94mok\x1b[0m" },
+        .{ .input = "``\n`ok`", .expected = "``\n\x1b[94mok\x1b[0m" },
+        .{ .input = "``*ok*", .expected = "``\x1b[3mok\x1b[0m" },
+        .{ .input = "`C:\\`", .expected = "\x1b[94mC:\\\x1b[0m" },
+        .{ .input = "`C:\\` tail\n", .expected = "\x1b[94mC:\\\x1b[0m tail\n" },
+        .{ .input = "`C:\\tmp` then *ok*", .expected = "\x1b[94mC:\\tmp\x1b[0m then \x1b[3mok\x1b[0m" },
+        .{ .input = "`C:\\", .expected = "`C:\\" },
     };
-    inline for (cases) |case| try expectSplitRendering(case[0], case[1]);
+    for (cases) |case| try expectSplitRendering(case.input, case.expected);
 }
 
-test "SUI-214 escapes, inline spans, links and fence-like lines render the same at every feed split" {
-    var fence_at_limit: [129]u8 = undefined;
-    @memcpy(fence_at_limit[0..3], "```");
-    @memset(fence_at_limit[3..128], 'x');
-    fence_at_limit[128] = '\n';
-    var overflow_emphasis: [303]u8 = undefined;
-    overflow_emphasis[0] = '*';
-    @memset(overflow_emphasis[1..301], 'x');
-    @memcpy(overflow_emphasis[301..303], "*\n");
-    var overflow_strong: [305]u8 = undefined;
-    @memcpy(overflow_strong[0..2], "**");
-    @memset(overflow_strong[2..302], 'x');
-    @memcpy(overflow_strong[302..305], "**\n");
+test "only a complete top-level fence hides its marker lines" {
+    const fence_at_limit = "```" ++ @as([125]u8, @splat('x')) ++ "\n";
     const cases = [_]struct { input: []const u8, expected: []const u8 }{
-        .{ .input = "\\*\n", .expected = "\\*\n" },
-        .{ .input = "\\\\*\n", .expected = "\\\\*\n" },
-        .{ .input = "*a\\*b*\n", .expected = "\x1b[3ma\\*b\x1b[0m\n" },
-        .{ .input = "**v**\n", .expected = "\x1b[1mv\x1b[0m\n" },
-        .{ .input = "\\\\*a*\n", .expected = "\\\\\x1b[3ma\x1b[0m\n" },
-        .{ .input = "`\\`\n", .expected = "\x1b[94m\\\x1b[0m\n" },
-        .{ .input = "see https://x.y.\n", .expected = "see \x1b]8;;https://x.y\x1b\\\x1b[4mhttps://x.y\x1b[0m\x1b]8;;\x1b\\.\n" },
-        .{ .input = "[t](u)\n", .expected = "[t](u)\n" },
-        .{ .input = "[t](\n", .expected = "[t](\n" },
-        .{ .input = "/tmp/x\n", .expected = "\x1b]8;;file:///tmp/x\x1b\\\x1b[4m/tmp/x\x1b[0m\x1b]8;;\x1b\\\n" },
-        .{ .input = "~x\n", .expected = "~x\n" },
-        .{ .input = &fence_at_limit, .expected = &fence_at_limit },
+        .{ .input = fence_at_limit, .expected = fence_at_limit },
         .{ .input = "```", .expected = "```" },
         .{ .input = "````x\n", .expected = "````x\n" },
         .{ .input = "```sh\n  echo hi\n", .expected = "```sh\n  echo hi\n" },
         .{ .input = "```sh\n\x1b[40mnot a marker\n```\n", .expected = "  \\x1b[40mnot a marker\n" },
-        .{ .input = "`value`` then `ok`", .expected = "\x1b[94mvalue`` then \x1b[0mok`" },
-        .{ .input = "``value`` then `ok`", .expected = "\x1b[94mvalue\x1b[0m then \x1b[94mok\x1b[0m" },
+    };
+    for (cases) |case| try expectSplitRendering(case.input, case.expected);
+}
+
+test "SUI-214 matched emphasis runs style bounded single-line text at every feed split" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\\*\n", .expected = "\\*\n" },
+        .{ .input = "\\\\*\n", .expected = "\\\\*\n" },
+        .{ .input = "*a\\*b*\n", .expected = "\x1b[3ma\\*b\x1b[0m\n" },
+        .{ .input = "\\\\*a*\n", .expected = "\\\\\x1b[3ma\x1b[0m\n" },
         .{ .input = "**value*** then **ok**", .expected = "**value*** then \x1b[1mok\x1b[0m" },
         .{ .input = "*value** then *ok*", .expected = "*value** then \x1b[3mok\x1b[0m" },
         .{ .input = "*v*", .expected = "\x1b[3mv\x1b[0m" },
@@ -2143,24 +1875,11 @@ test "SUI-214 escapes, inline spans, links and fence-like lines render the same 
         .{ .input = "**a*b**", .expected = "\x1b[1ma*b\x1b[0m" },
         .{ .input = "*v*`ok`", .expected = "\x1b[3mv\x1b[0m\x1b[94mok\x1b[0m" },
         .{ .input = "**v**\\*literal*", .expected = "\x1b[1mv\x1b[0m\\*literal*" },
-        .{ .input = "**v**\x1b\xe2\x82", .expected = "\x1b[1mv\x1b[0m\\x1b\\xe2\\x82" },
-        .{ .input = "# **v*** then **ok**\n", .expected = "\x1b[1m**v*** then ok\x1b[0m\n" },
-        .{ .input = "``\n`ok`", .expected = "``\n\x1b[94mok\x1b[0m" },
-        .{ .input = "``*ok*", .expected = "``\x1b[3mok\x1b[0m" },
         .{ .input = "**a ``**", .expected = "\x1b[1ma ``\x1b[0m" },
-        .{ .input = "**`a``b`**", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma``b\x1b[0m\x1b[1m\x1b[0m" },
-        .{ .input = "**`a```**", .expected = "\x1b[1m`a```\x1b[0m" },
+        .{ .input = "**before `unclosed**\n", .expected = "\x1b[1mbefore `unclosed\x1b[0m\n" },
         .{ .input = "**a\\***", .expected = "\x1b[1ma\\*\x1b[0m" },
-        .{ .input = "`C:\\`", .expected = "\x1b[94mC:\\\x1b[0m" },
-        .{ .input = "`C:\\` tail\n", .expected = "\x1b[94mC:\\\x1b[0m tail\n" },
-        .{ .input = "`C:\\tmp` then *ok*", .expected = "\x1b[94mC:\\tmp\x1b[0m then \x1b[3mok\x1b[0m" },
-        .{ .input = "`C:\\", .expected = "`C:\\" },
         .{ .input = "**a\\**\n**a\\***\n", .expected = "**a\\**\n\x1b[1ma\\*\x1b[0m\n" },
         .{ .input = "foo *****\n***value*** then **ok**\nfoo***bar***baz\n", .expected = "foo *****\n\x1b[1m\x1b[3mvalue\x1b[0m then \x1b[1mok\x1b[0m\nfoo\x1b[1m\x1b[3mbar\x1b[0mbaz\n" },
-        .{ .input = "- **`README.md`** — after\n# **before `a**b` after** tail\n", .expected = "\x1b[1m-\x1b[0m \x1b[1m\x1b[0m\x1b[1m\x1b[94mREADME.md\x1b[0m\x1b[1m\x1b[0m — after\n" ++
-            "\x1b[1mbefore \x1b[0m\x1b[1m\x1b[94ma**b\x1b[0m\x1b[1m after tail\x1b[0m\n" },
-        .{ .input = "foo *****\n***x*** then **ok**\nfoo***bar***baz\nfoo **\\***\n", .expected = "foo *****\n\x1b[1m\x1b[3mx\x1b[0m then \x1b[1mok\x1b[0m\n" ++
-            "foo\x1b[1m\x1b[3mbar\x1b[0mbaz\nfoo \x1b[1m\\*\x1b[0m\n" },
         .{ .input = "*before `x**y` after*\n**bad \xe2\x82`code` good**\n", .expected = "\x1b[3mbefore \x1b[0m\x1b[3m\x1b[94mx**y\x1b[0m\x1b[3m after\x1b[0m\n" ++
             "\x1b[1mbad \\xe2\\x82\x1b[0m\x1b[1m\x1b[94mcode\x1b[0m\x1b[1m good\x1b[0m\n" },
         .{ .input = "**a `` b** and *x `` y*\n", .expected = "**a \x1b[94mb** and *x\x1b[0m y*\n" },
@@ -2171,14 +1890,9 @@ test "SUI-214 escapes, inline spans, links and fence-like lines render the same 
         .{ .input = "**`a```**\n*`b```*\n", .expected = "\x1b[1m`a```\x1b[0m\n" ++
             "\x1b[3m`b```\x1b[0m\n" },
         .{ .input = "***a* b**\n", .expected = "***a* b**\n" },
-        .{ .input = &overflow_emphasis, .expected = &overflow_emphasis },
-        .{ .input = &overflow_strong, .expected = &overflow_strong },
-    };
-    for (cases) |case| try expectSplitRendering(case.input, case.expected);
-}
-
-test "SUI-214 matched emphasis runs style bounded single-line text at every feed split" {
-    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "# **v*** then **ok**\n", .expected = "\x1b[1m**v*** then ok\x1b[0m\n" },
+        .{ .input = "- **`README.md`** — after\n# **before `a**b` after** tail\n", .expected = "\x1b[1m-\x1b[0m \x1b[1m\x1b[0m\x1b[1m\x1b[94mREADME.md\x1b[0m\x1b[1m\x1b[0m — after\n" ++
+            "\x1b[1mbefore \x1b[0m\x1b[1m\x1b[94ma**b\x1b[0m\x1b[1m after tail\x1b[0m\n" },
         .{ .input = "(_a_) __b__ ___c___", .expected = "(\x1b[3ma\x1b[0m) \x1b[1mb\x1b[0m \x1b[1m\x1b[3mc\x1b[0m" },
         .{ .input = "a_b_c a__b__c 雪_月_日", .expected = "a_b_c a__b__c 雪_月_日" },
         .{ .input = "_a__b_ __c_d__", .expected = "\x1b[3ma__b\x1b[0m \x1b[1mc_d\x1b[0m" },
@@ -2191,8 +1905,98 @@ test "SUI-214 matched emphasis runs style bounded single-line text at every feed
         .{ .input = "_https://x.y_ [_t_](https://x.y)", .expected = "\x1b[3mhttps://x.y\x1b[0m \x1b]8;;https://x.y\x1b\\\x1b[4m\x1b[0m\x1b[3m\x1b[4mt\x1b[0m\x1b[4m\x1b[0m\x1b]8;;\x1b\\" },
     };
     for (cases) |case| try expectSplitRendering(case.input, case.expected);
+}
 
-    const body: [250]u8 = @splat('a');
-    try expectSplitRendering("___" ++ body ++ "___ _ok_", "\x1b[1m\x1b[3m" ++ body ++ "\x1b[0m \x1b[3mok\x1b[0m");
-    try expectSplitRendering("___" ++ body ++ "a___ _ok_", "___" ++ body ++ "a___ \x1b[3mok\x1b[0m");
+test "SUI-214 retained inline spans style only whole supported runs and recover after overflow" {
+    const markers = [_]struct { byte: u8, width: usize, style: []const u8 }{
+        .{ .byte = '*', .width = 1, .style = "\x1b[3m" },
+        .{ .byte = '*', .width = 2, .style = "\x1b[1m" },
+        .{ .byte = '*', .width = 3, .style = "\x1b[1m\x1b[3m" },
+        .{ .byte = '_', .width = 1, .style = "\x1b[3m" },
+        .{ .byte = '_', .width = 2, .style = "\x1b[1m" },
+        .{ .byte = '_', .width = 3, .style = "\x1b[1m\x1b[3m" },
+        .{ .byte = '`', .width = 1, .style = "\x1b[94m" },
+        .{ .byte = '`', .width = 2, .style = "\x1b[94m" },
+        .{ .byte = '`', .width = 17, .style = "\x1b[94m" },
+        .{ .byte = '`', .width = 127, .style = "\x1b[94m" },
+    };
+    const padding: [span_limit + 32]u8 = @splat('x');
+    for (markers) |marker| {
+        var run: [128]u8 = @splat(marker.byte);
+        const opener = run[0..marker.width];
+        const boundary = span_limit - 2 * marker.width;
+        for ([_]usize{ boundary - 1, boundary, boundary + 1, boundary + marker.width, padding.len }) |length| {
+            for ([_]usize{ marker.width, marker.width + 1 }) |closer_width| {
+                const closer = run[0..closer_width];
+                const payload = padding[0..length];
+                const fits = closer_width == marker.width and length <= boundary;
+                const follow = if (closer_width != marker.width) "\n" else " then ";
+                var input: [3 * span_limit]u8 = undefined;
+                var expected: [3 * span_limit]u8 = undefined;
+                const source = try std.fmt.bufPrint(&input, "text {s}{s}{s}{s}*ok*", .{ opener, payload, closer, follow });
+                const output = try std.fmt.bufPrint(&expected, "text {s}{s}{s}{s}\x1b[3mok\x1b[0m", .{
+                    if (fits) marker.style else opener,
+                    payload,
+                    if (fits) "\x1b[0m" else closer,
+                    follow,
+                });
+                try expectSplitRendering(source, output);
+            }
+        }
+    }
+
+    const cases = [_]struct { prefix: []const u8, payload: usize, suffix: []const u8, rendered_suffix: []const u8 }{
+        .{ .prefix = " ``", .payload = span_limit, .suffix = "` **literal** ``` `` then `ok`", .rendered_suffix = "` **literal** ``` `` then \x1b[94mok\x1b[0m" },
+        .{ .prefix = "`", .payload = span_limit - 2, .suffix = "`` then `ok`", .rendered_suffix = "`` then `ok`" },
+        .{ .prefix = "`", .payload = span_limit - 1, .suffix = "`` then `ok`", .rendered_suffix = "`` then `ok`" },
+        .{ .prefix = "*", .payload = span_limit - 1, .suffix = "*tail*\n", .rendered_suffix = "*tail*\n" },
+        .{ .prefix = "**`", .payload = span_limit - 2, .suffix = "`** then `ok`\n", .rendered_suffix = "`** then \x1b[94mok\x1b[0m\n" },
+        .{ .prefix = "**", .payload = span_limit - 2, .suffix = "`x`** then `ok`\n", .rendered_suffix = "`x`** then \x1b[94mok\x1b[0m\n" },
+        .{ .prefix = "**", .payload = span_limit - 2, .suffix = "*\\*** then **ok**", .rendered_suffix = "*\\*** then \x1b[1mok\x1b[0m" },
+    };
+    for (cases) |case| {
+        var input: [3 * span_limit]u8 = undefined;
+        var expected: [3 * span_limit]u8 = undefined;
+        const payload = padding[0..case.payload];
+        try expectSplitRendering(
+            try std.fmt.bufPrint(&input, "{s}{s}{s}", .{ case.prefix, payload, case.suffix }),
+            try std.fmt.bufPrint(&expected, "{s}{s}{s}", .{ case.prefix, payload, case.rendered_suffix }),
+        );
+    }
+}
+
+test "SUI-214 unsupported delimiter runs stream literally with bounded retention" {
+    for ("*_`") |marker| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer };
+        const count = 100_000;
+        try renderer.feed("text ");
+        for (0..count) |_| try renderer.feed(&.{marker});
+        try std.testing.expect(output.written().len >= "text ".len + count - span_limit);
+        try renderer.feed(" then **ok**");
+        try renderer.finish();
+        try std.testing.expectEqualStrings("text ", output.written()[0.."text ".len]);
+        try std.testing.expect(std.mem.allEqual(u8, output.written()["text ".len..][0..count], marker));
+        try std.testing.expectEqualStrings(" then \x1b[1mok\x1b[0m", output.written()["text ".len + count ..]);
+        try std.testing.expect(@sizeOf(Renderer) < 5 * 1024);
+    }
+}
+
+test "content_link_render SUI-26 abandoned spans replay eligible link syntax at prose boundaries" {
+    const cases = .{
+        .{ "[ok](/p)", comptime linked("file:///p", "ok") },
+        .{ "![ok](/p)", "ok" },
+        .{ "<https://x.test>", comptime linked("https://x.test", "https://x.test") },
+        .{ "\\[ok\\]", "\\[ok\\]" },
+    };
+    inline for (.{ "`", "``", "`````" }) |ticks| {
+        inline for (.{ "*", "__", "***", "___" }) |emphasis| {
+            const prefix = "text " ++ ticks ++ " " ++ emphasis ++ "open ";
+            inline for (cases) |case| {
+                try expectSplitRendering(prefix ++ case[0], prefix ++ case[1]);
+                try expectSplitRendering(prefix ++ case[0] ++ "\n", prefix ++ case[1] ++ "\n");
+            }
+        }
+    }
 }
