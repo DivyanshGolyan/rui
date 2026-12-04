@@ -38,6 +38,7 @@ const model_adapter = @import("model_adapter.zig");
 const providers = @import("providers.zig");
 const api_key = @import("api_key.zig");
 const host_start = @import("host_start.zig");
+const host_serve_runtime = @import("host_serve_runtime.zig");
 const host_settings = @import("host_settings.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
 const launch_transfer = @import("host_launch_transfer.zig");
@@ -54,18 +55,11 @@ const slash_commands = @import("slash_commands.zig").conversation;
 const session_view = @import("session_view.zig");
 const provider_selection = @import("provider_selection.zig");
 const protocol = @import("protocol.zig");
-const server = @import("server.zig");
 const signal_stack = @import("signal_stack.zig");
 const product_defaults = @import("product_defaults.zig");
 const test_poll = @import("test_poll");
 
-// Zig otherwise reserves a 256 KiB alternate signal stack as static TLS, and
-// glibc zeroes every thread's TLS block, so each thread kept it resident.
-// signal_stack.zig gives each Rui thread one in fresh pages instead.
-pub const std_options: std.Options = .{
-    .signal_stack_size = null,
-    .log_scope_levels = &.{.{ .scope = .vaxis, .level = .err }},
-};
+pub const std_options = @import("runtime_options.zig").options;
 
 extern "c" fn rui_launch_detached(executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize) c_int;
 extern "c" fn rui_launch_detached_observed(executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize, startup_read: *c_int) c_int;
@@ -77,30 +71,25 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 
 pub fn main(init: std.process.Init) !void {
     run(init) catch |err| {
-        if (recordRestartUncertainty(err)) std.process.exit(@backingInt(exit_status));
-        const code = caller_error.of(err);
-        if (err != error.Reported and err != error.CallerFailure and err != error.InvalidInvocation and !reportedByOwner(err)) {
-            reportCallerCode(code);
-        } else if (exit_status == .done) {
-            recordExit(if (err == error.InvalidInvocation) .invalid else caller_exit.forCode(.not_sent, code));
-        }
+        settleFailure(.of(err));
         std.process.exit(@backingInt(exit_status));
     };
 }
 
-fn recordRestartUncertainty(err: anyerror) bool {
-    if (err != error.HostRestartUnconfirmed) return false;
-    recordExit(.unconfirmed);
-    return true;
+fn settleFailure(failure: caller_exit.FinalFailure) void {
+    switch (failure) {
+        .report => |code| reportCallerCode(code),
+        .record_if_done => |status| if (exit_status == .done) recordExit(status),
+        .restart_unconfirmed => recordExit(.unconfirmed),
+    }
 }
 
 test "CLI-34 reported restart uncertainty retains its exit status" {
     const saved_status = exit_status;
     defer exit_status = saved_status;
     exit_status = .done;
-    try std.testing.expect(!recordRestartUncertainty(error.HostRestartFailed));
-    try std.testing.expectEqual(caller_exit.Status.done, exit_status);
-    try std.testing.expect(recordRestartUncertainty(error.HostRestartUnconfirmed));
+    try std.testing.expectEqual(.report, std.meta.activeTag(caller_exit.FinalFailure.of(error.HostRestartFailed)));
+    settleFailure(.of(error.HostRestartUnconfirmed));
     try std.testing.expectEqual(caller_exit.Status.unconfirmed, exit_status);
 }
 
@@ -165,7 +154,7 @@ fn run(init: std.process.Init) !void {
                 return std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&output, "{{\"schema_version\":{d},\"minimum_schema_version\":{d}}}\n", .{ schema.schema_version, schema.minimum_schema_version }));
             },
         },
-        .new_session => |tail| return @call(.never_inline, newSession, .{ init, tail }) catch |err| return if (reportedByOwner(err)) reportedFailure(err) else err,
+        .new_session => |tail| return @call(.never_inline, newSession, .{ init, tail }) catch |err| return if (caller_exit.reportedByOwner(err)) reportedFailure(err) else err,
         .resource_help => |resource| return printHelp(init.io, .{ .resource = resource }),
         .command_help => |definition| {
             failure_held.resource = @tagName(definition.resource);
@@ -213,10 +202,6 @@ fn run(init: std.process.Init) !void {
             return;
         },
     };
-}
-
-fn reportedByOwner(err: anyerror) bool {
-    return err == error.InvalidModel or err == error.InvalidLabel or err == error.HostStopped or err == error.InteractiveTerminalRequired or err == error.CallerFailure;
 }
 
 fn reportedFailure(err: anyerror) anyerror {
@@ -2245,7 +2230,7 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     defer std.heap.c_allocator.destroy(settings);
     settings.* = .{};
     defer settings.deinit();
-    var tuning = try server.Tuning.fromOptions(parsed);
+    var tuning = try @import("server_host.zig").Tuning.fromOptions(parsed);
     tuning.home = init.environ_map.get("HOME");
     tuning.github_environment = init.environ_map;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2266,19 +2251,25 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
-    var startup: server.StartupLifetime = undefined;
-    try startup.start(host_start.shutdownPolicy(settings));
-    defer startup.deinit();
-    var connected: providers.Connected = .{};
-    defer connected.wipe();
-    var failure: ?start_report.Failure = null;
-    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
-    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{ .serving = .{ .deadline = deadline, .cancel = startup.cancellation() } }) catch |err| {
-        if (err == error.Cancelled) return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, error.EffectAwareShutdown);
-        failure = preparation_failure;
-        return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, err);
-    };
-    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure, &startup));
+    const host_entry = @import("host_serve_entry.zig");
+    const request: host_entry.Request = .{ .directory = selected, .prepared = prepared, .tuning = tuning };
+    if (@import("transport_options").linked_host_serve) {
+        const own_executable = try @import("self_executable.zig").path(io);
+        return switch (host_entry.invoke(.{
+            .process = init.minimal,
+            .environment = init.environ_map,
+            .request = request,
+            .own_executable = own_executable,
+        })) {
+            .done => {},
+            .refusal => |rejected| writeRefusal(io, &rejected.failure, rejected.status),
+            .failure => |failed| failure: {
+                settleFailure(failed);
+                break :failure error.Reported;
+            },
+        };
+    }
+    return host_serve_runtime.run(init, request, settleHostServe);
 }
 
 const HostAdmissionSource = union(enum) { layered: *const cli_args.Parsed, frozen: []const u8 };
@@ -2311,12 +2302,11 @@ fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *
     };
 }
 
-fn finishServe(io: std.Io, lifetime: host_start.ShutdownPolicy, store: start_report.Store, failure: *const ?start_report.Failure, result: anyerror!void) !void {
-    if (failure.*) |*value| return writeRefusal(io, value, .unclassified);
-    result catch |err| {
-        if (err == error.EffectAwareShutdown and lifetime == .stdin) return;
-        if (start_report.classify(store, err)) |value| return writeRefusal(io, &value, caller_exit.knownError(err));
-        return err;
+fn settleHostServe(io: std.Io, outcome: host_serve_runtime.Outcome) !void {
+    return switch (outcome) {
+        .done => {},
+        .refusal => |rejected| writeRefusal(io, &rejected.failure, rejected.status),
+        .failure => |err| err,
     };
 }
 
@@ -2352,13 +2342,14 @@ test "start report CLI publishes once before settling every Host outcome" {
         for ([_]start_report.Store{ .sqlite, .mysql }) |store| {
             for ([_]bool{ false, true }) |supplied| {
                 for ([_]?anyerror{ null, error.EffectAwareShutdown, error.RuntimeDirectoryInUse, error.StoreAlreadyOwned, error.StoreLocked, error.StoreFenced, error.OutOfMemory }) |err| {
-                    var failure: ?start_report.Failure = if (supplied)
+                    const failure: ?start_report.Failure = if (supplied)
                         .init(.store_fenced, "the MySQL Store lost ownership or its connection; restart the Host")
                     else
                         null;
                     Probe.used = 0;
                     exit_status = .done;
-                    const outcome = finishServe(io, lifetime, store, &failure, if (err) |value| value else {});
+                    const result = host_serve_runtime.finish(lifetime, store, failure, if (err) |value| value else {});
+                    const outcome = settleHostServe(io, result);
                     const expected = if (supplied) supplied_line else if (err != null and err.? == error.RuntimeDirectoryInUse) fallback_line else if (err != null and (err.? == error.StoreAlreadyOwned or (store == .mysql and err.? == error.StoreLocked))) mysql_line else "";
                     if (expected.len != 0) {
                         try std.testing.expectError(error.Reported, outcome);

@@ -434,8 +434,10 @@ class ProcessCensusTest(unittest.TestCase):
         listing = self.semantics.describe_processes((os.getpid(),))
         self.assertIn(str(os.getpid()), listing)
 
-    def test_command_census_reads_each_process_argv(self):
-        census = dict(self.semantics.process_commands())
+    def test_command_census_reads_requested_process_argv(self):
+        self.assertEqual(self.semantics.process_commands(()), [])
+        census = dict(self.semantics.process_commands((os.getpid(),)))
+        self.assertEqual(set(census), {os.getpid()})
         self.assertEqual(Path(census[os.getpid()][0]).name, Path(sys.orig_argv[0]).name)
         self.assertEqual(census[os.getpid()][1:], sys.orig_argv[1:])
 

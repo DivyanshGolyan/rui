@@ -1357,6 +1357,15 @@ class SelectionTest(unittest.TestCase):
                 result = select([path], "review", AVAILABLE)
                 self.assertTrue({"public-parts-integration", "check"} & set(result["targets"]))
 
+    def test_host_serve_boundary_keeps_its_product_acceptance(self):
+        for path in ("src/host_serve_entry.zig", "src/host_serve_object.zig",
+                     "src/host_serve_runtime.zig", "src/runtime_options.zig"):
+            with self.subTest(path=path):
+                result = select([path], "review", AVAILABLE)
+                for platform in ("targets", "native_targets"):
+                    self.assertTrue({"host-launch-integration", "public-parts-integration", "upgrade-integration"}
+                                    <= set(result[platform]))
+
     def test_shared_fixture_helpers_keep_composed_and_separate_consumers(self):
         for name in ("host_process.py",):
             path = f"tests/integration/{name}"
@@ -1767,8 +1776,13 @@ fi
                     self.assertNotIn('persist-credentials: true', checkout)
                 if name == 'qualify-macos.yml':
                     self.assertIn('workflow_call:', workflow)
-                self.assertEqual(workflow.count("publish-caches: 'false'"),
-                                 workflow.count('uses: ./.github/actions/setup'))
+                setup_calls = workflow.count('uses: ./.github/actions/setup')
+                if name == 'release-platform.yml':
+                    transport = Path('.github/actions/setup/transport-cache/action.yml').read_text()
+                    self.assertIn('actions/cache/restore@', transport)
+                    self.assertNotIn('actions/cache/save@', transport)
+                    setup_calls -= workflow.count('uses: ./.github/actions/setup/transport-cache')
+                self.assertEqual(workflow.count("publish-caches: 'false'"), setup_calls)
         for path in Path('.github/workflows').glob('*.yml'):
             if path.name not in read_only:
                 workflow = path.read_text()

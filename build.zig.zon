@@ -25,8 +25,8 @@
             .hash = "N-V-__8AABKeEghjdSPkvVWHCc8hob18MH3oUBR-e5mVm9TJ",
         },
         .vaxis = .{
-            .url = "git+https://github.com/DivyanshGolyan/libvaxis#bdc17ec2d13c09c443803d98ab5233de45e8eee7",
-            .hash = "vaxis-0.6.0-BWNV_AWCEgB2vBH9rRFgJmFTrKtTH_YFVyDa3TFgmrUT",
+            .url = "git+https://github.com/DivyanshGolyan/libvaxis#a087aa5f162fbe545dd5f38b778fc3aa00a76f39",
+            .hash = "vaxis-0.6.0-BWNV_JywEgBixnJw06Bs_QUZGiflebRnFCbw2L-f2g1N",
         },
     },
     .paths = .{

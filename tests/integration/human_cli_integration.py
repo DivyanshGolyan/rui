@@ -660,6 +660,12 @@ def clipboard_paste_case(*, protocol_only=False):
             raw_output(master, lambda screen: "Clipboard caption" in screen)
             os.write(master, b"\x1b[200~ ordinary\x1b[201~")
             raw_output(master, lambda screen: "Clipboard caption ordinary" in screen)
+            # A terminal blur cancels the open bracketed paste. Its remaining
+            # bytes, including shortcuts, must not reach the draft or the root.
+            os.write(master, b"\x1b[200~\x1b[O\x03stale\x1b[201~\x1b[I after-blur")
+            raw_output(master, lambda screen: "Clipboard caption ordinary after-blur" in screen)
+            assert caller.poll() is None, "stale pasted Ctrl-C exited Rui"
+            assert "stale" not in draft_area(current_screen(master))
             paste(master, b"text/plain", b"x" * 65_538)
             raw_output(master, lambda screen: "Paste too long" in screen and "Clipboard caption" in screen)
             paste(master, b"image/png", png)
@@ -679,7 +685,7 @@ def clipboard_paste_case(*, protocol_only=False):
             request = json.loads(endpoint.requests[0])
             parts = next(item["content"] for item in reversed(request["input"]) if item.get("role") == "user")
             assert [part["type"] for part in parts] == ["input_text", "input_image"], parts
-            assert parts[0]["text"] == "Clipboard caption ordinary", parts
+            assert parts[0]["text"] == "Clipboard caption ordinary after-blur", parts
             assert parts[1]["image_url"] == "data:image/png;base64," + base64.b64encode(png).decode(), parts
 
             delayed_png = (pathlib.Path(__file__).parents[2] / "src/codecs/fixtures/image-input/pixel.png").read_bytes()
