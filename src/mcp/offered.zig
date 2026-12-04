@@ -3,7 +3,6 @@ const protocol = @import("../protocol.zig");
 const tools = @import("../tools.zig");
 const hs = @import("../host_settings.zig");
 const Connection = @import("../server_mcp_settings.zig").Server;
-const http1 = @import("http1").request;
 const Listing = @import("Listing.zig");
 const post = @import("post.zig");
 const pages = @import("../os/pages.zig");
@@ -189,7 +188,7 @@ pub const Pending = struct {
     pub const Step = union(enum) { waiting, listed, failed };
 
     pub fn start(scratch: std.mem.Allocator, server: *const Connection, now_ms: u64) ?*Pending {
-        const target = http1.parseTarget(server.url.slice()) catch return null;
+        const target = server.httpTarget() orelse return null;
         const entries = scratch.alloc(Listing.Entry, entries_per_server) catch return null;
         const room = pages.mapZeroed(u8, arena_bytes + answer_bytes + request_bytes) catch {
             scratch.free(entries);
@@ -208,7 +207,7 @@ pub const Pending = struct {
             .deadline_ms = now_ms +| list_timeout_ms,
         };
         self.listing.init(
-            .{ .target = target, .bearer_token = server.bearer_token.slice(), .label = server.name.slice() },
+            target,
             client,
             .{
                 .entries = entries,

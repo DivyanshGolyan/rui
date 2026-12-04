@@ -801,10 +801,20 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     try resolveProviders(init, settings, failure);
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
-        resolve(init, &server.bearer_token) catch |err| {
-            var path_buffer: [128]u8 = undefined;
-            return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}), server.bearer_token.source, err);
-        };
+        if (server.stdio) |*stdio| {
+            for (stdio.env.names[0..stdio.env.len], stdio.env.values[0..stdio.env.len]) |*key, *source| {
+                resolve(init, source) catch |err| {
+                    var path_buffer: [start_report.max_refusal_message_bytes]u8 = undefined;
+                    const path = try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), key.slice() });
+                    return resolutionFailure(failure, path, source.source, err);
+                };
+            }
+        } else if (server.url.slice().len != 0) {
+            resolve(init, &server.bearer_token) catch |err| {
+                var path_buffer: [128]u8 = undefined;
+                return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}), server.bearer_token.source, err);
+            };
+        }
     }
     return hs.seal(settings, failure);
 }

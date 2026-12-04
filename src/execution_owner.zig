@@ -99,9 +99,9 @@ test "EXR-98 facts count held custody, not an in-flight admission reservation, b
 test "EXR-99 an MCP list ask wakes dispatch only when it asked a server" {
     const server_mcp_settings = @import("server_mcp_settings.zig");
     var docs: server_mcp_settings.Server = .{};
-    try docs.name.set("docs");
+    try docs.label.set("docs");
     var notes: server_mcp_settings.Server = .{};
-    try notes.name.set("notes");
+    try notes.label.set("notes");
     const servers = [_]server_mcp_settings.Server{ docs, notes };
     var relist = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer relist.deinit();

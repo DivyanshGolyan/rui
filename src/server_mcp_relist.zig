@@ -86,8 +86,8 @@ pub const Relist = struct {
     pub fn askAll(self: *Relist, only: ?[]const u8, out: *[hs.max_mcp_servers]Asked) usize {
         var count: usize = 0;
         for (self.servers, 0..) |*server, index| {
-            if (only) |name| if (!std.mem.eql(u8, name, server.name.slice())) continue;
-            out[count] = .{ .server = server.name.slice(), .generation = self.ask(index) };
+            if (only) |name| if (!std.mem.eql(u8, name, server.name())) continue;
+            out[count] = .{ .server = server.name(), .generation = self.ask(index) };
             count += 1;
         }
         return count;
@@ -274,7 +274,7 @@ pub const Relist = struct {
     }
 
     fn diagnoseFailure(self: *const Relist, index: usize) void {
-        stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers[index].name.slice()});
+        stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers[index].name()});
     }
 
     fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: []const bool) !void {
@@ -291,17 +291,17 @@ pub const Relist = struct {
         for (self.servers, sources, 0..) |*server, *source, index| {
             const kept = if (next[index].arena != null) &next[index] else &self.kept[index];
             source.* = .{
-                .server = server.name.slice(),
+                .server = server.name(),
                 .listed = if (kept.arena != null) kept.entries else null,
                 .listed_left_out = kept.left_out,
             };
         }
         var report: offered.Report = .{};
         const set = try offered.merge(memory, base, sources, &report);
-        for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers[drop.source].name.slice(), drop.name, drop.reason.text() });
+        for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers[drop.source].name(), drop.name, drop.reason.text() });
         const owned = try memory.create(tools.HostToolSet);
         owned.* = set;
-        for (self.servers, self.names[0..self.servers.len]) |*server, *name| name.* = server.name.slice();
+        for (self.servers, self.names[0..self.servers.len]) |*server, *name| name.* = server.name();
         owned.configured_servers = self.names[0..self.servers.len];
         try store_module.opening.saveHostToolSet(store, owned);
 
@@ -311,7 +311,7 @@ pub const Relist = struct {
             copy.* = .{};
         };
         for (self.servers, 0..) |*server, index| {
-            self.tools[index] = countOwned(owned, server.name.slice());
+            self.tools[index] = countOwned(owned, server.name());
             self.left_out[index] = sources[index].listed_left_out + report.droppedFrom(index);
             self.publishView(index);
         }
@@ -350,15 +350,15 @@ test "a re-list of one server decides every server's names from the lists now in
     var docs_url: [128]u8 = undefined;
     var notes_url: [128]u8 = undefined;
     var docs: server_mcp_settings.Server = .{};
-    try docs.name.set("docs");
-    @memcpy(docs.bearer_token.bytes[0..6], "secret");
-    docs.bearer_token.len = 6;
-    try docs.url.set(try std.fmt.bufPrint(&docs_url, "http://127.0.0.1:{d}/mcp", .{docs_script.port}));
+    try docs.label.set("docs");
+    @memcpy(docs.transport.http.token.bytes[0..6], "secret");
+    docs.transport.http.token.len = 6;
+    try docs.transport.http.url.set(try std.fmt.bufPrint(&docs_url, "http://127.0.0.1:{d}/mcp", .{docs_script.port}));
     var notes: server_mcp_settings.Server = .{};
-    try notes.name.set("notes");
-    @memcpy(notes.bearer_token.bytes[0..6], "secret");
-    notes.bearer_token.len = 6;
-    try notes.url.set(try std.fmt.bufPrint(&notes_url, "http://127.0.0.1:{d}/mcp", .{notes_script.port}));
+    try notes.label.set("notes");
+    @memcpy(notes.transport.http.token.bytes[0..6], "secret");
+    notes.transport.http.token.len = 6;
+    try notes.transport.http.url.set(try std.fmt.bufPrint(&notes_url, "http://127.0.0.1:{d}/mcp", .{notes_script.port}));
     const servers = [_]server_mcp_settings.Server{ docs, notes };
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -409,10 +409,10 @@ test "re-list folds asks made during a list into one more list" {
     defer script.stop();
     var url: [128]u8 = undefined;
     var server: server_mcp_settings.Server = .{};
-    try server.name.set("docs");
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.label.set("docs");
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
     const servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -447,10 +447,10 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
     defer script.stop();
     var url: [128]u8 = undefined;
     var server: server_mcp_settings.Server = .{};
-    try server.name.set("docs");
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.label.set("docs");
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
     const servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -503,10 +503,10 @@ test "published status follows each list and keeps its tool count through a fail
     defer script.stop();
     var url: [128]u8 = undefined;
     var server: server_mcp_settings.Server = .{};
-    try server.name.set("docs");
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.label.set("docs");
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
     const servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -565,11 +565,11 @@ fn serviceUntilFinished(owner: *Relist, storage: *store_module.Store, generation
 
 fn oneServer(name: []const u8, port: u16) !server_mcp_settings.Server {
     var server: server_mcp_settings.Server = .{};
-    try server.name.set(name);
-    @memcpy(server.bearer_token.bytes[0..6], "secret");
-    server.bearer_token.len = 6;
+    try server.label.set(name);
+    @memcpy(server.transport.http.token.bytes[0..6], "secret");
+    server.transport.http.token.len = 6;
     var url: [128]u8 = undefined;
-    try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{port}));
+    try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{port}));
     return server;
 }
 

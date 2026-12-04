@@ -115,7 +115,7 @@ FIXTURES = {
                                   I + "settings_fixture.py", I + "typescript_configure_fixture.py",
                                   I + "store_rounds_cases.py", I + "attached_creation_cases.py"),
                                  (I + "mysql_launch_admin.zig",),
-                                 ("src/host_settings.zig", "src/host_start.zig", "src/server_mcp_settings.zig", "src/mysql_url.zig", "src/mcp/Running.zig", "src/mcp/servers.zig")),
+                                 ("src/host_settings.zig", "src/host_start.zig", "src/server_mcp_settings.zig", "src/mysql_url.zig", "src/mcp/Running.zig")),
     "ts-client": ((I + "host_process.py", "clients/ts/test/settings-host.test.ts"), (), ("src/host_settings.zig",)),
     "pause-socket-test": ((I + "pause_socket_test.py", I + "pause_client.py"), ("src/pause_socket_fixture.zig",),
                           ("src/testing/pause.zig", "src/testing/pause_socket.zig")),

@@ -155,10 +155,13 @@ fn run(case: Case) !void {
     const other_url = try std.fmt.bufPrint(&other_url_buffer, "http://127.0.0.1:{d}/mcp", .{if (case == .concurrent) other_script.port else @as(u16, 1)});
     const timeout_ms: u64 = switch (case) {
         .timeout, .down => 50,
-        .success => @import("mcp/servers.zig").default_timeout_ms,
+        .success => @import("server_mcp_settings.zig").default_timeout_ms,
         else => 5_000,
     };
-    var servers = [_]mcp.Server{ .{ .name = @constCast("docs"), .url = url, .token = @constCast("secret"), .target = try @import("http1").request.parseTarget(url), .timeout_ms = timeout_ms }, .{ .name = @constCast("other"), .url = other_url, .token = @constCast("other-secret"), .target = try @import("http1").request.parseTarget(other_url), .timeout_ms = 5_000 } };
+    var servers = [_]mcp.Server{
+        try mcp.Server.testingHttp("docs", url, "secret", timeout_ms),
+        try mcp.Server.testingHttp("other", other_url, "other-secret", 5_000),
+    };
     const retention = @import("output_retention.zig");
     const root_buffer = try allocator.create([protocol.max_store_bytes]u8);
     defer allocator.destroy(root_buffer);
@@ -174,7 +177,7 @@ fn run(case: Case) !void {
     var custody: [2]execution.CustodyRecord = @splat(.{});
     const host = try allocator.create(Fixture);
     defer allocator.destroy(host);
-    host.* = .{ .io = std.testing.io, .allocator = allocator, .lease = undefined, .store = storage, .mcp_servers = .{ .entries = &servers }, .retention = &queue };
+    host.* = .{ .io = std.testing.io, .allocator = allocator, .lease = undefined, .store = storage, .mcp_servers = .{ .servers = &servers }, .retention = &queue };
     var host_parts: TestParts = undefined;
     host_parts.attach(host, undefined);
     var execution_state: execution_owner.Execution = undefined;

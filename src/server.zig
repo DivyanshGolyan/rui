@@ -1054,8 +1054,8 @@ pub noinline fn serve(
     const limits = tuning.limits;
     const served_value = providers.fromSettings(settings, connected);
     const served = &served_value;
-    var connections = try server_mcp_settings.Connections.init(allocator, settings);
-    defer connections.deinit();
+    var connections = try server_mcp_settings.Connections.init(allocator, settings, host_directory);
+    defer connections.deinit(allocator);
     const mcp_servers = connections.servers;
     var descriptor_observation = try descriptor_limit.observe(io);
     var descriptor_requirement = try descriptor_capacity.calculate(
@@ -1171,7 +1171,7 @@ pub noinline fn serve(
         tuning.github_environment,
         settings,
         if (mcp_servers.len != 0) mcp_relist else null,
-        mcp_servers,
+        connections,
         instance,
         intake_capacity,
         descriptor_requirement.total,
@@ -1246,7 +1246,7 @@ fn serveOpened(
     github_environment: ?*const std.process.Environ.Map,
     settings: *const host_settings.Settings,
     mcp_relist: ?*server_mcp_relist.Relist,
-    mcp_servers: []const server_mcp_settings.Server,
+    mcp_servers: server_mcp_settings.Connections,
     instance: protocol.InstanceId,
     intake_capacity: usize,
     descriptor_requirement: usize,
@@ -1291,7 +1291,6 @@ fn serveOpened(
     var execution_state: execution_owner.Execution = undefined;
     var scratch_used: std.atomic.Value(u64) = .init(0);
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
-    var mcp_state: @import("mcp/servers.zig").Servers = .{};
     const test_pause = @import("testing/pause.zig");
     var pause_owner = test_pause.PauseController.init(io, std.heap.c_allocator);
     defer pause_owner.deinit();
@@ -1307,8 +1306,6 @@ fn serveOpened(
     };
     execution_state.init(custody_records, mcp_relist, &lifecycle, &scratch_used, storage);
     defer execution_state.deinit(storage);
-    try mcp_state.init(allocator, mcp_servers);
-    defer mcp_state.deinit(allocator);
     try probes.openObservation();
     defer probes.closeObservation();
     var retention = output_retention.Queue.initializeWithRemoval(
@@ -1393,7 +1390,7 @@ fn serveOpened(
         .providers = served,
         .presets = settings.presets.specs,
         .bash_facts = bash_facts,
-        .mcp_servers = mcp_state,
+        .mcp_servers = mcp_servers,
     };
     const execution_thread = try signal_stack.spawn(.{}, executionMain, .{ execution_shared, execution_settings, &execution_state });
     defer {
@@ -4393,11 +4390,11 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
         try script.start();
         defer script.stop();
         var server: server_mcp_settings.Server = .{};
-        try server.name.set("docs");
-        @memcpy(server.bearer_token.bytes[0..6], "secret");
-        server.bearer_token.len = 6;
+        try server.label.set("docs");
+        @memcpy(server.transport.http.token.bytes[0..6], "secret");
+        server.transport.http.token.len = 6;
         var url: [128]u8 = undefined;
-        try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+        try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
         const servers = [_]server_mcp_settings.Server{server};
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
@@ -4433,11 +4430,11 @@ test "Host startup projects MCP offers after a changed listing and restart" {
         try testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
         defer storage.close() catch unreachable;
         var server: server_mcp_settings.Server = .{};
-        try server.name.set("docs");
-        @memcpy(server.bearer_token.bytes[0..6], "secret");
-        server.bearer_token.len = 6;
+        try server.label.set("docs");
+        @memcpy(server.transport.http.token.bytes[0..6], "secret");
+        server.transport.http.token.len = 6;
         var url: [128]u8 = undefined;
-        try server.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+        try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
         const servers = [_]server_mcp_settings.Server{server};
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
@@ -4484,10 +4481,10 @@ test "startup publishes every first list in one merge, so a tool moving between 
         var servers = [_]server_mcp_settings.Server{ .{}, .{} };
         var urls: [2][128]u8 = undefined;
         for (&servers, &urls, [_][]const u8{ "a", "b" }, [_]u16{ a.port, b.port }) |*server, *url, name, port| {
-            try server.name.set(name);
-            @memcpy(server.bearer_token.bytes[0..6], "secret");
-            server.bearer_token.len = 6;
-            try server.url.set(try std.fmt.bufPrint(url, "http://127.0.0.1:{d}/mcp", .{port}));
+            try server.label.set(name);
+            @memcpy(server.transport.http.token.bytes[0..6], "secret");
+            server.transport.http.token.len = 6;
+            try server.transport.http.url.set(try std.fmt.bufPrint(url, "http://127.0.0.1:{d}/mcp", .{port}));
         }
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
@@ -4510,11 +4507,11 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try down.start();
     down.stop();
     var servers = [_]server_mcp_settings.Server{.{}};
-    try servers[0].name.set("docs");
-    @memcpy(servers[0].bearer_token.bytes[0..6], "secret");
-    servers[0].bearer_token.len = 6;
+    try servers[0].label.set("docs");
+    @memcpy(servers[0].transport.http.token.bytes[0..6], "secret");
+    servers[0].transport.http.token.len = 6;
     var url: [128]u8 = undefined;
-    try servers[0].url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{down.port}));
+    try servers[0].transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{down.port}));
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
@@ -4525,7 +4522,7 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     var up: Script = .{ .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"remote_lookup\",\"description\":\"" ++ description ++ "\",\"inputSchema\":{\"type\":\"object\"}}]}}") };
     try up.start();
     defer up.stop();
-    try servers[0].url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{up.port}));
+    try servers[0].transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{up.port}));
 
     const retry_at = owner.slots[0].retry_at_ms;
     var publish_failure: ?anyerror = null;

@@ -1189,9 +1189,9 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     const io = std.testing.io;
     const instance_hex = "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e";
     var docs: server_mcp_settings.Server = .{};
-    try docs.name.set("docs");
+    try docs.label.set("docs");
     var notes: server_mcp_settings.Server = .{};
-    try notes.name.set("notes");
+    try notes.label.set("notes");
     const servers = [_]server_mcp_settings.Server{ docs, notes };
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();

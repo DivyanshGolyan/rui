@@ -109,7 +109,6 @@ test {
     _ = @import("action_attempt.zig");
     _ = @import("tool_delivery.zig");
     _ = @import("mcp/Running.zig");
-    _ = @import("mcp/servers.zig");
     _ = @import("mcp/Listing.zig");
     _ = @import("mcp/offered.zig");
     _ = @import("mcp/relist.zig");

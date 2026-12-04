@@ -10,8 +10,9 @@ const offered = @import("mcp/offered.zig");
 const action_attempt = @import("action_attempt.zig");
 const result_fault = @import("result_fault.zig");
 
-pub const Server = @import("mcp/servers.zig").Server;
-pub const Servers = @import("mcp/servers.zig").Servers;
+const server_settings = @import("server_mcp_settings.zig");
+pub const Server = server_settings.Server;
+pub const Servers = server_settings.Connections;
 
 pub const capacity = 16;
 
@@ -73,9 +74,7 @@ pub const Calls = struct {
         const entry = place orelse return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store, .arena = .init(results.allocator) };
-        const timeout_ms = for (servers.entries) |*server| {
-            if (std.mem.eql(u8, server.name, call.server.slice())) break server.timeout_ms;
-        } else @import("mcp/servers.zig").default_timeout_ms;
+        const timeout_ms = if (servers.find(call.server.slice())) |server| server.timeout_ms else server_settings.default_timeout_ms;
         active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
             .attempt => |attempt| attempt,
             .busy, .refused => {
@@ -295,9 +294,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     const input = try arena.create(store.ActionExecutionInput);
     try active.store.readActionExecutionInput(.mcp, active.attempt.binding, input);
     active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
-    const config = for (servers.entries) |*server| {
-        if (std.mem.eql(u8, server.name, input.runner.mcp.server.slice())) break server;
-    } else {
+    const config = servers.find(input.runner.mcp.server.slice()) orelse {
         const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{input.runner.mcp.server.slice()});
         settle(active, .spawn_failed, text);
         return;
@@ -306,7 +303,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     var turn: std.Io.Writer.Allocating = .init(arena);
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});
     const start: Running.Input = .{
-        .server = .{ .target = config.target, .bearer_token = config.token },
+        .server = config.httpTarget() orelse return error.ServerUnavailable,
         .client = offered.client,
         .name = @import("tools.zig").remoteNameOf(input.runner.mcp.name.slice(), input.runner.mcp.remote_name.slice()),
         .input_schema = try readContent(active.store, arena, input.runner.mcp.input_schema),
@@ -318,7 +315,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
             .turn_id = turn.written(),
         },
         .id = 1,
-        .server_name = config.name,
+        .server_name = config.name(),
         .timeout_ms = input.timeout_ms,
     };
     switch (active.attempt.launch(.channel, std.Io.Clock.Timestamp.now(results.io, .awake), .{ .results = results, .active = active, .input = start }, begin)) {
@@ -410,9 +407,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         defer script.stop();
         var url_buffer: [128]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-        var server_name = "docs".*;
-        var token = "t".*;
-        var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1").request.parseTarget(url), .timeout_ms = 10_000 }};
+        var configs = [_]Server{try Server.testingHttp("docs", url, "t", 10_000)};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -420,7 +415,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &entries);
         defer retention.cleanupAll();
         var custody_records: [2]execution.CustodyRecord = @splat(.{});
-        var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .entries = &configs }, .retention = &retention };
+        var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = &configs }, .retention = &retention };
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
@@ -492,9 +487,7 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     defer script.stop();
     var url_buffer: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-    var server_name = "docs".*;
-    var token = "t".*;
-    var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1").request.parseTarget(url), .timeout_ms = 10_000 }};
+    var configs = [_]Server{try Server.testingHttp("docs", url, "t", 10_000)};
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
@@ -502,7 +495,7 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &entries);
     defer retention.cleanupAll();
     var custody_records: [2]execution.CustodyRecord = @splat(.{});
-    var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .entries = &configs }, .retention = &retention };
+    var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = &configs }, .retention = &retention };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
@@ -552,10 +545,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try store.settleCallsForTesting(&storage, &tmp, model, "calls", &.{.{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
         const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
-        var oversized_token: [40 * 1024]u8 = @splat('t');
-        var name = "docs".*;
-        var url = "http://127.0.0.1:1/mcp".*;
-        var configs = [_]Server{.{ .name = &name, .url = &url, .token = &oversized_token, .target = try @import("http1").request.parseTarget(&url), .timeout_ms = 30_000 }};
+        var configs = [_]Server{try Server.testingHttp("docs", "http://127.0.0.1:1/mcp", "invalid\nheader", 30_000)};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -564,7 +554,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         defer retention.cleanupAll();
         var custody_records: [2]execution.CustodyRecord = @splat(.{});
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = if (case == .allocation) 0 else 1 });
-        var host: Fixture = .{ .io = std.testing.io, .allocator = if (case == .allocation or case == .preparation) failing.allocator() else std.testing.allocator, .lease = undefined, .store = &storage, .mcp_servers = .{ .entries = if (case == .unavailable) &.{} else &configs }, .retention = &retention };
+        var host: Fixture = .{ .io = std.testing.io, .allocator = if (case == .allocation or case == .preparation) failing.allocator() else std.testing.allocator, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = if (case == .unavailable) &.{} else &configs }, .retention = &retention };
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
