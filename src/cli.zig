@@ -4462,18 +4462,20 @@ test "session search human text escapes terminal controls" {
 
 fn searchSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const search = @import("session_search.zig");
-    if (parsed.get("cursor") != null and (parsed.positional != null or parsed.get("kind") != null or parsed.get("limit") != null)) return error.InvalidCursor;
     var request: search.Request = undefined;
     if (parsed.get("cursor")) |cursor| {
         var value: search.Cursor = .{};
-        try value.set(cursor);
+        if (cursor.len == 0) return error.InvalidArguments;
+        value.set(cursor) catch return error.InvalidArguments;
         request = .{ .continue_from = value };
     } else {
         var start: search.Start = .{ .query = .{} };
-        try start.query.set(parsed.positional orelse return error.InvalidQuery);
+        const query = parsed.positional.?;
+        if (query.len == 0) return error.InvalidArguments;
+        start.query.set(query) catch return error.InvalidArguments;
         if (parsed.get("kind")) |kind| {
             start.kinds = .empty;
-            start.kinds.insert(std.meta.stringToEnum(search.Kind, kind) orelse return error.InvalidQuery);
+            start.kinds.insert(std.meta.stringToEnum(search.Kind, kind) orelse unreachable);
         }
         if (parsed.get("limit")) |limit| start.limit = try std.fmt.parseInt(u8, limit, 10);
         request = .{ .start = start };
