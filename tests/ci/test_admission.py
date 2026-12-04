@@ -354,6 +354,30 @@ class AdmissionTest(unittest.TestCase):
                         pull_request.index('Compile only the binaries the selected targets need'))
         self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
 
+    def test_pr_combines_only_the_same_ordinary_execution_batch(self):
+        from ci_plan import plan
+        from docs_only import ChangeKind
+        from select_tests import execution_batches
+
+        ordinary = ['deep-modules', 'peer-integration', 'test-logic', 'test-native']
+        for targets, unit_compile, mysql, expected in (
+                (ordinary, False, False, True),
+                (ordinary, True, False, False),
+                (ordinary, False, True, False),
+                (ordinary + ['server-delivery-integration'], False, False, False),
+                (['test-full'], False, False, False),
+                ([], False, False, False)):
+            with self.subTest(targets=targets, unit_compile=unit_compile, mysql=mysql):
+                source = dict(select([], 'review', set(build_files.steps())), targets=targets,
+                              fast_targets=targets, unit_compile_required=unit_compile, mysql_migration=mysql)
+                result = plan(source, event_name='pull_request', draft=False, promotion=False,
+                              change_kind=ChangeKind.NORMAL).outputs
+                self.assertEqual(result['pr_fused'], expected)
+                self.assertEqual(result['targets'], targets)
+                if result['pr_fused']:
+                    self.assertEqual(result['linux_compile_targets'], targets)
+                    self.assertEqual(execution_batches(targets), [targets])
+
     def test_policy_beside_the_compile_keeps_its_status_and_blocks_selected_tests(self):
         workflow = job(CHECK.read_text(), 'pr_linux')
         compile_step = step_script(workflow, 'Compile only the binaries the selected targets need')
