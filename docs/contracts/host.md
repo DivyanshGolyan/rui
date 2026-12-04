@@ -11,7 +11,6 @@ Minimum OS, kernel and libc follow build and API requirements; an incompatible s
 Platform-sensitive changes require the affected native checks on both supported systems before merge.
 Optional cross-compilation of Linux ARM64 and Intel macOS is experimental and does not extend support.
 
-HTTP/3 and QUIC are absent.
 Trust roots are read only when a peer's chain names one: a damaged root fails the first connection that needs it as `untrusted_peer`, while a missing store still fails startup (Divyansh, 2026-11-12).
 A provider-free Host with an unusable proxy only disables models.dev discovery.
 Stores live on local filesystems only: network or shared-mounted Stores are unsupported, and nothing detects them.
@@ -19,13 +18,11 @@ macOS enables fullfsync.
 Credentials live in one Rui-owned file with no fallback to Codex CLI state or another backend.
 That file is readable by same-user programs, including authorized Bash; credentials never enter semantic data, logs or child environments.
 Known memory-backed scratch is incompatible with disk-first guarantees; unknown backing is a deployment assumption.
-The C shim only observes children; lifecycle policy stays in Zig.
 Process-group cleanup promises neither detached-descendant containment nor rollback.
 
 #### Exclusive Store ownership
 
 On SQLite, `rui host serve` takes the exclusive Store lock before recovery, stale-endpoint reclamation or dispatch.
-No Linux abstract sockets.
 Clients never auto-start a Host or touch SQLite.
 For this release the residual race is a previous-release Host that creates `rui.lock` after the ownership check, since it does not take the directory's lock; so a previous-release Host must not share a MySQL Store with a current Host.
 Interface directories rely on OS temp cleaners deleting only regular files and old empty directories (macOS clean-tmps and tmp_cleaner; systemd-tmpfiles spares live sockets and, from v242, locked directories); a Host stalled between claim and bind for a cleaner's whole age fails with `EndpointLost`.

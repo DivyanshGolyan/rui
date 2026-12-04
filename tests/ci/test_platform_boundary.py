@@ -8,9 +8,10 @@ import textwrap
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from platform_boundary import (bind_sites, build_violations, flag_violations, host_socket_unlink_violations, mac_path,  # noqa: E402
-                               pty_close_violations, python_sites, self_executable_violations, shell_sites, sites,
-                               typescript_sites, unlistened_binds, violations, zig_sites)
+from platform_boundary import (abstract_socket_violations, bind_sites, build_violations, c_export_violations,  # noqa: E402
+                               flag_violations, host_socket_unlink_violations, mac_path, pty_close_violations, python_sites,
+                               quic_violations, self_executable_violations, shell_sites, sites, typescript_sites,
+                               unlistened_binds, violations, zig_sites)
 import build_files  # noqa: E402
 from select_tests import select  # noqa: E402
 
@@ -311,6 +312,52 @@ class PlatformBoundaryTest(unittest.TestCase):
         self.assertEqual([line.split(":")[0] for line in found],
                          ["src/client.zig", "src/client.zig", "src/client.zig", "src/server.zig", "tests/integration/fixture.zig"])
         self.assertTrue(all("only src/host_endpoint.zig may unlink" in line for line in found), found)
+
+    def test_build_inputs_name_no_http3_or_quic_dependency(self):
+        self.assertEqual(quic_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build").mkdir()
+            (root / "build.zig").write_text("const x = 1;\n")
+            (root / "build.zig.zon").write_text('.{ .name = "rui" }\n')
+            (root / "build" / "unit.zig").write_text("const y = 2;\n")
+            self.assertEqual(quic_violations(root), [])
+            (root / "build.zig.zon").write_text(".{ .dependencies = .{ .ngtcp2 = .{} } }\n")
+            (root / "build" / "unit.zig").write_text("// MsQuic\n")
+            found = quic_violations(root)
+        self.assertEqual([line.split(":")[0] for line in found], ["build.zig.zon", "build/unit.zig"], found)
+
+    def test_no_unix_socket_path_starts_with_a_nul_byte(self):
+        self.assertEqual(abstract_socket_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "quiet.zig").write_text(
+                r'const sep = "\x00"; const data = "\x00\x01rui"; const dir = "rui\x00host";' "\n"
+                "path[0] = 'a';\n")
+            self.assertEqual(abstract_socket_violations(root), [])
+            (root / "src" / "socket.zig").write_text(
+                r'const p = "\x00rui-host"; const q = "\x00" ++ name; const e = "\0rui";' "\n"
+                r"addr.sun_path[0] = @as(u8, 0);" "\n"
+                "path[0] = 0;\n")
+            found = abstract_socket_violations(root)
+        self.assertEqual([line.split(":")[0] for line in found], ["src/socket.zig"] * 5, found)
+
+    def test_c_exports_are_the_expected_shim_surface(self):
+        self.assertEqual(c_export_violations(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "shim.c").write_text(
+                "static int helper(int x) {\n    return x;\n}\n\n"
+                "int rui_kept(int x)\n{\n    return helper(x);\n}\n\n"
+                "extern int rui_declared(int x);\n")
+            self.assertEqual(c_export_violations(root, {"src/shim.c": {"rui_kept"}}), [])
+            (root / "src" / "shim.c").write_text("int rui_kept(int x) {\n    return x;\n}\n\nint rui_new(void) {\n    return 0;\n}\n")
+            found = c_export_violations(root, {"src/shim.c": {"rui_kept", "rui_gone"}})
+        self.assertEqual(found, ["src/shim.c: exports rui_new, which is not in C_EXPORTS; a new export means lifecycle policy "
+                                 "is moving into C",
+                                 "src/shim.c: rui_gone is listed in C_EXPORTS but is no longer an export"], found)
 
     def test_sites_outside_mac_paths_are_violations(self):
         self.assertEqual(violations({}), [])
