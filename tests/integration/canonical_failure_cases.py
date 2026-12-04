@@ -266,7 +266,8 @@ def interactive_cases(state, binding=False, null_code=False):
     endpoint = fixture.SuccessEndpoint([fixture.sse_tool_calls("canonical-tool", [("bash", "canonical-call",
         '{"cmd":"true","timeout_ms":null,"description":"Check successful shell exit"}')]),
         fixture.sse_answer("canonical-answer", "canonical-reason", "canonical-message", "denied tool saved")[0],
-        fixture.sse_answer("confirmed-answer", "confirmed-reason", "confirmed-message", "accepted work remains accepted")[0]])
+        fixture.sse_answer("confirmed-answer", "confirmed-reason", "confirmed-message", "accepted work remains accepted")[0],
+        fixture.sse_answer("first-answer", "first-reason", "first-message", "created work remains accepted")[0]])
     endpoint_thread = threading.Thread(target=endpoint.serve_forever)
     endpoint_thread.start()
     host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
@@ -278,7 +279,7 @@ def interactive_cases(state, binding=False, null_code=False):
         codex.credentials(home / ".config/rui/codex.json")
         for route, line in (("/v1/configure", "panel Permissions"),
                 ("/v1/message", "original terminal bytes"), ("/v1/control/permission-decision", ""),
-                ("/v1/configure", None), ("/v1/activity-page", "confirmed terminal bytes")):
+                ("/v1/activity-page", "confirmed terminal bytes"), ("/v1/message", None)):
             if binding and route == "/v1/activity-page":
                 continue
             master, slave = open_pty()
@@ -302,10 +303,13 @@ def interactive_cases(state, binding=False, null_code=False):
                 if line is None:
                     requested = len(endpoint.requests)
                     human.overview_frame(master, human.overview_title)
-                    os.write(master, b"\x1b[H\r")
+                    human.open_new_chat(master)
+                    assert proxy.exchanges == [] and proxy.mutations == [], "opening the composer sent a mutation"
+                    assert len(endpoint.requests) == requested, "opening the composer sent work to the provider"
+                    os.write(master, b"first terminal bytes\r")
                     if binding:
-                        human.read_terminal(master, "! Creation unsure; details on exit")
-                        os.write(master, b"\x04")
+                        human.read_terminal(master, "ctrl+r retries", composer=True)
+                        os.write(master, b"\x03")
                 else:
                     if route == "/v1/control/permission-decision":
                         title = "● Check successful shell exit"
@@ -428,7 +432,7 @@ def interactive_cases(state, binding=False, null_code=False):
                 errors = errors.decode()
                 if line is None:
                     started = json.loads(proxy.exchanges[0][0])["key"]
-                    assert f"Check with: rui request recover {started}" in errors, errors
+                    assert f"Use rui request recover {started} to retry the exact original" in errors, errors
                 if not binding:
                     assert "[internal_unexpected]" in errors, errors
                 elif route == "/v1/configure" and line is not None:
@@ -460,13 +464,15 @@ def interactive_cases(state, binding=False, null_code=False):
                 record = home / ".config/rui/requests" / f"{key}.json"
                 assert json.loads(record.read_bytes())["key"] == key
                 if line is None:
-                    assert json.loads(record.read_bytes())["kind"] == "configure", record.read_text()
-                    assert len(endpoint.requests) == requested, "empty creation sent work to the provider"
+                    saved = json.loads(request)
+                    assert saved["kind"] == "message" and saved["session"] == "", saved
+                    assert saved["text"] == {"state": "value", "value": "first terminal bytes"}, saved
+                    assert proxy.mutations == [("/v1/message", request)], proxy.mutations
                     assert {
                         path.name: path.read_bytes()
                         for path in (home / ".config/rui/requests").glob("*.json")
                         if json.loads(path.read_bytes())["kind"] == "message"
-                    } == before_messages, "empty creation captured a Message"
+                    } == {**before_messages, record.name: request}, "first-send failure replaced its only capture"
             finally:
                 if sys.exc_info()[0] is not None:
                     preserve_failure_metadata(state / "pty-failure.json", lambda: {
@@ -499,7 +505,7 @@ def interactive_cases(state, binding=False, null_code=False):
         endpoint.server_close()
         endpoint_thread.join(timeout=5)
         assert not endpoint_thread.is_alive(), "provider fixture did not join"
-    print(f"{'null' if null_code else 'binding' if binding else 'canonical'} PTY: Configure/Message/Permission/overview start fail before outcome interpretation, restore terminal and retain original capture", flush=True)
+    print(f"{'null' if null_code else 'binding' if binding else 'canonical'} PTY: Configure/Message/Permission/first send fail before outcome interpretation, restore terminal and retain original capture", flush=True)
 
 
 def permission_read_cases(state):

@@ -12,6 +12,7 @@ from canonical_fixture import ReplyProxy
 from host_process import start_ready_process, stop_process
 from model_fixture import RUI
 from terminal_process import close_pty, open_pty, spawn
+from terminal_screen import ScreenCapture
 
 
 def connection(name):
@@ -49,8 +50,7 @@ def main():
 
         accepted = threading.Event()
         receipts = []
-        process = proxy = master = None
-        raw = bytearray()
+        process = proxy = master = screen = None
 
         def lose_first_reply(response):
             receipt = json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]
@@ -62,28 +62,30 @@ def main():
         def pump_until(check, label, timeout=12):
             deadline = time.monotonic() + timeout
             while not check():
-                assert time.monotonic() < deadline, (label, bytes(raw[-2500:]))
+                assert time.monotonic() < deadline, (label, screen.completed)
                 if select.select([master], [], [], 0.05)[0]:
-                    raw.extend(os.read(master, 65536))
+                    chunk = os.read(master, 65536)
+                    assert chunk, (label, screen.completed)
+                    screen.feed(chunk)
 
         def open_terminal(expected, label, *args):
-            nonlocal master, process
+            nonlocal master, process, screen
             if process is not None:
                 stop_process(process, timeout=5)
                 process = None
                 close_pty(master)
-            raw.clear()
+            screen = ScreenCapture(columns=140, rows=28)
             master, slave = open_pty(columns=140, rows=28)
             try:
                 process = spawn([str(RUI), *args], env=env, cwd=workspace,
                                 stdin=slave, stdout=slave, stderr=slave)
             finally:
                 close_pty(slave)
-            pump_until(lambda: expected.encode() in raw, label)
+            pump_until(lambda: screen.reached(expected), label)
 
         def open_composer(expected, label, *args):
             open_terminal(expected, label, "--store", str(store), *args)
-            pump_until(lambda: b"What shall we work on?" in raw, "new-chat composer placeholder")
+            pump_until(lambda: screen.reached("What shall we work on?"), "new-chat composer placeholder")
 
         def resume_chat(effort):
             open_terminal(f"external-edit · {effort}", "the resumed chat has settled Current",
@@ -97,14 +99,15 @@ def main():
             assert not preferences.exists(), "opening a draft saved tentative defaults"
             os.write(master, b"first message from the plain PTY\r")
             pump_until(accepted.is_set, "Host admission of a creating Message")
-            pump_until(lambda: b"ctrl+r" in raw.lower(), "recovery affordance")
+            pump_until(lambda: screen.reached("ctrl+r retries"), "recovery affordance")
             assert not preferences.exists(), "an unconfirmed reply saved defaults"
             session = receipts[0]["session"]
             call("session", "configure", "--session", session, "--model", "external-edit")
             os.write(master, b"must not become a second input\r")
             os.write(master, b"\x12")
             pump_until(lambda: len(receipts) == 2, "recovery of the original creating Message")
-            pump_until(lambda: session.encode() in raw and b"external-" in raw, "same Session opened and its live model observed")
+            pump_until(lambda: screen.reached("first message from the plain PTY") and screen.reached("external-edit · low"),
+                       "accepted Message opened with the current model")
             requests = [body for route, body in proxy.mutations if route == "/v1/message"]
             assert len(requests) == 2 and requests[0] == requests[1], requests
             saved = json.loads(requests[0])
@@ -149,11 +152,12 @@ def main():
             resume_chat("high")
 
             for command, before, after in ((b"/effort default\r", "high", ""), (b"/effort low\r", "", "low")):
-                raw.clear()
+                previous_frame = screen.generation
                 next_reply = len(configure_receipts) + 1
                 dropped_replies.add(next_reply)
                 os.write(master, command)
-                pump_until(lambda: len(configure_receipts) >= next_reply and b"[reply_unconfirmed]" in raw, "unconfirmed effort guide")
+                pump_until(lambda: len(configure_receipts) >= next_reply and screen.generation > previous_frame
+                           and screen.reached("[reply_unconfirmed]"), "unconfirmed effort guide")
                 assert configure_receipts[next_reply - 1]["choice"] == {"connection": "alpha", "model": "external-edit", "effort": "low"}
                 assert saved_preferences()["reasoning_effort"] == before, "an uncertain Configure edited defaults"
                 if after:
