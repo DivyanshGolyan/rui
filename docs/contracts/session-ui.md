@@ -18,6 +18,7 @@ When neither supplies a Model ID, Rui starts or attaches the Host and opens the 
 The Model picker accepts a typed ID even if the Host lists no models.
 Choosing an ID binds new Sessions in this terminal and admits the current empty chat through the existing Configure path.
 No Session is created while the picker waits for a choice.
+A Settings save changes the terminal binding only if the edit changes the connection or Model ID.
 A refused replacement is reported but does not fail an otherwise successful login.
 
 The overview caches no last-seen list.

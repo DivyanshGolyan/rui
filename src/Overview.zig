@@ -1789,9 +1789,9 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 } else |err| return err;
             }
         },
-        .defaults => {
+        .defaults => |change| {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
-            const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault() }) else null;
+            const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
             if (outcome) |_| {
                 self.defaults_save = .saved;
@@ -1812,22 +1812,17 @@ fn servedNames(connections: protocol.Connections) connection_names.NameSet {
     return served;
 }
 
-fn savedDefault(self: *const Self) ?view.Default {
+fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
+    if (edit.provider == .keep and edit.model == .keep) return null;
     if (!self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
-    const snapshot: new_session_selection.Snapshot = .{
+    var snapshot: new_session_selection.Snapshot = .{
         .intent = self.options.selectors,
         .defaults = preferences.load(self.options.home) catch return null,
     };
+    snapshot.intent.provider = self.state.savedProvider(snapshot.intent.provider, if (snapshot.defaults.provider.len != 0) snapshot.defaults.provider.slice() else null);
     var usable: provider_selection.Readinesses = if (self.state.host == null) .initFill(.configured) else .{};
     if (self.state.host) |host| for (host.served.slice()) |name| usable.set(name, .configured);
-    return resolveDefault(&self.state, snapshot, &usable);
-}
-
-fn resolveDefault(state: *const view.State, saved: new_session_selection.Snapshot, usable: *const provider_selection.Readinesses) ?view.Default {
-    if (!saved.intent.needsPreferences()) return null;
-    var snapshot = saved;
-    snapshot.intent.provider = state.savedProvider(snapshot.intent.provider, if (snapshot.defaults.provider.len != 0) snapshot.defaults.provider.slice() else null);
-    const binding = (snapshot.resolve(usable) catch return null) orelse return null;
+    const binding = (snapshot.resolve(&usable) catch return null) orelse return null;
     return view.Default.of(binding.provider.slice(), binding.model.slice());
 }
 
@@ -6659,6 +6654,39 @@ test "App settings typed saves own their strings and settle through the Overview
         try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.values.permission_mode);
         try std.testing.expectEqual(@as(?AppSettings.Row, null), page.saving_row);
         try std.testing.expectEqualStrings("gpt-5.5", overview.state.default.?.model.slice());
+    }
+}
+
+test "startup model survives unrelated Settings saves before and after choice" {
+    const unrelated = [_]preferences.Edit{
+        .{ .notifications = false },
+        .{ .permission_mode = .{ .set = .ask } },
+        .{ .reasoning_effort = .{ .set = .low } },
+    };
+    for ([_]bool{ false, true }) |chosen| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "openai", .model = "", .selectors = .{ .provider = "openai" } }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const expected = view.Default.of("openai", if (chosen) "local-model" else "").?;
+        if (chosen) {
+            _ = try overview.event(.{ .startup_model_picked = expected });
+            try std.testing.expect(try rig.settle() == null);
+            try std.testing.expectEqualStrings("local-model", Seen.now.creation.model.?.slice());
+        }
+        for (unrelated) |edit| {
+            try overview.saveDefaults(edit);
+            try overview.flushSaves();
+            try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaults_save);
+            try std.testing.expect(expected.eql(&overview.state.nextStart().?));
+        }
+        try overview.saveDefaults(.{ .provider = .{ .set = "openai" }, .model = .{ .set = "replacement-model" } });
+        try overview.flushSaves();
+        try std.testing.expectEqualStrings("replacement-model", overview.state.nextStart().?.model.slice());
     }
 }
 
