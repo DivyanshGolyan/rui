@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a499352dce16aa4835cfc3153260bfd59e025268
+          ref: 395f83052a91836c9832cb74358727af2d5c770a
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
@@ -21,7 +21,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = a499352dce16aa4835cfc3153260bfd59e025268
+          test "$(git rev-parse HEAD)" = 395f83052a91836c9832cb74358727af2d5c770a
           test "$(zig version)" = 0.17.1
           output="$RUNNER_TEMP/search-statement-table"
           mkdir -p "$output"
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() }}
         with:
-          name: search-statement-table-a499352d
+          name: search-statement-table-395f8305
           path: ${{ runner.temp }}/search-statement-table
           if-no-files-found: warn
           retention-days: 3
