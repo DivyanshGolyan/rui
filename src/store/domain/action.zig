@@ -10,6 +10,7 @@ const content_string = @import("../../content_string.zig");
 const tool_name = @import("../../tool_name.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
+const change_ring = @import("../../change_ring.zig");
 const session_id = @import("../../session_id.zig");
 const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
@@ -157,11 +158,15 @@ fn builtinCallSql(comptime runner: tool_defs.Runner) []const u8 {
     return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner) ++ ")";
 }
 
+const offered_name_sql = "@bytes(tool.name)=@payload(name)";
+
+fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
+    return "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation);
+}
+
 fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
-    return "SELECT " ++ selected ++ " FROM model_tool_call tool_call " ++
-        "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation) ++
-        "WHERE tool_call.operation_id=" ++ action ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action ++ ".call_ordinal " ++
-        "AND @bytes(tool.name)=@payload(name)";
+    return "SELECT " ++ selected ++ " FROM model_tool_call tool_call " ++ callOfferJoinsSql(operation) ++
+        "WHERE tool_call.operation_id=" ++ action ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action ++ ".call_ordinal AND " ++ offered_name_sql;
 }
 
 /// A person's or peer's Message arrived after the approval was asked, which declines it; `index` names the hint the statement reads it by.
@@ -270,6 +275,14 @@ const next_action_attempt = rsql.Read(.{
 });
 pub const next_action_attempt_sql = next_action_attempt.sql;
 
+const local_runners = [_]tool_defs.Runner{ .read_image, .github_pr_watch, .timer };
+const local_ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
+const local_offer_sql = blk: {
+    var sql: []const u8 = "";
+    for (local_runners) |runner| sql = sql ++ (if (sql.len == 0) "" else " OR ") ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
+    break :blk "(" ++ sql ++ ")";
+};
+
 const next_core_action = rsql.Read(.{
     .compound = true,
     .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny," ++ coreCaseSql(3) ++
@@ -285,14 +298,11 @@ const next_core_action = rsql.Read(.{
         "WHERE action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
         "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
         "AND " ++ rules.render(messageDeclinesApproval("action", null)) ++ " " ++
-        "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny,'read_image' AS tool " ++
+        "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS tool " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE " ++ LocalSelection(.read_image).ready_sql ++ " AND " ++ capacity_sql ++ " " ++
-        "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny,'github_pr_watch' AS tool " ++
-        "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE " ++ LocalSelection(.github_pr_watch).ready_sql ++ " AND " ++ capacity_sql ++ " " ++
+        "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
+        "WHERE " ++ local_ready_sql ++ " AND " ++ capacity_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ local_offer_sql ++ " " ++
         "ORDER BY auto_deny DESC,action_id LIMIT 1",
     .Args = CoreNames.Args(struct { foreground: bool, background: bool }),
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes), background: bool, auto_deny: bool, tool: SelectionTool },
@@ -303,14 +313,16 @@ pub const CoreTool = tool_defs.CoreTool;
 
 const SelectionTool = blk: {
     const core_names = @typeInfo(CoreTool).@"enum".field_names;
-    const names = core_names ++ &[_][]const u8{ "read_image", "github_pr_watch" };
+    var names: []const []const u8 = core_names;
+    for (local_runners) |runner| names = names ++ .{@tagName(runner)};
     var values: [names.len]u8 = undefined;
     for (&values, 0..) |*value, i| value.* = @intCast(i);
     break :blk @Enum(u8, .exhaustive, names, &values);
 };
 
 fn isLocalTool(tool: SelectionTool) bool {
-    return tool == .read_image or tool == .github_pr_watch;
+    inline for (local_runners) |runner| if (tool == @field(SelectionTool, @tagName(runner))) return true;
+    return false;
 }
 
 pub const CoreActionInput = struct {
@@ -343,6 +355,7 @@ pub const CoreWork = union(enum) {
     mcp: ReadyAction,
     read_image: ReadyAction,
     github_pr_watch: ReadyAction,
+    timer: ReadyAction,
 };
 
 pub const ending_stop_sql = "EXISTS(SELECT 1 FROM session_stop st WHERE st.selected_turn_id=e.source_id) AS stopped," ++
@@ -459,6 +472,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
     if (found.auto_deny) return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     if (found.tool == .read_image) return .{ .read_image = .{ .action_id = found.action_id.get(), .runner = .read_image, .background = found.background } };
     if (found.tool == .github_pr_watch) return .{ .github_pr_watch = .{ .action_id = found.action_id.get(), .runner = .github_pr_watch, .background = found.background } };
+    if (found.tool == .timer) return .{ .timer = .{ .action_id = found.action_id.get(), .runner = .timer, .background = found.background } };
     return .{ .action = .{
         .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
         .tool = std.meta.stringToEnum(CoreTool, @tagName(found.tool)) orelse unreachable,
@@ -516,6 +530,7 @@ pub const ActionExecutionInput = struct {
         bash: struct { workspace: Bounded(workspace_path.max_bytes) },
         read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
         github_pr_watch: struct { workspace: Bounded(workspace_path.max_bytes) },
+        timer: struct { workspace: Bounded(workspace_path.max_bytes) },
         mcp: struct {
             bash_offered: bool,
             parent: ?Bounded(session_id.max_reference_bytes),
@@ -642,15 +657,7 @@ pub fn readBashExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *A
     return readLocalExecutionInput(a, .bash, binding, out);
 }
 
-pub fn readImageExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-    return readLocalExecutionInput(a, .read_image, binding, out);
-}
-
-pub fn readGithubPrWatchExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-    return readLocalExecutionInput(a, .github_pr_watch, binding, out);
-}
-
-fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
+pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
     const input = localInput(runner);
     out.binding = binding;
     out.runner = @unionInit(@FieldType(ActionExecutionInput, "runner"), @tagName(runner), .{ .workspace = .{ .len = 0 } });
@@ -794,22 +801,23 @@ pub fn actionSupersededByStop(a: anytype, binding: ActionAttemptBinding) !?Super
 }
 
 const dispatch_facts = rsql.Read(.{
-    .sql = "SELECT operation.turn_id,coalesce((SELECT max(m.admission_id) FROM message_admission m WHERE m.session_ref=action.session_ref),0) AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped " ++
+    .sql = "SELECT operation.turn_id,action.session_ref AS session,coalesce((SELECT max(m.admission_id) FROM message_admission m WHERE m.session_ref=action.session_ref),0) AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64 },
-    .Row = struct { turn_id: rsql.Positive, message_cutoff: u64, stopped: bool },
+    .Row = struct { turn_id: rsql.Positive, session: Bounded(change_ring.id_bytes), message_cutoff: u64, stopped: bool },
     .cardinality = .optional,
 });
 
-pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding) !u64 {
+pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding) !attempt.MessageCutoff {
     var facts: dispatch_facts.Result = undefined;
     a.read(dispatch_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &facts);
     try a.run();
     const found = facts orelse return error.StaleActionAttemptBinding;
     if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
     if (found.stopped) return error.SupersededByControl;
-    return found.message_cutoff;
+    if (found.session.len != change_ring.id_bytes) return error.CorruptStore;
+    return .{ .cutoff = found.message_cutoff, .session = found.session.bytes };
 }
 
 const message_after_launch = rsql.Read(.{
@@ -955,7 +963,7 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
         break :blk .ofBytes(unknown_tool_indeterminate, false);
     };
     return switch (runner) {
-        inline .bash, .mcp, .read_image, .github_pr_watch => |kind| comptime blk: {
+        inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |kind| comptime blk: {
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(kind.indeterminateText(), false);
         },
@@ -1070,7 +1078,7 @@ pub const next_mcp_action_sql = next_mcp_action.sql;
 
 fn LocalSelection(comptime runner: tool_defs.Runner) type {
     return struct {
-        const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++ " AND " ++ builtinCallSql(runner);
+        const ready_sql = local_ready_sql ++ " AND " ++ builtinCallSql(runner);
         const facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,NULL AS timeout_override_ms " ++
             "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
@@ -1104,7 +1112,7 @@ pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capac
         const found = next orelse return null;
         return .{ .action_id = found.action_id.get(), .runner = .bash, .background = found.background };
     }
-    if (runner == .read_image or runner == .github_pr_watch) {
+    if (runner == .read_image or runner == .github_pr_watch or runner == .timer) {
         const selection = LocalSelection(runner);
         var next: selection.next.Result = undefined;
         a.read(selection.next, .{ .foreground = capacity.hasCredit(), .background = capacity.hasCredit() }, &next);
@@ -1140,8 +1148,7 @@ fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *mcp_facts.Result) 
     switch (selected.runner) {
         .bash => a.read(bash_facts, CoreNames.of().args(.{ .action_id = selected.action_id }), facts),
         .mcp => a.read(mcp_facts, .{ .action_id = selected.action_id }, facts),
-        .read_image => a.read(LocalSelection(.read_image).facts, .{ .action_id = selected.action_id }, facts),
-        .github_pr_watch => a.read(LocalSelection(.github_pr_watch).facts, .{ .action_id = selected.action_id }, facts),
+        inline .read_image, .github_pr_watch, .timer => |runner| a.read(LocalSelection(runner).facts, .{ .action_id = selected.action_id }, facts),
         .core, .provider, .app => unreachable,
     }
 }

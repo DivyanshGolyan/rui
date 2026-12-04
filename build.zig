@@ -48,11 +48,36 @@ pub fn build(b: *std.Build) void {
             @panic("Missing CI CPU identity");
         if (!std.mem.eql(u8, recorded, ci_cpu)) @panic("CI CPU identity mismatch");
     }
-    const pinned_transport = product.addPinnedTransport(b, target);
+    const pinned_transport = if (b.option([]const u8, "ci-linux-transport", "Verified Linux release transport libraries")) |directory| blk: {
+        if (ci_mode or optimize != .safe or target.result.os.tag != .linux or
+            target.result.cpu.arch != .x86_64 or target.result.abi != .gnu)
+            @panic("A verified transport bundle requires the x86_64 GNU/Linux ReleaseSafe build");
+        break :blk product.PinnedTransport{ .output = .{ .cwd_relative = directory } };
+    } else product.addPinnedTransport(b, target);
     product.addDependencyCacheSeed(b, target, pinned_transport);
+    if (b.option([]const u8, "ci-export-linux-transport", "Export the trusted Linux transport bundle")) |destination| {
+        const runner = b.graph.environ_map.get("RUNNER_TEMP") orelse @panic("Export requires the CI native tools identity");
+        const pack = b.addSystemCommand(&.{ "python3", "-B" });
+        pack.addFileArg(b.path("tests/ci/native_transport_bundle.py"));
+        pack.addArgs(&.{ "--compiler", b.graph.zig_exe, "--tools", b.pathJoin(&.{ runner, "rui-native-tools.txt" }), "pack" });
+        pack.addDirectoryArg2(pinned_transport.output, .{ .make_absolute = true });
+        pack.addArg(destination);
+        pack.has_side_effects = true;
+        b.step("ci-export-linux-transport", "Pack the pinned Linux transport libraries").dependOn(&pack.step);
+    }
 
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
-    const rui = if (test_pauses) product.addPauseRui(b, target, optimize, "rui", pinned_transport) else product.addRui(b, target, optimize, "rui", pinned_transport);
+    const split_release_host = b.option(bool, "split-release-host", "Compile the serving Host separately in the native release") orelse false;
+    const split_release_target = (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) or
+        darwin.splitReleaseHostSupported(target);
+    if (split_release_host and (test_pauses or optimize != .safe or !split_release_target))
+        @panic("Separate release Host compilation requires Linux x86_64 or macOS ARM64 ReleaseSafe without test pauses");
+    const rui = if (split_release_host)
+        product.addSplitReleaseRui(b, target, pinned_transport)
+    else if (test_pauses)
+        product.addPauseRui(b, target, optimize, "rui", pinned_transport)
+    else
+        product.addRui(b, target, optimize, "rui", pinned_transport);
     b.installArtifact(rui);
     b.installFile("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md");
 
@@ -589,10 +614,9 @@ pub fn build(b: *std.Build) void {
 
     const ci_build = b.step("ci-build", "Compile selected CI gates without running tests");
     if (ci_targets) |selected| {
-        if (ci_part != .rest) {
-            const cpu_manifest = b.addWriteFiles().add("ci-cpu.json", ci_cpu);
-            ci_build.dependOn(&b.addInstallBinFile(cpu_manifest, "ci-cpu.json").step);
-        }
+        const cpu_manifest_name = if (ci_part == .rest) "ci-runtime-cpu.json" else "ci-cpu.json";
+        const cpu_manifest = b.addWriteFiles().add(cpu_manifest_name, ci_cpu);
+        ci_build.dependOn(&b.addInstallBinFile(cpu_manifest, cpu_manifest_name).step);
         var collection: ci_module.CiCollection = .{ .b = b, .destination = ci_build, .part = ci_part, .screen = screen_emulator };
         for (unit_module.members("check-full", .execution)) |root| {
             if (unit_runs.get(root)) |run| collection.markUnit(run);

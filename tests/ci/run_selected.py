@@ -26,6 +26,7 @@ def main():
     materialization.add_argument("--ci-artifacts", help="Verified emitted executables from this run's producer")
     materialization.add_argument("--in-place", action="store_true", help="Compile and execute one Linux PR batch together")
     materialization.add_argument("--rui-under-test", help="Verified release executable for the selected native target")
+    parser.add_argument("--runtime-plan", type=Path, help="Verified native process plan from this run's producer")
     parser.add_argument("--screen-observer", help="Verified baseline screen observer for the native target")
     parser.add_argument("--parallel-clock-witnesses", action="store_true",
                         help="Run the two independent real-clock witnesses together when both are selected")
@@ -40,6 +41,9 @@ def main():
                              "then passes a second such failure, promotion fails it")
     args = parser.parse_args()
     targets = json.loads(args.targets)
+    if args.runtime_plan and (not args.ci_artifacts or targets != ["check-full"] or
+                              args.check_part not in {"callers", "processes"}):
+        parser.error("A runtime plan requires an isolated check-full process partition")
     if args.parallel_clock_witnesses and not args.ci_artifacts:
         parser.error("Concurrent clock witnesses require verified compiled inputs")
     if args.execution_processes_only and args.check_part not in {"execution", "both"}:
@@ -78,6 +82,8 @@ def run_batch(invocation, args, build_options):
     batch, phase = invocation
     name = " ".join(batch)
     options = dict(in_place=args.in_place, build_options=build_options, process_phase=phase)
+    if args.runtime_plan:
+        options["runtime"] = (args.runtime_plan, args.check_part)
     returncode, output = execute(batch, args.ci_artifacts, **options)
     if returncode and args.quarantine != "off" and (flakes := listed(output)):
         note = (f"{name} failed only on listed flakes ({issues(flakes)}); "
@@ -122,7 +128,10 @@ def summarize(line):
             print(line, file=summary)
 
 
-def command(batch, ci_artifacts=None, *, in_place=False, build_options=(), process_phase=None):
+def command(batch, ci_artifacts=None, *, in_place=False, build_options=(), process_phase=None, runtime=None):
+    if runtime:
+        plan, part = runtime
+        return [sys.executable, "-B", "tests/ci/native_runtime.py", "run", str(plan), part]
     artifacts = ["-Dci-artifacts=" + ci_artifacts] if ci_artifacts else []
     if ci_artifacts:
         executable = Path(ci_artifacts) / RELEASE_EXECUTABLE
@@ -136,11 +145,12 @@ def command(batch, ci_artifacts=None, *, in_place=False, build_options=(), proce
     return [*phase, "zig", "build", *batch, *mode, *artifacts, *build_options, "--summary", "all", "--test-timeout", TEST_TIMEOUT]
 
 
-def execute(batch, ci_artifacts, *, in_place=False, build_options=(), process_phase=None):
+def execute(batch, ci_artifacts, *, in_place=False, build_options=(), process_phase=None, runtime=None):
     print("Executing: " + " ".join(batch), flush=True)
     start = time.monotonic()
     output = []
-    argv = command(batch, ci_artifacts, in_place=in_place, build_options=build_options, process_phase=process_phase)
+    argv = command(batch, ci_artifacts, in_place=in_place, build_options=build_options, process_phase=process_phase,
+                   runtime=runtime)
     with subprocess.Popen(argv, env=dict(os.environ, RUI_UNIT_TEST_TIMEOUT=TEST_TIMEOUT),
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="replace") as process:
