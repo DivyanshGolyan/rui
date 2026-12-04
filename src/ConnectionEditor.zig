@@ -243,6 +243,8 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, _: usize, index: usize) !void {
     if (mode != self.authentication) {
         self.wipeSource();
         self.authentication = mode;
+        // Tab can traverse the form before the selected source is painted.
+        self.fields[@backingInt(Field.source)].visible = mode.sourceLabel() != null;
         self.issue = null;
         self.failure = null;
     }
@@ -477,6 +479,22 @@ test "Connection editor adds each Host credential mode from a visible form" {
         try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
         try std.testing.expectEqualSlices(u8, &@as([connection.max_document_bytes]u8, @splat(0)), &drive.editor.source_bank);
     }
+}
+
+test "Connection editor tabs to a newly selected key source before redraw" {
+    const target = try testTarget();
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{
+        .credential = .{ .pasted_key = "example-secret-key" },
+    } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+    defer drive.deinit();
+    _ = try drive.frame(46, 30);
+    for ([_]u21{ vaxis.Key.tab, vaxis.Key.tab, vaxis.Key.enter, vaxis.Key.down, vaxis.Key.down }) |key| try drive.key(key);
+    try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+    try drive.paste("example-secret-key");
+    try drive.row("Save changes");
+    try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }
 
 test "Connection editor edits one drawn revision, preserving an unchanged endpoint and credential" {
