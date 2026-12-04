@@ -244,11 +244,14 @@ fn pick(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
+    if (input == .focus_in) return;
+    const focus_left = input == .focus_out;
     const self: *Self = @ptrCast(@alignCast(raw));
     defer self.keepFocus();
     if (!self.validate()) {
         try self.hover.handleEvent(ctx, .mouse_leave);
-        ctx.consumeAndRedraw();
+        ctx.redraw = true;
+        if (!focus_left) ctx.consumeEvent();
         return;
     }
     try self.hover.handleEvent(ctx, input);
@@ -324,7 +327,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             },
         }
     }
-    ctx.consumeAndRedraw();
+    ctx.redraw = true;
+    if (!focus_left) ctx.consumeEvent();
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -475,6 +479,10 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} };
         choice.openStartup(.{ .context = &fixture, .read = SourceFixture.read }, provider);
         _ = try choice.field(0).value_widget.?.draw(draw_ctx);
+        for ([_]vxfw.Event{ .focus_in, .focus_out, .focus_in }) |focus_event| {
+            try choice.widget().handleEvent(&ctx, focus_event);
+            try std.testing.expect(!ctx.consume_event);
+        }
         for (case.text) |char| try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = char, .text = &.{char} } });
         if (case.row) try press(&choice, &ctx, vaxis.Key.down);
         try press(&choice, &ctx, vaxis.Key.enter);
