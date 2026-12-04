@@ -72,8 +72,8 @@ pub fn configureUnitRoot(
     sqlite_optimize: ?std.builtin.OptimizeMode,
 ) void {
     configurePauses(b, compile, true);
-    configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?);
-    configureYaml(b, compile);
+    configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?, true);
+    configureYaml(b, compile, true);
     configureBashPlatform(b, compile);
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
@@ -146,12 +146,12 @@ fn withX86Backend(executable: *std.Build.Step.Compile, selected: bool) *std.Buil
 const BuildIdentity = struct {
     version: []const u8,
     revision: []const u8,
-    linked: bool = false,
+    linkage: enum { direct, pr_cli, pr_host } = .direct,
 };
 
 /// Both Linux PR actors use the same runtime and build configuration. Keep
 /// their executable identity in the separate object that the final link receives.
-pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) *std.Build.Step.Compile {
+fn addPrCli(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTransport) *std.Build.Step.Compile {
     const core = b.addObject(.{
         .name = "rui-pr-core",
         .root_module = b.createModule(.{
@@ -160,49 +160,80 @@ pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?
             .optimize = .ReleaseSafe,
         }),
     });
-    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false, .ReleaseSafe);
+    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linkage = .pr_cli }, false, .ReleaseSafe);
     return withX86Backend(core, true);
 }
 
-pub fn linkPrActor(
-    b: *std.Build,
-    core: *std.Build.Step.Compile,
-    name: []const u8,
-    identity: BuildIdentity,
-) *std.Build.Step.Compile {
-    const target = core.root_module.resolved_target.?;
-    const optimize = core.root_module.optimize.?;
-    const source = b.fmt(
-        \\fn bytes(comptime capacity: usize, comptime value: []const u8) [capacity]u8 {{
-        \\    if (value.len >= capacity) @compileError("identity does not fit");
-        \\    var result: [capacity]u8 = @splat(0);
-        \\    @memcpy(result[0..value.len], value);
-        \\    return result;
-        \\}}
-        \\export const rui_build_version = bytes(80, "{f}");
-        \\export const rui_version_line = bytes(160, "{f}");
-        \\export const rui_user_agent = bytes(80, "{f}");
-    , .{
-        std.zig.fmtString(identity.version),
-        std.zig.fmtString(b.fmt("rui {s} ({s})\n", .{ identity.version, identity.revision })),
-        std.zig.fmtString(b.fmt("rui/{s}", .{identity.revision})),
-    });
-    const stamp = b.addObject(.{
-        .name = "rui-identity",
+fn addPrHost(b: *std.Build, target: std.Build.ResolvedTarget, pinned: PinnedTransport) *std.Build.Step.Compile {
+    const core = b.addObject(.{
+        .name = "rui-pr-host",
         .root_module = b.createModule(.{
-            .root_source_file = b.addWriteFiles().add("identity.zig", source),
+            .root_source_file = b.path("src/host_serve_object.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .ReleaseSafe,
         }),
     });
-    const final = b.addExecutable(.{
-        .name = name,
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
-    });
-    final.root_module.addObject(core);
-    final.root_module.addObject(stamp);
-    return withX86Backend(final, true);
+    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linkage = .pr_host }, false, .ReleaseSafe);
+    return withX86Backend(core, true);
 }
+
+pub fn addPrActors(b: *std.Build, target: std.Build.ResolvedTarget, transport: PinnedTransport) PrActors {
+    return .{
+        .cli = addPrCli(b, target, transport),
+        .host = addPrHost(b, target, transport),
+        .transport = transport,
+    };
+}
+
+pub const PrActors = struct {
+    cli: *std.Build.Step.Compile,
+    host: *std.Build.Step.Compile,
+    transport: PinnedTransport,
+
+    pub fn link(self: PrActors, b: *std.Build, name: []const u8, identity: BuildIdentity) *std.Build.Step.Compile {
+        const target = self.cli.root_module.resolved_target.?;
+        const optimize = self.cli.root_module.optimize.?;
+        const source = b.fmt(
+            \\fn bytes(comptime capacity: usize, comptime value: []const u8) [capacity]u8 {{
+            \\    if (value.len >= capacity) @compileError("identity does not fit");
+            \\    var result: [capacity]u8 = @splat(0);
+            \\    @memcpy(result[0..value.len], value);
+            \\    return result;
+            \\}}
+            \\export const rui_build_version = bytes(80, "{f}");
+            \\export const rui_version_line = bytes(160, "{f}");
+            \\export const rui_user_agent = bytes(80, "{f}");
+        , .{
+            std.zig.fmtString(identity.version),
+            std.zig.fmtString(b.fmt("rui {s} ({s})\n", .{ identity.version, identity.revision })),
+            std.zig.fmtString(b.fmt("rui/{s}", .{identity.revision})),
+        });
+        const stamp = b.addObject(.{
+            .name = "rui-identity",
+            .root_module = b.createModule(.{
+                .root_source_file = b.addWriteFiles().add("identity.zig", source),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        const final = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        });
+        final.root_module.addObject(self.cli);
+        final.root_module.addObject(stamp);
+        final.root_module.addObject(self.host);
+        configureSqlite(b, final, optimize, true);
+        configureYaml(b, final, true);
+        configureBashPlatform(b, final);
+        configureHostLaunch(b, final);
+        for ([_][]const u8{ "lib/libssl.a", "lib/libcrypto.a", "lib/libnghttp2.a" }) |archive|
+            final.root_module.addObjectFile(self.transport.output.path(b, archive));
+        final.root_module.linkSystemLibrary("pthread", .{});
+        final.root_module.linkSystemLibrary("dl", .{});
+        return withX86Backend(final, true);
+    }
+};
 
 var identity_memo: ?struct { owner: *std.Build, identity: BuildIdentity } = null;
 
@@ -246,17 +277,25 @@ fn configureRui(
 ) void {
     configurePauses(b, executable, test_pauses);
     executable.root_module.link_libc = true;
-    configureSqlite(b, executable, sqlite_optimize);
-    configureYaml(b, executable);
-    configureBashPlatform(b, executable);
-    configureHostLaunch(b, executable);
+    const link_native = identity.linkage == .direct;
+    configureSqlite(b, executable, sqlite_optimize, link_native);
+    configureYaml(b, executable, link_native);
+    if (link_native) {
+        configureBashPlatform(b, executable);
+        configureHostLaunch(b, executable);
+    }
     configureTerminalEditor(b, executable);
     darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
-    configureTransportWithIdentity(b, executable, target, pinned_transport, identity);
+    const transport = if (pinned_transport) |pinned| PinnedTransport{
+        .output = pinned.output,
+        .link_objects = link_native,
+    } else null;
+    configureTransportWithIdentity(b, executable, target, transport, identity);
 }
 
 pub const PinnedTransport = struct {
     output: std.Build.LazyPath,
+    link_objects: bool = true,
 };
 
 pub fn addPinnedTransport(b: *std.Build, target: std.Build.ResolvedTarget) PinnedTransport {
@@ -307,7 +346,8 @@ fn configureTransportWithIdentity(
 ) void {
     const options = b.addOptions();
     options.addOption(bool, "enabled", transportEnabled(target));
-    options.addOption(bool, "linked_identity", identity.linked);
+    options.addOption(bool, "linked_identity", identity.linkage != .direct);
+    options.addOption(bool, "linked_host_serve", identity.linkage == .pr_cli);
     options.addOption([]const u8, "revision", identity.revision);
     options.addOption([]const u8, "version", identity.version);
     compile.root_module.addOptions("transport_options", options);
@@ -427,8 +467,10 @@ pub fn addTlsClient(
         return module;
     };
     addPinnedPaths(b, target, pinned, module, bindings);
-    module.addObjectFile(pinned.output.path(b, "lib/libssl.a"));
-    module.addObjectFile(pinned.output.path(b, "lib/libcrypto.a"));
+    if (pinned.link_objects) {
+        module.addObjectFile(pinned.output.path(b, "lib/libssl.a"));
+        module.addObjectFile(pinned.output.path(b, "lib/libcrypto.a"));
+    }
     return module;
 }
 
@@ -461,7 +503,7 @@ pub fn addHttp(
         return module;
     };
     addPinnedPaths(b, target, pinned, module, bindings);
-    module.addObjectFile(pinned.output.path(b, "lib/libnghttp2.a"));
+    if (pinned.link_objects) module.addObjectFile(pinned.output.path(b, "lib/libnghttp2.a"));
     if (target.result.os.tag == .macos) {
         darwin.linkTrust(module);
     }
@@ -586,7 +628,7 @@ fn sqliteMacros(module: *std.Build.Module) void {
     module.addCMacro("SQLITE_ENABLE_API_ARMOR", "1");
 }
 
-fn configureYaml(b: *std.Build, compile: *std.Build.Step.Compile) void {
+fn configureYaml(b: *std.Build, compile: *std.Build.Step.Compile, link_native: bool) void {
     const module = compile.root_module;
     const yaml = b.dependency("yaml", .{});
     if (module.root_source_file != null) {
@@ -595,10 +637,10 @@ fn configureYaml(b: *std.Build, compile: *std.Build.Step.Compile) void {
     }
     module.addIncludePath(yaml.path("include"));
     module.addIncludePath(yaml.path("src"));
-    module.linkLibrary(yamlLibrary(b, module.resolved_target.?, module.optimize.?));
+    if (link_native) module.linkLibrary(yamlLibrary(b, module.resolved_target.?, module.optimize.?));
 }
 
-fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
+fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode, link_native: bool) void {
     const sqlite = b.dependency("sqlite", .{});
     const module = compile.root_module;
     if (module.root_source_file != null) {
@@ -607,7 +649,7 @@ fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: st
     }
     module.link_libc = true;
     module.addIncludePath(sqlite.path("."));
-    module.linkLibrary(componentLibrary(b, module.resolved_target.?, optimize, .sqlite));
+    if (link_native) module.linkLibrary(componentLibrary(b, module.resolved_target.?, optimize, .sqlite));
 }
 
 fn configureBashPlatform(b: *std.Build, compile: *std.Build.Step.Compile) void {
@@ -743,7 +785,7 @@ pub fn addSqliteShell(
             .optimize = optimize,
         }),
     });
-    configureSqlite(b, executable, optimize);
+    configureSqlite(b, executable, optimize, true);
     sqliteMacros(executable.root_module);
     executable.root_module.addCSourceFile(.{
         .file = sqlite.path("shell.c"),

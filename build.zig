@@ -143,19 +143,9 @@ pub fn build(b: *std.Build) void {
     product.configureTerminalEditor(b, terminal_notice);
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
-    const pr_actor_core: ?*std.Build.Step.Compile = shared: {
-        if (!pr_ci) break :shared null;
-        var selected = std.mem.splitScalar(u8, ci_targets orelse break :shared null, ',');
-        while (selected.next()) |name| {
-            if (std.mem.eql(u8, name, "upgrade-integration"))
-                break :shared product.addPrActorCore(b, target, pinned_transport);
-        }
-        break :shared null;
-    };
-    const release_safe_compile = if (pr_actor_core) |core|
-        product.linkPrActor(b, core, "rui-pr-check", product.buildIdentity(b))
-    else if (pr_ci)
-        product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b))
+    const pr_actors = if (pr_ci) product.addPrActors(b, target, pinned_transport) else null;
+    const release_safe_compile = if (pr_actors) |actors|
+        actors.link(b, "rui-pr-check", product.buildIdentity(b))
     else
         production_safe;
     // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
@@ -395,8 +385,8 @@ pub fn build(b: *std.Build) void {
 
     var upgrade_identity = product.buildIdentity(b);
     upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)});
-    const upgrade_release = if (pr_actor_core) |core|
-        product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity)
+    const upgrade_release = if (pr_actors) |actors|
+        actors.link(b, "rui-upgrade-release-fixture", upgrade_identity)
     else
         product.addIntegrationRui(b, target, "rui-upgrade-release-fixture", pinned_transport, pr_ci, upgrade_identity);
     // Keep PR archive work representative of stripped Linux release payloads.

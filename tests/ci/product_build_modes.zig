@@ -8,12 +8,14 @@ pub fn build(b: *std.Build) void {
     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux });
     const linux_arm = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux });
     const mac = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const pr = product.addPrActors(b, linux, .{ .output = b.path("src") });
     const Case = struct {
         description: []const u8,
         artifact: *Step.Compile,
         mode: Mode = .ReleaseSafe,
-        sqlite: Mode = .ReleaseSafe,
-        pauses: bool = true,
+        sqlite: ?Mode = .ReleaseSafe,
+        pauses: ?bool = true,
+        linked_host: ?bool = null,
         llvm: ?bool = null,
     };
     const cases = [_]Case{
@@ -27,7 +29,9 @@ pub fn build(b: *std.Build) void {
         .{ .description = "local Debug product with pauses", .artifact = product.addPauseRui(b, mac, .Debug, "mac-explicit-pauses", null), .mode = .Debug, .sqlite = .Debug },
         .{ .description = "shipping macOS product", .artifact = product.addRui(b, mac, .ReleaseSafe, "mac-release", null), .pauses = false },
         .{ .description = "shipping Linux product", .artifact = product.addRui(b, linux, .ReleaseSafe, "linux-release", null), .pauses = false },
-        .{ .description = "Linux PR product", .artifact = product.addIntegrationRui(b, linux, "linux-pr-product", null, true, product.buildIdentity(b)), .pauses = false, .llvm = false },
+        .{ .description = "Linux PR CLI", .artifact = pr.cli, .sqlite = null, .pauses = false, .linked_host = true, .llvm = false },
+        .{ .description = "Linux PR Host", .artifact = pr.host, .sqlite = null, .pauses = false, .linked_host = false, .llvm = false },
+        .{ .description = "Linux PR executable", .artifact = pr.link(b, "linux-pr-product", product.buildIdentity(b)), .pauses = null, .llvm = false },
     };
     for (cases) |case| {
         const artifact = case.artifact;
@@ -38,9 +42,16 @@ pub fn build(b: *std.Build) void {
                 case.description, module.optimize, sqlite, artifact.use_llvm,
             })).step);
         }
-        const options = module.import_table.get("build_options").?.root_source_file.?;
-        const pause_option = b.fmt("pub const test_pauses: bool = {s};", .{if (case.pauses) "true" else "false"});
-        verify.dependOn(&b.addCheckFile(options, .{ .expected_matches = &.{pause_option} }).step);
+        if (case.pauses) |pauses| {
+            const options = module.import_table.get("build_options").?.root_source_file.?;
+            const pause_option = b.fmt("pub const test_pauses: bool = {s};", .{if (pauses) "true" else "false"});
+            verify.dependOn(&b.addCheckFile(options, .{ .expected_matches = &.{pause_option} }).step);
+        }
+        if (case.linked_host) |linked_host| {
+            const options = module.import_table.get("transport_options").?.root_source_file.?;
+            const host_option = b.fmt("pub const linked_host_serve: bool = {s};", .{if (linked_host) "true" else "false"});
+            verify.dependOn(&b.addCheckFile(options, .{ .expected_matches = &.{host_option} }).step);
+        }
     }
 }
 
