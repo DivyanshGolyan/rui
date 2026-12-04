@@ -1,0 +1,80 @@
+name: Compare Apple Silicon unit scratch
+on:
+  push:
+    branches: [codex/ci-macos-store-scratch-proof-20261204]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: dbb015a9379ecf3e749375bd79a8be7e1abc543d
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["check-full"]'
+          check-part: execution
+          compiled: 'true'
+          publish-caches: 'false'
+      - name: Restore the exact Apple Silicon producer inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          GITHUB_RUN_ID=47433332219 GITHUB_RUN_ATTEMPT=1 PYTHONPATH=tests/ci python3 -B - <<'PY'
+          import build_artifact
+
+          build_artifact.clear()
+          with build_artifact.compiled_archive('15894201708', name='compiled-macos-1') as (archive, receipt):
+              build_artifact.unpack(archive, receipt, receipt['inputs']['targets'], external_release=True)
+              build_artifact.verify([receipt])
+          PY
+      - name: Compare the same unit roots on APFS disk and APFS RAM
+        run: |
+          set -euo pipefail
+          scratch=.zig-cache/tmp
+          backup="$RUNNER_TEMP/original-zig-tmp"
+          volume="rui-ci-${GITHUB_RUN_ID:?}"
+          mounted="/Volumes/$volume"
+          device=""
+          restore_scratch() {
+            if test -L "$scratch"; then
+              rm "$scratch"
+            fi
+            if test -d "$backup"; then
+              mv "$backup" "$scratch"
+            fi
+          }
+          cleanup() {
+            restore_scratch
+            if [[ "$device" =~ ^/dev/disk[0-9]+$ ]]; then
+              hdiutil detach "$device" || true
+            fi
+          }
+          test -d "$scratch" && test ! -L "$scratch" && test ! -e "$mounted"
+          trap cleanup EXIT
+          device=$(hdiutil attach -nomount ram://2097152 | awk 'NR == 1 {print $1}')
+          [[ "$device" =~ ^/dev/disk[0-9]+$ ]]
+          diskutil eraseVolume APFS "$volume" "$device"
+          test -d "$mounted" && test -w "$mounted"
+          mkdir "$mounted/tmp"
+          mv "$scratch" "$backup"
+          ln -s "$mounted/tmp" "$scratch"
+          for arm in ram disk; do
+            if [ "$arm" = disk ]; then
+              restore_scratch
+            fi
+            df -h "$scratch"
+            printf '\n%s\n' "$arm" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units \
+              --ci-artifacts .zig-cache/o/ci-compiled --quarantine off | tee "$RUNNER_TEMP/$arm.log"
+            grep -E 'wall:|Completed check-full|pass.*skipped' "$RUNNER_TEMP/$arm.log" >> "$GITHUB_STEP_SUMMARY"
+            sed -nE 's/([NS][a-z]+ shard [0-9]+\/[0-9]+: [0-9]+ passed, [0-9]+ skipped),.*/\1/p' \
+              "$RUNNER_TEMP/$arm.log" | sort > "$RUNNER_TEMP/$arm.inventory"
+            test -s "$RUNNER_TEMP/$arm.inventory"
+          done
+          cmp "$RUNNER_TEMP"/{ram,disk}.inventory
