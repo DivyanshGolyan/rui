@@ -426,12 +426,12 @@ fn retire(self: *Connection, why: Failure, now_ms: u64) void {
         self.lose(exchange, why);
         if (exchange.kind == .discover) slot.* = null;
     };
-    self.retirement = if (self.child.reap()) null else .{ .due_ms = now_ms +| shutdown_grace_ms };
+    self.retirement = .{ .due_ms = now_ms +| shutdown_grace_ms };
 }
 
 fn reap(self: *Connection, now_ms: u64) void {
     const closing = if (self.retirement) |*closing| closing else return;
-    if (self.child.reap()) {
+    if (self.child.reap(closing.phase == .kill)) {
         self.retirement = null;
         return;
     }
@@ -480,7 +480,7 @@ fn readDiagnostics(self: *Connection) void {
 }
 
 fn readOutput(self: *Connection, now_ms: u64) void {
-    const exited = self.child.reap();
+    const exited = self.child.exited();
     var scratch: [io_chunk]u8 = undefined;
     for (0..io_budget) |_| switch (self.child.read(.output, &scratch)) {
         .bytes => |bytes| if (!self.readLines(bytes, now_ms)) return,

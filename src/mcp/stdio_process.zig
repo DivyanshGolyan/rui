@@ -1,6 +1,11 @@
 const std = @import("std");
 const posix = std.posix;
 const c = std.c;
+const process = @import("../os/process.zig");
+
+const Observation = extern struct { kind: c_int, value: c_int };
+extern fn rui_bash_observe(posix.pid_t, *Observation) c_int;
+extern fn rui_bash_group_holds_only(posix.pid_t, posix.pid_t) c_int;
 
 extern fn rui_stdio_spawn(
     argv: [*:null]const ?[*:0]const u8,
@@ -80,23 +85,35 @@ pub const Child = struct {
         };
     }
 
-    pub fn reap(self: *Child) bool {
+    pub fn exited(self: *Child) bool {
         const pid = self.pid orelse return true;
+        var observation: Observation = undefined;
+        const result = rui_bash_observe(pid, &observation);
+        if (result == -@as(c_int, @backingInt(posix.E.CHILD))) self.pid = null;
+        return result > 0 or self.pid == null;
+    }
+
+    pub fn reap(self: *Child, escalated: bool) bool {
+        if (!self.exited()) return false;
+        const pid = self.pid orelse return true;
+        // The unreaped leader reserves its PID and the group's ID. Keep that
+        // custody while launch-group members may still need TERM or KILL.
+        if (!escalated and rui_bash_group_holds_only(pid, pid) != 1) return false;
         const result = c.waitpid(pid, null, c.W.NOHANG);
         if (result == pid or (result < 0 and posix.errno(result) == .CHILD)) self.pid = null;
         return self.pid == null;
     }
 
     pub fn signal(self: *const Child, sig: posix.SIG) void {
-        // A simultaneous exit still belongs to this PID until we reap it.
-        if (self.pid) |pid| _ = c.kill(pid, sig);
+        const pid = self.pid orelse return;
+        if (process.signalGroup(pid, sig) != .sent) _ = c.kill(pid, sig);
     }
 
     pub fn deinit(self: *Child) void {
         self.close(.input);
         self.close(.output);
         self.close(.diagnostic);
-        if (self.reap()) return;
+        if (self.reap(false)) return;
         self.signal(.KILL);
         // Emergency disposal. Normal shutdown reaps without a blocking wait.
         while (true) {
