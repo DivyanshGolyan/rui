@@ -4,7 +4,6 @@ const EventStream = @import("EventStream.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
 const listen = @import("listen.zig");
-const Connection = @import("../server_mcp_settings.zig").Server;
 
 const Subscription = @This();
 
@@ -23,8 +22,7 @@ event: std.Io.Writer,
 event_buffer: [event_bytes]u8,
 rest: []const u8,
 
-pub fn open(allocator: std.mem.Allocator, server: *const Connection, client: post.Client, id: u64) ?*Subscription {
-    const target = server.httpTarget() orelse return null;
+pub fn open(allocator: std.mem.Allocator, target: post.Server, client: post.Client, id: u64) ?*Subscription {
     const self = allocator.create(Subscription) catch return null;
     var writer: std.Io.Writer = .fixed(&self.request);
     post.writeListen(&writer, target, client, id) catch {

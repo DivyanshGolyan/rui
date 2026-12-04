@@ -1,10 +1,8 @@
 const std = @import("std");
-const protocol = @import("../protocol.zig");
 const tools = @import("../tools.zig");
 const hs = @import("../host_settings.zig");
-const Connection = @import("../server_mcp_settings.zig").Server;
-const Listing = @import("Listing.zig");
 const post = @import("post.zig");
+const Listing = @import("Listing.zig");
 const pages = @import("../os/pages.zig");
 
 pub const list_timeout_ms = 10_000;
@@ -15,8 +13,6 @@ const tool_name = @import("../tool_name.zig");
 const arena_bytes = 4 * 1024 * 1024;
 const answer_bytes = 512 * 1024;
 const request_bytes = 8 * 1024;
-
-pub const client: post.Client = .{ .name = "rui", .version = protocol.wire_version };
 
 pub const Source = struct {
     server: []const u8,
@@ -173,24 +169,20 @@ fn mcpItem(source: usize, server: []const u8, remote: []const u8, record: tools.
     return .{ .source = source, .server = server, .remote = remote, .record = record };
 }
 
-pub fn nowMs(io: std.Io) u64 {
-    const nanoseconds = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
-    return @intCast(@divTrunc(nanoseconds, std.time.ns_per_ms));
-}
-
 pub const Pending = struct {
     scratch: std.mem.Allocator,
     entries: []Listing.Entry,
     room: []u8,
     listing: Listing,
     deadline_ms: u64,
+    observed_ms: u64,
 
     pub const Step = union(enum) { waiting, listed, failed };
 
-    pub fn start(scratch: std.mem.Allocator, server: *const Connection, now_ms: u64) ?*Pending {
-        const target = server.httpTarget() orelse return null;
+    pub fn start(scratch: std.mem.Allocator, target: Listing.Target, label: []const u8, client: post.Client, now_ms: u64) ?*Pending {
+        const extra_room: usize = if (target == .http) answer_bytes + request_bytes else 0;
         const entries = scratch.alloc(Listing.Entry, entries_per_server) catch return null;
-        const room = pages.mapZeroed(u8, arena_bytes + answer_bytes + request_bytes) catch {
+        const room = pages.mapZeroed(u8, arena_bytes + extra_room) catch {
             scratch.free(entries);
             return null;
         };
@@ -205,15 +197,17 @@ pub const Pending = struct {
             .room = room,
             .listing = undefined,
             .deadline_ms = now_ms +| list_timeout_ms,
+            .observed_ms = now_ms,
         };
         self.listing.init(
             target,
+            label,
             client,
             .{
                 .entries = entries,
                 .arena = room[0..arena_bytes],
-                .answer = room[arena_bytes..][0..answer_bytes],
-                .request = room[arena_bytes + answer_bytes ..],
+                .answer = if (target == .http) room[arena_bytes..][0..answer_bytes] else &.{},
+                .request = if (target == .http) room[arena_bytes + answer_bytes ..] else &.{},
             },
         ) catch {
             pages.unmapZeroed(room);
@@ -224,8 +218,9 @@ pub const Pending = struct {
         return self;
     }
 
-    pub fn advance(self: *Pending) Step {
-        const outcome = self.listing.advance() catch return .failed;
+    pub fn advance(self: *Pending, now_ms: u64) Step {
+        self.observed_ms = now_ms;
+        const outcome = self.listing.advance(now_ms) catch return .failed;
         return switch (outcome) {
             .waiting => .waiting,
             .unavailable => .failed,
@@ -258,7 +253,7 @@ pub const Pending = struct {
     }
 
     pub fn finish(self: *Pending) void {
-        self.listing.deinit();
+        self.listing.deinit(self.observed_ms);
         pages.unmapZeroed(self.room);
         self.scratch.free(self.entries);
         self.scratch.destroy(self);

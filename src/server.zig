@@ -1018,12 +1018,12 @@ fn descriptorTransport(served: *const providers.Providers) descriptor_capacity.T
 
 extern "c" fn rui_write_readiness(fd: c_int, bytes: [*]const u8, length: usize) c_int;
 
-const mcp_socket_capacity = @import("server_mcp.zig").capacity + host_settings.max_mcp_servers;
-
-fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement) !void {
-    const sockets = mcp_socket_capacity;
-    requirement.execution = try std.math.add(usize, requirement.execution, sockets);
-    requirement.total = try std.math.add(usize, requirement.total, sockets);
+fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement, http_servers: usize, stdio_servers: usize) !void {
+    const http_fds = if (http_servers == 0) 0 else @import("server_mcp.zig").capacity + 2 * http_servers;
+    const stdio_fds = if (stdio_servers == 0) 0 else server_mcp_settings.pollfds_per_child * stdio_servers + server_mcp_settings.spawn_transient_fds;
+    const mcp_fds = http_fds + stdio_fds;
+    requirement.execution = try std.math.add(usize, requirement.execution, mcp_fds);
+    requirement.total = try std.math.add(usize, requirement.total, mcp_fds);
 }
 
 noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
@@ -1057,6 +1057,8 @@ pub noinline fn serve(
     var connections = try server_mcp_settings.Connections.init(allocator, settings, host_directory);
     defer connections.deinit(allocator);
     const mcp_servers = connections.servers;
+    const stdio_servers = connections.stdioCount();
+    const http_servers = mcp_servers.len - stdio_servers;
     var descriptor_observation = try descriptor_limit.observe(io);
     var descriptor_requirement = try descriptor_capacity.calculate(
         descriptor_observation.open_descriptors,
@@ -1068,7 +1070,7 @@ pub noinline fn serve(
         served.anySignIn(),
         os.tag,
     );
-    if (mcp_servers.len != 0) try reserveMcpDescriptors(&descriptor_requirement);
+    try reserveMcpDescriptors(&descriptor_requirement, http_servers, stdio_servers);
     if (descriptor_observation.soft_limit) |limit| {
         if (limit < descriptor_requirement.total) {
             descriptor_limit.raise(descriptor_requirement.total);
@@ -1109,7 +1111,7 @@ pub noinline fn serve(
         served.anySignIn(),
         os.tag,
     );
-    if (mcp_servers.len != 0) try reserveMcpDescriptors(&descriptor_requirement);
+    try reserveMcpDescriptors(&descriptor_requirement, http_servers, stdio_servers);
     var descriptor_limit_buffer: [32]u8 = undefined;
     const descriptor_limit_text = if (descriptor_observation.soft_limit) |limit|
         try std.fmt.bufPrint(&descriptor_limit_buffer, "{d}", .{limit})
@@ -1147,6 +1149,7 @@ pub noinline fn serve(
     var instance: protocol.InstanceId = undefined;
     try std.Io.randomSecure(io, &instance);
     mcp_relist.* = server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
+    defer connections.shutdown(io);
     defer mcp_relist.deinit();
     const storage = &serving.storage;
     openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
@@ -3864,9 +3867,10 @@ test "MySQL Host readiness reports doublewrite OFF while SQLite stays unchanged"
 test "MCP socket capacity is reserved beside model and Bash descriptors" {
     var requirement = try descriptor_capacity.calculate(3, 2, product_defaults.line_capacity, 10, 3, .requests, false, os.tag);
     const before = requirement;
-    try reserveMcpDescriptors(&requirement);
-    try std.testing.expectEqual(before.execution + mcp_socket_capacity, requirement.execution);
-    try std.testing.expectEqual(before.total + mcp_socket_capacity, requirement.total);
+    try reserveMcpDescriptors(&requirement, 2, 3);
+    const mcp_fds = @import("server_mcp.zig").capacity + 2 * 2 + 3 * 3 + 4;
+    try std.testing.expectEqual(before.execution + mcp_fds, requirement.execution);
+    try std.testing.expectEqual(before.total + mcp_fds, requirement.total);
     try std.testing.expectEqual(before.clients, requirement.clients);
     try std.testing.expectEqual(before.inherited, requirement.inherited);
 }
@@ -4395,7 +4399,7 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
         server.transport.http.token.len = 6;
         var url: [128]u8 = undefined;
         try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
-        const servers = [_]server_mcp_settings.Server{server};
+        var servers = [_]server_mcp_settings.Server{server};
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
@@ -4435,7 +4439,7 @@ test "Host startup projects MCP offers after a changed listing and restart" {
         server.transport.http.token.len = 6;
         var url: [128]u8 = undefined;
         try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
-        const servers = [_]server_mcp_settings.Server{server};
+        var servers = [_]server_mcp_settings.Server{server};
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);

@@ -402,6 +402,18 @@ pub fn takeNotice(self: *Connection, ticket: Ticket) ?Notice {
     return slot.*.?.notices.pop();
 }
 
+/// Cancel and release a ticket whose caller no longer needs its outcome.
+pub fn discard(self: *Connection, ticket: Ticket, now_ms: u64) void {
+    self.cancel(ticket, now_ms);
+    if (self.take(ticket)) |completion| switch (completion) {
+        .reply => |answer| {
+            var owned = answer;
+            owned.deinit();
+        },
+        .lost => {},
+    };
+}
+
 pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
     const slot = self.fromTicket(ticket) orelse return;
     const exchange = &slot.*.?;

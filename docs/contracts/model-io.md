@@ -25,8 +25,8 @@ MCP results (owners: `mcp/reply.zig`, `mcp/result_text.zig`):
 - An unsent request is failed-not-run; a lost sent request is indeterminate.
   A proven JSON-RPC outcome beats HTTP status; otherwise 4xx is a definite refusal and other statuses, 5xx included, are indeterminate, without retry.
 - A cut result must establish each defaultable field (`resultType`, content shape, `isError`) explicitly or close its object before defaults apply; an unread field is never invented.
-- Stop before send cancels; after send, closing the connection leaves the remote outcome indeterminate.
-  Shared settlement keeps a definite MCP answer when a stop races it; Bash's confirmed local stop stays cancelled.
+- Stop before send cancels. For a fully written stdio call the Host sends cancellation by request ID and leaves unrelated calls on that connection. A stop during a partial frame retires the connection without completing the frame. For HTTP the Host closes the call's connection.
+  A transmitted call with no definite reply settles indeterminate and is never replayed. Shared settlement keeps a definite MCP answer when a stop races it; Bash's confirmed local stop stays cancelled.
 - An image-bearing result keeps text and validated PNG/JPEG images in content order, `isError` wording first.
   A bad image becomes a short Text diagnostic in its place without base64, and an image is never partially retained.
   Other content types (audio, resources) stay raw JSON text.
@@ -305,6 +305,9 @@ The top-level `tools` holds only provider-run tools (web search), which OpenAI i
 Under `/1` the top-level `tools` holds the whole set.
 
 MCP tool lists (D110): the Host lists every configured server at startup and re-lists on ask.
+A named server uses either loopback HTTP or one Host-owned local stdio child. The child starts with the configured executable, arguments, directory and environment, and serves lists, subscriptions and calls across Sessions.
+Stdio probes `server/discover` for MCP `2026-07-28` before sending requests. An incompatible probe gives a startup diagnostic for that server and keeps its last saved tools.
+The Host reaps a failed child before starting a replacement on monotonic backoff. A replacement probes, re-lists and re-subscribes through the existing owners. Host shutdown closes input and reaps the child.
 One owner on the execution loop keeps at most one list per server in flight, folds asks that arrive mid-list into one more list, and publishes only a complete list in one Store step.
 A failed list keeps the previous tools and retries with backoff (1 second doubling to 5 minutes); an unreachable server keeps its saved tools until a retry lists it, and startup publishes every first list with the others' saved tools in one merge.
 A positive `ttlMs` re-lists after the smallest page ttl (at least one minute, plus jitter) on the monotonic awake clock; anything else sets no timer, and nothing persists across restarts.

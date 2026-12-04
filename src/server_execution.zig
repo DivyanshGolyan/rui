@@ -1134,8 +1134,8 @@ const NativeTurn = struct {
                 break;
             }
         }
-        const mcp_progress = self.mcp.service(toolResults(self.run));
         const relist_progress = serviceRelist(self.run);
+        const mcp_progress = self.mcp.service(toolResults(self.run));
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         return advanceBash(self.run, self.slots, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress;
@@ -6713,7 +6713,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
-    const servers = [_]server_mcp_settings.Server{server};
+    var servers = [_]server_mcp_settings.Server{server};
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;

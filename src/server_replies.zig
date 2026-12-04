@@ -1192,7 +1192,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     try docs.label.set("docs");
     var notes: server_mcp_settings.Server = .{};
     try notes.label.set("notes");
-    const servers = [_]server_mcp_settings.Server{ docs, notes };
+    var servers = [_]server_mcp_settings.Server{ docs, notes };
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined, .instance = @splat(0x7e) };

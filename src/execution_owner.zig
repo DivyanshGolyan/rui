@@ -57,7 +57,7 @@ pub const Execution = struct {
         const owner = self.relist orelse return 0;
         var count: usize = 0;
         for (owner.servers, 0..) |*server, index| {
-            rows[count] = .{ .server = server.name.slice(), .status = owner.status(index), .listen = owner.streamState(index) };
+            rows[count] = .{ .server = server.name(), .status = owner.status(index), .listen = owner.streamState(index) };
             count += 1;
         }
         return count;
@@ -102,7 +102,7 @@ test "EXR-99 an MCP list ask wakes dispatch only when it asked a server" {
     try docs.label.set("docs");
     var notes: server_mcp_settings.Server = .{};
     try notes.label.set("notes");
-    const servers = [_]server_mcp_settings.Server{ docs, notes };
+    var servers = [_]server_mcp_settings.Server{ docs, notes };
     var relist = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer relist.deinit();
     var scratch_used: std.atomic.Value(u64) = .init(0);
