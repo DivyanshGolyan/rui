@@ -27,13 +27,13 @@ const Active = struct {
     const Outcome = enum { waiting, published, closed };
 
     fn advance(self: *Active, clock: anytype, controls: u64) Outcome {
-        if (controls == self.controls_seen and !self.interval.due(clock.now())) return .waiting;
+        if (controls == self.controls_seen and !self.interval.due(clock.now().raw.nanoseconds)) return .waiting;
         switch (self.attempt.stopped()) {
             .fenced => return .closed,
             .stopped => return self.settle(.cancelled, tool_record.Runner.timer.stoppedText(false, "")),
             .running => self.controls_seen = controls,
         }
-        const ordinal = switch (self.interval.advance(clock.now())) {
+        const ordinal = switch (self.interval.advance(clock.now().raw.nanoseconds)) {
             .waiting => return .waiting,
             .expired => return self.settle(.timed_out, "The recurring timer reached its 24-hour limit."),
             .tick => |ordinal| ordinal,
@@ -156,7 +156,7 @@ noinline fn prepare(active: *Active, storage: *store.Store, io: std.Io) !void {
 
         fn start(context: @This()) !void {
             const now = Timestamp.now(context.io, .awake);
-            context.active.interval = .start(now, context.interval_minutes, context.budget_ms);
+            context.active.interval = .start(now.raw.nanoseconds, context.interval_minutes, context.budget_ms);
         }
     };
     const launch: Launch = .{ .io = io, .active = active, .interval_minutes = parsed.interval_minutes, .budget_ms = input.timeout_ms };
@@ -248,14 +248,14 @@ const TestFixture = struct {
         self.calls.shutdown(allocator);
     }
 
-    fn advance(self: *TestFixture, at: Timestamp) bool {
+    fn advance(self: *TestFixture, at_ns: i96) bool {
         const Clock = struct {
-            at: Timestamp,
+            at_ns: i96,
             fn now(clock: @This()) Timestamp {
-                return clock.at;
+                return std.Io.Timestamp.fromNanoseconds(clock.at_ns).withClock(.awake);
             }
         };
-        return self.calls.service(allocator, &self.lifecycle, Clock{ .at = at }, self.storage.controlGeneration());
+        return self.calls.service(allocator, &self.lifecycle, Clock{ .at_ns = at_ns }, self.storage.controlGeneration());
     }
 
     fn background(self: *TestFixture) !void {
@@ -289,8 +289,8 @@ test "recurring timer keeps foreground values held, wakes through background inp
     try fixture.open();
     defer fixture.close();
     const interval = &fixture.calls.entries[0].?.interval;
-    const first_due = interval.next_due;
-    const before_first_due = first_due.subDuration(.{ .clock = .awake, .raw = .fromNanoseconds(1) });
+    const first_due = interval.next_due_ns;
+    const before_first_due = first_due - 1;
     try std.testing.expect(!fixture.advance(before_first_due));
     var read: TestFixture.Read = undefined;
     try fixture.read(0, &read);
@@ -302,8 +302,8 @@ test "recurring timer keeps foreground values held, wakes through background inp
     const continuation = (try fixture.storage.admitNextModelAttempt(.{}) orelse return error.ExpectedContinuation).permit.binding;
     try TestFixture.testing.settleItemsForTesting(&fixture.storage, &fixture.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
     try std.testing.expect(try fixture.storage.admitNextModelAttempt(.{}) == null);
-    const fourth_due = first_due.addDuration(.{ .clock = .awake, .raw = .fromSeconds(180) });
-    const later = fourth_due.addDuration(.{ .clock = .awake, .raw = .fromSeconds(5) });
+    const fourth_due = first_due + 180 * std.time.ns_per_s;
+    const later = fourth_due + 5 * std.time.ns_per_s;
     try std.testing.expect(fixture.advance(later));
     try std.testing.expect(!fixture.advance(later));
     try fixture.expectValue(1, "timer/4");
@@ -325,10 +325,10 @@ test "recurring timer preserves its budget and its publications across ordinary 
         defer fixture.close();
         try fixture.background();
         const interval = &fixture.calls.entries[0].?.interval;
-        try std.testing.expect(fixture.advance(interval.next_due));
+        try std.testing.expect(fixture.advance(interval.next_due_ns));
         switch (ending) {
             .expire => {
-                try std.testing.expect(fixture.advance(interval.deadline));
+                try std.testing.expect(fixture.advance(interval.deadline_ns));
                 try fixture.expectResolution("timed_out");
             },
             .restart => {
@@ -352,15 +352,15 @@ test "recurring timer drops a tick at full backlog and resumes on a later interv
     try fixture.background();
     const interval = &fixture.calls.entries[0].?.interval;
     const capacity = TestFixture.testing.action_value_backlog_limit;
-    for (0..capacity) |_| try std.testing.expect(fixture.advance(interval.next_due));
-    const full_due = interval.next_due;
+    for (0..capacity) |_| try std.testing.expect(fixture.advance(interval.next_due_ns));
+    const full_due = interval.next_due_ns;
     try std.testing.expect(!fixture.advance(full_due));
     var read: TestFixture.Read = undefined;
     try fixture.read(capacity, &read);
     try std.testing.expectEqual(@as(usize, 0), read.values.count);
     try std.testing.expect((try fixture.storage.admitNextModelAttempt(.{})) != null);
     try std.testing.expect(!fixture.advance(full_due));
-    try std.testing.expect(fixture.advance(interval.next_due));
+    try std.testing.expect(fixture.advance(interval.next_due_ns));
     var key: [32]u8 = undefined;
     try fixture.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
 }
