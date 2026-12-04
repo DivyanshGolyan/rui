@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) void {
         .{ .description = "local Debug product", .artifact = product.addRui(b, mac, .Debug, "mac-debug", null), .mode = .Debug, .sqlite = .Debug, .pauses = false },
         .{ .description = "local Debug product with pauses", .artifact = product.addPauseRui(b, mac, .Debug, "mac-explicit-pauses", null), .mode = .Debug, .sqlite = .Debug },
         .{ .description = "shipping macOS product", .artifact = product.addRui(b, mac, .ReleaseSafe, "mac-release", null), .pauses = false },
+        .{ .description = "split macOS release executable", .artifact = product.addSplitReleaseRui(b, mac, transport), .pauses = null },
         .{ .description = "shipping Linux product", .artifact = direct_linux, .pauses = false },
         .{ .description = "split Linux release executable", .artifact = split_linux, .pauses = null },
         .{ .description = "Linux PR product", .artifact = product.addIntegrationRui(b, linux, "linux-pr-product", null, true, product.buildIdentity(b)), .pauses = false, .llvm = false },
