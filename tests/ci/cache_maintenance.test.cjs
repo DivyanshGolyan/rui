@@ -166,6 +166,9 @@ test('build restores keep each part apart and seed parts without snapshots from 
     assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
   }
   assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
+  const unitWorker = setupOf(job('linux_early_units'));
+  assert.match(unitWorker, /^ +compiled: 'true'$/m);
+  assert.match(unitWorker, /^ +packages-from-artifact: 'false'$/m);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
   const v4 = v2.replace('v2', 'v4');
   for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2]]) {
@@ -185,7 +188,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
-    const expression = guard.replace(/inputs\.(?:compiled|cold)|steps\.caches\.outputs\.(?:packages-hit|build-hit)/g, name => {
+    const expression = guard.replace(/inputs\.(?:compiled|cold|packages-from-artifact)|steps\.caches\.outputs\.packages-hit/g, name => {
       assert.ok(Object.hasOwn(values, name), `unknown guard input ${name}`);
       return JSON.stringify(values[name]);
     });
@@ -193,13 +196,16 @@ test('build restores keep each part apart and seed parts without snapshots from 
     return Function(`return (${expression})`)();
   };
   for (const compiled of ['true', 'false']) {
-    for (const cold of ['true', 'false']) {
-      for (const buildHit of ['true', 'false', '']) {
+    for (const packagesFromArtifact of ['true', 'false']) {
+      for (const cold of ['true', 'false']) {
         for (const packagesHit of ['true', 'false', '']) {
-          const values = {'inputs.compiled': compiled, 'inputs.cold': cold,
-            'steps.caches.outputs.build-hit': buildHit, 'steps.caches.outputs.packages-hit': packagesHit};
-          assert.equal(decideFetch(values), compiled !== 'true' && (cold === 'true' || packagesHit !== 'true'),
-            JSON.stringify(values));
+          const values = {
+            'inputs.compiled': compiled, 'inputs.cold': cold,
+            'inputs.packages-from-artifact': packagesFromArtifact, 'steps.caches.outputs.packages-hit': packagesHit,
+          };
+          const suppliesPackages = compiled === 'true' && packagesFromArtifact === 'true';
+          assert.equal(decideFetch(values), !suppliesPackages && (cold === 'true' || packagesHit !== 'true'),
+                       JSON.stringify(values));
         }
       }
     }
