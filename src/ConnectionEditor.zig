@@ -84,6 +84,7 @@ label: Editor = undefined,
 url: Editor = undefined,
 source: Editor = undefined,
 authentication: Authentication,
+label_kept_outside_editor: bool = false,
 paste: union(enum) { idle, discard, field: Field } = .idle,
 submitted: bool = false,
 issue: ?[]const u8 = null,
@@ -99,8 +100,10 @@ pub fn create(gpa: std.mem.Allocator, screen: Screen, backend: Backend, look: Lo
     self.wipeSource();
     if (self.screen.target()) |target| {
         self.panel.selected = if (screen == .remove) self.fields.len else @backingInt(Field.label);
-        const label = target.label.slice();
-        if (self.label.set(label, label.len) != null) return error.InvalidConnectionLabel;
+        if (screen == .edit) {
+            const label = target.label.slice();
+            self.label_kept_outside_editor = self.label.set(label, label.len) != null;
+        }
     }
     if (screen == .edit) {
         const url = self.screen.edit.base_url.slice();
@@ -268,7 +271,7 @@ fn submit(self: *Self) !void {
         .environment => .{ .environment = text },
         .command => .{ .command = text },
     };
-    const label = self.label.text();
+    const label = self.labelValue();
     const url = self.url.text();
     const change: host.ConnectionChange = switch (self.screen) {
         .add => .{ .add = .{ .label = label, .base_url = url, .credential = credential.? } },
@@ -284,6 +287,12 @@ fn submit(self: *Self) !void {
     self.wipeSource();
     self.issue = null;
     self.failure = null;
+}
+
+fn labelValue(self: *const Self) []const u8 {
+    const edited = self.label.text();
+    if (self.screen == .remove or (self.label_kept_outside_editor and edited.len == 0)) return self.screen.target().?.label.slice();
+    return edited;
 }
 
 fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, width: u16) !line.Viewport {
@@ -304,7 +313,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const source_label = self.authentication.sourceLabel();
     self.fields = .{
         .{ .label = "Route ID", .value = if (target) |saved| saved.name.slice() else "", .selectable = self.screen == .add },
-        .{ .label = "Name", .value = self.label.text(), .selectable = !removing },
+        .{ .label = "Name", .value = self.labelValue(), .selectable = !removing },
         .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
         .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.authentication)], .visible = !removing },
         .{ .label = source_label orelse "", .value = "", .visible = !removing and source_label != null },
@@ -315,7 +324,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (self.submitted) row.selectable = false;
         if (self.editor(field)) |input| {
             const shown = try view(ctx, input, field == .source and self.authentication.masked(), width);
-            row.value = shown.text;
+            if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
             if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };
         }
     }
@@ -511,6 +520,20 @@ test "Connection editor keeps a refused replacement paste from saving the old va
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
     try drive.send(.{ .key_press = .{ .codepoint = ' ', .text = " v2" } });
+    try drive.row("Save changes");
+    try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Connection editor preserves a CLI label outside the terminal editor’s text domain" {
+    var target = try testTarget();
+    try target.label.set("\u{301}Gateway");
+    const changed_url = "https://gateway.example/v12";
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .base_url = changed_url } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+    defer drive.deinit();
+    _ = try drive.frame(46, 30);
+    try drive.key(vaxis.Key.tab);
+    try drive.paste("2");
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }

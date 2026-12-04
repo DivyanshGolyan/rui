@@ -68,7 +68,7 @@ pub const EditError = struct {
     cause: anyerror,
     refusal: ?Failure = null,
 
-    fn of(cause: anyerror, failure: Failure) EditError {
+    pub fn of(cause: anyerror, failure: Failure) EditError {
         return .{ .cause = cause, .refusal = if (cause == error.SettingsInvalid) failure else null };
     }
 };

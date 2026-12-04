@@ -3,6 +3,7 @@ const std = @import("std");
 const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
 const Label = @import("provider_route.zig").Label;
+const SavedConnections = @import("host_start.zig").SavedConnections;
 const Saved = @import("host_start.zig").SavedConnection;
 
 pub const max_rows = connection.max_served + connection.max_list;
@@ -36,8 +37,9 @@ pub const Row = struct {
 };
 
 /// Keep the running Host's order and attach matching saved entries. Append entries only in the saved file in file order.
-/// `retired` is from that same saved reading. An unreadable saved file supplies empty saved and retired slices.
-pub fn join(out: *[max_rows]Row, saved: []const Saved, loaded: []const protocol.ConnectionFact, retired: []const connection.Name) []const Row {
+/// `snapshot` carries saved definitions and retirement from the same read.
+pub fn join(out: *[max_rows]Row, snapshot: ?*const SavedConnections, loaded: []const protocol.ConnectionFact) []const Row {
+    const saved = if (snapshot) |reading| reading.slice() else &.{};
     var len: usize = 0;
     var matched: std.StaticBitSet(connection.max_list) = .empty;
     for (loaded) |*fact| {
@@ -48,13 +50,8 @@ pub fn join(out: *[max_rows]Row, saved: []const Saved, loaded: []const protocol.
                 matched.set(index);
                 break;
             }
-        } else {
-            for (retired) |name| {
-                if (fact.name.eql(name)) {
-                    row.retired = true;
-                    break;
-                }
-            }
+        } else if (snapshot) |reading| {
+            row.retired = reading.isRetired(fact.name);
         }
         out[len] = row;
         len += 1;
@@ -68,7 +65,7 @@ pub fn join(out: *[max_rows]Row, saved: []const Saved, loaded: []const protocol.
 }
 
 fn testSaved(name: []const u8, label: []const u8) !Saved {
-    return .{ .name = connection.Name.parse(name).?, .label = try .from(label), .revision = @splat(42) };
+    return .{ .name = connection.Name.parse(name).?, .label = try .from(label), .revision = @splat(42), .credential = .keyless };
 }
 
 fn testLoaded(name: []const u8, label: []const u8, route: protocol.Route) protocol.ConnectionFact {
@@ -76,14 +73,17 @@ fn testLoaded(name: []const u8, label: []const u8, route: protocol.Route) protoc
 }
 
 test "Connection settings rows retain actual routes alongside saved additions, edits, and retirement" {
-    const saved = [_]Saved{ try testSaved("new", "Same label"), try testSaved("keep", "New label") };
+    var saved: SavedConnections = .{ .len = 2, .retired_len = 1 };
+    saved.entries[0] = try testSaved("new", "Same label");
+    saved.entries[1] = try testSaved("keep", "New label");
+    saved.retired[0] = connection.Name.parse("openai").?;
     const loaded = [_]protocol.ConnectionFact{
         testLoaded("openai", "Same label", .key_file),
         testLoaded("keep", "Old label", .endpoint),
         testLoaded("chatgpt", "ChatGPT", .chatgpt_device),
     };
     var out: [max_rows]Row = undefined;
-    const rows = join(&out, &saved, &loaded, &.{connection.Name.parse("openai").?});
+    const rows = join(&out, &saved, &loaded);
     try std.testing.expectEqual(@as(usize, 4), rows.len);
     try std.testing.expectEqual(.active_removal_saved, rows[0].status());
     try std.testing.expectEqual(.active_label_changed, rows[1].status());
@@ -93,7 +93,7 @@ test "Connection settings rows retain actual routes alongside saved additions, e
     try std.testing.expectEqual(.saved_only, rows[3].status());
     try std.testing.expectEqualStrings("new", rows[3].name.slice());
 
-    const without_saved = join(&out, &.{}, &loaded, &.{});
+    const without_saved = join(&out, null, &loaded);
     for (without_saved) |row| {
         try std.testing.expectEqual(.active, row.status());
         try std.testing.expectEqual(null, row.saved);
@@ -101,14 +101,14 @@ test "Connection settings rows retain actual routes alongside saved additions, e
 }
 
 test "Connection settings rows can hold a full Host alongside a disjoint full saved list" {
-    var saved: [connection.max_list]Saved = undefined;
+    var saved: SavedConnections = .{ .len = connection.max_list };
     var loaded: [connection.max_served]protocol.ConnectionFact = undefined;
     var name: [connection.max_name_bytes]u8 = undefined;
-    for (&saved, 0..) |*entry, index| entry.* = try testSaved(try std.fmt.bufPrint(&name, "new-{d}", .{index}), "Saved");
+    for (&saved.entries, 0..) |*entry, index| entry.* = try testSaved(try std.fmt.bufPrint(&name, "new-{d}", .{index}), "Saved");
     for (&loaded, 0..) |*entry, index| entry.* = testLoaded(try std.fmt.bufPrint(&name, "old-{d}", .{index}), "Active", .endpoint);
     var out: [max_rows]Row = undefined;
-    const rows = join(&out, &saved, &loaded, &.{});
+    const rows = join(&out, &saved, &loaded);
     try std.testing.expectEqual(max_rows, rows.len);
     for (rows[0..loaded.len], loaded) |row, fact| try std.testing.expect(row.name.eql(fact.name));
-    for (rows[loaded.len..], saved) |row, item| try std.testing.expect(row.name.eql(item.name));
+    for (rows[loaded.len..], saved.slice()) |row, item| try std.testing.expect(row.name.eql(item.name));
 }

@@ -9,6 +9,10 @@ const vxfw = vaxis.vxfw;
 const TerminalApp = @import("TerminalApp.zig");
 const Root = @import("Root.zig");
 const AppSettings = @import("app_settings.zig");
+const connection_editor = @import("connection_edit_job.zig");
+const SavedConnections = @import("host_start.zig").SavedConnections;
+const ConnectionChange = @import("host_start.zig").ConnectionChange;
+const ConnectionName = @import("connection.zig").Name;
 const SignIn = @import("SignIn.zig");
 const AppScreen = @import("AppScreen.zig");
 const GroupedList = @import("GroupedList.zig");
@@ -298,20 +302,24 @@ const Job = union(enum) {
     models: ModelWork,
     defaults: DefaultsEdit,
     move: MoveRequest,
+    saved_connections,
+    connection_detail: AppSettings.DetailRequest,
+    connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange) },
     restart,
 
     const Quiescence = enum { cancel_read, settle_effect };
 
     fn quiescence(self: Job) Quiescence {
         return switch (self) {
-            .host, .dial, .list, .archived, .lines, .models => .cancel_read,
-            .start_host, .stop, .archive, .pin, .defaults, .move, .restart => .settle_effect,
+            .host, .dial, .list, .archived, .lines, .models, .saved_connections, .connection_detail => .cancel_read,
+            .start_host, .stop, .archive, .pin, .defaults, .move, .restart, .connection_edit => .settle_effect,
         };
     }
 
     fn deinit(self: Job, gpa: std.mem.Allocator) void {
         switch (self) {
             .defaults => |edit| edit.deinit(gpa),
+            .connection_edit => |edit| edit.request.destroy(gpa),
             else => {},
         }
     }
@@ -329,12 +337,18 @@ const Answer = union(enum) {
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
     moved: @import("host_start.zig").MoveResult,
+    saved_connections: ?SavedConnections,
+    connection_detail: AppSettings.DetailRead,
+    connection_edit: struct { result: connection_editor.Result, saved: ?SavedConnections },
     restarted: Restarted,
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .menu => |*menu| menu.value.deinit(gpa),
             .model_refresh => |*reply| reply.menu.deinit(gpa),
+            .connection_detail => |*read| if (read.* == .found) {
+                if (read.found) |*detail| detail.deinit(gpa);
+            },
             else => {},
         }
         self.* = .none;
@@ -1537,7 +1551,23 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).connections_seen;
         }
         fn askConnections(raw: *anyopaque) void {
-            owner(raw).queueHost(null);
+            const overview = owner(raw);
+            overview.queueHost(null);
+            if (platform.resolveClientSelection(overview.options.store) == .mysql or overview.state.left or overview.job_count == max_jobs) return;
+            if (overview.worker.thread != null and overview.job == .saved_connections) return;
+            for (overview.jobs[0..overview.job_count]) |job| if (job == .saved_connections) return;
+            overview.queue(.saved_connections);
+        }
+        fn connectionDetail(raw: *anyopaque, request: AppSettings.DetailRequest) !void {
+            const overview = owner(raw);
+            if (overview.state.left or overview.job_count == max_jobs) return error.ConnectionSettingsBusy;
+            overview.queue(.{ .connection_detail = request });
+        }
+        fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
+            const overview = owner(raw);
+            if (overview.state.left or overview.job_count == max_jobs) return error.ConnectionSettingsBusy;
+            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
+            overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
         }
         fn checkConnection(raw: *anyopaque, name: @import("connection.zig").Name) void {
             view.checkConnection(&owner(raw).state, name);
@@ -1567,11 +1597,12 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
     self.root.deinitClipboard();
+    self.root.settings_page.closeConnectionEditor();
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     if (self.prospect) |retained| retained.input.deinit(self.init.gpa);
@@ -1685,6 +1716,10 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
+        if (next == .connection_edit or next == .connection_detail or next == .saved_connections) {
+            _ = try self.deliver(err);
+            return;
+        }
         if (next != .start_host) return err;
         self.host_launch = .{ .failed = .{ .kind = .worker, .err = err } };
     };
@@ -1753,6 +1788,16 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             _ = try preferences.updateSettings(self.options.home, edit.edit, &readiness);
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
+        .saved_connections => self.answer = .{ .saved_connections = self.readSavedConnections() },
+        .connection_detail => |request| {
+            var failure: @import("start_report.zig").Failure = .init(.settings_invalid, "Host settings could not be read.");
+            const detail = @import("host_start.zig").inspectSavedConnection(self.init, self.options.store, request.target.name, self.init.gpa, &failure);
+            self.answer = .{ .connection_detail = if (detail) |found| .{ .found = found } else |err| .{ .failed = .of(err, failure) } };
+        },
+        .connection_edit => |edit| {
+            const result = edit.request.execute(self.init, self.options.store);
+            self.answer = .{ .connection_edit = .{ .result = result, .saved = self.readSavedConnections() } };
+        },
         .move => |request| {
             var failure: @import("start_report.zig").Failure = undefined;
             self.answer = .{ .moved = try @import("host_start.zig").moveSavedConnection(self.init, self.options.store, request.name.slice(), request.direction, &failure) };
@@ -1760,12 +1805,18 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
     }
 }
 
+fn readSavedConnections(self: *const Self) ?SavedConnections {
+    var failure: @import("start_report.zig").Failure = undefined;
+    // The settings page displays its saved-list error independently of the running Host's status.
+    return @import("host_start.zig").inspectSavedConnections(self.init, self.options.store, &failure) catch null;
+}
+
 fn flushSaves(self: *Self) !void {
     var origin: client.FailureOrigin = .local;
     const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin };
     var failure: ?anyerror = null;
     while (for (self.jobs[0..self.job_count], 0..) |job, index| {
-        if (job == .defaults or job == .move or job == .restart) break index;
+        if (job == .defaults or job == .move or job == .restart or job == .connection_edit) break index;
     } else null) |index| {
         self.job.deinit(self.init.gpa);
         self.job = self.take(index);
@@ -1863,6 +1914,29 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 answer.* = .none;
                 return self.event(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } });
             },
+        },
+        .saved_connections => {
+            self.root.settings_page.showSavedConnections(if (outcome) |_| answer.saved_connections else |_| null);
+        },
+        .connection_detail => |request| {
+            self.root.settings_page.connectionDetail(request, if (outcome) |_| answer.connection_detail else |err| .{ .failed = .{ .cause = err } });
+        },
+        .connection_edit => |edit| {
+            const result = if (outcome) |_| answer.connection_edit.result else |err| @as(connection_editor.Result, .{ .failed = .{ .cause = err } });
+            if (outcome) |_| {
+                self.root.settings_page.showSavedConnections(answer.connection_edit.saved);
+            } else |_| {}
+            self.root.settings_page.connectionEdited(edit.kind, result);
+            if (self.state.left) switch (result) {
+                .failed => |problem| return problem.cause,
+                .unconfirmed => |uncertain| return uncertain.original,
+                .answered => |published| switch (published) {
+                    .committed, .unchanged => {},
+                    .conflict, .reserved => return error.ConnectionSettingsChanged,
+                    .failed => |problem| return problem.cause,
+                    .unconfirmed => |uncertain| return uncertain.cause,
+                },
+            };
         },
         .restart => {
             if (outcome) |_| {

@@ -4712,6 +4712,518 @@
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-connections-editor",
+      "note": "The custom endpoint editor shows the stable route ID, endpoint and supported authentication without a search or candidate test.",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "wait": "a Add connection"
+        },
+        {
+          "text": "a"
+        },
+        {
+          "wait": "Add custom endpoint"
+        }
+      ],
+      "expect": [
+        "Route ID",
+        "Base URL",
+        "No credentials",
+        "Save connection"
+      ]
+    },
+    {
+      "name": "settings-connections-saved",
+      "note": "Saving a keyless endpoint adds its own pending row while leaving the running Host and its original connection in place.",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "wait": "a Add connection"
+        },
+        {
+          "text": "a"
+        },
+        {
+          "wait": "Add custom endpoint"
+        },
+        {
+          "text": "pty-gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "PTY Gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "http://localhost:8800/v1"
+        },
+        {
+          "keys": [
+            "Tab",
+            "Tab",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Saved, not active"
+        },
+        {
+          "wait": "Connection saved."
+        }
+      ],
+      "expect": [
+        "codex",
+        "pty-gateway",
+        "PTY Gateway",
+        "Saved, not active"
+      ]
+    },
+    {
+      "name": "settings-connections-edit",
+      "note": "Edit prefills the saved endpoint and keeps the credential by default while the stable route ID remains visible.",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "wait": "a Add connection"
+        },
+        {
+          "text": "a"
+        },
+        {
+          "wait": "Add custom endpoint"
+        },
+        {
+          "text": "pty-gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "PTY Gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "http://localhost:8800/v1"
+        },
+        {
+          "keys": [
+            "Tab",
+            "Tab",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Saved, not active"
+        },
+        {
+          "wait": "Connection saved."
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "wait": "e Edit"
+        },
+        {
+          "text": "e"
+        },
+        {
+          "wait": "Edit connection"
+        }
+      ],
+      "expect": [
+        "Edit connection",
+        "pty-gateway",
+        "PTY Gateway",
+        "Keep current source",
+        "Save changes"
+      ]
+    },
+    {
+      "name": "settings-connections-remove",
+      "note": "Removal is a separate confirmation with Cancel selected and a history preservation explanation.",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "wait": "a Add connection"
+        },
+        {
+          "text": "a"
+        },
+        {
+          "wait": "Add custom endpoint"
+        },
+        {
+          "text": "pty-gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "PTY Gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "http://localhost:8800/v1"
+        },
+        {
+          "keys": [
+            "Tab",
+            "Tab",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Saved, not active"
+        },
+        {
+          "wait": "Connection saved."
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "wait": "e Edit"
+        },
+        {
+          "text": "x"
+        },
+        {
+          "wait": "Remove connection?"
+        }
+      ],
+      "expect": [
+        "Remove connection?",
+        "pty-gateway",
+        "Chats stay readable.",
+        "Cancel"
+      ]
+    },
+    {
+      "name": "settings-connections-removed",
+      "note": "A saved edit and confirmed removal update the saved list without disturbing the running Host.",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "wait": "a Add connection"
+        },
+        {
+          "text": "a"
+        },
+        {
+          "wait": "Add custom endpoint"
+        },
+        {
+          "text": "pty-gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "PTY Gateway"
+        },
+        {
+          "keys": [
+            "Tab"
+          ]
+        },
+        {
+          "text": "http://localhost:8800/v1"
+        },
+        {
+          "keys": [
+            "Tab",
+            "Tab",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Saved, not active"
+        },
+        {
+          "wait": "Connection saved."
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "wait": "e Edit"
+        },
+        {
+          "text": "e"
+        },
+        {
+          "wait": "Edit connection"
+        },
+        {
+          "text": " Revised"
+        },
+        {
+          "keys": [
+            "Tab",
+            "Tab",
+            "Tab",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "PTY Gateway Revised"
+        },
+        {
+          "wait": "Changes saved."
+        },
+        {
+          "wait": "e Edit"
+        },
+        {
+          "text": "x"
+        },
+        {
+          "wait": "Remove connection?"
+        },
+        {
+          "keys": [
+            "Tab",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Removal saved."
+        }
+      ],
+      "expect": [
+        "codex",
+        "Removal saved."
+      ],
+      "absent": [
+        "pty-gateway"
+      ]
+    },
+    {
       "name": "settings-connections-check",
       "note": "Settings Connections reference after c checks the selected connection: the fixture's connection has no live model list, so its row reads no model list to check, and the bottom edge names the keys",
       "open": "overview",

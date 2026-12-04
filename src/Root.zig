@@ -265,22 +265,22 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     if (!self.input.layer.settingsOpen()) return .{ .session_open = session_open, .wide = self.size.width >= split_at, .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
     const page = &self.settings_page;
     return .{ .session_open = session_open, .settings = .{
-        .reference_open = page.reference_open,
+        .reference_open = page.reference_open and page.connection_editor == null,
         .choice_open = page.hasChoice(),
         .takes_key = if (key) |pressed| page.takesKey(pressed) else false,
         .takes_paste = page.takesPaste(),
-        .upgrade_takes_escape = page.upgradeTakesEscape(),
+        .upgrade_takes_escape = page.upgradeTakesEscape() or page.connection_editor != null,
     } };
 }
 
 fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, routed: ?vxfw.Event) !void {
     switch (effects.page) {
         .keep => {},
-        .close_reference => self.settings_page.reference_open = false,
+        .close_reference => self.settings_page.closeReference(),
         .cancel_choice => self.settings_page.cancelChoice(),
         .reset => {
             self.closePresentations();
-            self.settings_page.reference_open = false;
+            self.settings_page.closeReference();
         },
     }
     if (effects.field != null or effects.focus != null) if (self.session_focus) |owner| {

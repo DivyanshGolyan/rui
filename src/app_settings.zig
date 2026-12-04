@@ -4,6 +4,11 @@ const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
 const connection = @import("connection.zig");
+const ConnectionEditor = @import("ConnectionEditor.zig");
+const connection_projection = @import("connection_settings_rows.zig");
+const connection_edit_job = @import("connection_edit_job.zig");
+const host_settings = @import("host_start.zig");
+const Failure = @import("start_report.zig").Failure;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
@@ -39,6 +44,7 @@ pub const Backend = struct {
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
     ask_connections: ?*const fn (*anyopaque) void = null,
+    edit_connections: ?ConnectionBackend = null,
     /// Asks the Host to read one connection's model list, so the reference can say whether it works.
     check_connection: ?*const fn (*anyopaque, connection.Name) void = null,
     check_of: ?*const fn (*anyopaque, connection.Name) ConnectionCheck = null,
@@ -50,6 +56,15 @@ pub const Backend = struct {
     restart_host: ?*const fn (*anyopaque) void = null,
     restart_of: ?*const fn (*anyopaque) Restart = null,
     seconds: ?*const fn (*anyopaque) u64 = null,
+};
+
+pub const DetailRequest = struct { ticket: u64, target: ConnectionEditor.Target };
+pub const DetailRead = union(enum) { found: ?host_settings.SavedConnectionDetail, failed: connection_edit_job.EditError };
+
+pub const ConnectionBackend = struct {
+    allocator: std.mem.Allocator,
+    detail: *const fn (*anyopaque, DetailRequest) anyerror!void,
+    submit: *const fn (*anyopaque, connection.Name, host_settings.ConnectionChange) anyerror!void,
 };
 
 pub const RestartView = union(enum) { idle, running, done: @import("host_activation.zig").Category };
@@ -70,6 +85,18 @@ reference_open: bool = false,
 reference: Reference = .keys,
 connection_rows: connections_panel.Rows = .{},
 connection_facts: ?ConnectionsSnapshot = null,
+saved_connections: ?host_settings.SavedConnections = null,
+connection_notice: ?[]const u8 = null,
+connection_list_unreadable: bool = false,
+connection_dirty: bool = false,
+connection_editor: ?*ConnectionEditor = null,
+connection_editor_cancelled: bool = false,
+connection_edit_pending: bool = false,
+connection_detail_ticket: u64 = 0,
+connection_detail_pending: ?u64 = null,
+connection_toolbar: Panel = .{},
+drawn_connection_actions: []const EditorAction = &.{},
+drawn_saved: [connection_projection.max_rows]?host_settings.SavedConnection = @splat(null),
 /// What the last draw showed beside each connection, so a tick redraws only when a check moves.
 shown_notes: [connection.max_served]Note = @splat(.{}),
 shown_restart: RestartView = .idle,
@@ -102,6 +129,7 @@ fn startupModelOpen(self: *const Self) bool {
 
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
+    if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
     return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
 }
 
@@ -116,9 +144,12 @@ pub fn cancelChoice(self: *Self) void {
 fn cancelEdit(self: *Self) void {
     self.panel.closeChoice();
     self.model_choice.cancel();
+    self.closeConnectionEditor();
+    self.connection_detail_pending = null;
 }
 
 pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
+    if (self.connection_editor != null) return true;
     if (@import("keypress.zig").named(key)) |name| {
         if (self.reference_open and (name == .page_up or name == .page_down)) return true;
         if (@import("app_input.zig").keys.get(name) != null) return true;
@@ -126,7 +157,28 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
     return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
 }
 
-const ConnectionKey = enum { check, up, down, restart };
+const ConnectionKey = enum { check, up, down, restart, add, edit, remove };
+const EditorAction = enum {
+    add,
+    edit,
+    remove,
+
+    fn key(self: EditorAction) ConnectionKey {
+        return switch (self) {
+            .add => .add,
+            .edit => .edit,
+            .remove => .remove,
+        };
+    }
+
+    fn label(self: EditorAction) []const u8 {
+        return switch (self) {
+            .add => "a Add connection",
+            .edit => "e Edit",
+            .remove => "x Remove",
+        };
+    }
+};
 
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
@@ -135,11 +187,21 @@ fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (key.matches('u', .{})) return .up;
     if (key.matches('d', .{})) return .down;
     if (key.matches('r', .{})) return .restart;
+    for (self.connection_toolbar.targets) |target| {
+        if (target.index >= self.drawn_connection_actions.len) continue;
+        const action = self.drawn_connection_actions[target.index];
+        const shortcut: u21 = switch (action) {
+            .add => 'a',
+            .edit => 'e',
+            .remove => 'x',
+        };
+        if (key.matches(shortcut, .{})) return action.key();
+    }
     return null;
 }
 
 pub fn takesPaste(self: *const Self) bool {
-    return self.model_choice.active;
+    return self.model_choice.active or self.connection_editor != null;
 }
 
 pub fn upgradeTakesEscape(self: *const Self) bool {
@@ -282,6 +344,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         self.reference = if (row == .keys) .keys else .connections;
         self.connection_facts = null;
         if (row == .connections) {
+            self.drawn_connection_actions = &.{};
             self.readConnections();
             self.refreshStep(.{ .opened = self.clock() });
         }
@@ -479,6 +542,140 @@ fn poll(self: *Self) !void {
     self.saving_row = null;
 }
 
+pub fn closeReference(self: *Self) void {
+    self.reference_open = false;
+    self.connection_detail_pending = null;
+    self.closeConnectionEditor();
+}
+
+fn sameSavedConnections(a: *const host_settings.SavedConnections, b: *const host_settings.SavedConnections, loaded: []const protocol.ConnectionFact) bool {
+    if (a.slice().len != b.slice().len) return false;
+    for (a.slice(), b.slice()) |left, right| {
+        if (!left.name.eql(right.name) or !std.mem.eql(u8, &left.revision, &right.revision)) return false;
+    }
+    for (loaded) |fact| if (a.isRetired(fact.name) != b.isRetired(fact.name)) return false;
+    return true;
+}
+
+pub fn showSavedConnections(self: *Self, saved: ?host_settings.SavedConnections) void {
+    const loaded = if (self.connection_facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const changed = if (saved) |*next| if (self.saved_connections) |*prior| !sameSavedConnections(next, prior, loaded) else true else self.saved_connections != null;
+    if (changed or self.connection_list_unreadable != (saved == null)) self.connection_dirty = true;
+    self.saved_connections = saved;
+    self.connection_list_unreadable = saved == null;
+}
+
+pub fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) void {
+    if (self.connection_detail_pending != request.ticket) return;
+    self.connection_detail_pending = null;
+    self.connection_dirty = true;
+    switch (result) {
+        .failed => self.connection_notice = "Could not read the connection.",
+        .found => |maybe| {
+            const detail = maybe orelse {
+                self.connection_notice = "Connection was removed. Refreshing list.";
+                return;
+            };
+            if (detail.credential == .sign_in or !std.mem.eql(u8, &detail.revision, &request.target.revision)) {
+                self.connection_notice = "Connection changed. Reopen it to edit.";
+                return;
+            }
+            const base_url = @FieldType(@FieldType(ConnectionEditor.Screen, "edit"), "base_url").from(detail.base_url) catch {
+                self.connection_notice = "Could not open the saved base URL.";
+                return;
+            };
+            self.openConnectionEditor(.{ .edit = .{ .target = request.target, .base_url = base_url } });
+        },
+    }
+}
+
+pub fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
+    self.connection_edit_pending = false;
+    self.connection_dirty = true;
+    self.connection_notice = switch (result) {
+        .answered => |answer| switch (answer) {
+            .committed => switch (kind) {
+                .add => "Connection saved. Restart to load it.",
+                .edit => "Changes saved. Restart to apply them.",
+                .remove => "Removal saved. Chats stay readable.",
+            },
+            .unchanged => "No changes to save.",
+            .conflict => if (kind == .add) "That route ID is already in use." else "Connection changed. Reopen it to edit.",
+            .reserved => "That route ID is reserved.",
+            .failed => "Could not save. Key cleanup also failed.",
+            .unconfirmed => "Save could not be confirmed. Review settings.",
+        },
+        .failed => "Could not save the connection.",
+        .unconfirmed => "Save could not be confirmed. Review settings.",
+    };
+    const form = self.connection_editor orelse return;
+    const refusal: ?Failure = switch (result) {
+        .failed => |failure| if (failure.refusal) |refusal| refusal else .init(.settings_invalid, if (failure.cause == error.InvalidApiKey) "API key must be nonempty visible ASCII within the Host's key limit." else self.connection_notice.?),
+        .answered => |answer| if (kind == .add and (answer == .conflict or answer == .reserved)) .init(.settings_invalid, self.connection_notice.?) else null,
+        .unconfirmed => null,
+    };
+    if (refusal) |failure| form.reject(failure) else self.closeConnectionEditor();
+}
+
+fn openConnectionEditor(self: *Self, screen: ConnectionEditor.Screen) void {
+    const backend = self.backend.?;
+    const edit = backend.edit_connections.?;
+    const caps = backend.caps(backend.context);
+    std.debug.assert(self.connection_editor == null);
+    self.connection_editor = ConnectionEditor.create(edit.allocator, screen, .{
+        .context = self,
+        .submit = submitConnection,
+        .cancel = cancelConnection,
+    }, .{ .style = keys_panel.panel(caps).style, .unicode = caps.unicode }) catch {
+        self.connection_notice = "Could not open the connection editor.";
+        return;
+    };
+    self.connection_notice = null;
+}
+
+pub fn closeConnectionEditor(self: *Self) void {
+    if (self.connection_editor) |editor| editor.destroy(self.backend.?.edit_connections.?.allocator);
+    self.connection_editor = null;
+    self.connection_editor_cancelled = false;
+}
+
+fn submitConnection(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const backend = self.backend.?;
+    try backend.edit_connections.?.submit(backend.context, name, change);
+    self.connection_edit_pending = true;
+}
+
+fn cancelConnection(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.connection_editor_cancelled = true;
+}
+
+fn editorAction(self: *Self, action: EditorAction) void {
+    const backend = self.backend orelse return;
+    const edit = backend.edit_connections orelse return;
+    if (self.connection_edit_pending or self.connection_detail_pending != null) return;
+    if (action == .add) return self.openConnectionEditor(.add);
+    if (self.reference_list.selected >= self.drawn_saved.len) return;
+    const saved = self.drawn_saved[self.reference_list.selected] orelse return;
+    if (saved.credential == .sign_in) return;
+    const target: ConnectionEditor.Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
+    if (action == .remove) return self.openConnectionEditor(.{ .remove = target });
+    self.connection_detail_ticket +%= 1;
+    const request: DetailRequest = .{ .ticket = self.connection_detail_ticket, .target = target };
+    edit.detail(backend.context, request) catch {
+        self.connection_notice = "Could not open the connection editor.";
+        return;
+    };
+    self.connection_detail_pending = request.ticket;
+    self.connection_notice = null;
+}
+
+fn clickEditorAction(raw: *anyopaque, _: *vxfw.EventContext, at: usize) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.editorAction(self.drawn_connection_actions[at]);
+}
+
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.model_choice.active and !self.model_choice.validate()) {
@@ -486,6 +683,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (input == .tick) {
+        if (self.connection_dirty) {
+            self.connection_dirty = false;
+            if (self.reference_open and self.reference == .connections) ctx.redraw = true;
+        }
         const was_saving = self.saving_row != null;
         try self.poll();
         if (was_saving) ctx.redraw = true;
@@ -505,6 +706,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         }
         return;
     }
+    if (self.connection_editor) |editor| {
+        editor.widget().handleEvent(ctx, input) catch {
+            editor.reject(.init(.settings_invalid, "Could not queue the connection save. Try again."));
+            return ctx.consumeAndRedraw();
+        };
+        if (self.connection_editor_cancelled) self.closeConnectionEditor();
+        return;
+    }
     if (self.reference_open) {
         if (input == .key_press) if (self.connectionKey(input.key_press)) |pressed| {
             switch (pressed) {
@@ -512,9 +721,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 .up => self.askMove(.up),
                 .down => self.askMove(.down),
                 .restart => self.askRestart(),
+                .add => self.editorAction(.add),
+                .edit => self.editorAction(.edit),
+                .remove => self.editorAction(.remove),
             }
             return ctx.consumeAndRedraw();
         };
+        if (input == .mouse and self.reference == .connections and self.backend != null and self.backend.?.edit_connections != null) return;
         return self.reference_list.widget().handleEvent(ctx, input);
     }
     self.bind();
@@ -528,28 +741,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.reference_open) {
-        const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
-        const keys = keys_panel.panel(caps);
-        const next: Panel.KeyList = if (self.reference != .connections) keys else if (self.connection_facts) |snapshot| .{
-            .fields = self.connection_rows.withHost(self.connection_rows.build(snapshot.facts.slice(), self.readNotes(snapshot.facts.slice(), &self.shown_notes), snapshot.now, caps.unicode), self.hostLine(), caps.unicode),
-            .blocks = self.connection_rows.blocks(),
-            .single_column = true,
-            .style = keys.style,
-            .strong = keys.strong,
-        } else .{
-            .fields = self.connection_rows.withHost(self.connection_rows.placeholder(&unavailable_rows), self.hostLine(), caps.unicode),
-            .blocks = self.connection_rows.blocks(),
-            .single_column = true,
-            .style = keys.style,
-            .strong = keys.strong,
-        };
-        self.shown_restart = self.restartView();
-        self.reference_list.present(next);
-        var surface = try self.reference_list.widget().draw(ctx);
+    if (self.connection_editor) |editor| {
+        var surface = try editor.widget().draw(ctx);
         surface.widget = self.widget();
         return surface;
     }
+    if (self.reference_open) return self.drawReference(ctx);
     self.bind();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
@@ -561,6 +758,69 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
     return .{ .widget = self.widget(), .size = surface.size, .buffer = &.{}, .children = children, .cursor = surface.cursor };
+}
+
+fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
+    const keys = keys_panel.panel(caps);
+    if (self.reference != .connections) {
+        self.reference_list.present(keys);
+        var surface = try self.reference_list.widget().draw(ctx);
+        surface.widget = self.widget();
+        return surface;
+    }
+    const loaded = if (self.connection_facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const saved = if (self.saved_connections) |*snapshot| snapshot else null;
+    var entries: [connection_projection.max_rows]connection_projection.Row = undefined;
+    const list = connection_projection.join(&entries, saved, loaded);
+    self.drawn_saved = @splat(null);
+    for (list, 0..) |row, index| if (row.saved) |item| {
+        self.drawn_saved[index] = item.*;
+    };
+    const fields = if (list.len != 0 or self.connection_facts != null or self.saved_connections != null)
+        self.connection_rows.build(list, self.readNotes(loaded, &self.shown_notes), if (self.connection_facts) |snapshot| snapshot.now else self.clock(), caps.unicode)
+    else
+        self.connection_rows.placeholder(&unavailable_rows);
+    self.shown_restart = self.restartView();
+    self.reference_list.present(.{
+        .fields = self.connection_rows.withHost(fields, self.hostLine(), caps.unicode),
+        .blocks = self.connection_rows.blocks(),
+        .single_column = true,
+        .style = keys.style,
+        .strong = keys.strong,
+    });
+    if (self.backend == null or self.backend.?.edit_connections == null) {
+        var surface = try self.reference_list.widget().draw(ctx);
+        surface.widget = self.widget();
+        return surface;
+    }
+    const size = ctx.max.size();
+    const notice = if (self.connection_detail_pending != null) "Reading saved connection..." else if (self.connection_edit_pending) "Saving to Host settings..." else self.connection_notice orelse if (self.connection_list_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    const toolbar_height: u16 = @min(size.height, 1 + @as(u16, @intFromBool(notice != null)));
+    const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
+    self.drawn_connection_actions = if (self.connection_detail_pending != null or self.connection_edit_pending)
+        &.{}
+    else if (self.reference_list.selected < list.len and list[self.reference_list.selected].saved != null and list[self.reference_list.selected].saved.?.credential != .sign_in)
+        &.{ .add, .edit, .remove }
+    else
+        &.{.add};
+    const actions = try ctx.arena.alloc([]const u8, self.drawn_connection_actions.len);
+    for (self.drawn_connection_actions, actions) |action, *label| label.* = action.label();
+    self.connection_toolbar.present(.{
+        .title = notice orelse "",
+        .show_title = notice != null,
+        .top_rule = false,
+        .actions = actions,
+        .on_activate = clickEditorAction,
+        .userdata = self,
+        .style = keys.style,
+        .unicode = caps.unicode,
+    });
+    const toolbar = try self.connection_toolbar.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = toolbar_height }));
+    const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
+    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = toolbar };
+    children[1] = .{ .origin = .{ .row = toolbar_height, .col = 0 }, .surface = content };
+    return .{ .widget = self.widget(), .size = size, .buffer = &.{}, .children = children };
 }
 
 const Fixture = struct {
@@ -589,6 +849,8 @@ const Fixture = struct {
     move_shown: ?connections_panel.Moved = null,
     restarts: usize = 0,
     restart_shown: Restart = .{},
+    requested_detail: ?DetailRequest = null,
+    removed: ?struct { name: connection.Name, revision: host_settings.SavedRevision } = null,
     clock: u64 = 0,
     last_edit: ?preferences.Edit = null,
     model_menu: ?*const picker.Menu = null,
@@ -598,6 +860,15 @@ const Fixture = struct {
 
     fn backend(self: *Fixture) Backend {
         return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .moved_of = movedOf, .restart_host = restartHost, .restart_of = restartOf, .seconds = seconds };
+    }
+    fn requestDetail(raw: *anyopaque, request: DetailRequest) !void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.requested_detail = request;
+    }
+    fn removeConnection(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        if (change != .remove) return error.UnexpectedConnectionEdit;
+        self.removed = .{ .name = name, .revision = change.remove };
     }
     fn connections(raw: *anyopaque) ?ConnectionsSnapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1680,4 +1951,45 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
         try std.testing.expect(page.reference_open);
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
     }
+}
+
+test "Connections Settings actions use the drawn saved revision across a refreshed list" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    const frame: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+    var page: Self = .{ .backend = backend };
+    defer page.closeReference();
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    const saved: host_settings.SavedConnection = .{ .name = connection.Name.parse("edge").?, .label = try .from("Gateway"), .revision = @splat(42), .credential = .keyless };
+    var snapshot: host_settings.SavedConnections = .{ .len = 1 };
+    snapshot.entries[0] = saved;
+    page.showSavedConnections(snapshot);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, 'e');
+    const request = fixture.requested_detail.?;
+    try std.testing.expectEqualDeep(saved.revision, request.target.revision);
+    // Leaving the reference cancels which detail may open a form, even if its read has completed.
+    page.closeReference();
+    page.connectionDetail(request, .{ .found = .{ .name = saved.name, .label = saved.label.slice(), .base_url = "http://localhost:8700/v1", .revision = saved.revision, .credential = .keyless } });
+    try std.testing.expectEqual(null, page.connection_editor);
+
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, 'x');
+    try std.testing.expectEqual(null, fixture.removed);
+    snapshot.entries[0].revision = @splat(43);
+    page.showSavedConnections(snapshot);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.tab);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualDeep(saved.revision, fixture.removed.?.revision);
+    try std.testing.expect(fixture.removed.?.name.eql(saved.name));
 }
