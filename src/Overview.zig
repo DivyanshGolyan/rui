@@ -750,8 +750,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
         },
         .open_settings => try self.root.openSettings(ctx),
         .choose_startup_model => |provider| {
-            try self.root.openSettings(ctx);
-            self.root.settings_page.openStartupModel(provider);
+            try self.root.openStartupModel(ctx, provider);
             askModels(self);
         },
         .focus_chat => try self.root.focusChat(ctx),
