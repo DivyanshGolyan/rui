@@ -36,7 +36,7 @@ pub const Checks = struct {
     preset: PresetCheck,
     host_field: connection.HostField,
 };
-const Kind = enum { text, path, url, count, flag, choice, secret, named, providers, presets, arguments };
+const Kind = enum { text, path, url, count, flag, choice, secret, named, providers, presets, text_list };
 
 pub fn Text(comptime capacity: usize) type {
     return struct {
@@ -198,6 +198,7 @@ pub const Settings = struct {
     execution: Execution = .{},
     presets: Presets = .{},
     connections: connection.Connections = .{},
+    retired_connections: RetiredConnections = .{},
     pub const doc = .{
         .store = "Where the Host keeps canonical facts. One Adapter.",
         .providers = "The providers served, exactly the listed set when present.",
@@ -208,6 +209,7 @@ pub const Settings = struct {
         .execution = "How Turns run.",
         .presets = "Named creation specs held only by this Host.",
         .connections = "Key connections this Host serves, each by its name.",
+        .retired_connections = "Removed connection names reserved from reuse.",
     };
     pub fn wipe(self: *Settings) void {
         wipeValue(Settings, self);
@@ -308,25 +310,43 @@ pub const McpStdio = struct {
     };
 };
 
-const Arguments = struct {
-    pub const kind: Kind = .arguments;
-    pub const max = 32;
-    pub const max_bytes = 2048;
-    entries: [][]u8 = &.{},
-    allocator: ?std.mem.Allocator = null,
+const Arguments = TextList(32, 2048, "argument", "--flag", false);
+const RetiredConnections = TextList(256, connection.max_name_bytes, "retired connection name", "retired-route", true);
 
-    fn deinit(self: *Arguments) void {
-        if (self.allocator) |gpa| {
-            for (self.entries) |entry| secret_value.wipeAndFree(gpa, entry, .of(u8), @returnAddress());
-            gpa.free(self.entries);
+fn TextList(comptime capacity: usize, comptime byte_limit: usize, comptime item_description: []const u8, comptime sample: []const u8, comptime names: bool) type {
+    return struct {
+        pub const kind: Kind = .text_list;
+        pub const max = capacity;
+        pub const max_bytes = byte_limit;
+        const description = item_description;
+        const sample_json = "[\"" ++ sample ++ "\"]";
+        entries: [][]u8 = &.{},
+        allocator: ?std.mem.Allocator = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.allocator) |gpa| {
+                for (self.entries) |entry| secret_value.wipeAndFree(gpa, entry, .of(u8), @returnAddress());
+                gpa.free(self.entries);
+            }
+            self.* = .{};
         }
-        self.* = .{};
-    }
 
-    fn valid(text: []const u8) bool {
-        return text.len <= max_bytes and std.unicode.utf8ValidateSlice(text) and std.mem.indexOfScalar(u8, text, 0) == null;
-    }
-};
+        pub fn contains(self: *const @This(), name: []const u8) bool {
+            for (self.entries) |entry| if (std.mem.eql(u8, entry, name)) return true;
+            return false;
+        }
+
+        fn checkItem(text: []const u8, previous: []const []u8) ?[]const u8 {
+            if (names) {
+                if (connection.Name.parse(text) == null) return "invalid retired connection name";
+                for (previous) |entry| if (std.mem.eql(u8, entry, text)) return "duplicate retired connection name";
+            } else if (text.len > max_bytes or !std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) {
+                return "arguments must be bounded UTF-8 without NUL";
+            }
+            return null;
+        }
+    };
+}
 pub const Interface = struct {
     dir: PathKind(max_runtime_dir_bytes, .interface) = .{ .anchored = true },
     lifetime: Choice(Lifetime, .detached) = .{},
@@ -388,7 +408,7 @@ fn composedBound(comptime T: type) usize {
         .named => 2 + T.max * (quotedBound(max_mcp_name_bytes) + 2 + composedBound(T.Child)),
         .providers => composedBound(T.Table),
         .presets => 2 + preset_value.max_presets * (quotedBound(preset_value.max_preset_name_bytes) + 2 + 6 * max_document_bytes),
-        .arguments => 2 + T.max * (1 + quotedBound(T.max_bytes)),
+        .text_list => 2 + T.max * (1 + quotedBound(T.max_bytes)),
     };
     return switch (@typeInfo(T)) {
         .@"struct" => |info| blk: {
@@ -652,12 +672,12 @@ fn leafFor(comptime T: type, comptime value: T, comptime pattern: []const u8, co
             row.sample_json = "{\"workspace\":\"/tmp/host-settings\",\"connection\":\"" ++ @tagName(std.enums.values(provider_name.Provider)[0]) ++ "\",\"model\":\"sample-model\",\"effort\":null,\"compactAt\":1000,\"tools\":[\"bash\"],\"permissionMode\":\"ask\"}";
             row.sample_text = row.sample_json;
         },
-        .arguments => {
+        .text_list => {
             row.json_schema.type = .array;
             row.json_schema.max_items = T.max;
             row.json_schema.item_max_bytes = T.max_bytes;
             row.default = "[]";
-            row.sample_json = "[\"--flag\"]";
+            row.sample_json = T.sample_json;
             row.sample_text = row.sample_json;
         },
         .named, .providers => @compileError("set is not an atomic leaf"),
@@ -868,6 +888,7 @@ fn applyBounded(settings: *Settings, gpa: std.mem.Allocator, document: []const u
     errdefer settings.wipe();
     const value = try parseJson(&read, document, "");
     try readValue(Settings, settings, value, "", &read);
+    try checkRetiredConnections(settings, failure);
 }
 fn string(value: std.json.Value, at: []const u8, read: *const Read) Error![]const u8 {
     return if (value == .string) value.string else refuse(read.failure, at, "must be text");
@@ -1032,19 +1053,19 @@ fn readKind(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, r
             }
         },
         .presets => try readPresets(dest, value, at, read),
-        .arguments => try readArguments(dest, value, at, read),
+        .text_list => try readTextList(T, dest, value, at, read),
     }
 }
 
-fn readArguments(dest: *Arguments, value: std.json.Value, at: []const u8, read: *const Read) Error!void {
-    if (value != .array) return refuse(read.failure, at, "must be an array of arguments");
-    if (value.array.items.len > Arguments.max) return refuse(read.failure, at, "too many arguments");
-    var next: Arguments = .{ .entries = try read.gpa.alloc([]u8, value.array.items.len), .allocator = read.gpa };
+fn readTextList(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, read: *const Read) Error!void {
+    if (value != .array) return refuse(read.failure, at, "must be an array of " ++ T.description ++ "s");
+    if (value.array.items.len > T.max) return refuse(read.failure, at, "too many " ++ T.description ++ "s");
+    var next: T = .{ .entries = try read.gpa.alloc([]u8, value.array.items.len), .allocator = read.gpa };
     @memset(next.entries, &.{});
     errdefer next.deinit();
-    for (next.entries, value.array.items) |*entry, raw| {
+    for (next.entries, value.array.items, 0..) |*entry, raw, index| {
         const text = try string(raw, at, read);
-        if (!Arguments.valid(text)) return refuse(read.failure, at, "arguments must be bounded UTF-8 without NUL");
+        if (T.checkItem(text, next.entries[0..index])) |reason| return refuse(read.failure, at, reason);
         entry.* = try read.gpa.dupe(u8, text);
     }
     dest.deinit();
@@ -1268,7 +1289,7 @@ fn wipeValue(comptime T: type, value: *T) void {
     if (comptime isKind(T)) {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
-            .arguments => value.deinit(),
+            .text_list => value.deinit(),
             .named => for (&value.values) |*entry| wipeValue(T.Child, entry),
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
@@ -1295,7 +1316,7 @@ fn dispose(comptime T: type, value: *T) void {
     if (comptime isKind(T)) {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
-            .presets, .arguments => value.deinit(),
+            .presets, .text_list => value.deinit(),
             .named => for (&value.values) |*entry| dispose(T.Child, entry),
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
@@ -1392,6 +1413,21 @@ fn unservedConnection(failure: *start_report.Failure, name: []const u8, field: [
     return refuse(failure, at, why);
 }
 
+pub fn checkRetiredConnections(settings: *const Settings, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    for (settings.connections.entries) |*entry| {
+        const name = entry.value.name.slice();
+        if (settings.retired_connections.contains(name)) return unservedConnection(failure, name, "name", "connection name is retired");
+    }
+}
+
+pub fn checkServedConnections(settings: *const Settings, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    try checkRetiredConnections(settings, failure);
+    if (settings.connections.unserved()) |found| return unservedConnection(failure, found.name, found.field, found.why);
+    for (settings.connections.entries) |*entry| {
+        if (signInRefusal(settings, &entry.value)) |found| return unservedConnection(failure, entry.value.name.slice(), found.field, found.why);
+    }
+}
+
 pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{SettingsInvalid}!Prepared {
     try validateShape(Settings, settings, "", failure);
     if (!settings.interface.dir.anchored and (settings.interface.dir.slice().len == 0 or std.mem.eql(u8, settings.interface.dir.slice(), "/"))) return refuse(failure, "interface.dir", "must be anchored to a non-root interface directory");
@@ -1428,10 +1464,7 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
             }
         }
     }
-    if (settings.connections.unserved()) |found| return unservedConnection(failure, found.name, found.field, found.why);
-    for (settings.connections.entries) |*entry| {
-        if (signInRefusal(settings, &entry.value)) |found| return unservedConnection(failure, entry.value.name.slice(), found.field, found.why);
-    }
+    try checkServedConnections(settings, failure);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
         var buffer: [max_leaf_path_bytes]u8 = undefined;
         if (server.stdio) |*stdio| {
@@ -1518,7 +1551,7 @@ fn writeValue(comptime T: type, value: *const T, out: *std.Io.Writer) std.Io.Wri
                 }
                 try out.writeByte('}');
             },
-            .arguments => try std.json.Stringify.value(value.entries, .{}, out),
+            .text_list => try std.json.Stringify.value(value.entries, .{}, out),
             .presets => {
                 try out.writeByte('{');
                 for (value.specs, 0..) |preset, i| {
@@ -1613,7 +1646,7 @@ fn expectSame(comptime T: type, a: *const T, b: *const T) !void {
                 try std.testing.expectEqualStrings(a.slice(), b.slice());
             },
             .url => try std.testing.expectEqualStrings(a.slice(), b.slice()),
-            .arguments => {
+            .text_list => {
                 try std.testing.expectEqual(a.entries.len, b.entries.len);
                 for (a.entries, b.entries) |av, bv| try std.testing.expectEqualStrings(av, bv);
             },
@@ -1801,9 +1834,11 @@ fn validateShape(comptime T: type, value: *const T, at: []const u8, failure: *st
             },
             .count => if (value.value < T.min or value.value > T.max) return refuse(failure, at, "integer is outside its bounds"),
             .flag, .choice => {},
-            .arguments => {
-                if (value.entries.len > T.max) return refuse(failure, at, "too many arguments");
-                for (value.entries) |entry| if (!T.valid(entry)) return refuse(failure, at, "arguments must be bounded UTF-8 without NUL");
+            .text_list => {
+                if (value.entries.len > T.max) return refuse(failure, at, "too many " ++ T.description ++ "s");
+                for (value.entries, 0..) |entry, index| {
+                    if (T.checkItem(entry, value.entries[0..index])) |reason| return refuse(failure, at, reason);
+                }
             },
             .secret => {
                 switch (value.source) {

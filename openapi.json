@@ -6030,6 +6030,16 @@
             },
             "format": "connection-list",
             "description": "Key connections this Host serves, each by its name."
+          },
+          "retiredConnections": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "string",
+              "maxLength": 16,
+              "x-maxBytes": 16
+            },
+            "description": "Removed connection names reserved from reuse."
           }
         },
         "additionalProperties": false,
