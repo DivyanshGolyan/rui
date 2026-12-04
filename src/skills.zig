@@ -958,7 +958,7 @@ test "skills discovery reads no sibling resources and runs no script" {
     defer catalog.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), catalog.entries.len);
     try std.testing.expectEqualStrings("siblings stay unread", catalog.entries[0].description);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".agents/skills/demo/ran", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".agents/skills/demo/scripts/ran", .{}));
 }
 
 test "skills catalog diff JSON and instruction rendering retain only changed metadata" {
