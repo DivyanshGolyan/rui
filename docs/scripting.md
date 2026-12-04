@@ -189,6 +189,17 @@ Ordinary Bash stdout and stderr are captured for the final result.
 Use `--archived` for archived Sessions or `--include-archived` for both.
 `--all` still selects every Workspace.
 
+To find Sessions created by the current Session, including standalone Sessions and archived Sessions:
+
+```sh
+rui session list --store "$RUI_STORE" --all --include-archived |
+  jq --arg creator "$RUI_ADDRESS" '.sessions[] | select(.creator == $creator) | {reference, creator, parent, archive_state, work}'
+```
+
+`rui session list` collects all pages before printing its JSON value.
+`creator` records which Session created the listed Session; `parent` identifies lifecycle attachment and is null for a standalone Session.
+Check the returned work and archive state before acting on a Session.
+
 To watch many Sessions:
 
 1. List once and keep the reply's `since`.
