@@ -36,15 +36,15 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-## libvaxis 0.6.0 (commit 3fb9abb34571ccbc68555cf2d6d1afa7c3ea10de)
+## libvaxis 0.6.0 (commit 312d15e8483f9b96cc3b4cfd5f2a2d313b4f1b05)
 
 The alternate-screen conversation frontend uses libvaxis for cell drawing and
 terminal-sequence parsing. Rui retains terminal entry and restoration custody.
 The pinned fork provides bounded OSC 5522 clipboard frames, the capability probe,
 and paste mode restoration.
 
-- Source: `https://github.com/DivyanshGolyan/libvaxis` at `3fb9abb34571ccbc68555cf2d6d1afa7c3ea10de`
-- Zig package content hash: `vaxis-0.6.0-BWNV_BCREAA9DnqDA3hbGn1qPKBX02MftfiF2WleOfYQ`
+- Source: `https://github.com/DivyanshGolyan/libvaxis` at `312d15e8483f9b96cc3b4cfd5f2a2d313b4f1b05`
+- Zig package content hash: `vaxis-0.6.0-BWNV_JfbEAAnfr4kIISJX1x4BhmQp43YoEuYXpJR2MCc`
 - License: MIT, reproduced in the source distribution's `LICENSE` file
 
 Copyright (c) 2023 Tim Culverhouse
