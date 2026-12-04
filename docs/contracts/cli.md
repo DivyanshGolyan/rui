@@ -18,6 +18,16 @@ Sessions should use Message delivery and end their turn rather than hold a Bash 
 `request` means a submitted caller command, not a provider model request.
 A keyed result read never streams private provider items.
 
+#### Search Session history
+
+`rui session search QUERY` reads public Activity across the selected SQLite Store, including archived Sessions and every Workspace.
+It searches a person's Messages, assistant messages, and tool call names and descriptions.
+`--kind user|assistant|call` limits results to one kind, and `--limit N` sets the page size from 1 to 16.
+`--json` writes one search page with exact Activity addresses and the continuation cursor.
+Pass that cursor as `rui session search --cursor TOKEN --json` to continue the same query and filters.
+The command uses the running Host and does not admit work or start a Host.
+The [inspection contract](inspection.md#search-session-history) defines search scope, word matching, and page statuses.
+
 #### Configuration and input
 
 Addressed configuration does not probe existence, inherit the configuring agent's settings or apply creation defaults to an existing peer.

@@ -113,6 +113,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../testing.zig"),
         @embedFile("../column_rules.zig"),
         @embedFile("../command_replay.zig"),
+        @embedFile("../corpus_schema.zig"),
         @embedFile("../page_slots.zig"),
         @embedFile("../pass_plan.zig"),
         @embedFile("../queue.zig"),

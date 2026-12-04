@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Rui Host",
-    "version": "43",
+    "version": "44",
     "description": "The Rui Host's local protocol: HTTP/1.1 over the Unix socket of a running Host, one POST per request, generated from the Host's own wire types.\n\nRequest bodies list their fields in the order this document lists them; the Host refuses another order. Numbers that may exceed 2^53 travel as decimal strings. String bounds are in UTF-8 bytes (`x-rui-max-bytes`)."
   },
   "paths": {
@@ -1151,6 +1151,52 @@
         }
       }
     },
+    "/v1/session-search": {
+      "post": {
+        "operationId": "sessionSearch",
+        "summary": "Search public Session Activity, or continue from an opaque cursor.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionSearchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSearchReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/public-parts": {
       "post": {
         "operationId": "publicParts",
@@ -1578,7 +1624,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "action_background_reply"
@@ -1627,7 +1673,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "action_background_reply"
@@ -1691,7 +1737,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "action_background_reply"
@@ -1750,7 +1796,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "action_background"
@@ -1819,7 +1865,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "action_publish"
@@ -1859,7 +1905,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "action_stop_reply"
@@ -1908,7 +1954,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "action_stop_reply"
@@ -1962,7 +2008,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "action_stop_reply"
@@ -2021,7 +2067,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "action_stop"
@@ -2059,7 +2105,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "activity_content"
@@ -3287,7 +3333,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "activity_page"
@@ -3358,7 +3404,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "activity_page"
@@ -3386,7 +3432,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "activity_page"
@@ -3585,7 +3631,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "activity_search"
@@ -3619,7 +3665,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "activity_search"
@@ -4095,7 +4141,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "configuration_reply"
@@ -4157,7 +4203,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4221,7 +4267,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4366,7 +4412,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4438,7 +4484,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "configuration_reply"
@@ -4581,7 +4627,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "configure"
@@ -4758,7 +4804,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "type": "string",
@@ -4869,7 +4915,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "host_info"
@@ -4950,7 +4996,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "host_info"
@@ -4972,7 +5018,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "host_pause_reply"
@@ -4992,7 +5038,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "host_pause"
@@ -6051,7 +6097,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "host_stop_reply"
@@ -6071,7 +6117,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "host_stop_reply"
@@ -6099,7 +6145,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "host_stop"
@@ -6121,7 +6167,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "host_stop"
@@ -6239,7 +6285,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_report"
@@ -6349,7 +6395,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_report"
@@ -6455,7 +6501,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_report"
@@ -6508,7 +6554,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_report"
@@ -6557,7 +6603,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "inspect_session"
@@ -6597,7 +6643,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "inspect_session"
@@ -6629,7 +6675,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "inspect_session"
@@ -6677,7 +6723,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_list"
@@ -6731,7 +6777,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_list"
@@ -6787,7 +6833,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_list"
@@ -6828,7 +6874,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_list"
@@ -6906,7 +6952,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "list_sessions"
@@ -6969,7 +7015,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "list_sessions"
@@ -7029,7 +7075,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "message_reply"
@@ -7258,7 +7304,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "message_reply"
@@ -7335,7 +7381,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "message_reply"
@@ -7493,7 +7539,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "message_reply"
@@ -7654,7 +7700,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "message_reply"
@@ -7819,7 +7865,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "message"
@@ -7877,7 +7923,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "message"
@@ -7928,7 +7974,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "model_interruption_reply"
@@ -7990,7 +8036,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "model_interruption_reply"
@@ -8046,7 +8092,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "model_interruption_reply"
@@ -8116,7 +8162,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "model_interruption"
@@ -8224,7 +8270,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "model_list"
@@ -8247,7 +8293,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "model_refresh"
@@ -8309,7 +8355,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "model_list"
@@ -8331,7 +8377,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "model_list"
@@ -8363,7 +8409,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "model_list"
@@ -8435,7 +8481,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -8478,7 +8524,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -8660,7 +8706,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -8775,7 +8821,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -8911,7 +8957,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9051,7 +9097,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9179,7 +9225,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9328,7 +9374,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9481,7 +9527,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9587,7 +9633,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9730,7 +9776,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -9877,7 +9923,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10004,7 +10050,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10135,7 +10181,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10262,7 +10308,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10393,7 +10439,7 @@
                 "type": "object",
                 "properties": {
                   "version": {
-                    "const": "43"
+                    "const": "44"
                   },
                   "type": {
                     "const": "command_observation"
@@ -10467,7 +10513,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -10713,7 +10759,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -10919,7 +10965,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -11129,7 +11175,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -11335,7 +11381,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -11507,7 +11553,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -11765,7 +11811,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -12003,7 +12049,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -12175,7 +12221,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "command_observation"
@@ -12209,7 +12255,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "observe_command"
@@ -12387,7 +12433,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "permission_decision_reply"
@@ -12444,7 +12490,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "permission_decision_reply"
@@ -12495,7 +12541,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "permission_decision_reply"
@@ -12560,7 +12606,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "permission_decision"
@@ -12712,7 +12758,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "public_part_content"
@@ -12755,7 +12801,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "public_parts"
@@ -12788,7 +12834,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "public_parts"
@@ -12855,7 +12901,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "read_action_arguments"
@@ -12887,7 +12933,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "read_action_call_id"
@@ -12921,7 +12967,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "action_read"
@@ -13011,7 +13057,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "action_read"
@@ -13142,7 +13188,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "action_read"
@@ -13252,7 +13298,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "read_action"
@@ -13290,7 +13336,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "read_result"
@@ -13314,11 +13360,156 @@
         ],
         "additionalProperties": false
       },
+      "SearchHit": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string",
+            "maxLength": 6,
+            "x-rui-max-bytes": 6
+          },
+          "position": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "ordinal": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "user",
+              "assistant",
+              "call"
+            ]
+          },
+          "session_label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100,
+                "x-rui-max-bytes": 100
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "snippet": {
+            "type": "string",
+            "maxLength": 160,
+            "x-rui-max-bytes": 160
+          },
+          "highlights": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "offset": {
+                  "$ref": "#/components/schemas/Decimal"
+                },
+                "length": {
+                  "$ref": "#/components/schemas/Decimal"
+                }
+              },
+              "required": [
+                "offset",
+                "length"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 1,
+            "uniqueItems": false
+          },
+          "witnesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchWitness"
+            },
+            "maxItems": 8,
+            "uniqueItems": false
+          }
+        },
+        "required": [
+          "session",
+          "position",
+          "ordinal",
+          "kind",
+          "session_label",
+          "archived",
+          "snippet",
+          "highlights",
+          "witnesses"
+        ],
+        "additionalProperties": false
+      },
+      "SearchWitness": {
+        "type": "object",
+        "properties": {
+          "field": {
+            "type": "string",
+            "enum": [
+              "text",
+              "name",
+              "description"
+            ]
+          },
+          "part": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "byte_offset": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "snippet": {
+            "type": "string",
+            "maxLength": 160,
+            "x-rui-max-bytes": 160
+          },
+          "highlights": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "offset": {
+                  "$ref": "#/components/schemas/Decimal"
+                },
+                "length": {
+                  "$ref": "#/components/schemas/Decimal"
+                }
+              },
+              "required": [
+                "offset",
+                "length"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 1,
+            "uniqueItems": false
+          }
+        },
+        "required": [
+          "field",
+          "part",
+          "byte_offset",
+          "snippet",
+          "highlights"
+        ],
+        "additionalProperties": false
+      },
       "SessionArchiveConflictReply": {
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "session_archive_reply"
@@ -13376,7 +13567,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_archive_reply"
@@ -13436,7 +13627,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_archive_reply"
@@ -13499,7 +13690,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "session_archive"
@@ -13536,7 +13727,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "session_pin_reply"
@@ -13581,7 +13772,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_pin_reply"
@@ -13624,7 +13815,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_pin_reply"
@@ -13675,7 +13866,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "session_pin"
@@ -13713,7 +13904,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "session_retry_reply"
@@ -13758,7 +13949,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_retry_reply"
@@ -13801,7 +13992,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_retry_reply"
@@ -13851,7 +14042,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "session_retry"
@@ -14058,11 +14249,147 @@
         ],
         "additionalProperties": false
       },
+      "SessionSearchReply": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": "44"
+          },
+          "type": {
+            "const": "session_search"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "building",
+              "restart",
+              "unsupported"
+            ]
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "maxItems": 16,
+            "uniqueItems": false
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512,
+                "x-rui-max-bytes": 512
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "catching_up": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "version",
+          "type",
+          "status",
+          "hits",
+          "next",
+          "catching_up"
+        ],
+        "additionalProperties": false
+      },
+      "SessionSearchRequest": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "const": "44"
+              },
+              "kind": {
+                "const": "session_search"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "query": {
+                "type": "string",
+                "maxLength": 256,
+                "x-rui-max-bytes": 256
+              },
+              "kinds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "user",
+                    "assistant",
+                    "call"
+                  ]
+                },
+                "uniqueItems": true,
+                "description": "Each at most once, in the order the enum lists them."
+              },
+              "archive": {
+                "type": "string",
+                "enum": [
+                  "all",
+                  "active",
+                  "archived"
+                ]
+              },
+              "limit": {
+                "$ref": "#/components/schemas/Decimal"
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "query"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "const": "44"
+              },
+              "kind": {
+                "const": "session_search"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "cursor": {
+                "type": "string",
+                "maxLength": 512,
+                "x-rui-max-bytes": 512
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "cursor"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
       "SessionStopConflictReply": {
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "session_stop_reply"
@@ -14120,7 +14447,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_stop_reply"
@@ -14200,7 +14527,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "type": {
                 "const": "session_stop_reply"
@@ -14262,7 +14589,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "session_stop"
@@ -14345,7 +14672,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "skill_suggestions"
@@ -14397,7 +14724,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "skill_suggestions"
@@ -14431,7 +14758,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "skill_suggestions"
@@ -14617,7 +14944,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "tools_reload_reply"
@@ -14664,7 +14991,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "tools_reload"
@@ -14686,7 +15013,7 @@
             "type": "object",
             "properties": {
               "version": {
-                "const": "43"
+                "const": "44"
               },
               "kind": {
                 "const": "tools_reload"
@@ -14716,7 +15043,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "type": {
             "const": "tools_status"
@@ -14797,7 +15124,7 @@
         "type": "object",
         "properties": {
           "version": {
-            "const": "43"
+            "const": "44"
           },
           "kind": {
             "const": "tools_status"
@@ -16937,7 +17264,7 @@
         "description": "The wire version this document describes. Any other version is refused.",
         "schema": {
           "type": "string",
-          "const": "43"
+          "const": "44"
         }
       },
       "HostInstance": {
