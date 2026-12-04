@@ -312,7 +312,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         },
     };
     const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-    const launched = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
+    const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
         .target = target,
         .client = server_settings.client,
         .name = call.name,
@@ -323,7 +323,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         .server_name = config.name(),
         .timeout_ms = input.timeout_ms,
     } }, begin);
-    switch (launched) {
+    switch (launch_result) {
         .started => {},
         .authority, .handoff => |err| return err,
     }
