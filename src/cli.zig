@@ -2255,9 +2255,9 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
-    const request: host_serve_runtime.Request = .{ .directory = selected, .prepared = prepared, .tuning = tuning };
+    const host_entry = @import("host_serve_entry.zig");
+    const request: host_entry.Request = .{ .directory = selected, .prepared = prepared, .tuning = tuning };
     if (@import("transport_options").linked_host_serve) {
-        const host_entry = @import("host_serve_entry.zig");
         const own_executable = try @import("self_executable.zig").path(io);
         return switch (host_entry.invoke(.{
             .process = init.minimal,

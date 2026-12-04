@@ -1,27 +1,19 @@
 //! Owns the lifecycle of a serving Host after settings admission.
 const std = @import("std");
 const caller_exit = @import("caller_exit.zig");
-const host_settings = @import("host_settings.zig");
+const entry = @import("host_serve_entry.zig");
 const host_start = @import("host_start.zig");
 const providers = @import("providers.zig");
 const server = @import("server.zig");
 const start_report = @import("start_report.zig");
 
-pub const Request = struct {
-    directory: []const u8,
-    prepared: host_settings.Prepared,
-    tuning: @import("server_host.zig").Tuning,
-};
-
-pub const Refusal = struct { failure: start_report.Failure, status: caller_exit.Status };
-
 pub const Outcome = union(enum) {
     done,
-    refusal: Refusal,
+    refusal: entry.Refusal,
     failure: anyerror,
 };
 
-pub fn run(init: std.process.Init, request: Request, comptime settle: anytype) @typeInfo(@TypeOf(settle)).@"fn".return_type.? {
+pub fn run(init: std.process.Init, request: entry.Request, comptime settle: anytype) @typeInfo(@TypeOf(settle)).@"fn".return_type.? {
     const settings = request.prepared.get();
     const io = init.io;
     const lifetime = host_start.shutdownPolicy(settings);
