@@ -1572,7 +1572,9 @@ def renderer_cases():
                 assert f"rui action {name} --store $'{store}' --session {oversized_session} --action {action}" in detached, detached
             assert not (workspace / "renderer-oversized-effect").exists()
         marker = answer("oversized")
-        with terminal(oversized_session) as tty:
+        # This Session already has a pending proposal. Its first complete
+        # frame can show the choice with the editor hidden.
+        with terminal(oversized_session, opening=False) as tty:
             tty.wait(CHOICE)
             assert "printf oversized" not in tty.capture.completed, tty.capture.completed
             records = set((home / ".config/rui/requests").glob("*.json"))
