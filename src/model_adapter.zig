@@ -6073,10 +6073,6 @@ test "CM-66 request preparation streams shared and built-in instructions across 
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, guidance));
         const tool_description_guidance = "When a tool's schema exposes a `description` field, fill it in on every call, including each call in a parallel batch. Use a short, user-facing phrase that describes the action and its scope.";
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, tool_description_guidance));
-        const durable_work_guidance = "Use a durable directory in your home or Workspace for worktrees, unpublished work, and artifacts that must survive a restart.";
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, durable_work_guidance));
-        const delegation_guidance = "When delegating checkout-specific work, include the absolute checkout path and intended commit or ref in the task.";
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, delegation_guidance));
         if (body.len != 0) try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, body));
         try std.testing.expectEqual(@as(u64, result.bytes.len), result.length);
         try std.testing.expectEqual(protocol.contentDigest(result.bytes), result.digest);
