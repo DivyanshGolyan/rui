@@ -3177,6 +3177,101 @@ fn beginMessage(self: *Self, message: Submission.Intent) !void {
     self.screen.anchor.follow();
 }
 
+test "prospective composer sends again after first admission outcomes" {
+    const wire = @import("testing/fake_host.zig");
+    const replies = @import("command_reply.zig");
+    const Case = struct {
+        const text = "Keep this draft";
+        first: enum { accepted, rejected, not_captured, uncertain },
+        calls: usize = 0,
+
+        const config: replies.CreationConfiguration = .{
+            .connection = @import("provider_route.zig").nameOf(.codex),
+            .model = @FieldType(replies.CreationConfiguration, "model").from("gpt-5.5") catch unreachable,
+            .workspace = @FieldType(replies.CreationConfiguration, "workspace").from("/workspace") catch unreachable,
+            .tools = .{},
+            .loaded_tools = .{},
+            .reasoning_effort = .low,
+            .permission_mode = .ask,
+            .compaction_trigger = null,
+        };
+
+        pub fn answer(case: *@This(), fd: std.posix.fd_t) !void {
+            var request_buffer: [8192]u8 = undefined;
+            const request = try wire.readRequest(fd, &request_buffer) orelse return;
+            if (!request.is("/v1/message")) return error.UnexpectedRequest;
+            case.calls += 1;
+            if (case.first == .uncertain and case.calls == 1) return;
+            const content: replies.ContentReference = .{ .length = text.len, .digest = protocol.contentDigest(text) };
+            const reply: replies.MessageReply = if (case.first == .rejected and case.calls == 1) .{ .rejected = .{
+                .replayed = false,
+                .code = .model_capability_unavailable,
+                .form = .bytes,
+                .content = content,
+            } } else .{ .accepted = .{
+                .replayed = case.first == .uncertain,
+                .admission_id = 37,
+                .content = .{ .text = content },
+                .session = try .from("k7m2qx"),
+                .configuration = &config,
+            } };
+            var body: protocol.ResponseBuffer = .{};
+            try body.render(@import("host_reply.zig").renderMessageReply, .{ "", reply });
+            wire.respond(fd, "200 OK", "application/json", "", body.slice());
+        }
+
+        pub fn run(case: *@This(), _: *@This(), dir: std.Io.Dir, store: []const u8) !void {
+            const held = try HeldFrontend.createWithDrafts("", null);
+            defer held.destroy();
+            const self = &held.self;
+            self.store = store;
+            self.submission.store = store;
+            self.openDraft(.{
+                .route = .{ .connection = config.connection, .model = config.model, .effort = config.reasoning_effort },
+                .workspace = config.workspace,
+                .preferences = .{ .permission_mode = .ask },
+            }, null);
+            held.screen.feed.at_end = false;
+            self.submission.directory = store;
+            var blocker: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            if (case.first == .not_captured) {
+                const name = "not-a-directory";
+                (try dir.createFile(std.testing.io, name, .{})).close(std.testing.io);
+                self.submission.directory = try std.fmt.bufPrint(&blocker, "{s}/{s}", .{ store, name });
+            }
+            _ = try held.draw();
+            try held.keys(text ++ "\r");
+            const first = self.joinAdmission();
+            errdefer std.debug.print("first result: {t}; error: {?s}\n", .{ first, if (first.failure()) |err| @errorName(err) else null });
+            switch (case.first) {
+                .accepted => try std.testing.expect(first == .accepted),
+                .uncertain => {
+                    try std.testing.expect(first == .failed and !first.failed.first_not_sent and self.firstPending());
+                    try held.keys("no new input\r");
+                    try std.testing.expect(self.input.draftEmpty());
+                    try held.keys("\x12");
+                    _ = try self.admit();
+                },
+                .rejected, .not_captured => {
+                    if (case.first == .rejected) try std.testing.expect(first == .rejected) else try std.testing.expect(first == .failed and first.failed.first_not_sent);
+                    try std.testing.expectEqualStrings(text, self.input.composition().bytes);
+                    self.submission.directory = store;
+                    try held.keys("\r");
+                },
+            }
+            if (case.first != .accepted) try std.testing.expect(self.joinAdmission() == .accepted);
+            try std.testing.expectEqualStrings("k7m2qx", self.session);
+            try std.testing.expect(!self.isDraft() and self.input.draftEmpty());
+            try std.testing.expect(self.joinAdmission() == .absent);
+        }
+    };
+    for (std.enums.values(@FieldType(Case, "first"))) |first| {
+        errdefer std.debug.print("first admission {t}\n", .{first});
+        var case: Case = .{ .first = first };
+        try wire.withHost(&case, &case);
+    }
+}
+
 fn inspectionQueued(self: *const Self) bool {
     return self.info_edit != null or self.input.queuedCommand() != null;
 }
@@ -3408,6 +3503,7 @@ fn feedState(self: *Self) FeedPolicy.State {
 
 fn jumpToEnd(self: *Self) !void {
     try self.screen.latest();
+    if (self.prospective != null) return;
     switch (feed_reads.jumpToEnd(self.screen.feed.at_end)) {
         .follow => self.screen.anchor.follow(),
         .opening_keep_frame => self.reading.opening = true,

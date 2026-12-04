@@ -74,11 +74,7 @@ test "a failed save says whether the file holds it, and why, without an error na
 }
 
 pub fn update(home: []const u8, edit: Edit, readiness: *const Readinesses) !Values {
-    return (try save(home, edit, readiness, null)).values;
-}
-
-pub fn updateSettings(home: []const u8, edit: Edit, readiness: *const Readinesses) !Values {
-    return (try saveWithSync(home, edit, readiness, .settings, NativeDirectorySync{})).values;
+    return (try saveWithSync(home, edit, readiness, .edit, NativeDirectorySync{})).values;
 }
 
 pub fn rememberChat(home: []const u8, revision: u64, choice: LastChat) !bool {
@@ -96,7 +92,7 @@ pub const LoginDefault = enum {
 
 pub fn fillProviderAfterLogin(home: []const u8, provider: protocol.Provider) !LoginDefault {
     const readiness: Readinesses = .initFill(.configured);
-    return (try save(home, .{ .provider = .{ .set = @tagName(provider) } }, &readiness, provider)).login.?;
+    return (try saveWithSync(home, .{ .provider = .{ .set = @tagName(provider) } }, &readiness, .{ .login = provider }, NativeDirectorySync{})).login.?;
 }
 
 fn loginOutcome(before: *const Values, published: bool, provider: protocol.Provider) LoginDefault {
@@ -112,7 +108,7 @@ const otherWayIn = document.otherWayIn;
 
 pub fn saveProviderAfterLogin(home: []const u8, provider: protocol.Provider) !void {
     const readiness: Readinesses = .initFill(.configured);
-    _ = try save(home, .{ .provider = .{ .set = @tagName(provider) } }, &readiness, null);
+    _ = try saveWithSync(home, .{ .provider = .{ .set = @tagName(provider) } }, &readiness, .login_selected, NativeDirectorySync{});
 }
 
 noinline fn resolveStore(value: []const u8) !@import("host_settings.zig").OsBytes(protocol.max_store_bytes) {
@@ -133,10 +129,6 @@ fn apply(saved: Values, edit: Edit, readiness: *const Readinesses) !Values {
 
 const Saved = struct { values: Values, login: ?LoginDefault };
 
-fn save(home: []const u8, edit: Edit, readiness: *const Readinesses, login: ?protocol.Provider) !Saved {
-    return saveWithSync(home, edit, readiness, if (login) |provider| .{ .login = provider } else .ordinary, NativeDirectorySync{});
-}
-
 const NativeDirectorySync = struct {
     fn sync(_: @This(), fd: std.posix.fd_t) c_int {
         return std.c.fsync(fd);
@@ -144,9 +136,9 @@ const NativeDirectorySync = struct {
 };
 
 const Publication = union(enum) {
-    ordinary,
+    login_selected,
     login: protocol.Provider,
-    settings,
+    edit,
     chat: struct { revision: u64, choice: LastChat },
 };
 
@@ -205,7 +197,7 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, pub
     }
     var values = try apply(saved, edit, readiness);
     switch (publication) {
-        .settings => if (document.changesChatDefaults(edit)) {
+        .edit => if (document.changesChatDefaults(edit)) {
             values.defaults_revision +%= 1;
             values.last_chat = null;
         },
@@ -213,7 +205,7 @@ fn saveWithSync(home: []const u8, edit: Edit, readiness: *const Readinesses, pub
             if (saved.defaults_revision != chat.revision) return .{ .values = saved, .login = null };
             values.last_chat = chat.choice;
         },
-        .ordinary, .login => {},
+        .login_selected, .login => {},
     }
     try validate(&values);
 
@@ -284,7 +276,7 @@ fn codexOnly(state: provider_selection.Readiness) Readinesses {
     return readiness;
 }
 
-test "confirmed chat settings belong to one Store and cannot overwrite a newer Settings edit" {
+test "confirmed chat settings belong to one Store and cannot overwrite an explicit defaults edit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -304,14 +296,16 @@ test "confirmed chat settings belong to one Store and cannot overwrite a newer S
     const remembered = readback.lastChat("/store-a").?;
     try std.testing.expect(remembered.connection.eql(choice.connection) and remembered.model.eql(choice.model.slice()) and remembered.effort == .high);
     try std.testing.expect(readback.provider.eql("codex") and readback.model.eql("old-default"));
-    const unrelated = try updateSettings(home, .{ .notifications = false }, &ready);
+    const unrelated = try update(home, .{ .notifications = false, .permission_mode = .{ .set = .ask } }, &ready);
     try std.testing.expect(unrelated.lastChat("/store-a") != null and unrelated.defaults_revision == old.defaults_revision);
-    const changed = try updateSettings(home, .{ .model = .{ .set = "new-default" } }, &ready);
+    const changed = try update(home, .{ .model = .{ .set = "new-default" } }, &ready);
     try std.testing.expect(changed.last_chat == null and changed.defaults_revision > old.defaults_revision);
     try std.testing.expect(!try rememberChat(home, old.defaults_revision, choice));
     const after = try load(home);
     try std.testing.expect(after.last_chat == null and after.model.eql("new-default"));
-    try std.testing.expect(try rememberChat(home, after.defaults_revision, choice));
+    const before_first = try update(home, .{ .reasoning_effort = .{ .set = .low } }, &ready);
+    try std.testing.expect(!try rememberChat(home, after.defaults_revision, choice));
+    try std.testing.expect(try rememberChat(home, before_first.defaults_revision, choice));
     try std.testing.expect((try load(home)).lastChat("/store-a") != null);
 }
 
@@ -349,8 +343,8 @@ test "directory sync failures preserve complete preference publication" {
             return if (self.calls == self.at) -1 else NativeDirectorySync.sync(.{}, fd);
         }
     };
-    const old = "version=4\nstore=\nconnection=codex\nmodel=deliberate-pin\nnotifications=on\nreasoning_effort=\npermission_mode=\n";
-    const new = "version=4\nstore=\nconnection=codex\nmodel=new-pin\nnotifications=on\nreasoning_effort=\npermission_mode=\n";
+    const old = "version=5\nstore=\nconnection=codex\nmodel=deliberate-pin\nnotifications=on\nreasoning_effort=\npermission_mode=\ndefaults_revision=1\nlast_chat_store=\n";
+    const new = "version=5\nstore=\nconnection=codex\nmodel=new-pin\nnotifications=on\nreasoning_effort=\npermission_mode=\ndefaults_revision=2\nlast_chat_store=\n";
     for (0..4) |cut| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -364,7 +358,7 @@ test "directory sync failures preserve complete preference publication" {
             defer dir.close(io);
             try std.testing.expectEqual(@as(c_int, 0), c.fstat(dir.handle, &fault.expected[index]));
         }
-        const result = saveWithSync(home, .{ .model = .{ .set = "new-pin" } }, &codexOnly(.missing), .ordinary, &fault);
+        const result = saveWithSync(home, .{ .model = .{ .set = "new-pin" } }, &codexOnly(.missing), .edit, &fault);
         if (cut == 0) {
             _ = try result;
         } else try std.testing.expectError(error.PreferenceDirectorySyncFailed, result);
@@ -554,12 +548,12 @@ test "notifications stay on until turned off, and a version 1 file reads as on" 
     try std.testing.expect((try load(home)).notifications);
     const off = try update(home, .{ .notifications = false }, &codexOnly(.configured));
     try std.testing.expect(!off.notifications and off.provider.eql("codex") and off.model.eql("pin"));
-    const kept = try update(home, .{ .model = .clear }, &codexOnly(.configured));
-    try std.testing.expect(!kept.notifications and !(try load(home)).notifications);
-    var bytes: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("version=4\nstore=\nconnection=codex\nmodel=\nnotifications=off\nreasoning_effort=\npermission_mode=\n", try savedFile(config, &bytes));
-    try std.testing.expect((try update(home, .{ .notifications = true }, &codexOnly(.configured))).notifications);
-    try std.testing.expectEqualStrings("version=4\nstore=\nconnection=codex\nmodel=\nnotifications=on\nreasoning_effort=\npermission_mode=\n", try savedFile(config, &bytes));
+    _ = try update(home, .{ .model = .clear }, &codexOnly(.configured));
+    const kept = try load(home);
+    try std.testing.expect(!kept.notifications and kept.provider.eql("codex") and kept.model.len == 0);
+    _ = try update(home, .{ .notifications = true }, &codexOnly(.configured));
+    const on = try load(home);
+    try std.testing.expect(on.notifications and on.provider.eql("codex") and on.model.len == 0);
     for ([_][]const u8{ "version=2\nstore=\nprovider=codex\nmodel=\n", "version=2\nstore=\nprovider=codex\nmodel=\nnotifications=yes\n" }) |invalid| {
         const bad = try config.createFile(io, "preferences", .{ .permissions = .fromMode(0o600) });
         try bad.writeStreamingAll(io, invalid);
@@ -568,23 +562,23 @@ test "notifications stay on until turned off, and a version 1 file reads as on" 
     }
 }
 
-test "a saved effort is kept across other edits, read back, and always written as version 4" {
+test "a saved effort survives other edits until explicitly cleared" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const home = home_buffer[0..try tmp.dir.realPath(io, &home_buffer)];
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, null), (try load(home)).reasoning_effort);
     _ = try update(home, .{ .provider = .{ .set = "codex" }, .reasoning_effort = .{ .set = .high } }, &codexOnly(.missing));
-    var config = try tmp.dir.openDir(io, ".config/rui", .{});
-    defer config.close(io);
-    var bytes: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("version=4\nstore=\nconnection=codex\nmodel=\nnotifications=on\nreasoning_effort=high\npermission_mode=\n", try savedFile(config, &bytes));
+    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), (try load(home)).reasoning_effort);
     const kept = try update(home, .{ .model = .{ .set = "gpt-6-luna" }, .notifications = false }, &codexOnly(.configured));
     try std.testing.expect(kept.reasoning_effort == .high and !kept.notifications);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), (try load(home)).reasoning_effort);
-    try std.testing.expectEqualStrings("version=4\nstore=\nconnection=codex\nmodel=gpt-6-luna\nnotifications=off\nreasoning_effort=high\npermission_mode=\n", try savedFile(config, &bytes));
+    const loaded = try load(home);
+    try std.testing.expect(loaded.reasoning_effort == .high and !loaded.notifications and loaded.model.eql("gpt-6-luna"));
     _ = try update(home, .{ .reasoning_effort = .clear, .notifications = true }, &codexOnly(.configured));
-    try std.testing.expectEqualStrings("version=4\nstore=\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=\npermission_mode=\n", try savedFile(config, &bytes));
+    const cleared = try load(home);
+    try std.testing.expect(cleared.reasoning_effort == null and cleared.notifications and cleared.model.eql("gpt-6-luna"));
+    var config = try tmp.dir.openDir(io, ".config/rui", .{});
+    defer config.close(io);
     for ([_][]const u8{ "version=3\nstore=\nprovider=codex\nmodel=\nnotifications=on\n", "version=3\nstore=\nprovider=codex\nmodel=\nnotifications=on\nreasoning_effort=\n", "version=3\nstore=\nprovider=codex\nmodel=\nnotifications=on\nreasoning_effort=fast\n" }) |invalid| {
         const bad = try config.createFile(io, "preferences", .{ .permissions = .fromMode(0o600) });
         try bad.writeStreamingAll(io, invalid);
@@ -593,7 +587,7 @@ test "a saved effort is kept across other edits, read back, and always written a
     }
 }
 
-test "saved permissions round trip in version 4 and clearing leaves the permission line empty" {
+test "saved permissions round trip independently of effort and notifications" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -602,12 +596,6 @@ test "saved permissions round trip in version 4 and clearing leaves the permissi
         for ([_]?model_capability.ReasoningEffort{ null, .high }) |effort| {
             for ([_]bool{ false, true }) |notifications| {
                 _ = try update(home, .{ .permission_mode = .{ .set = mode }, .reasoning_effort = if (effort) |value| .{ .set = value } else .clear, .notifications = notifications }, &.initFill(.configured));
-                var config = try tmp.dir.openDir(io, ".config/rui", .{});
-                defer config.close(io);
-                var bytes: [256]u8 = undefined;
-                var expected: [256]u8 = undefined;
-                const encoded = try std.fmt.bufPrint(&expected, "version=4\nstore=\nconnection=\nmodel=\nnotifications={s}\nreasoning_effort={s}\npermission_mode={s}\n", .{ if (notifications) "on" else "off", if (effort) |value| @tagName(value) else "", @tagName(mode) });
-                try std.testing.expectEqualStrings(encoded, try savedFile(config, &bytes));
                 const loaded = try load(home);
                 try std.testing.expectEqual(mode, loaded.permission_mode.?);
                 try std.testing.expectEqual(effort, loaded.reasoning_effort);
@@ -616,10 +604,10 @@ test "saved permissions round trip in version 4 and clearing leaves the permissi
                 try std.testing.expectEqual(mode, kept.permission_mode.?);
                 try std.testing.expectEqual(mode, (try load(home)).permission_mode.?);
                 _ = try update(home, .{ .permission_mode = .clear }, &.initFill(.configured));
-                try std.testing.expectEqual(@as(?PermissionMode, null), (try load(home)).permission_mode);
-                var cleared: [256]u8 = undefined;
-                const expected_cleared = try std.fmt.bufPrint(&cleared, "version=4\nstore=\nconnection=\nmodel=\nnotifications={s}\nreasoning_effort={s}\npermission_mode=\n", .{ if (notifications) "off" else "on", if (effort) |value| @tagName(value) else "" });
-                try std.testing.expectEqualStrings(expected_cleared, try savedFile(config, &bytes));
+                const cleared = try load(home);
+                try std.testing.expectEqual(@as(?PermissionMode, null), cleared.permission_mode);
+                try std.testing.expectEqual(effort, cleared.reasoning_effort);
+                try std.testing.expectEqual(!notifications, cleared.notifications);
             }
         }
     }

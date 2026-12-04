@@ -1750,7 +1750,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .defaults => |edit| {
             const readiness: preferences.Readinesses = .initFill(.configured);
-            _ = try preferences.updateSettings(self.options.home, edit.edit, &readiness);
+            _ = try preferences.update(self.options.home, edit.edit, &readiness);
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
         .move => |request| {
@@ -6513,6 +6513,14 @@ test "App settings typed saves own their strings and settle through the Overview
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const confirmed: preferences.LastChat = .{
+        .store = try .from("/store"),
+        .connection = provider_route.nameOf(.codex),
+        .model = try .from("remembered-model"),
+        .effort = .high,
+    };
+    const original_revision = (try preferences.load(home)).defaults_revision;
+    try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed));
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
     defer rig.close();
@@ -6530,6 +6538,7 @@ test "App settings typed saves own their strings and settle through the Overview
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = true }));
     try std.testing.expect(try rig.settle() == null);
     const saved = try preferences.load(home);
+    try std.testing.expect(saved.last_chat == null and saved.defaults_revision > original_revision);
     try std.testing.expectEqualStrings("codex", saved.provider.slice());
     try std.testing.expectEqualStrings("gpt-5.5", saved.model.slice());
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), saved.reasoning_effort);
@@ -6542,6 +6551,7 @@ test "App settings typed saves own their strings and settle through the Overview
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
     const page = &overview.root.settings_page;
+    try std.testing.expect(try preferences.rememberChat(home, saved.defaults_revision, confirmed));
     page.select(.notifications);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
@@ -6550,6 +6560,7 @@ test "App settings typed saves own their strings and settle through the Overview
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
+    try std.testing.expect((try preferences.load(home)).lastChat("/store") != null);
 
     page.select(.permissions);
     for ([_]protocol.PermissionMode{ .bypass, .ask }) |mode| {

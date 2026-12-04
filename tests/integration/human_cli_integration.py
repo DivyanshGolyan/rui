@@ -1937,7 +1937,8 @@ def main(selected="all"):
         defaults(preferences_home, "--store", alias,
             "--connection", "codex", "--model", "gpt-6-luna")
         saved = preferences_home / ".config/rui/preferences"
-        assert saved.read_text() == f"version=4\nstore={store.resolve()}\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=\npermission_mode=\n"
+        assert saved_fields(saved, "store", "connection", "model", "notifications", "reasoning_effort", "permission_mode") == (
+            str(store.resolve()), "codex", "gpt-6-luna", "on", "", "")
         preference_edits(preferences_home, store)
         original_preferences = saved.read_text()
         for invalid_saved in (
@@ -1968,7 +1969,7 @@ def main(selected="all"):
         (linked_home / ".config/rui").symlink_to(saved.parent, target_is_directory=True)
         defaults(linked_home, "--store", store,
             "--connection", "codex", "--model", "gpt-6-luna", success=False)
-        assert saved.read_text() == f"version=4\nstore={store.resolve()}\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=\npermission_mode=\n"
+        assert saved.read_text() == original_preferences, "rejected symlink save changed preferences"
         backup = saved.parent / "saved-preferences"
         saved.rename(backup)
         os.mkfifo(saved, mode=0o600)

@@ -63,15 +63,25 @@ def main():
                 if select.select([master], [], [], 0.05)[0]:
                     raw.extend(os.read(master, 65536))
 
-        try:
-            proxy = ReplyProxy(host, "/v1/message", lose_first_reply, match_record={"session": ""})
+        def open_composer(expected, label, *args):
+            nonlocal master, process
+            if process is not None:
+                stop_process(process, timeout=5)
+                process = None
+                close_pty(master)
+            raw.clear()
             master, slave = open_pty(columns=140, rows=28)
             try:
-                process = spawn([str(RUI), "--store", str(store), "--connection", "alpha", "--model", "first-model"],
-                                env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+                process = spawn([str(RUI), "--store", str(store), *args], env=env, cwd=workspace,
+                                stdin=slave, stdout=slave, stderr=slave)
             finally:
                 close_pty(slave)
-            pump_until(lambda: b"What shall we work on?" in raw and "alpha · first-model".encode() in raw, "new chat with explicit model")
+            pump_until(lambda: b"What shall we work on?" in raw and expected.encode() in raw, label)
+
+        try:
+            proxy = ReplyProxy(host, "/v1/message", lose_first_reply, match_record={"session": ""})
+            open_composer("alpha · first-model", "new chat with explicit model",
+                          "--connection", "alpha", "--model", "first-model")
             assert roster() == [], "opening a draft created durable history"
             assert not preferences.exists(), "opening a draft saved tentative defaults"
             os.write(master, b"first message from the plain PTY\r")
@@ -101,21 +111,11 @@ def main():
             assert remembered["last_chat_connection"] == "alpha", remembered
             assert remembered["last_chat_model"] == "first-model", remembered
             assert remembered["connection"] == remembered["model"] == "", remembered
-            stop_process(process, timeout=5)
-            process = None
-            close_pty(master)
-            master = None
-            raw.clear()
-            master, slave = open_pty(columns=140, rows=28)
-            try:
-                process = spawn([str(RUI), "--store", str(store)], env=env, cwd=workspace,
-                                stdin=slave, stdout=slave, stderr=slave)
-            finally:
-                close_pty(slave)
-            pump_until(lambda: b"What shall we work on?" in raw and "alpha · first-model".encode() in raw,
-                       "a later terminal uses the confirmed first Message settings")
-            assert len(roster()) == 1, "opening a remembered draft created durable history"
-            print("Plain PTY preserved one Session and replayed the exact original after a concurrent model edit")
+            open_composer("alpha · first-model", "a later terminal uses the confirmed first Message settings")
+            call("defaults", "configure", "--connection", "beta", "--model", "future-model", "--reasoning-effort", "low")
+            open_composer("beta · future-model", "explicit CLI defaults supersede the confirmed first Message settings")
+            assert len(roster()) == 1, "opening a new draft created durable history"
+            print("Plain PTY recovered the exact first Message and honored later CLI defaults")
         finally:
             if process is not None:
                 stop_process(process, timeout=5)
