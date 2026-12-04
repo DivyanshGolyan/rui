@@ -47,7 +47,12 @@ cases() {
     # These two fixtures assert that a crashed Host's socket survives. Any
     # other Host on the same UID can sweep that socket during startup.
     run_case execution-exclusive admission sh "$directory/admission_integration.sh" "$release_safe"
-    run_case execution dispatch python3 "$directory/dispatch_integration.py" "$pause_binary"
+    if [ -n "$parallel_execution" ]; then
+        run_case execution dispatch-independent python3 "$directory/dispatch_integration.py" "$pause_binary" independent
+        run_case execution dispatch python3 "$directory/dispatch_integration.py" "$pause_binary" core
+    else
+        run_case execution dispatch python3 "$directory/dispatch_integration.py" "$pause_binary"
+    fi
     run_case execution read-image python3 "$directory/read_image_integration.py" "$release_safe"
     run_case execution bash-owner python3 "$directory/bash_owner_integration.py" "$release_safe"
     run_case execution bash python3 "$directory/bash_integration.py" "$pause_binary"
