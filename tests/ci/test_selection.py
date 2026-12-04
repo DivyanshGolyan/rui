@@ -2597,7 +2597,7 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
 
     def test_parallel_execution_drains_failed_peers_before_stale_socket_fixtures(self):
         result, lines = self.run_part("parallel-execution", fail="dispatch_integration.py peer_integration.py",
-                                      overlap=True, hold="dispatch_integration.py:core dispatch_integration.py:independent")
+                                      overlap=True, hold="dispatch_integration.py:independent dispatch_integration.py:core")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.failed_records(result, lines), {"dispatch", "dispatch-independent", "peer"})
         self.assertEqual(lines[-2:], ["admission_integration.sh release", "peer_integration.py release"])
