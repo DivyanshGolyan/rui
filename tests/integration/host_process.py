@@ -591,6 +591,10 @@ def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, 
             for hook, _readers in WAIT_HOOKS:
                 hook()
         value = observe()
+        # An observation that returns at or after the deadline cannot prove the state arrived in time:
+        # it may have become ready while the observer ran late.
+        if clock.monotonic() >= deadline:
+            break
         if ready(value):
             return value
         readers = [fd for _hook, descriptors in WAIT_HOOKS for fd in descriptors()] if drain else []

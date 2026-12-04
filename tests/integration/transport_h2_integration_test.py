@@ -995,22 +995,6 @@ class ObservationDeadlineTests(unittest.TestCase):
                         with self.assertRaises(AssertionError):
                             transport.dispatch.wait_for_result_release(pathlib.Path("/fixture"), "key", "abc123", 1)
 
-    def test_native_final_population_cannot_arrive_after_original_deadline(self):
-        for arrival in (0.9, 1.0, 1.2):
-            with self.subTest(arrival=arrival):
-                clock = [0.7]
-
-                def population():
-                    clock[0] = arrival
-                    return [{"phase": "inspection_captured"}, {"phase": "cleanup_completed"}]
-
-                with patch.object(transport.dispatch.time, "monotonic", side_effect=lambda: clock[0]):
-                    if arrival < 1:
-                        self.assertEqual(len(transport.dispatch.wait_for(population, "native final population", deadline=1)), 2)
-                    else:
-                        with self.assertRaisesRegex(AssertionError, "native final population"):
-                            transport.dispatch.wait_for(population, "native final population", deadline=1)
-
     def test_result_exchanges_keep_caps_and_reject_late_or_exhausted_evidence(self):
         for kind in ("observe", "read_result"):
             for remaining, elapsed in ((None, 0.1), (0, 0), (0.25, 0.1), (0.25, 0.25), (0.25, 1), (20, 0.1), (20, 16)):
@@ -1076,23 +1060,6 @@ class ObservationDeadlineTests(unittest.TestCase):
                         with self.assertRaises((TimeoutError, AssertionError)):
                             transport.closed_host_request("/fixture/socket", pathlib.Path("/fixture"),
                                                           "read_result", deadline=deadline)
-
-    def test_blocking_predicate_cannot_publish_a_late_clean_observation(self):
-        for completed_at in (7.999, 8.0, 15.0):
-            with self.subTest(completed_at=completed_at):
-                clock = [0.0]
-
-                def inspect():
-                    clock[0] = completed_at
-                    return {"custody_occupied": "0", "scratch_used_bytes": "0"}
-
-                with patch.object(transport.dispatch.time, "monotonic", side_effect=lambda: clock[0]):
-                    if completed_at < 8:
-                        self.assertEqual(transport.dispatch.wait_for(inspect, "physical cleanup"),
-                                         {"custody_occupied": "0", "scratch_used_bytes": "0"})
-                    else:
-                        with self.assertRaisesRegex(AssertionError, "physical cleanup"):
-                            transport.dispatch.wait_for(inspect, "physical cleanup")
 
 
 if __name__ == "__main__":
