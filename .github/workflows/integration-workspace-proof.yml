@@ -1,0 +1,71 @@
+name: Compare Linux integration fixture filesystems
+on:
+  push:
+    branches: [codex/ci-integration-workspace-proof-20261204]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stage the fixed dispatch fixture
+        run: cp tests/integration/dispatch_integration.py "$RUNNER_TEMP/dispatch.py"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9bf984c4b0d7c50f557c06f96bf85b65aa7708aa
+          persist-credentials: false
+      - uses: ./.github/actions/darwin-tmpdir
+      - name: Restore and verify the exact Linux fixture executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fixture-python"
+          "$RUNNER_TEMP/fixture-python/bin/pip" install -r tests/integration/requirements.txt
+          GITHUB_RUN_ID=47419680358 PYTHONPATH=tests/ci "$RUNNER_TEMP/fixture-python/bin/python" -B - <<'PY'
+          import os
+          from pathlib import Path
+          import build_artifact
+
+          build_artifact.restore_compiled_executable(
+              '15886591029', 'compiled-linux-1', 1, 'binaries/rui-pause-check',
+              Path(os.environ['RUNNER_TEMP']) / 'rui-pause-check')
+          PY
+          cp "$RUNNER_TEMP/dispatch.py" tests/integration/dispatch_integration.py
+      - name: Compare both suites using the same paths and executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(realpath "$TMPDIR")
+          ram=$(mktemp -d /dev/shm/rui-integration.XXXXXX)
+          mounted=false
+          cleanup() {
+            if [ "$mounted" = true ]; then sudo umount "$actual"; fi
+            rmdir "$ram"
+          }
+          trap cleanup EXIT
+          run_suite() {
+            local medium=$1 fixture=$2 log
+            test "$(realpath "$TMPDIR")" = "$actual"
+            findmnt -T "$actual" -o TARGET,FSTYPE
+            log="$RUNNER_TEMP/$fixture-$medium.log"
+            printf 'Fixture %s on %s\n' "$fixture" "$medium"
+            (
+              TIMEFORMAT='elapsed %3R'
+              time "$RUNNER_TEMP/fixture-python/bin/python" -B "tests/integration/${fixture}_integration.py" "$RUNNER_TEMP/rui-pause-check"
+            ) > "$log" 2>&1 || { cat "$log"; return 1; }
+            tail -12 "$log"
+          }
+          run_suite disk dispatch
+          sudo mount --bind "$ram" "$actual"
+          mounted=true
+          run_suite ram dispatch
+          run_suite ram bash
+          sudo umount "$actual"
+          mounted=false
+          run_suite disk bash
