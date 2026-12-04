@@ -31,6 +31,9 @@ jobs:
         from pathlib import Path
         import subprocess
         import sys
+        sys.path.insert(0, str(Path('tests/ci').resolve()))
+        from cache_snapshot import manifests
+
         base = Path('.zig-cache').resolve()
         paths = []
         for line in Path(sys.argv[1]).read_text().splitlines():
@@ -40,7 +43,14 @@ jobs:
         assert {path.name for path in paths} == {'rui-pr-core.o', 'rui-pr-host.o'}, paths
         assert all(path.parts[0] == 'o' and len(path.parts) == 3 for path in paths)
         target = Path(os.environ['RUNNER_TEMP']) / 'actor-seed.tar.zst'
-        subprocess.run(['tar', '--zstd', '-cf', target, '-C', base, 'h', *paths], check=True)
+        _, _, owners, _, _, _ = manifests([base])
+        found = []
+        for path in paths:
+            records = owners[path.parts[1]]
+            assert len(records) == 1, records
+            found.append(Path(records[0]['path']).relative_to(base))
+        subprocess.run(['tar', '--zstd', '-cf', target, '-C', base, *found, *paths], check=True)
+        print(f'packed {len(found)} actor manifests')
         print(f'actor seed {target.stat().st_size} bytes')
         PYTHON
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
