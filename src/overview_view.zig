@@ -2646,8 +2646,8 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         effects.add(.{ .list = restart.start.? });
         return;
     }
-    try readListing(state);
     try commit(state, answer);
+    try readListing(state);
     _ = state.walked(.{ .answered = answer.since }, effects);
     const held = state.holdsHost();
     state.upgrade.reobserved();
@@ -2660,12 +2660,15 @@ fn rejectPage(state: *State, page: Page, effects: *Effects) void {
     _ = state.walked(.{ .page_rejected = .{ .answered = page.answer != null } }, effects);
 }
 
+/// Reads each listed row's status from the row that `commit` settled, so a
+/// listing older than an activity read cannot set the status record back.
 fn readListing(state: *State) error{OutOfMemory}!void {
     const opening = state.walk.token == null;
     state.arrivals.items.len = 0;
     for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership() or incoming.archive_state == .archived) continue;
-        try state.readListed(incoming.reference, incoming.work(), opening);
+        const settled = if (state.find(incoming.reference)) |row| row.work() else incoming.work();
+        try state.readListed(incoming.reference, settled, opening);
     }
     try state.settleArrivals();
 }
@@ -5711,6 +5714,14 @@ test "listing and activity settle one row by source revision in every state and 
             try std.testing.expectEqual(latest.since(), shownSince(&state, row));
             try std.testing.expectEqualDeep(testToken(3), row.read_version.?);
         }
+        // Once a listing settles after both reads, the sent status reads the
+        // newest work, never the older read the listing may carry.
+        var settled = session(&ref, latest, .{ .label = "Same Session", .turn = 3 });
+        settled.operation = 3;
+        if (!activity_first) _ = try refresh(&state, delta, testToken(3), &.{settled});
+        const entry = state.entryOf(ref).?;
+        const reading: attention.Reading = .of(state.find(ref).?.work(), entry.acknowledged);
+        if (entry.status) |status| try std.testing.expectEqual(reading.status, status);
     };
 }
 
