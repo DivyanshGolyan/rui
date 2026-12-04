@@ -17,7 +17,7 @@ Code and tests own admission and Session configuration; this file keeps only dec
 ### Naming and configuring a Session
 
 Possessing or guessing a Session ID grants no access.
-A Skills reload carrying a preset is refused `settings_on_reload`, as one carrying a setting is.
+A Skills reload carrying a preset is refused `preset_on_update` before the Store answers `settings_on_reload`, which still refuses one carrying a setting.
 A connection switch exists so a person can move a chat to another account (#2362).
 To use another wire format, create a new Session: V1 has no fork, history transfer or cross-provider handoff.
 `parent` is a Session ID relation, never a revisioned setting (D178).
