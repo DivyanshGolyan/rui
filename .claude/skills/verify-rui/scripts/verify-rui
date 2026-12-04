@@ -613,6 +613,10 @@ def fixture_main(args):
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}",
                     "printf 'CLIENT_MARK=%s\\n' \"${CLIENT_MARK-unset}\"; printf 'HOST_SECRET=%s\\n' \"${HOST_SECRET-unset}\"; command -v brew || echo 'brew: not found'; "
                     "printf 'PATH=%s\\n' \"$PATH\"", "Show the environment")])
+            elif user_text and (relay := re.search(r"relay to ([0-9a-z]{6})", user_text)):
+                kind = "relay"
+                payload = fixture.sse_tool_calls(f"r{n}", [("message_agent", f"c{n}", json.dumps(
+                    {"id": relay.group(1), "text": user_text.partition(": ")[2] or "show environment"}))])
             elif user_text and "peer exchange specimen" in user_text:
                 from peer_integration import sender_of
                 sender = sender_of(request)
@@ -620,10 +624,6 @@ def fixture_main(args):
                 payload = fixture.sse_tool_calls(f"r{n}", [
                     ("message_agent", f"c{n}", json.dumps({"id": sender, "text": "Fixture reply."})),
                 ])
-            elif user_text and (relay := re.search(r"relay to ([0-9a-z]{6})", user_text)):
-                kind = "relay"
-                payload = fixture.sse_tool_calls(f"r{n}", [("message_agent", f"c{n}", json.dumps(
-                    {"id": relay.group(1), "text": user_text.partition(": ")[2] or "show environment"}))])
             elif user_text and "start a child" in user_text:
                 kind = "start-child"
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}",
