@@ -68,7 +68,7 @@ pub fn coreCallSql(comptime first: u8) []const u8 {
         for (std.enums.values(CoreTool), 0..) |_, i| {
             sql = sql ++ (if (i == 0) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{first + i});
         }
-        return callNameSql(sql ++ ")");
+        return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND name.digest" ++ sql ++ ") AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .core) ++ ")";
     }
 }
 

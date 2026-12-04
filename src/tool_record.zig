@@ -727,22 +727,27 @@ comptime {
 }
 
 pub const Offered = struct {
-    names: []const u8 = "",
-    /// The subset of `names` that `owner = app` serves (comma-separated); every other name is an MCP name.
+    rui: []const u8 = "",
+    mcp: []const u8 = "",
     apps: []const u8 = "",
     historical_digests: []const [32]u8 = &.{},
     withdrawn: []const bool = &.{},
 
-    pub fn find(self: *const Offered, name: []const u8) ?[]const u8 {
-        var names = std.mem.splitScalar(u8, self.names, ',');
-        while (names.next()) |candidate| if (candidate.len != 0 and std.mem.eql(u8, candidate, name)) return candidate;
+    pub fn function(self: *const Offered, name: []const u8) ?Record {
+        if (member(self.rui, name)) |saved| {
+            const builtin = record(builtIn(saved) orelse return null);
+            if (builtin.owner == .rui) return builtin.*;
+        }
+        if (member(self.mcp, name)) |saved| return .{ .name = saved, .owner = .mcp };
+        if (member(self.apps, name)) |saved| return .{ .name = saved, .owner = .app };
         return null;
     }
 
-    pub fn isApp(self: *const Offered, name: []const u8) bool {
-        var names = std.mem.splitScalar(u8, self.apps, ',');
-        while (names.next()) |candidate| if (candidate.len != 0 and std.mem.eql(u8, candidate, name)) return true;
-        return false;
+    fn member(list: []const u8, name: []const u8) ?[]const u8 {
+        if (name.len == 0) return null;
+        var names = std.mem.splitScalar(u8, list, ',');
+        while (names.next()) |candidate| if (std.mem.eql(u8, candidate, name)) return candidate;
+        return null;
     }
 
     pub fn wasWithdrawn(self: *const Offered, name: []const u8) bool {

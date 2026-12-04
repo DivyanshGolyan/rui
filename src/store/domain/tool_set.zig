@@ -41,13 +41,16 @@ pub fn offeredSetSql(comptime revision_alias: []const u8) []const u8 {
 }
 
 pub fn namesSql(comptime set_column: []const u8) []const u8 {
-    return "(SELECT @list(tool.name) FROM tool_set_member member " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
+    return matchingNamesSql(set_column, "");
 }
 
-pub fn appNamesSql(comptime set_column: []const u8) []const u8 {
+pub fn ownerNamesSql(comptime set_column: []const u8, comptime owner: tool_record.Owner) []const u8 {
+    return matchingNamesSql(set_column, " AND tool.owner='" ++ @tagName(owner) ++ "'");
+}
+
+fn matchingNamesSql(comptime set_column: []const u8, comptime filter: []const u8) []const u8 {
     return "(SELECT @list(tool.name) FROM tool_set_member member " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND tool.owner='app')";
+        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ filter ++ " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
 }
 
 pub fn hostShadowsSql(comptime alias: []const u8) []const u8 {
