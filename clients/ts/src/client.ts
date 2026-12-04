@@ -113,7 +113,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		frame: (frame) => this.#lineFrame(frame),
 		closed: (line, error) => this.#lineClosed(line, error),
 	};
-	/** Create and list Sessions. */
+	/** Create, list and search Sessions. */
 	readonly sessions: Sessions = new Sessions(this);
 
 	private constructor(launch: Launch, runtimeDir: string, host: Host) {
