@@ -113,7 +113,7 @@ class PlatformBoundaryTest(unittest.TestCase):
     def test_process_observation_and_retirement_are_mac_sites(self):
         for source in ('const ps = "/bin/ps";', '_ = std.posix.system.flock(fd, 0);',
                        'platform.StoreLease.observe(io, store);',
-                       'client.upgradeGenerationRetired(a, b, c, d, e);',
+                       'rui_process_retired(pid, started, &retired);',
                        'const HostLifecycle = @import("HostLifecycle.zig"); HostLifecycle.activate(init);', 'rui_launch_detached_reported(a);',
                        'rui_process_generation(pid, &started);'):
             self.assertEqual(zig_sites(source), 1, source)
@@ -128,7 +128,7 @@ class PlatformBoundaryTest(unittest.TestCase):
                     ("HostLifecycle.zig", ("observe", "activate", "awaitRetirement")),
                     ("host_coordinator.zig", ("restart", "restartAll", "run")),
                     ("host_restart_all.zig", ("discover", "restart", "run")),
-                    ("host_identity.zig", ("generation", "peer", "snapshot")),
+                    ("host_identity.zig", ("generation", "peer", "retired", "snapshot")),
                     ("host_start.zig", ("spawn",))):
                 for method in methods:
                     for directory, prefix in (("src", ""), ("src/nested", "../")):
