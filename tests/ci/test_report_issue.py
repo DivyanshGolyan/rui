@@ -286,7 +286,7 @@ class CauseTest(unittest.TestCase):
                          ["tests/integration/canonical_failure_integration.py: wait_for(bound, 'binding') raised AssertionError",
                           "tests/integration/canonical_failure_integration.py: wait_for(fenced, 'fence') raised AssertionError"])
 
-    def test_a_failed_step_is_named_by_its_own_output_not_by_a_passing_steps_traceback(self):
+    def test_a_failed_step_is_named_by_its_own_output_and_each_failing_node_test(self):
         passing_peer = (
             "peer-integration",
             "+- run python3 stderr",
@@ -308,6 +308,17 @@ class CauseTest(unittest.TestCase):
             "      location: '/w/rui/clients/ts/test/store-failed.test.ts:42:10'",
             "      failureType: 'testCodeFailure'",
             "      ...",
+            "    # Subtest: a reply waits out its deadline",
+            "    not ok 4 - a reply waits out its deadline",
+            "      ---",
+            "      location: '/w/rui/clients/ts/test/line.test.ts:9:3'",
+            "      failureType: 'testTimeoutFailure'",
+            "      ...",
+            "    not ok 5 - a reply after the deadline",
+            "      ---",
+            "      location: '/w/rui/clients/ts/test/line.test.ts:20:3'",
+            "      failureType: 'cancelledByParent'",
+            "      ...",
             "not ok 1 - store-failed",
             "  ---",
             "  location: '/w/rui/clients/ts/test/store-failed.test.ts:1:1'",
@@ -324,9 +335,24 @@ class CauseTest(unittest.TestCase):
         )
         causes = report_issue.failure_causes(logged(*passing_peer, *node_suite, *fixture_step), self.cases)
         self.assertEqual([(cause.signature, cause.paths) for cause in causes], [
+            ("node test 'a Store fence closes pending exchanges' failed", ["clients/ts/test/store-failed.test.ts"]),
+            ("node test 'a reply waits out its deadline' failed", ["clients/ts/test/line.test.ts"]),
+            ("node test 'a reply after the deadline' failed", ["clients/ts/test/line.test.ts"]),
             ("tests/integration/dispatch_integration.py: exit without a parsed traceback",
              ["tests/integration/dispatch_integration.py"]),
-            ("node test 'a Store fence closes pending exchanges' failed", ["clients/ts/test/store-failed.test.ts"]),
+        ])
+        unparsed_suite = (
+            "ts-client",
+            "+- run python3 failure",
+            "node: out of memory",
+            "error: process exited with code 1 (expected exited with code 0)",
+            "failed command: cd clients/ts && python3 ./../../tests/integration/host_process.py exec-mysql "
+            "env RUI_BINARY=./rui node --test",
+        )
+        causes = report_issue.failure_causes(logged(*passing_peer, *unparsed_suite, *fixture_step), self.cases)
+        self.assertEqual([cause.signature for cause in causes], [
+            "tests/integration/host_process.py exec-mysql node: exit without a parsed failure",
+            "tests/integration/dispatch_integration.py: exit without a parsed traceback",
         ])
 
     def test_a_standalone_gate_is_named_by_its_script_and_raising_line(self):

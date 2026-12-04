@@ -66,9 +66,10 @@ COMMAND = re.compile(r"^error: process (?:exited with code \d+|terminated with s
 SCRIPT = re.compile(r"tests/integration/[\w./-]+\.py")
 # host_process.py also launches non-Python suites (`host_process.py exec-mysql node --test ...`); it names no fixture.
 LAUNCHER = "tests/integration/host_process.py"
-# A node:test leaf failure; its parent suites report subtestsFailed and carry no location of their own.
+LAUNCHED = re.compile(r"tests/integration/host_process\.py (\S+) (?:\w+=\S+ )*(?:env )?(?:\w+=\S+ )*(\S+)")
+# A node:test failure of its own (assertion, timeout, hook, cancellation); a parent suite reports only subtestsFailed.
 NODE_FAIL = re.compile(r"^( *)not ok \d+ - (.+)\n(?:\1  .*\n)*?\1  location: '[^']*?((?:clients|tests)/[\w./-]+?):\d+:\d+'\n"
-                       r"(?:\1  .*\n)*?\1  failureType: 'testCodeFailure'", re.M)
+                       r"(?:\1  .*\n)*?\1  failureType: '(?!subtestsFailed')", re.M)
 FAILED_COMMAND = re.compile(r"^failed command: (.+)$", re.M)
 ZIG_CRASH = re.compile(r"^error: '(.+)' (terminated with signal \w+|failed(?: \([\w.]+\))?)", re.M)
 # A failing assertion can print its diagnostics between the test's name and its
@@ -225,14 +226,16 @@ def failure_causes(log, cases, keep_unexplained=False):
         else:
             unparsed.append(Cause(f"{path or name}: exit without a parsed traceback", [path] if path else []))
     for command in COMMAND.finditer(log):
-        scripts = [script for script in SCRIPT.findall(command[1]) if fixture_path(script) != LAUNCHER]
-        if "check.sh" in command[1] or not scripts:
+        if "check.sh" in command[1]:
             continue
-        if path := fixture_path(scripts[0]):
-            output = log[step_start(log, command.start()):command.start()]
-            found.append(fixture_cause(path, (output,)) or Cause(f"{path}: exit without a parsed traceback", [path]))
-    for failure in NODE_FAIL.finditer(log):
-        found.append(Cause(f"node test '{failure[2]}' failed", [failure[3]]))
+        output = log[step_start(log, command.start()):command.start()]
+        scripts = [script for script in SCRIPT.findall(command[1]) if fixture_path(script) != LAUNCHER]
+        if scripts:
+            if path := fixture_path(scripts[0]):
+                found.append(fixture_cause(path, (output,)) or Cause(f"{path}: exit without a parsed traceback", [path]))
+        elif launched := LAUNCHED.search(command[1]):
+            nodes = [Cause(f"node test '{failure[2]}' failed", [failure[3]]) for failure in NODE_FAIL.finditer(output)]
+            found += nodes or [Cause(f"{LAUNCHER} {launched[1]} {launched[2]}: exit without a parsed failure")]
     for crash in ZIG_CRASH.finditer(log):
         test, how = crash.groups()
         following = log[crash.end():].split("\n")[1:4]
