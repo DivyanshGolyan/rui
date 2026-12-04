@@ -4725,7 +4725,8 @@
         {"wait": "Add custom endpoint"}
       ],
       "expect": ["Route ID", "Base URL", "No credentials", "Save connection"],
-      "absent": ["Search connections", "Test connection"]
+      "absent": ["Search connections", "Test connection"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-saved",
@@ -4748,7 +4749,8 @@
         {"wait": "Saved, not active"},
         {"wait": "Connection saved."}
       ],
-      "expect": ["codex", "pty-gateway", "PTY Gateway", "Saved, not active"]
+      "expect": ["codex", "pty-gateway", "PTY Gateway", "Saved, not active"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-edit",
@@ -4766,7 +4768,8 @@
         {"text": "e"},
         {"wait": "Edit connection"}
       ],
-      "expect": ["Edit connection", "pty-gateway", "PTY Gateway", "Keep current source", "Save changes"]
+      "expect": ["Edit connection", "pty-gateway", "PTY Gateway", "Keep current source", "Save changes"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-remove",
@@ -4790,7 +4793,8 @@
         {"text": "x"},
         {"wait": "Remove connection?"}
       ],
-      "expect": ["Remove connection?", "pty-gateway", "Chats stay readable.", "Cancel", "PTY Gateway Revised"]
+      "expect": ["Remove connection?", "pty-gateway", "Chats stay readable.", "Cancel", "PTY Gateway Revised"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-removed",
@@ -4817,7 +4821,8 @@
         {"wait": "Removal saved."}
       ],
       "expect": ["codex", "Removal saved."],
-      "absent": ["pty-gateway"]
+      "absent": ["pty-gateway"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-check",
