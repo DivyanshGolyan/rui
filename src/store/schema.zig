@@ -2090,7 +2090,7 @@ fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const 
         for (indexes) |index| result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createIndex(index) }};
         return result ++ &[_]Object{
             .{ .kind = .table, .name = "corpus_publication", .sql = corpus.publications },
-            .{ .kind = .table, .name = "corpus_checkpoint", .sql = corpus.checkpoint },
+            .{ .kind = .table, .name = "corpus_checkpoint", .sql = corpus.checkpoint(form == .strict) },
             .{ .kind = .table, .name = "corpus_fts", .sql = corpus.words },
         };
     }
@@ -2680,7 +2680,7 @@ pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, 
     errdefer sqlite.rollback(database);
     var from_text: [10]u8 = undefined;
     if (!try metaEquals(database, "format", std.fmt.bufPrint(&from_text, "{d}", .{from}) catch unreachable)) return error.WrongStoreVersion;
-    for (steps) |step| for (step.sqlite) |statement| try sqlite.exec(database, statement);
+    for (steps) |step| try applySqliteStep(database, step);
     {
         const violations = try sqlite.prepare(database, "PRAGMA foreign_key_check");
         defer _ = c.sqlite3_finalize(violations);
@@ -2694,6 +2694,16 @@ pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, 
     try sqlite.exec(database, "UPDATE store_meta SET meta_value='" ++ format_text ++ "' WHERE meta_key='format'");
     try validateCurrent(database, selector, identity_mismatch);
     try sqlite.exec(database, "COMMIT");
+}
+
+pub fn applySqliteStep(database: *c.sqlite3, step: Migration) !void {
+    // Format 106 already distinguished the two forms at tool_set. Keep the new
+    // checkpoint in the same form so the entire catalog can be validated.
+    const plain_checkpoint = step.from == 106 and try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") == 0;
+    for (step.sqlite) |statement| {
+        const sql = if (plain_checkpoint and std.mem.eql(u8, statement, corpus.checkpoint(true))) corpus.checkpoint(false) else statement;
+        try sqlite.exec(database, sql);
+    }
 }
 
 fn migrationBackup(io: std.Io, database: *c.sqlite3) !void {
@@ -3834,6 +3844,28 @@ test "open admits a Store of either form and refuses a Store with another object
         try openExisting(std.testing.io, database, root, null, null);
         try sqlite.exec(database, "CREATE TABLE stray(a INTEGER)");
         try std.testing.expectError(error.WrongStoreSchema, openExisting(std.testing.io, database, root, null, null));
+    }
+}
+
+test "schema 107 migration preserves the SQLite Store's CHECK form" {
+    inline for (.{ Form.strict, Form.plain }) |form| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [store_path.max_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        var path_buffer: [store_path.max_bytes + 32]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/format.sqlite3", .{root}, 0);
+        var raw: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(raw);
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
+        const database = raw.?;
+        try bootstrapIn(database, root, form);
+        // Recreate format 106: its catalog and metadata differ only by the corpus and format number.
+        try sqlite.exec(database, "DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+            "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
+        try openExisting(std.testing.io, database, root, null, null);
+        try validateObjects(database, form, true);
+        try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
     }
 }
 
