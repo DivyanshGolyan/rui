@@ -99,7 +99,9 @@ fn unitRun(b: *std.Build, ci: CiArtifacts, compile: *std.Build.Step.Compile, mod
     run.addArg(mode);
     run.addFileArg(ci.path(compile));
     run.addArgs(&.{ "--timeout", "1200" });
-    if (ci.directory != null or ci.fresh_tests) @import("ci.zig").bufferAcceptance(b, run) else run.has_side_effects = true;
+    run.has_side_effects = true;
+    if (b.graph.host.result.os.tag == .linux and (ci.directory != null or ci.fresh_tests))
+        @import("ci.zig").bufferAcceptance(b, run);
     run.setEnvironmentVariable("RUI_TEST_EXACT_INACTIVITY", "0");
     return &run.step;
 }

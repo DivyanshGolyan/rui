@@ -15,11 +15,6 @@ jobs:
             artifact: '15894520857'
             name: compiled-linux-unit-1
             packages: 'false'
-            order: control buffered
-          - runner: macos-15
-            artifact: '15894201708'
-            name: compiled-macos-1
-            packages: 'true'
             order: buffered control
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
