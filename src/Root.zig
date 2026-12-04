@@ -8,7 +8,6 @@ const AppSettings = @import("app_settings.zig");
 const Dialog = @import("Dialog.zig");
 const TerminalApp = @import("TerminalApp.zig");
 const app_input = @import("app_input.zig");
-const clipboard_paste = @import("clipboard_paste.zig");
 const ticket_ledger = @import("ticket_ledger.zig");
 const Input = @import("SessionInput.zig");
 const Self = @This();
@@ -36,22 +35,16 @@ pub const FocusOwner = struct {
     candidates: *const fn (*anyopaque, *[std.enums.values(app_input.Target).len]Candidate) Projection,
     clipboard: ?struct {
         target: *const fn (*anyopaque) ?Input.Insertion,
-        paste: *const fn (*anyopaque, *vxfw.EventContext, ClipboardData) anyerror!void,
+        paste: *const fn (*anyopaque, *vxfw.EventContext, *vxfw.clipboard.Result) anyerror!void,
     } = null,
 };
-
-pub const ClipboardData = union(enum) { text: []const u8, image: []u8, local_image, failure: clipboard_paste.Failure };
 
 pub const MainPresentation = struct {
     context: *anyopaque,
     close: *const fn (*anyopaque) void,
 };
-clipboard: clipboard_paste.Transaction = .{},
 clipboard_target: ?ClipboardTarget = null,
 tickets: ticket_ledger.Ledger = .{},
-clipboard_supported: bool = false,
-clipboard_enabled: bool = false,
-clipboard_deadline: ?i96 = null,
 
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
@@ -76,87 +69,34 @@ input: app_input.State = .{},
 frames: u64 = 0,
 size: vxfw.Size = .{},
 
-pub fn deinitClipboard(self: *Self) void {
-    self.clipboard.deinit(std.heap.page_allocator);
-}
-
 const ClipboardTarget = struct {
     generation: u64,
     insertion: Input.Insertion,
 };
 
 fn clipboardTarget(self: *const Self) ?ClipboardTarget {
-    if (!self.clipboard_supported or self.session == null) return null;
+    if (self.session == null) return null;
     const generation = self.input.clipboardDestination() orelse return null;
     const owner = self.session_focus orelse return null;
     const receiver = owner.clipboard orelse return null;
     return .{ .generation = generation, .insertion = receiver.target(owner.context) orelse return null };
 }
 
-fn syncClipboard(self: *Self, ctx: *vxfw.EventContext) !void {
+pub fn clipboardGeneration(root: vxfw.Widget) ?u64 {
+    const self: *Self = @ptrCast(@alignCast(root.userdata));
     const target = self.clipboardTarget();
     if (!std.meta.eql(target, self.clipboard_target)) {
         self.clipboard_target = target;
         self.tickets.supersede(.clipboard_paste);
-        self.clipboard.abort(std.heap.page_allocator);
     }
-    const enabled = target != null;
-    if (enabled != self.clipboard_enabled) {
-        try ctx.addCmd(.{ .clipboard_mode = enabled });
-        self.clipboard_enabled = enabled;
-    }
+    return if (target != null) self.tickets.issue(.clipboard_paste).epoch else null;
 }
 
-fn clipboardFrame(self: *Self, ctx: *vxfw.EventContext, payload: []const u8) !void {
-    try self.syncClipboard(ctx);
-    const allocator = std.heap.page_allocator;
-    const received = self.clipboard.receive(allocator, payload, self.tickets.issue(.clipboard_paste).epoch);
-    self.clipboard_deadline = if (self.clipboard.pending()) std.Io.Clock.awake.now(ctx.io).nanoseconds + 5 * std.time.ns_per_s else null;
-    if (received) |effect| try self.clipboardEffect(ctx, effect);
-}
-
-fn clipboardCurrent(self: *const Self, epoch: u64) bool {
-    return self.clipboard_enabled and std.meta.eql(self.clipboard_target, self.clipboardTarget()) and
-        self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = epoch }, .read) == .apply;
-}
-
-fn clipboardEffect(self: *Self, ctx: *vxfw.EventContext, effect: clipboard_paste.Effect) !void {
-    const allocator = std.heap.page_allocator;
-    switch (effect) {
-        .read => |request| {
-            if (!self.clipboard_enabled) {
-                self.clipboard.abort(allocator);
-                return;
-            }
-            try ctx.addCmd(.{ .clipboard_output = vxfw.ClipboardOutput.init(request.bytes()) });
-        },
-        .text => |text| {
-            defer allocator.free(text.bytes);
-            if (self.clipboardCurrent(text.epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .{ .text = text.bytes });
-            }
-        },
-        .image => |image| {
-            if (self.clipboardCurrent(image.epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .{ .image = image.bytes });
-            } else allocator.free(image.bytes);
-        },
-        .failure => |failure| {
-            if (self.clipboardCurrent(failure.epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .{ .failure = failure.reason });
-            }
-        },
-        .local_image => |epoch| {
-            if (self.clipboardCurrent(epoch)) {
-                const owner = self.session_focus.?;
-                try owner.clipboard.?.paste(owner.context, ctx, .local_image);
-            }
-        },
-    }
-    try self.syncClipboard(ctx);
+fn deliverClipboard(self: *Self, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
+    if (self.clipboard_target == null or !std.meta.eql(self.clipboard_target, self.clipboardTarget()) or
+        self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = result.generation }, .read) != .apply) return;
+    const owner = self.session_focus.?;
+    try owner.clipboard.?.paste(owner.context, ctx, result);
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -255,7 +195,6 @@ fn navigate(self: *Self, ctx: *vxfw.EventContext, request: app_input.Input) !voi
     const effects = app_input.step(&self.input, self.facts(null), request);
     std.debug.assert(effects.route == .pass);
     try self.apply(ctx, effects, null);
-    try self.syncClipboard(ctx);
 }
 
 fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
@@ -343,7 +282,6 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (routed == .focus_out) self.input.invalidateClipboardDestination();
     // Every key reaches capture first, so a key hides every hover here, whichever widget then handles it.
     if (routed == .key_press) {
         @import("widgets/Hover.zig").keyPressed();
@@ -376,7 +314,6 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         };
     }
     try self.apply(ctx, app_input.step(&self.input, input_facts, input), routed);
-    try self.syncClipboard(ctx);
 }
 
 fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !bool {
@@ -397,12 +334,7 @@ fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !b
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
-        .clipboard_protocol => |supported| {
-            self.clipboard_supported = supported;
-            try self.syncClipboard(ctx);
-        },
-        .osc_5522 => |payload| try self.clipboardFrame(ctx, payload),
-        .osc_5522_invalid => self.clipboard.invalidFrame(std.heap.page_allocator),
+        .clipboard_read => |result| try self.deliverClipboard(ctx, result),
         .mouse => |mouse| {
             if (try self.captureSelection(ctx, mouse)) return;
             if (mouse.type == .release) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
@@ -428,14 +360,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
-            if (!ctx.quit) {
-                try self.syncClipboard(ctx);
-                if (self.clipboard_deadline) |deadline| if (std.Io.Clock.awake.now(ctx.io).nanoseconds >= deadline) {
-                    self.clipboard_deadline = null;
-                    if (self.clipboard.expire(std.heap.page_allocator, self.tickets.issue(.clipboard_paste).epoch)) |effect| try self.clipboardEffect(ctx, effect);
-                };
-                try ctx.tick(16, self.widget());
-            }
+            if (!ctx.quit) try ctx.tick(16, self.widget());
         },
         else => {},
     }
