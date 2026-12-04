@@ -5,6 +5,7 @@ const wire_request = @import("../../wire_request.zig");
 const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
+const MessageCutoff = @import("../../attempt.zig").MessageCutoff;
 const command_domain = @import("../domain/command.zig");
 const action_domain = @import("../domain/action.zig");
 const content_domain = @import("../domain/content.zig");
@@ -1975,18 +1976,25 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
                 const running = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(running_id, running.action_id);
-                var cutoff: u64 = 0;
-                try storage.withActionLaunchHandoff(running, &cutoff, struct {
-                    fn capture(out: *u64, value: u64) !void {
+                var watch: MessageCutoff = undefined;
+                try storage.withActionLaunchHandoff(running, &watch, struct {
+                    fn capture(out: *MessageCutoff, value: MessageCutoff) !void {
                         out.* = value;
                     }
                 }.capture);
+                const cutoff = watch.cutoff;
+                try std.testing.expectEqualStrings(target.slice(), &watch.session);
                 try std.testing.expect(!try storage.messageAfterActionLaunch(running, cutoff));
+                const launched = storage.recordedGeneration();
+                try submitTestMessage(&storage, &tmp, "other-message", "other-message", sender.slice(), "elsewhere");
+                try std.testing.expect(!storage.sessionChanged(&watch.session, launched, storage.recordedGeneration()));
+                const before_message = storage.recordedGeneration();
                 if (peer) {
                     try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(sender_action, target.slice(), "new peer message", .{}));
                 } else {
                     try submitTestMessage(&storage, &tmp, "person-message", "person-message", target.slice(), "new person message");
                 }
+                try std.testing.expect(storage.sessionChanged(&watch.session, before_message, storage.recordedGeneration()));
                 try std.testing.expect(try storage.messageAfterActionLaunch(running, cutoff));
                 try std.testing.expect(storage.backgroundAction(.{ .live_action = running.action_id }, .{}) == .accepted);
                 const work = (try storage.nextCoreWork(.fromFree(2, true))).?;
@@ -2021,8 +2029,8 @@ test "interrupt regression: Message promotion watches running calls and ignores 
                 const second = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
                 var cutoffs: [2]u64 = undefined;
                 const capture = struct {
-                    fn handoff(out: *u64, cutoff: u64) !void {
-                        out.* = cutoff;
+                    fn handoff(out: *u64, watch: MessageCutoff) !void {
+                        out.* = watch.cutoff;
                     }
                 }.handoff;
                 try storage.withActionLaunchHandoff(first, &cutoffs[0], capture);

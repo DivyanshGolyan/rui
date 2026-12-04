@@ -1,0 +1,42 @@
+name: Linux release transport bundle
+description: Verify the pinned transport libraries without restoring project compiler caches
+outputs:
+  key:
+    description: Exact identity of the build tools and transport inputs
+    value: ${{ steps.identity.outputs.key }}
+  cache-hit:
+    description: An exact bundle was restored
+    value: ${{ steps.restore.outputs.cache-hit }}
+  bundle:
+    description: Path to a fully verified bundle
+    value: ${{ steps.verify.outputs.bundle }}
+runs:
+  using: composite
+  steps:
+    - name: Identify the pinned transport build
+      id: identity
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        key=$(python3 -B tests/ci/native_transport_bundle.py \
+            --compiler "$RUNNER_TEMP/rui-zig/zig" --tools "$RUNNER_TEMP/rui-native-tools.txt" key)
+        echo "key=rui-linux-transport-v1-$key" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: restore
+      if: ${{ steps.identity.outputs.key != '' }}
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/rui-linux-transport
+        key: ${{ steps.identity.outputs.key }}
+    - name: Verify the transport bundle and its input identity
+      id: verify
+      if: ${{ steps.restore.outputs.cache-hit == 'true' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        bundle="$RUNNER_TEMP/rui-linux-transport"
+        python3 -B tests/ci/native_transport_bundle.py \
+            --compiler "$RUNNER_TEMP/rui-zig/zig" --tools "$RUNNER_TEMP/rui-native-tools.txt" verify "$bundle"
+        echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
