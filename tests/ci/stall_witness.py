@@ -48,16 +48,16 @@ def run(path, clock=time.monotonic, sleep=time.sleep, running=lambda: True):
                 written += len(text)
 
         record(line("start"))
-        previous = periodic = clock()
+        periodic = clock()
         while running():
+            asleep = clock()
             sleep(INTERVAL)
-            now = clock()
-            if (late := stall(previous, now)) is not None:
+            woke = clock()
+            if (late := stall(asleep, woke)) is not None:
                 record(line("stall", f" late={late:.2f}s"))
-            if now - periodic >= PERIOD:
+            if woke - periodic >= PERIOD:
                 record(line("sample"))
-                periodic = now
-            previous = now
+                periodic = woke
 
 
 def main(argv):
