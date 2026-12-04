@@ -411,6 +411,8 @@ app_redraw_at: ?u64 = null,
 app_host_hover: Hover = .{},
 session_screen: *SessionScreen = undefined,
 app_session: ?Left = null,
+/// Outlives the terminal App and the Session readers joined during departure.
+reader_wake: vxfw.App.Wake = .{},
 follow: Follow = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
 interrupted: *client.Cancellation,
@@ -505,11 +507,25 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     const ended = startup: {
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
-        break :startup app.run(self.root.widget());
+        break :startup app.run(self.root.widget(), .{ .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake } });
     };
     self.stopApp();
     app.deinit();
     return self.finishApp(ended);
+}
+
+fn notifyReader(raw: *anyopaque, io: std.Io) void {
+    const wake: *vxfw.App.Wake = @ptrCast(@alignCast(raw));
+    wake.notify(io);
+}
+
+fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const current = self.app_session orelse return;
+    const frontend = current.frontend orelse return;
+    const first_command = ctx.cmds.items.len;
+    try frontend.readerWake(ctx);
+    self.root.keepBackgroundFocus(ctx, first_command);
 }
 
 fn stopApp(self: *Self) void {
@@ -798,6 +814,7 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
     const frontend = try self.init.gpa.create(SessionFrontend);
     const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, &self.opened, self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
+    frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference, .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
@@ -8573,6 +8590,50 @@ const EmptySessionOwner = struct {
         }
     }
 };
+
+test "Overview reader wake settles only the open Session and preserves sidebar focus" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    _ = try fixture.openNew();
+    const overview = fixture.rig.overview;
+    const old = fixture.frontend();
+    try old.reader.start(std.testing.io, &old.job, EmptySessionOwner.answer);
+    try EmptySessionOwner.wait(&old.reader);
+    try fixture.leave();
+    _ = try fixture.openNew();
+
+    const current = fixture.frontend();
+    var ctx = fixture.rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    // The previous reader notified, but the replacement has no result to settle.
+    current.poll_at = 0;
+    ctx.redraw = false;
+    try appReaderWake(overview, &ctx);
+    try std.testing.expect(current.reader.thread == null);
+    try std.testing.expect(!ctx.redraw);
+    try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
+
+    try std.testing.expect(try overview.root.focusList(&ctx));
+    const first_command = ctx.cmds.items.len;
+    ctx.redraw = false;
+    _ = current.input.append("Retained draft");
+    current.input.editors[current.input.active].setCursor(4);
+    current.poll_at = std.math.maxInt(i96);
+    current.reading.phase = .permission;
+    current.job.result.work.work.first_action = 17;
+    current.job.result.action = 17;
+    try current.files.action.writePositionalAll(std.testing.io, "$ echo safe\n", 0);
+    try current.reader.start(std.testing.io, &current.job, EmptySessionOwner.answer);
+    try EmptySessionOwner.wait(&current.reader);
+    try appReaderWake(overview, &ctx);
+    try std.testing.expectEqual(@as(?u64, 17), current.app_consent.request);
+    try std.testing.expect(current.app_consent.drawn == null);
+    try std.testing.expectEqualStrings("Retained draft", current.input.composition().bytes);
+    try std.testing.expectEqual(@as(usize, 4), current.input.composition().cursor);
+    try std.testing.expect(overview.root.input.listFocused());
+    try std.testing.expectEqual(first_command, ctx.cmds.items.len);
+    try std.testing.expect(ctx.redraw);
+}
 
 test "SUI-39 sidebar creation preserves or refuses a held chat" {
     const Held = enum { safe, unsafe_draft, submitting, not_started };
