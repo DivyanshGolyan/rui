@@ -1,0 +1,43 @@
+name: Search statement table receipt
+'on':
+  push:
+    branches: [diagnostic/search-rsql-2898]
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a499352dce16aa4835cfc3153260bfd59e025268
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["test-native","test-store","session-list-integration"]'
+          publish-caches: 'false'
+      - name: Generate the statement table from the search candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a499352dce16aa4835cfc3153260bfd59e025268
+          test "$(zig version)" = 0.17.1
+          output="$RUNNER_TEMP/search-statement-table"
+          mkdir -p "$output"
+          {
+            git rev-parse HEAD
+            zig version
+            python3 -B tests/ci/rsql_table.py generate --zig "$(command -v zig)"
+            python3 -B tests/ci/rsql_table.py fingerprint
+            test "$(git diff --name-only)" = src/store/rsql_table.zig
+          } 2>&1 | tee "$output/generation.log"
+          cp src/store/rsql_table.zig "$output/"
+          (cd "$output" && sha256sum rsql_table.zig > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() }}
+        with:
+          name: search-statement-table-a499352d
+          path: ${{ runner.temp }}/search-statement-table
+          if-no-files-found: warn
+          retention-days: 3
