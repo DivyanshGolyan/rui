@@ -281,6 +281,20 @@ def host_socket_unlink_violations(root=ROOT):
     return found
 
 
+SCRATCH_FILES = ("src/named_scratch.zig", "src/output_retention.zig", "src/bash.zig", "src/wire_request.zig",
+                 "src/server_input_scratch.zig", "src/history_memo.zig", "src/provider.zig")
+SYNC_WORDS = re.compile(r"(?<![A-Za-z])(?:f|fdata|data)?sync(?:all)?(?![A-Za-z])|FULLFSYNC", re.I)
+
+
+def scratch_sync_violations(root=ROOT):
+    found = []
+    for path in SCRATCH_FILES:
+        tokens = [m.group() for m in ZIG_TOKEN.finditer((root / path).read_text()) if not m.group().startswith(("//", "\\\\", '"', "'"))]
+        found.extend(f"{path}: {token} syncs scratch to disk; no scratch file is fsynced, durability lives in the Store"
+                     for token in tokens if SYNC_WORDS.search(token))
+    return found
+
+
 QUIC_WORDS = re.compile(r"(?<![A-Za-z0-9])(?:quic|msquic|ngtcp2|nghttp3|http/?3)(?![A-Za-z0-9])", re.I)
 
 
@@ -291,6 +305,20 @@ def quic_violations(root=ROOT):
         match = QUIC_WORDS.search(file.read_text())
         if match:
             found.append(f"{file.relative_to(root).as_posix()}: mentions {match.group()}; HTTP/3 and QUIC are absent from the build")
+    return found
+
+
+SYSTEM_PROXY_WORDS = re.compile(r"SCDynamicStore|CFNetwork|SystemConfiguration|WinHttp|WPAD|(?<![A-Za-z0-9])PAC(?![A-Za-z0-9])|"
+                                r"auto_?config|system_?proxy|proxy_?auto", re.I)
+
+
+def system_proxy_violations(root=ROOT):
+    found = []
+    for path in sorted((root / "src").rglob("*.zig")):
+        for token in (m.group() for m in ZIG_TOKEN.finditer(path.read_text()) if not m.group().startswith(("//", "\\\\"))):
+            if SYSTEM_PROXY_WORDS.search(token):
+                found.append(f"{path.relative_to(root).as_posix()}: {token} reads system proxy or auto-configuration; "
+                             "the Host reads no proxy auto-configuration or system proxy settings")
     return found
 
 
@@ -435,7 +463,7 @@ def main():
     builds = [(path.relative_to(ROOT).as_posix(), path.read_text()) for path in build_files.files()]
     messages = ([message for name, source in builds if not mac_path(name) for message in build_violations(source, name)]
                 + violations(sites()) + bind_violations(bind_sites()) + flag_violations() + self_executable_violations()
-                + host_socket_unlink_violations() + quic_violations()
+                + host_socket_unlink_violations() + quic_violations() + system_proxy_violations()
                 + [message for folder in ("integration", "qualification")
                    for path in sorted((ROOT / "tests" / folder).rglob("*.py"))
                    for message in pty_close_violations(path.read_text(), path.relative_to(ROOT).as_posix())])
