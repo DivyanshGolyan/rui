@@ -208,6 +208,14 @@ test "PRW-46 budget exhausts without waiting" {
     try std.testing.expect(!budget.acquire());
 }
 
+test "PRW-48 optional requests leave eight tokens for mandatory reads" {
+    var budget = Budget.init(std.testing.io);
+    for (0..32) |_| try std.testing.expect(Budget.acquireOptionalOpaque(&budget));
+    try std.testing.expect(!Budget.acquireOptionalOpaque(&budget));
+    for (0..8) |_| try std.testing.expect(budget.acquire());
+    try std.testing.expect(!budget.acquire());
+}
+
 test "PRW-47 cache evicts one entry when at capacity" {
     const allocator = std.testing.allocator;
     var cache: Cache = .{};

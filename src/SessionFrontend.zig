@@ -9592,25 +9592,25 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     const key: feed_window.Key = .{ .position = 1, .ordinal = 1 };
     const window = &held.screen.feed;
     const Step = struct {
-        fn open(frontend: *Self, server: *std.Io.net.Server, page: []const u8, tool_extra: []const u8, text_extra: []const u8) !void {
+        fn open(frontend: *Self, server: *std.Io.net.Server, page: []const u8, tool_extra: ?[]const u8, text_extra: []const u8) !void {
             _ = try frontend.update();
             try FakeHost.respond(server, "/v1/activity-page", "application/json", "", page);
-            try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", tool_extra, saved);
+            if (tool_extra) |extra| try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", extra, saved);
             try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", text_extra, answer);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), frontend, FakeHost.completed);
             try frontend.settleReader();
             frontend.poll_at = std.math.maxInt(i96);
         }
-        fn toggle(frontend: *Self, server: *std.Io.net.Server, page: []const u8, tool_extra: []const u8) !void {
+        fn toggle(frontend: *Self, server: *std.Io.net.Server, page: []const u8, body: ?struct { extra: []const u8, bytes: []const u8 }) !void {
             _ = try frontend.update();
             try std.testing.expectEqual(ReadPhase.tool, frontend.reading.phase);
             try FakeHost.respond(server, "/v1/activity-page", "application/json", "", page);
-            try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", tool_extra, saved);
+            if (body) |reply| try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", reply.extra, reply.bytes);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), frontend, FakeHost.completed);
             try frontend.settleReader();
         }
     };
-    try Step.open(self, &listener, opening.buffered(), saved_extra, answer_extra);
+    try Step.open(self, &listener, opening.buffered(), null, answer_extra);
     const closed = try std.testing.allocator.dupe(u8, try held.shown());
     defer std.testing.allocator.free(closed);
     try std.testing.expect(std.mem.indexOf(u8, closed, "List project files") != null);
@@ -9625,7 +9625,16 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.settle();
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.expansion.queued.ready.target);
     try std.testing.expect(!window.opened.has(key));
-    try Step.toggle(self, &listener, row.buffered(), saved_extra);
+    const resident = try std.testing.allocator.dupe(u8, window.text(key).bytes);
+    defer std.testing.allocator.free(resident);
+    var corrupt = saved.*;
+    corrupt[corrupt.len - 1] ^= 1;
+    try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = &corrupt });
+    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expectEqualStrings(resident, window.text(key).bytes);
+    try held.keys("\x0f");
+    try held.settle();
+    try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = saved });
     try std.testing.expect(window.opened.has(key));
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     const opened = try std.testing.allocator.dupe(u8, try held.shown());
@@ -9642,7 +9651,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.keys("\x0f");
     try held.settle();
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = false } }, self.expansion.queued.ready.target);
-    try Step.toggle(self, &listener, row.buffered(), saved_extra);
+    try Step.toggle(self, &listener, row.buffered(), null);
     try std.testing.expect(!window.opened.has(key));
     try std.testing.expectEqualStrings(closed, try held.shown());
     try held.keys("\x0f");
