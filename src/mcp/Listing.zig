@@ -141,7 +141,7 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
                     .reply => |answer| answer,
                     .lost => return .unavailable,
                 };
-                if (owned.?.extent != .complete or stdio.connection.state() != .ready) return .unavailable;
+                if (owned.?.extent != .complete) return .unavailable;
                 break :found reply.readMessage(owned.?.bytes, owned.?.id) catch return .unavailable;
             },
         };

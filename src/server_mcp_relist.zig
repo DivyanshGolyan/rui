@@ -521,8 +521,9 @@ test "published status follows each list and keeps its tool count through a fail
     const store_module_testing = @import("store.zig").testing;
     const alpha = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}]}}");
     const alpha_beta = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"beta\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+    const partial = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"unpublished\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"more\"}}");
     const down = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-    var script: Script = .{ .reply = alpha, .more = &.{ down, alpha_beta } };
+    var script: Script = .{ .reply = alpha, .more = &.{ partial, down, alpha_beta } };
     try script.start();
     defer script.stop();
     var url: [128]u8 = undefined;
@@ -549,6 +550,8 @@ test "published status follows each list and keeps its tool count through a fail
     const second = owner.ask(0);
     try serviceUntilFinishedQuietly(&owner, &storage, second);
     try std.testing.expectEqual(relist.Status{ .state = .waiting, .last = .failed, .finished = 2, .tools = 1, .left_out = 0 }, owner.status(0));
+    try std.testing.expect(storage.hostTools().host_tool_set.find("alpha") != null);
+    try std.testing.expect(storage.hostTools().host_tool_set.find("unpublished") == null);
 
     const third = owner.ask(0);
     try serviceUntilFinished(&owner, &storage, third);

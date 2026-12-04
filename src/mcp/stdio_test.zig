@@ -507,3 +507,75 @@ test "MCP shared call distinguishes stdio deadlines by delivery evidence" {
     }
     try expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
 }
+
+const Listing = @import("Listing.zig");
+
+test "MCP stdio Listing settles complete pages across EOF and rejects incomplete lists" {
+    const read_first =
+        \\IFS= read -r first || exit 13
+        \\case "$first" in *'"id":2,"method":"tools/list"'*) ;; *) exit 14 ;; esac
+        \\
+    ;
+    const tool = "{\"name\":\"kept\",\"inputSchema\":{\"type\":\"object\"}}";
+    const final_page = "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[" ++ tool ++ "]}}'\n";
+    const first_page = "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[" ++ tool ++ "],\"nextCursor\":\"more\"}}'\n";
+    const read_next =
+        \\IFS= read -r second || exit 15
+        \\
+    ;
+    const Case = struct {
+        tail: [:0]const u8,
+        eof_first: bool = false,
+        eof_after: bool = false,
+        listed: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .tail = final_page, .eof_first = true, .listed = true },
+        .{ .tail = final_page ++ read_next, .eof_after = true, .listed = true },
+        .{ .tail = "printf '%s' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[" ++ tool ++ "]'\n", .eof_first = true },
+        .{ .tail = first_page, .eof_first = true },
+        .{ .tail = first_page ++ read_next },
+    };
+    inline for (cases, 23..) |case, generation| {
+        const connection = try begin(probe_script ++ read_first ++ case.tail, null, generation);
+        defer connection.deinit();
+        try ready(connection);
+        var entries: [2]Listing.Entry = undefined;
+        var arena: [512]u8 = undefined;
+        var listing: Listing = undefined;
+        try listing.init(.{ .stdio = connection }, "fixture", test_client, .{
+            .entries = &entries,
+            .arena = &arena,
+            .answer = &.{},
+            .request = &.{},
+        });
+        defer listing.deinit(0);
+        if (case.eof_first) {
+            while (connection.state() != .closed) {
+                connection.step(0);
+                if (connection.state() != .closed) try waitForPipe(connection);
+            }
+        }
+        const outcome = while (true) {
+            connection.step(0);
+            const state = listing.advance(0) catch |err| switch (err) {
+                error.ConnectionNotReady => Listing.Outcome.unavailable,
+                else => return err,
+            };
+            if (state != .waiting) break state;
+            try waitForPipe(connection);
+        };
+        try testing.expectEqual(if (case.listed) Listing.Outcome.listed else .unavailable, outcome);
+        if (case.listed) {
+            try testing.expectEqual(@as(usize, 1), listing.entries().len);
+            try testing.expectEqualStrings("kept", listing.entries()[0].name);
+        }
+        if (case.eof_after) {
+            try testing.expectEqual(Connection.State.ready, connection.state());
+            const finish = try connection.queue(.{ .list = null });
+            try expectLoss(connection, finish, .possibly_sent, .eof);
+            try testing.expectEqualStrings("kept", listing.entries()[0].name);
+        }
+        try testing.expect(!connection.hasTickets());
+    }
+}
