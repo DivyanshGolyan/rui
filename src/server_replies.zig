@@ -1740,6 +1740,26 @@ pub const MutationWitness = struct {
     };
 };
 
+test "a request naming another Host instance is refused host_instance_changed before its route runs" {
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined, .instance = @splat(0x7e) };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var request: wire_request.Request = .{ .host_info = .{} };
+    var reply: Reply = undefined;
+    reply.init(host.io, std.testing.allocator, null);
+    defer reply.deinit();
+    try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = @splat(0x01), .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null });
+    const wire = try server_reply.sentWire(host.io, std.testing.allocator, &reply);
+    defer std.testing.allocator.free(wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 409 "));
+    try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "host_instance_changed") != null);
+}
+
 test "SH-123 report scratch is sealed whole or discarded whole within the shared budget and a cleanup failure answers once with a fence" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

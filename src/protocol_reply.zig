@@ -3768,6 +3768,16 @@ test "keyed observation omits work beside a saved outcome and requires it while 
     try std.testing.expect(with_work.work != null);
 }
 
+test "keyed observation carries work only on accepted nonterminal Messages" {
+    const rejection = "{\"status\":\"rejected\",\"kind\":\"message\",\"target\":\"k7m2qx\",\"code\":\"invalid_input\",\"state\":\"rejected\"";
+    _ = try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ rejection ++ "}}" }, "k");
+    try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ rejection ++ testing_observation_work ++ "}}" }, "k"));
+    inline for (.{ .{ "queued", "" }, .{ "waiting_for_permission", testing_observation_binding } }) |case| {
+        const head = testing_observation_message ++ ",\"state\":\"" ++ case[0] ++ "\"" ++ testing_observation_input ++ testing_observation_queue ++ case[1];
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ head ++ "}}" }, "k"));
+    }
+}
+
 test "ADM-27 keyed observation rejects invalid Message input owners" {
     const prefix = testing_observation_prefix ++ testing_observation_message ++ ",\"state\":\"queued\"";
     const suffix = "}" ++ testing_observation_queue ++ testing_observation_work ++ "}}";

@@ -6167,6 +6167,21 @@ test "a chat row pressed in the list and released on the Archived tab archives i
     }
 }
 
+test "NO_COLOR leaves the terminal background alone" {
+    const rig = try openOverview();
+    defer rig.close();
+    try rig.environ.put("NO_COLOR", "1");
+    var cancellation: client.Cancellation = .{};
+    const overview = try create(rig.init, rig.overview.options, undefined, fake_operations, &cancellation);
+    defer overview.destroy();
+    overview.attention = &rig.attention;
+    try std.testing.expectEqual(Caps.Depth.none, overview.caps.depth);
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try appEvent(overview, &ctx, .{ .color_report = .{ .kind = .bg, .value = .{ 255, 255, 255 } } });
+    try std.testing.expectEqualStrings("", rig.signalled());
+}
+
 test "App sidebar card follows overview locale across layouts and screen selection" {
     const rig = try openOverview();
     defer rig.close();
