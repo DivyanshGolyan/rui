@@ -416,7 +416,7 @@ pub fn clearTouchOracleForTesting(self: *Sqlite) void {
 }
 
 pub fn registerCorpusPublication(self: *Sqlite, session: []const u8, position: u64, search_kind: api.Kind) !void {
-    return Corpus.register(self.database, session, position, search_kind);
+    return Corpus.register(self, session, position, search_kind);
 }
 
 pub fn catchUpCorpus(self: *Sqlite, source: anytype, comptime visit: anytype) !bool {
@@ -442,10 +442,10 @@ const Corpus = struct {
         kind: api.Kind,
     };
 
-    fn register(db: Database, session: []const u8, position: u64, kind: api.Kind) !void {
-        std.debug.assert(c.sqlite3_get_autocommit(db) == 0);
-        const stmt = try sqlite.prepare(db, "INSERT INTO corpus_publication(session_ref,position,kind) VALUES(?1,?2,?3)");
-        defer _ = c.sqlite3_finalize(stmt);
+    fn register(self: *Sqlite, session: []const u8, position: u64, kind: api.Kind) !void {
+        std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
+        const stmt = try self.cachedStatic("INSERT INTO corpus_publication(session_ref,position,kind) VALUES(?1,?2,?3)");
+        defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
         try sqlite.bindI64(stmt, 3, @as(i64, @backingInt(kind)) + 1);
