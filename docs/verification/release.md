@@ -68,6 +68,7 @@ A red recheck step means the release did ship; its error names each PR it could 
 Drafts and orphan tags reserve a version for their exact SHA, and recovery reuses that identity rather than skipping incomplete publication. A newer main SHA gets a newer version; one release covers a whole promotion batch.
 Archives are run artifacts kept for seven days, less a two-hour margin for reuse, so rerun a promotion's failed jobs within that window.
 The targets are portable: a baseline CPU, glibc 2.34 on Linux and macOS 15 on Apple Silicon. Linux executables are stripped, and their debug info ships as a separate `-debug` archive that crash traces read once extracted beside them.
+The Linux x86_64 archive job compiles the CLI and serving Host as separate ReleaseSafe objects on the same runner. The final link joins both objects with the native libraries and the candidate version. The job builds these objects cold from the checked-out source.
 
 Promote's qualification tier measures the released linux-x86_64 executable with [host_memory.py](../../tests/ci/host_memory.py) once, before publication. Its per-agent verdict is the only gate. The publish job reuses that table without measuring again. Numbers compare only release to release on the same runner type; nothing fails on them, and a row that cannot be measured says `not measured` with its reason. Only a real promotion run measures on the hosted runner.
 
