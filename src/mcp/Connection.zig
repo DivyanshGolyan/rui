@@ -63,9 +63,6 @@ const max_owned_bytes = 2 * max_frame_bytes;
 const io_chunk = 4096;
 const io_budget = 16;
 const probe_timeout_ms = 10_000;
-const exit_observation_ms = 1_000;
-const shutdown_grace_ms = 250;
-const reap_poll_ms = 50;
 
 const Kind = enum { discover, list, subscribe_tools, call };
 const Frame = struct {
@@ -77,10 +74,48 @@ const Exchange = struct {
     id: u64,
     kind: Kind,
     wait: union(enum) { outgoing: Frame, awaiting, completed: Completion },
-    subscription: enum { awaiting, refused, active } = .awaiting,
-    notice: ?Notice = null,
-    tools_changed: bool = false,
+    notices: Notices = .{},
+
+    const Change = union(enum) { sent, lost: Failure, answered: OwnedReply };
+
+    /// The outgoing allocation is no longer needed after any transition.
+    fn transition(self: *Exchange, change: Change) ?[]u8 {
+        const previous = self.wait;
+        const delivery: Delivery = switch (previous) {
+            .completed => return null,
+            .awaiting => .possibly_sent,
+            .outgoing => |frame| if (frame.offset == 0) .unsent else .possibly_sent,
+        };
+        self.wait = switch (change) {
+            .sent => .awaiting,
+            .lost => |why| .{ .completed = .{ .lost = .{ .delivery = delivery, .reason = why } } },
+            .answered => |answer| .{ .completed = .{ .reply = answer } },
+        };
+        return if (previous == .outgoing) previous.outgoing.allocation else null;
+    }
 };
+
+const Notices = struct {
+    items: [8]Notice = undefined,
+    len: usize = 0,
+
+    fn push(self: *Notices, notice: Notice) bool {
+        if (notice == .tools_changed and self.len > 0 and self.items[self.len - 1] == .tools_changed) return true;
+        if (self.len == self.items.len) return false;
+        self.items[self.len] = notice;
+        self.len += 1;
+        return true;
+    }
+
+    fn pop(self: *Notices) ?Notice {
+        if (self.len == 0) return null;
+        const first = self.items[0];
+        self.len -= 1;
+        @memmove(self.items[0..self.len], self.items[1..][0..self.len]);
+        return first;
+    }
+};
+
 const Cancels = struct {
     ids: [max_requests]u64 = undefined,
     head: usize = 0,
@@ -100,19 +135,13 @@ const Cancels = struct {
         self.offset = 0;
     }
 };
-const Retirement = struct {
-    phase: enum { eof, term, kill } = .eof,
-    due_ms: u64,
-};
 
 gpa: Allocator,
 child: process.Child,
 generation: u64,
 client: message.Client,
 probe_due_ms: u64,
-child_check_due_ms: u64,
 status: State,
-retirement: ?Retirement,
 next_id: u64,
 exchanges: [max_requests]?Exchange,
 cancels: Cancels,
@@ -133,9 +162,7 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     self.generation = options.generation;
     self.client = .{ .name = name, .version = version };
     self.probe_due_ms = now_ms +| probe_timeout_ms;
-    self.child_check_due_ms = now_ms +| exit_observation_ms;
     self.status = .probing;
-    self.retirement = null;
     self.next_id = 1;
     @memset(&self.exchanges, null);
     self.cancels = .{};
@@ -145,7 +172,7 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     const probe: message.Discover = .{ .client = self.client, .id = self.next_id };
     const frame = try self.encode(probe);
     errdefer self.release(frame.allocation);
-    self.child = try .start(.{ .argv = options.argv, .envp = options.envp, .cwd = options.cwd });
+    self.child = try .start(.{ .argv = options.argv, .envp = options.envp, .cwd = options.cwd }, now_ms);
     _ = self.insert(&self.exchanges[0], .discover, frame);
     return self;
 }
@@ -177,7 +204,7 @@ pub fn stderr(self: *const Connection) []const u8 {
 }
 
 pub fn isReaped(self: *const Connection) bool {
-    return self.retirement == null and self.status == .closed;
+    return self.status == .closed and self.child.wakeAt() == null;
 }
 
 pub fn hasTickets(self: *const Connection) bool {
@@ -188,23 +215,12 @@ pub fn hasTickets(self: *const Connection) bool {
 }
 
 pub fn wakeAt(self: *const Connection) ?u64 {
-    if (self.retirement) |retirement| return retirement.due_ms;
-    return switch (self.status) {
-        .probing => self.probe_due_ms,
-        // An inheriting descendant can keep both output pipes quiet and open
-        // after the leader exits. A caller without a SIGCHLD wake still polls.
-        .ready => self.child_check_due_ms,
-        .closed => null,
-    };
+    return if (self.status == .probing) self.probe_due_ms else self.child.wakeAt();
 }
 
 /// Snapshot for the event loop. A disabled slot has fd -1. Rebuild after each step.
 pub fn pollfds(self: *const Connection) [3]std.posix.pollfd {
-    return .{
-        self.child.pollfd(.input, self.nextWrite() != null),
-        self.child.pollfd(.output, self.status != .closed),
-        self.child.pollfd(.diagnostic, self.status != .closed),
-    };
+    return self.child.pollfds(self.nextWrite() != null);
 }
 
 /// Queueing copies the wire bytes. Call arguments are the validated, split MCP tool arguments.
@@ -350,8 +366,7 @@ fn writeExchange(self: *Connection, exchange: *Exchange, now_ms: u64) WriteProgr
         },
     }
     if (frame.offset != frame.len) return .pending;
-    self.release(frame.allocation);
-    exchange.wait = .awaiting;
+    self.finishExchange(exchange, .sent);
     return .sent;
 }
 
@@ -369,7 +384,9 @@ fn writeCancel(self: *Connection, now_ms: u64) void {
 }
 
 /// Transfers a terminal reply (whose caller must deinit it) or the status of a
-/// request that ended before a complete response. A foreign ticket is inert.
+/// request that ended before a complete response. Drain a subscription's
+/// earlier notices with takeNotice before taking its terminal completion.
+/// A foreign ticket is inert.
 pub fn take(self: *Connection, ticket: Ticket) ?Completion {
     const slot = self.fromTicket(ticket) orelse return null;
     const exchange = &slot.*.?;
@@ -382,14 +399,7 @@ pub fn take(self: *Connection, ticket: Ticket) ?Completion {
 
 pub fn takeNotice(self: *Connection, ticket: Ticket) ?Notice {
     const slot = self.fromTicket(ticket) orelse return null;
-    const exchange = &slot.*.?;
-    if (exchange.notice) |notice| {
-        exchange.notice = null;
-        return notice;
-    }
-    if (!exchange.tools_changed) return null;
-    exchange.tools_changed = false;
-    return .tools_changed;
+    return slot.*.?.notices.pop();
 }
 
 pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
@@ -408,15 +418,11 @@ pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
 }
 
 fn lose(self: *Connection, exchange: *Exchange, why: Failure) void {
-    const delivery: Delivery = switch (exchange.wait) {
-        .completed => return,
-        .awaiting => .possibly_sent,
-        .outgoing => |frame| outgoing: {
-            self.release(frame.allocation);
-            break :outgoing if (frame.offset == 0) .unsent else .possibly_sent;
-        },
-    };
-    exchange.wait = .{ .completed = .{ .lost = .{ .delivery = delivery, .reason = why } } };
+    self.finishExchange(exchange, .{ .lost = why });
+}
+
+fn finishExchange(self: *Connection, exchange: *Exchange, change: Exchange.Change) void {
+    if (exchange.transition(change)) |allocation| self.release(allocation);
 }
 
 pub fn shutdown(self: *Connection, now_ms: u64) void {
@@ -424,47 +430,29 @@ pub fn shutdown(self: *Connection, now_ms: u64) void {
 }
 
 fn retire(self: *Connection, why: Failure, now_ms: u64) void {
+    self.transition(.{ .closed = why }, now_ms);
+}
+
+fn transition(self: *Connection, next: State, now_ms: u64) void {
     if (self.status == .closed) return;
-    self.status = .{ .closed = why };
-    self.child.close(.input);
-    self.child.close(.output);
-    self.child.close(.diagnostic);
+    self.status = next;
+    if (next != .closed) return;
+    _ = self.child.service(.{ .retire = now_ms });
     self.cancels = .{};
     self.inbound.clearAndFree(self.gpa);
     for (&self.exchanges) |*slot| if (slot.*) |*exchange| {
-        self.lose(exchange, why);
+        self.lose(exchange, next.closed);
         if (exchange.kind == .discover) slot.* = null;
-    };
-    self.retirement = .{ .due_ms = now_ms +| shutdown_grace_ms };
-}
-
-fn reap(self: *Connection, now_ms: u64) void {
-    const closing = if (self.retirement) |*closing| closing else return;
-    if (self.child.reap(closing.phase == .kill)) {
-        self.retirement = null;
-        return;
-    }
-    if (now_ms < closing.due_ms) return;
-    closing.* = switch (closing.phase) {
-        .eof => term: {
-            self.child.signal(.TERM);
-            break :term .{ .phase = .term, .due_ms = now_ms +| shutdown_grace_ms };
-        },
-        .term => kill: {
-            self.child.signal(.KILL);
-            break :kill .{ .phase = .kill, .due_ms = now_ms +| reap_poll_ms };
-        },
-        .kill => .{ .phase = .kill, .due_ms = now_ms +| reap_poll_ms },
     };
 }
 
 /// Advance bounded read work, one eligible control write, and child timers.
 /// The event loop supplies time and serializes all access to a generation.
 pub fn step(self: *Connection, now_ms: u64) void {
-    if (self.status == .closed) return self.reap(now_ms);
-    self.child_check_due_ms = now_ms +| exit_observation_ms;
+    const exited = self.child.service(.{ .poll = now_ms });
+    if (self.status == .closed) return;
     self.readDiagnostics();
-    self.readOutput(now_ms);
+    self.readOutput(now_ms, exited);
     if (self.status == .closed) return;
     if (self.status == .probing and now_ms >= self.probe_due_ms) return self.retire(.probe_timeout, now_ms);
     switch (self.nextWrite() orelse return) {
@@ -485,12 +473,12 @@ fn readDiagnostics(self: *Connection) void {
             self.diagnostic_len += copy.len;
         },
         .idle => return,
-        .eof, .failed => return self.child.close(.diagnostic),
+        .interrupted => continue,
+        .eof, .failed => return,
     };
 }
 
-fn readOutput(self: *Connection, now_ms: u64) void {
-    const exited = self.child.exited();
+fn readOutput(self: *Connection, now_ms: u64, exited: bool) void {
     var scratch: [io_chunk]u8 = undefined;
     for (0..io_budget) |_| switch (self.child.read(.output, &scratch)) {
         .bytes => |bytes| if (!self.readLines(bytes, now_ms)) return,
@@ -498,6 +486,7 @@ fn readOutput(self: *Connection, now_ms: u64) void {
             if (exited) self.endRead(.eof, now_ms);
             return;
         },
+        .interrupted => continue,
         .eof => return self.endRead(.eof, now_ms),
         .failed => |code| return self.endRead(.{ .read_error = code }, now_ms),
     };
@@ -555,7 +544,7 @@ fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
                     .notification => unreachable,
                 };
                 switch (reply.discovery(content, message.protocol_version) catch return self.retire(.probe_malformed, now_ms)) {
-                    .supported => self.status = .ready,
+                    .supported => self.transition(.ready, now_ms),
                     .unsupported => return self.retire(.unsupported_version, now_ms),
                 }
                 slot.* = null;
@@ -567,21 +556,20 @@ fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
             }
             if (!self.keepReply(exchange, bytes, .complete)) self.retire(.buffer_full, now_ms);
         },
-        .acknowledged => |ack| {
-            const exchange = self.subscriber(ack.id) orelse return;
-            if (exchange.subscription != .awaiting) return;
-            exchange.subscription = if (ack.tools) .active else .refused;
-            exchange.notice = .{ .acknowledged = ack.tools };
-        },
-        .tools_changed => |id| {
-            const exchange = self.subscriber(id) orelse return;
-            if (exchange.subscription == .active) exchange.tools_changed = true;
-        },
+        .acknowledged => |ack| self.keepNotice(ack.id, .{ .acknowledged = ack.tools }, now_ms),
+        .tools_changed => |id| self.keepNotice(id, .tools_changed, now_ms),
         .cancelled => |id| {
             const exchange = self.subscriber(id) orelse return;
             self.lose(exchange, .server_cancelled);
         },
     }
+}
+
+/// The transport delivers ordered wire notices. The shared listen line owns
+/// whether an acknowledgment or change advances the subscription.
+fn keepNotice(self: *Connection, id: u64, notice: Notice, now_ms: u64) void {
+    const exchange = self.subscriber(id) orelse return;
+    if (!exchange.notices.push(notice)) self.retire(.buffer_full, now_ms);
 }
 
 fn subscriber(self: *Connection, id: u64) ?*Exchange {
@@ -593,11 +581,11 @@ fn subscriber(self: *Connection, id: u64) ?*Exchange {
 fn keepReply(self: *Connection, exchange: *Exchange, bytes: []const u8, extent: reply.Extent) bool {
     const copy = self.reserve(bytes.len) catch return false;
     @memcpy(copy, bytes);
-    exchange.wait = .{ .completed = .{ .reply = .{
+    self.finishExchange(exchange, .{ .answered = .{
         .allocator = self.gpa,
         .id = exchange.id,
         .bytes = copy,
         .extent = extent,
-    } } };
+    } });
     return true;
 }

@@ -113,6 +113,7 @@ test "MCP stdio multiplexes calls and subscription notifications by their wire I
         \\printf '%s\r\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2}}}'
         \\printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":3},"notifications":{"toolsListChanged":true}}}'
         \\printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2},"notifications":{"toolsListChanged":true}}}'
+        \\printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":2},"notifications":{}}}'
         \\printf '%s' '{"jsonrpc":"2.0","id":4,"result":'
         \\printf '%s\n' '{"second":true}}'
         \\printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}'
@@ -132,7 +133,9 @@ test "MCP stdio multiplexes calls and subscription notifications by their wire I
     try testing.expectEqual(Connection.WriteProgress.ended, connection.advanceCall(.{ .generation = 16, .id = first.id }, 0));
     try dispatch(connection, first);
     try dispatch(connection, second);
+    try testing.expectEqualDeep(Connection.Notice.tools_changed, try takeNotice(connection, subscription));
     try testing.expectEqualDeep(Connection.Notice{ .acknowledged = true }, try takeNotice(connection, subscription));
+    try testing.expectEqualDeep(Connection.Notice{ .acknowledged = false }, try takeNotice(connection, subscription));
     try testing.expectEqualDeep(Connection.Notice.tools_changed, try takeNotice(connection, subscription));
     try expectReply(connection, second, "{\"second\":true}");
     connection.cancel(first, 0);
