@@ -7081,3 +7081,70 @@ test "Astra image patch limit is enforced for Message and Action inputs on the O
         try std.testing.expect(!setup.storage.isFenced());
     };
 }
+
+test "search_sessions acts on its frozen offer and delivers public hits from another Session" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source = try setup.configure("index-source");
+    try setup.submit("indexable", "indexable", source.slice(), "inspect the parser regression");
+    var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    try store.testing.settleItemsForTesting(&setup.storage, &setup.tmp, try admitted.permit.consume(), &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
+    const caller = try setup.configure("index-caller");
+    var configure: wire_request.ConfigureCommand = .{ .session = caller };
+    try configure.key.set("offer-search");
+    configure.configuration.tools = try .of(&.{ "find_tools", "search_sessions" });
+    try std.testing.expect(try setup.storage.configure(&configure, .{}) == .accepted);
+    try setup.submit("search-input", "search-input", caller.slice(), "find an earlier message");
+    admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const first = try admitted.permit.consume();
+    try configure.key.set("unload-search");
+    configure.configuration.loaded_tools = try .of(&.{"find_tools"});
+    try std.testing.expect(try setup.storage.configure(&configure, .{}) == .accepted);
+    try settleItemsForTesting(&setup, first, "index-tool-calls", &.{
+        "{\"type\":\"function_call\",\"id\":\"search-item\",\"call_id\":\"found\",\"name\":\"search_sessions\",\"arguments\":\"{\\\"query\\\":\\\"parser regression\\\"}\"}",
+        "{\"type\":\"function_call\",\"id\":\"mixed-item\",\"call_id\":\"mixed\",\"name\":\"search_sessions\",\"arguments\":\"{\\\"query\\\":\\\"parser\\\",\\\"cursor\\\":\\\"secret\\\"}\"}",
+    });
+    while (try setup.storage.catchUpCorpus()) {}
+    const hits = try arena.create(@import("session_search.zig").Page);
+    try setup.storage.searchSessions(&.{ .start = .{ .query = try .from("parser regression") } }, hits);
+    try std.testing.expectEqual(@as(u8, 1), hits.count);
+    try std.testing.expectEqualStrings(source.slice(), hits.hits[0].session.slice());
+    try std.testing.expectEqualStrings("inspect the parser regression", hits.hits[0].witnesses[0].snippet.slice());
+    var expected: std.Io.Writer.Allocating = .init(arena);
+    try @import("session_search_reply.zig").writePage(&expected.writer, hits);
+    for (0..2) |_| {
+        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+        try std.testing.expect(action.tool == .search_sessions);
+        try @import("search_sessions_tool.zig").run(&setup.storage, arena, &action, .{});
+    }
+    admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const next = try admitted.permit.consume();
+    const memo = try prepareMemoForTesting(&setup, next, null, .{});
+    defer std.testing.allocator.free(memo.bytes);
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, memo.bytes, .{});
+    var found: usize = 0;
+    var refused: usize = 0;
+    for (requestHistory(request)) |item| {
+        const kind = item.object.get("type") orelse continue;
+        if (!std.mem.eql(u8, kind.string, "function_call_output")) continue;
+        const id = item.object.get("call_id").?.string;
+        const output = item.object.get("output").?.string;
+        if (std.mem.eql(u8, id, "found")) {
+            try std.testing.expectEqualStrings(expected.written(), output);
+            found += 1;
+        } else if (std.mem.eql(u8, id, "mixed")) {
+            try std.testing.expectEqualStrings("Give a nonempty cursor alone to continue a search.", output);
+            refused += 1;
+        } else return error.UnexpectedCall;
+    }
+    try std.testing.expectEqual(@as(usize, 1), found);
+    try std.testing.expectEqual(@as(usize, 1), refused);
+    try settleItemsForTesting(&setup, next, "index-unloaded-call", &.{"{\"type\":\"function_call\",\"id\":\"unloaded-item\",\"call_id\":\"unloaded\",\"name\":\"search_sessions\",\"arguments\":\"{}\"}"});
+    try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false }) == null);
+    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{next.operation_id}));
+}
