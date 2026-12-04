@@ -710,6 +710,12 @@ pub const SessionPinInput = struct {
     pinned: bool,
 };
 
+pub const SessionRetryInput = struct {
+    store: []const u8,
+    session: []const u8,
+    retry_offer: u64,
+};
+
 pub const SessionArchiveInput = struct {
     store: []const u8,
     session: []const u8,
@@ -916,7 +922,15 @@ pub const HostControlObservation = struct {
 
     /// Same Host by process, instance and store; the wire and the directory route do not identify it.
     pub fn isSameHost(self: HostControlObservation, other: HostControlObservation) bool {
-        return self.pid == other.pid and std.mem.eql(u8, &self.facts.instance, &other.facts.instance) and std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice());
+        return self.difference(other) == null;
+    }
+
+    /// The first identity fact that differs, or null for the same Host.
+    pub fn difference(self: HostControlObservation, other: HostControlObservation) ?enum { pid_changed, instance_changed, store_changed } {
+        if (self.pid != other.pid) return .pid_changed;
+        if (!std.mem.eql(u8, &self.facts.instance, &other.facts.instance)) return .instance_changed;
+        if (!std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice())) return .store_changed;
+        return null;
     }
 };
 
@@ -1358,15 +1372,25 @@ test "upgrade lifecycle control equates a Host by process, instance and store, n
     var replacement = original;
     replacement.foreign = true;
     try std.testing.expect(original.isSameHost(replacement));
+    try std.testing.expectEqual(null, original.difference(replacement));
     replacement = original;
     replacement.facts.instance = @splat(2);
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.instance_changed, original.difference(replacement).?);
     replacement = original;
     replacement.pid += 1;
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.pid_changed, original.difference(replacement).?);
     replacement = original;
     try replacement.facts.store.set("/fixture/other");
     try std.testing.expect(!original.isSameHost(replacement));
+    try std.testing.expectEqual(.store_changed, original.difference(replacement).?);
+    // The process is named first, then the instance, then the store.
+    replacement.pid += 1;
+    replacement.facts.instance = @splat(2);
+    try std.testing.expectEqual(.pid_changed, original.difference(replacement).?);
+    replacement.pid = original.pid;
+    try std.testing.expectEqual(.instance_changed, original.difference(replacement).?);
 }
 
 test "upgrade Host observation validates exact foreign rejection envelopes" {
@@ -1865,6 +1889,16 @@ pub fn captureSessionPin(io: std.Io, input: SessionPinInput, target: CaptureTarg
     const location = try target.resolve(io, &path_buffer, &key_buffer);
     try protocol_reply.validateIdentityInputs(location.key, input.session);
     return runCapture(io, &paths, &location, input.session, .session_pin, null, Capture.writeRequest, .{ protocol.session_pin_request.all, .{ paths.store_identity.slice(), location.key, input.session, input.pinned } });
+}
+
+pub fn captureSessionRetry(io: std.Io, input: SessionRetryInput, target: CaptureTarget) !CapturedRecord {
+    const paths = try resolveClientPaths(io, input.store);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var key_buffer: [36]u8 = undefined;
+    const location = try target.resolve(io, &path_buffer, &key_buffer);
+    try protocol_reply.validateIdentityInputs(location.key, input.session);
+    if (input.retry_offer == 0) return error.InvalidTarget;
+    return runCapture(io, &paths, &location, input.session, .session_retry, null, Capture.writeRequest, .{ protocol.session_retry_request, .{ paths.store_identity.slice(), location.key, input.session, input.retry_offer } });
 }
 
 pub fn captureModelInterruption(io: std.Io, input: ModelInterruptionInput, target: CaptureTarget) !CapturedRecord {
@@ -2380,6 +2414,7 @@ fn readCapturedBinding(io: std.Io, file: *std.Io.File) !struct { saved: protocol
         require_model: ?bool = null,
         archived: bool = true,
         pinned: ?bool = null,
+        retry_offer: ?protocol_reply.JsonString(20) = null,
         reload_skills: ?bool = null,
         text: ?struct { state: protocol_reply.JsonString(8), value: CapturedText } = null,
         parts: ?CapturedParts = null,
@@ -2420,6 +2455,7 @@ fn readCapturedBinding(io: std.Io, file: *std.Io.File) !struct { saved: protocol
         .session_stop => .session_stop,
         .session_archive => .{ .session_archive = .{ .archived = fields.archived } },
         .session_pin => .{ .session_pin = .{ .pinned = fields.pinned orelse return error.InvalidRequestRecord } },
+        .session_retry => .{ .session_retry = .{ .retry_offer = protocol_reply.decimalId(fields.retry_offer orelse return error.InvalidRequestRecord, false) catch return error.InvalidRequestRecord } },
         .model_interruption => .{ .model_interruption = .{
             .turn = protocol_reply.decimalId(fields.target.?.turn, true) catch return error.InvalidRequestRecord,
             .operation = protocol_reply.decimalId(fields.target.?.operation, true) catch return error.InvalidRequestRecord,
@@ -2435,6 +2471,7 @@ fn readCapturedBinding(io: std.Io, file: *std.Io.File) !struct { saved: protocol
         (fields.require_model != null and kind != .configure and kind != .message) or
         (kind != .configure and (fields.reload_skills != null or fields.preset != null)) or
         (kind != .session_pin and fields.pinned != null) or
+        (kind != .session_retry and fields.retry_offer != null) or
         (kind != .message and (fields.text != null or fields.parts != null)) or (kind != .model_interruption and fields.target != null) or
         (kind != .permission_decision and fields.decision != null) or
         (kind != .permission_decision and kind != .action_background and kind != .action_stop and fields.action != null)) return error.InvalidRequestRecord;
@@ -4464,6 +4501,7 @@ test "client capture rejects noncanonical Session references before publication"
                 .session_stop => captureSessionStop(io, .{ .store = root, .session = session }, target),
                 .session_archive => captureSessionArchive(io, .{ .store = root, .session = session }, target),
                 .session_pin => captureSessionPin(io, .{ .store = root, .session = session, .pinned = true }, target),
+                .session_retry => captureSessionRetry(io, .{ .store = root, .session = session, .retry_offer = 19 }, target),
                 .model_interruption => captureModelInterruption(io, .{ .store = root, .session = session, .turn_id = 1, .operation_id = 1 }, target),
                 .permission_decision => capturePermissionDecision(io, .{ .store = root, .session = session, .action_id = 1 }, target),
                 .action_background => captureActionBackground(io, .{ .store = root, .session = session, .action_id = 1 }, target),
@@ -4505,6 +4543,7 @@ test "client recovery rejects noncanonical Session references without retransmis
                     .session_stop => "}",
                     .session_archive => ",\"archived\":true}",
                     .session_pin => ",\"pinned\":true}",
+                    .session_retry => ",\"retry_offer\":\"19\"}",
                     .model_interruption => ",\"turn\":\"1\",\"operation\":\"1\"}}",
                     .permission_decision => ",\"action\":\"1\",\"decision\":\"deny\"}",
                     .action_background, .action_stop => ",\"action\":\"1\"}",
@@ -4696,6 +4735,13 @@ test "retry and generated recovery select captured mutations by kind" {
     _ = paths;
     var stop = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .explicit = .{ .record = stop_record, .key = stop_key } });
     stop.close(io);
+    var retry = try captureSessionRetry(io, .{ .store = root, .session = "k7m2qx", .retry_offer = 9007199254740993 }, .{ .generated = root });
+    const retry_key = retry.saved.key;
+    retry.close(io);
+    var restored_retry = try openCaptured(io, .{ .generated = .{ .directory = root, .handle = retry_key.slice() } });
+    defer restored_retry.close(io);
+    try std.testing.expectEqual(protocol.CommandKind.session_retry, restored_retry.saved.kind);
+    try std.testing.expectEqual(@as(u64, 9007199254740993), restored_retry.target.session_retry.retry_offer);
     var interruption = try captureModelInterruption(io, .{ .store = root, .session = "09azvw", .turn_id = 3, .operation_id = 5 }, .{ .generated = root });
     const interruption_key = interruption.saved.key;
     interruption.close(io);
@@ -5781,7 +5827,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
         try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
-    try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\"}");
+    try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\",\"cause\":\"none\"}");
     try std.testing.expect(body.written().len > protocol.model_list_reply.max_bytes);
     const response = try std.fmt.allocPrint(
         allocator,
@@ -7702,7 +7748,7 @@ test "MCP tool list landing: empty, pending, landed, missing, never and restarte
 }
 
 test "model refresh replies bind observations to the requested generation and Host" {
-    const raw = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"pending\"}";
+    const raw = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"pending\",\"cause\":\"none\"}";
     const body = try std.testing.allocator.dupe(u8, raw);
     defer std.testing.allocator.free(body);
     const matching: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };

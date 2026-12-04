@@ -58,6 +58,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
     def test_sigint_drains_restoration_after_process_exit(self):
         screen = self.fixture.TerminalScreen.__new__(self.fixture.TerminalScreen)
         screen.master = 42
+        screen.recorded = bytearray()
         screen.capture = SimpleNamespace(feed=Mock())
         screen.tail = bytearray()
         screen.transition_tail = b""
@@ -78,6 +79,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
             receipt = self.fixture.exit_on_sigint(screen, process, "exit")
         self.assertEqual(receipt, b"\x1b[?1049l\x1b[?25h done")
         self.assertEqual(screen.restorations, 1)
+        self.assertEqual(screen.recorded, b"receipt \x1b[?1049l\x1b[?25h done")
         self.assertEqual(read.call_count, 4)
 
     def test_sigint_drains_with_slave_still_open(self):
@@ -87,6 +89,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         os.set_blocking(master, False)
         screen = self.fixture.TerminalScreen.__new__(self.fixture.TerminalScreen)
         screen.master = master
+        screen.recorded = None
         screen.capture = SimpleNamespace(feed=Mock())
         screen.tail = bytearray()
         screen.transition_tail = b""

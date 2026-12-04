@@ -10,6 +10,7 @@ pub const CommandKind = enum {
     session_pin,
     action_background,
     action_stop,
+    session_retry,
 
     pub fn route(self: CommandKind) []const u8 {
         return switch (self) {
@@ -279,6 +280,14 @@ pub fn spec(comptime kind: CommandKind) Spec {
             .Request = Request("session_pin_request", "all"),
             .Observation = Observation("session_pin", false),
         },
+        .session_retry => .{
+            .fence_message = "Session retry save",
+            .route = "/v1/control/session-retry",
+            .reply_type = "session_retry_reply",
+            .summary = "Retries the offered failed Turn from the saved Conversation. Replays the receipt for the same request key.",
+            .Request = Request("session_retry_request", null),
+            .Observation = Observation("session_retry", false),
+        },
         .model_interruption => .{
             .subject_type = "model_interruption",
             .fence_message = "model interruption save",
@@ -330,6 +339,7 @@ test "command_spec covers every kind and preserves routes and request limits" {
         .{ "/v1/control/session-pin", "session_pin_reply", protocol.shapeBytes(protocol.session_pin_request.all), "Session pin save" },
         .{ "/v1/control/action-background", "action_background_reply", protocol.shapeBytes(protocol.action_background_request), "Action background save" },
         .{ "/v1/control/action-stop", "action_stop_reply", protocol.shapeBytes(protocol.action_stop_request), "Action stop save" },
+        .{ "/v1/control/session-retry", "session_retry_reply", protocol.shapeBytes(protocol.session_retry_request), "Session retry save" },
     };
     inline for (comptime std.meta.tags(CommandKind), expected, 0..) |kind, original, index| {
         const facts = comptime spec(kind);
@@ -361,6 +371,7 @@ test "command_spec resolves every subject from injected types" {
         []const u8,
         Subjects.action_background,
         Subjects.action_stop,
+        []const u8,
     };
     inline for (comptime std.meta.tags(CommandKind), expected) |kind, Expected| {
         try std.testing.expect(spec(kind).Subject(Subjects) == Expected);

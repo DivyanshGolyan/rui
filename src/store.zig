@@ -185,6 +185,7 @@ test {
     _ = @import("store/tests/turn.zig");
     _ = @import("store/archive_tests.zig");
     _ = @import("store/pin_tests.zig");
+    _ = @import("store/retry_tests.zig");
     _ = @import("store/sqlite_tests.zig");
     _ = @import("store/sqlite_tests/access.zig");
     _ = @import("store/sqlite_tests/action.zig");

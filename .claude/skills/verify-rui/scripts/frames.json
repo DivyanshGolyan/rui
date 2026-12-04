@@ -18,7 +18,8 @@
         }
       ],
       "steps": [],
-      "expect": ["✓ 3 steps", "2 failed"],
+      "expect": ["✓ 3 steps"],
+      "absent_regex": ["[·] [0-9]+ failed"],
       "expect_next": {"✓ 3 steps": "╭"}
     },
     {
@@ -3190,10 +3191,9 @@
           "wait": "The project has a README"
         }
       ],
-      "absent_regex": ["\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
+      "absent_regex": ["[·] [0-9]+ failed", "\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
         "\u2713 3 steps",
-        "2 failed",
         "The project has a README",
         "retry policy notes"
       ],
@@ -3856,10 +3856,12 @@
       "expect": [
         "What I changed",
         "retry.zig",
+        "design sketch",
         "pub fn next",
         "Late request  waits 30 s  fails at once",
         "retry policy notes"
       ],
+      "absent": ["[design sketch]"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
@@ -3886,6 +3888,84 @@
         "Late request  waits 30 s  fails at once",
         "retry policy notes"
       ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "markdown-links",
+      "note": "A titled local link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+      "open": "Link specimen",
+      "cast": [
+        {
+          "label": "Link specimen",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": ["Show the inline link specimen."]
+        }
+      ],
+      "steps": [{"wait": "guide."}],
+      "expect": ["See retry notes.", "Preview `badge status.", "Build `badge details", "Read a]`b guide."],
+      "absent": ["[retry notes]", "draft title", "img.svg", "example.com", "[status]", "[details]", "[``"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "markdown-blocks",
+      "note": "Setext with a rejected table candidate, a thematic break, a list continuation, and a confirmed table",
+      "open": "Markdown blocks",
+      "cast": [
+        {
+          "label": "Markdown blocks",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Show the markdown block specimen."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Checks complete."
+        }
+      ],
+      "expect": ["Retry policy", "| before rollout", "───", "Keep the guard:", "---", "Late", "Reject"],
+      "absent": ["=============", "* * *", "| Case | Result |"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "markdown-fence",
+      "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+      "open": "Fence specimen",
+      "cast": [
+        {
+          "label": "Fence specimen",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Show the top-level fence specimen."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Fence complete."
+        }
+      ],
+      "expect": ["Run these lines:", "echo fence-body", "~~~", "Fence complete."],
+      "absent": ["~~~~"],
+      "comparison": {
+        "before": {
+          "expect": ["~~~~ sh example", "echo fence-body", "~~~~~", "Fence complete."],
+          "absent": []
+        }
+      },
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
@@ -4150,10 +4230,10 @@
       ],
       "expect": [
         "✓ 2 steps",
-        "1 failed",
         "◝ Run the slow tests",
         "▪ stop"
       ],
+      "absent_regex": ["[·] [0-9]+ failed"],
       "absent": [
         "List project files"
       ],
@@ -4297,6 +4377,16 @@
           "wait": "\u00d7 The model's reply didn't come through \u00b7 ctrl+r retries"
         }
       ],
+      "expect_viewport": {
+        "46x30": {
+          "expect": [
+            "ctrl+r retries"
+          ],
+          "expect_regex": [
+            "\u00d7 The model's reply didn't come through \u00b7 *\\n +ctrl\\+r retries *$"
+          ]
+        }
+      },
       "absent": [
         "asks before Bash/MCP",
         "Type a message",
@@ -4566,7 +4656,7 @@
     },
     {
       "name": "settings-connections",
-      "note": "Settings Connections reference: each served connection, its sign-in and usage rows; the fixture's endpoint route has no readable usage so it reads no usage seen yet",
+      "note": "Settings Connections reference: each served connection, its sign-in and usage rows; the fixture's endpoint route has no readable usage so it reads no usage limits to show",
       "open": "overview",
       "steps": [
         {
@@ -4606,12 +4696,201 @@
           ]
         },
         {
-          "wait": "no usage seen yet"
+          "wait": "no usage limits to show"
         }
       ],
       "expect": [
         "codex",
-        "no usage seen yet"
+        "no usage limits to show"
+      ],
+      "absent": [
+        "Browsing",
+        "earlier message",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-check",
+      "note": "Settings Connections reference after c checks the selected connection: the fixture's connection has no live model list, so its row reads no model list to check, and the bottom edge names the keys",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "text": "c"
+        },
+        {
+          "wait": "no model list to check"
+        }
+      ],
+      "expect": [
+        "codex",
+        "no model list to check",
+        "c check · u/d move"
+      ],
+      "absent": [
+        "Browsing",
+        "earlier message",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-move",
+      "note": "Settings Connections reference after d asks to move the selected connection: the fixture's settings document lists no connections, so its row reads not in host.json; can't move, and the bottom edge names the keys",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "no usage limits to show"
+        },
+        {
+          "text": "d"
+        },
+        {
+          "wait": "not in host.json; can't move"
+        }
+      ],
+      "expect": [
+        "codex",
+        "not in host.json; can't move",
+        "c check · u/d move"
+      ],
+      "absent": [
+        "Browsing",
+        "earlier message",
+        "ctrl+x   stop"
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-signed-in",
+      "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
+      "open": "overview",
+      "steps": [
+        {
+          "host": "restart",
+          "signed_in": true
+        },
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "47% used"
+        }
+      ],
+      "expect": [
+        "codex",
+        "ada@example.com",
+        "updated just now",
+        "47% used",
+        "100% used"
       ],
       "absent": [
         "Browsing",
@@ -7068,6 +7347,32 @@
       ],
       "absent_sidebar_regex": [
         "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-retried",
+      "note": "Ctrl-R retries the failed chat and leaves its draft in the composer after the answer arrives",
+      "open": "Retry the upload test",
+      "cast": [
+        {
+          "label": "Retry the upload test",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["chat info specimen: retry after refusal"]
+        }
+      ],
+      "steps": [
+        {"wait": "ctrl+r"},
+        {"wait": "retries"},
+        {"text": "keep this draft"},
+        {"wait": "keep this draft"},
+        {"keys": ["C-r"]},
+        {"wait": "The retry draft is ready."}
+      ],
+      "expect": ["The retry draft is ready.", "keep this draft"],
+      "absent": ["ctrl+r"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {

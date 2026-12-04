@@ -1,16 +1,10 @@
 # Overview and session list
 
-Overview lists saved chats under **Chats**, with **Archived**, the **+** new-chat mark and **Settings** always within reach. A child agent's row is indented under its creator, with no guide lines; the selected row is marked by its tint alone, never bold, and a working chat's spinner turns every 120 ms. At wide launch the list sits beside a focused empty chat; at narrow launch the full overview opens. A wide chat keeps the same list beside its messages. The list shows names, work marks and elapsed times.
+Overview lists saved chats under **Chats**, with **Archived**, the **+** new-chat mark and **Settings** always within reach. At wide launch the list sits beside a focused empty chat; at narrow launch the full overview opens. A wide chat keeps the list beside its messages.
 
 ## Sub-features
 
-- Up/Down select rows. Home selects **+**; End selects **Settings**. Enter opens the selection. Right opens or focuses a selected Session.
-- Creator Sessions contain their attached and detached descendants. Alt+Left folds, Alt+Right expands and double-click toggles the parent’s tree; hidden questions appear in the collapsed badge. Pointer presence or a list key holds ordering briefly while marks update and new siblings append; release highlights moved rows. Edge pills and Alt-? reach questions outside the viewport.
-- Long lists show **↑**, **↓** and **more**. Long names fit within their row.
-- Finished and working chats without a message from you appear dimmer. Chats needing approval stay prominent.
-- Left from an empty draft focuses the list beside a wide chat. Enter on the open row returns to its input. Clicking the list or chat also moves focus.
-- At wide widths, keyboard list selection opens the selected chat in the main pane. At narrow widths, selection stays in the list until Enter opens it.
-- Alt-Up/Alt-Down switch chats. Alt-? opens the next Session needing a decision, including one inside a collapsed tree. Ctrl-X stops work on the selected chat; Alt-A archives it.
+The frame states and the journey below own each sub-feature.
 
 ## How to get to it (user POV)
 
@@ -30,7 +24,7 @@ Frame states: `focus-seed-earlier`, `focus-browse-wide`, `focus-browse-narrow`
 
 Capture creator nesting with `$V frames FULLSHA --scenario .claude/skills/verify-rui/scripts/creator-tree.json --only tree-unicode,tree-ascii,hidden-question-unicode,hidden-question-ascii,held-arrival-unicode,release-unicode,held-arrival-ascii,sidebar-unicode,sidebar-ascii --sizes 140x40,46x30 --record`. Capture the `edge-below`, `edge-above` and `edge-open` states in Unicode and ASCII separately. Review the recorded frames as well as stills for the release flash.
 
-This scenario creates descendants through the real StartAgent provider and verifies their public creator and lifecycle parent. Its `creator` label refers to an earlier cast Session; `attached` selects the lifecycle relationship and `birth` creates a child during the terminal run. The sender fixture remains separate. The full-overview and row-selection helpers wait for the committed list and verify the selected row; scenario-specific active capacity defaults to two when omitted.
+The scenario creates descendants through the real StartAgent provider and checks their public creator and lifecycle parent. Its `creator` label names an earlier cast Session; `attached` selects the lifecycle relationship and `birth` creates a child during the terminal run. The sender fixture stays separate.
 
 ## Gotchas
 

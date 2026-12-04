@@ -209,7 +209,7 @@ test "every activity row is dated by the fact that owns it" {
             try settleTwoActionsForTesting(&storage, &tmp, binding, "dated-calls");
             var stop = try completeSessionStop("dated-stop", session.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try store_testing.exec(&storage, "UPDATE message_admission SET admitted_at=101;" ++
+            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=101;" ++
                 "UPDATE conversation_entry SET recorded_at=CASE entry_kind WHEN 1 THEN 102 WHEN 3 THEN 103 ELSE 109 END;" ++
                 "UPDATE model_operation SET resolved_at=104;" ++
                 "UPDATE action_operation SET resolved_at=CASE call_ordinal WHEN 0 THEN 105 ELSE 106 END;" ++
@@ -336,13 +336,13 @@ test "queued input is pending from the newer of its admission and the latest out
                         var diagnostic: [512]u8 = undefined;
                         const quota: @import("../../transport_policy.zig").Quota = .{ .refusal = .quota, .resets_at = 1792940000 };
                         try storage.settleModelAttemptFailure(binding, .{ .rejected = .{ .code = quota.failureCode(), .diagnostic = quota.format(&diagnostic), .request_id = .{}, .report = .empty } }, .ordinary, .{});
-                        try store_testing.exec(&storage, "UPDATE message_admission SET admitted_at=200 WHERE command_key='stepped-queue-input';UPDATE turn SET outcome_at=100", .{});
+                        try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=200 WHERE command_key='stepped-queue-input';UPDATE turn SET outcome_at=100", .{});
                     },
                     .after_the_outcome => {
                         const answer = [_]TestingAnswerPart{.{ .encoded = "done", .decoded = "done" }};
                         try answerTestTurn(&storage, &tmp, session.slice(), "stepped-queue-answer", &answer);
                         try submitTestMessage(&storage, &tmp, "stepped-queue-input", "stepped-queue-input", session.slice(), "queued");
-                        try store_testing.exec(&storage, "UPDATE turn SET outcome_at=200;UPDATE message_admission SET admitted_at=100 WHERE command_key='stepped-queue-input'", .{});
+                        try store_testing.exec(&storage, "UPDATE turn SET outcome_at=200;UPDATE session_admission SET admitted_at=100 WHERE command_key='stepped-queue-input'", .{});
                     },
                 }
                 try std.testing.expectEqual(@as(u64, 100), try expectOneWork(&storage, &tmp, session.slice(), "pending"));
@@ -977,9 +977,12 @@ test "an Activity page costs the same steps after 10 or 10,000 earlier rows, in 
             const session = try configureTestSession(&storage, "cost-config");
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session", .{});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,source_kind) " ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
                 sequence_to_first_argument ++
-                "SELECT value,?2,value+1000000,?4,?3+4*(value-1),value,1,1 FROM sequence", .{ history, session.slice(), start, content });
+                "SELECT value,?2,value+1000000,value,1 FROM sequence", .{ history, session.slice() });
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
+                sequence_to_first_argument ++
+                "SELECT value,?2,value+1000000,?4,?3+4*(value-1),1,1 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 sequence_to_first_argument ++
                 "SELECT value,value,?2,1,value,?3+4*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
@@ -1043,6 +1046,9 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
             try submitTestMessage(&storage, &tmp, "recall-first", "first", session.slice(), "first");
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{session.slice()});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
+                sequence_to_first_argument ++
+                "SELECT 1000+value,?2,value+1000000,NULL,1 FROM sequence", .{ history, session.slice() });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,value+1000000,?4,?3+value-1,1,?5,2 FROM sequence", .{ history, session.slice(), start, content, peer.slice() });
@@ -1119,6 +1125,9 @@ test "a one-row page of a person's Messages costs the same steps past 100 or 10,
             const session = try configureTestSession(&storage, "waiting-config");
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{session.slice()});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
+                sequence_to_first_argument ++
+                "SELECT 1000+value,?2,value+1000000,NULL,1 FROM sequence", .{ history, session.slice() });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,value+1000000,?4,?3+value-1,1,1 FROM sequence", .{ history, session.slice(), start, content });
@@ -1376,7 +1385,7 @@ test "skill rows serve each skill a Message bound, at its own position" {
                         const ordinal = index % 2 + 1;
                         var keys: [16]u8 = undefined;
                         const command_key = try std.fmt.bufPrint(&keys, "skill-rows-{d}", .{turn});
-                        const admission = try store_testing.queryU64(&storage, "SELECT admission_id FROM message_admission WHERE session_ref=?1 AND command_key=?2", .{ session.slice(), command_key });
+                        const admission = try store_testing.queryU64(&storage, "SELECT admission_id FROM session_admission WHERE session_ref=?1 AND command_key=?2", .{ session.slice(), command_key });
                         const message_position = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1 AND source_admission_id=?2", .{ session.slice(), admission });
                         const position = message_position + ordinal;
                         try std.testing.expectEqual(position, item.position);
@@ -1384,7 +1393,7 @@ test "skill rows serve each skill a Message bound, at its own position" {
                         try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT recorded_at FROM conversation_entry WHERE session_ref=?1 AND session_position=?2 AND entry_kind=4", .{ session.slice(), position }), item.at);
                         const skill = item.value.skill;
                         try std.testing.expectEqual(admission, skill.admission);
-                        try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT turn_id FROM message_admission WHERE admission_id=?1", .{admission}), skill.turn);
+                        try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE admission_id=?1", .{admission}), skill.turn);
                         try std.testing.expectEqual(@as(u64, ordinal), skill.ordinal);
                         var expected_name: [16]u8 = undefined;
                         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected_name, "skill-{d}-{d}", .{ turn, ordinal }), skill.name.slice());

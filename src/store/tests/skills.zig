@@ -297,8 +297,8 @@ test "a Message's replay whose admission names other content fences the Store" {
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .accepted);
             try std.testing.expect(storage.submitMessageWithModel(&second, null, .{}) == .accepted);
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}).accepted.replayed);
-            const other = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE command_key=?1", .{"replay-content-second"});
-            try store_testing.exec(&storage, "UPDATE message_admission SET content_id=?2 WHERE command_key=?1", .{ "replay-content-first", other });
+            const other = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{"replay-content-second"});
+            try store_testing.exec(&storage, "UPDATE message_admission SET content_id=?2 WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key=?1)", .{ "replay-content-first", other });
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .infrastructure_failure);
             try std.testing.expect(storage.isFenced());
         }

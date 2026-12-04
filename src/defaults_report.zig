@@ -23,6 +23,9 @@ pub const Account = struct {
     expiry: ?struct { year: u16, month: u8, day: u8, hour: u8, minute: u8 } = null,
 };
 
+/// The account behind each local ChatGPT sign-in, read from its own credential file.
+pub const Accounts = struct { plan: ?Account = null, device: ?Account = null };
+
 pub const Reader = enum { command_line, conversation, overview };
 
 pub const Names = struct {
@@ -77,7 +80,7 @@ pub const Facts = struct {
     store_available: bool,
     readiness: *const provider_selection.Readinesses,
     host: Host,
-    account: ?Account = null,
+    accounts: Accounts = .{},
     openai_key: ?KeySource = null,
     reader: Reader = .command_line,
     names: Names,
@@ -201,7 +204,7 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
     try writer.writeAll(if (values.notifications) "Notifications: on\n" else "Notifications: off\n");
     try safeField(writer, "Reasoning effort: ", if (values.reasoning_effort) |effort| @tagName(effort) else "each model's default");
     try safeField(writer, "Permissions: ", if (values.permission_mode) |mode| @tagName(mode) else facts.defaults.permission_mode);
-    try writeSignIns(writer, facts.readiness, facts.account, names, facts.openai_key);
+    try writeSignIns(writer, facts.readiness, facts.accounts, names, facts.openai_key);
     switch (selection) {
         .unsupported_provider => try writer.print("Next Session: saved connection is unsupported; no fallback. Repair with `rui defaults configure " ++ connection_flag ++ " {s} --model {s}`.\n", .{ names.choices, facts.defaults.recommended_model }),
         .unsupported_model => try writer.print("Next Session: saved model is unsupported; no fallback. Repair with `rui defaults configure " ++ connection_flag ++ " {s} --model {s}`.\n", .{ names.choices, facts.defaults.recommended_model }),
@@ -211,6 +214,7 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
             try writer.print("Next Session: {s} / {s} (", .{ shownOf(names, selected.provider), selected.model });
             switch (selected.readiness) {
                 .configured => try writer.writeAll("local credential configured; remote acceptance not checked"),
+                .deferred_command => try writer.writeAll("credential command will be checked at Host startup; key not yet checked"),
                 .renewal_due => try writer.writeAll("local credential usable; renewal due at dispatch; remote acceptance not checked"),
                 .missing => if (login.len != 0) try writer.print("credential missing; run `{s}`. No fallback", .{login}) else try writer.writeAll("credential missing. No fallback"),
                 .refresh_required => try writer.writeAll("credential refresh required; login may be required. No fallback"),
@@ -232,14 +236,12 @@ pub fn writeText(writer: *std.Io.Writer, facts: *const Facts) !void {
     }
 }
 
-fn chatgptLines(writer: *std.Io.Writer, plan: provider_selection.Readiness, device: provider_selection.Readiness, names: *const Names, account: ?Account) !void {
+fn chatgptLines(writer: *std.Io.Writer, plan: provider_selection.Readiness, device: provider_selection.Readiness, names: *const Names, accounts: Accounts) !void {
     switch (plan) {
+        .deferred_command => try writer.writeAll("ChatGPT: credential command will be checked at Host startup.\n"),
         .configured, .renewal_due => {
             try writer.writeAll("ChatGPT: signed in");
-            if (account) |details| {
-                if (details.email.len != 0) try writer.print(" as {s}", .{details.email});
-                if (details.expiry) |expiry| try writer.print("; access token expires {d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} UTC and renews by itself", .{ expiry.year, expiry.month, expiry.day, expiry.hour, expiry.minute });
-            }
+            try writeAccount(writer, accounts.plan);
             try writer.writeAll(" (remote acceptance not checked).\n");
         },
         .missing => if (device == .missing) try writer.print("ChatGPT: not signed in; sign in with `{s}` (add --device-code to use a code instead of the browser).\n", .{names.loginFor("chatgpt")}),
@@ -247,12 +249,24 @@ fn chatgptLines(writer: *std.Io.Writer, plan: provider_selection.Readiness, devi
         .credential_error => try writer.writeAll("ChatGPT: error reading private Rui credential; inspect it before use.\n"),
     }
     switch (device) {
+        .deferred_command => try writer.writeAll("ChatGPT (device code): credential command will be checked at Host startup.\n"),
         .missing => {},
-        .configured => try writer.writeAll("ChatGPT (device code): signed in (remote acceptance not checked).\n"),
-        .renewal_due => try writer.writeAll("ChatGPT (device code): signed in; renewal due at dispatch (remote acceptance not checked).\n"),
+        .configured, .renewal_due => {
+            try writer.writeAll("ChatGPT (device code): signed in");
+            try writeAccount(writer, accounts.device);
+            if (device == .renewal_due) try writer.writeAll("; renewal due at dispatch");
+            try writer.writeAll(" (remote acceptance not checked).\n");
+        },
         .refresh_required => try writer.print("ChatGPT (device code): a renewal did not finish; sign in again with `{s}`.\n", .{names.loginFor("codex")}),
         .credential_error => try writer.writeAll("ChatGPT (device code): error reading private Rui credential; inspect it before use.\n"),
     }
+}
+
+/// Names the account a sign-in line belongs to, so two clients on one machine can be matched by email.
+fn writeAccount(writer: *std.Io.Writer, account: ?Account) !void {
+    const details = account orelse return;
+    if (details.email.len != 0) try writer.print(" as {s}", .{details.email});
+    if (details.expiry) |expiry| try writer.print("; access token expires {d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} UTC and renews by itself", .{ expiry.year, expiry.month, expiry.day, expiry.hour, expiry.minute });
 }
 
 fn hostProvidersLine(connections: protocol.Connections, names: *const Names, buffer: []u8) []const u8 {
@@ -276,9 +290,10 @@ fn hostProvidersLine(connections: protocol.Connections, names: *const Names, buf
     return line.buffered();
 }
 
-pub fn writeSignIns(writer: *std.Io.Writer, readiness: *const provider_selection.Readinesses, account: ?Account, names: *const Names, source: ?KeySource) !void {
-    try chatgptLines(writer, readiness.get(provider_route.nameOf(.chatgpt)), readiness.get(provider_route.nameOf(.codex)), names, account);
+pub fn writeSignIns(writer: *std.Io.Writer, readiness: *const provider_selection.Readinesses, accounts: Accounts, names: *const Names, source: ?KeySource) !void {
+    try chatgptLines(writer, readiness.get(provider_route.nameOf(.chatgpt)), readiness.get(provider_route.nameOf(.codex)), names, accounts);
     switch (readiness.get(provider_route.nameOf(.openai))) {
+        .deferred_command => try writer.writeAll("OpenAI API key: credential command will be checked at Host startup.\n"),
         .configured, .renewal_due => if (source) |key| switch (key) {
             .file => |path| {
                 try writer.writeAll("OpenAI API key: found in file ");
@@ -338,6 +353,17 @@ test "CLI-30 the defaults report is a function of its facts" {
         const device_renew = "ChatGPT (device code): a renewal did not finish; sign in again with `rui auth login chatgpt --device-code`.\n";
         const device_error = "ChatGPT (device code): error reading private Rui credential; inspect it before use.\n";
         const cases = [_]struct { Readiness, Readiness, ?[]const u8, ?[]const u8 }{
+            .{ .deferred_command, .configured, "ChatGPT: credential command will be checked at Host startup.\n", device_on },
+            .{ .deferred_command, .renewal_due, "ChatGPT: credential command will be checked at Host startup.\n", device_due },
+            .{ .deferred_command, .missing, "ChatGPT: credential command will be checked at Host startup.\n", null },
+            .{ .deferred_command, .refresh_required, "ChatGPT: credential command will be checked at Host startup.\n", device_renew },
+            .{ .deferred_command, .credential_error, "ChatGPT: credential command will be checked at Host startup.\n", device_error },
+            .{ .deferred_command, .deferred_command, "ChatGPT: credential command will be checked at Host startup.\n", "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .configured, .deferred_command, signed_in, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .renewal_due, .deferred_command, signed_in, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .missing, .deferred_command, null, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .refresh_required, .deferred_command, plan_renew, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
+            .{ .credential_error, .deferred_command, plan_error, "ChatGPT (device code): credential command will be checked at Host startup.\n" },
             .{ .configured, .configured, signed_in, device_on },
             .{ .configured, .renewal_due, signed_in, device_due },
             .{ .configured, .missing, signed_in, null },
@@ -368,7 +394,7 @@ test "CLI-30 the defaults report is a function of its facts" {
         for (cases) |case| {
             var output_buffer: [1024]u8 = undefined;
             var output = std.Io.Writer.fixed(&output_buffer);
-            try chatgptLines(&output, case[0], case[1], &names, null);
+            try chatgptLines(&output, case[0], case[1], &names, .{});
             var expected_buffer: [1024]u8 = undefined;
             var expected = std.Io.Writer.fixed(&expected_buffer);
             if (case[2]) |text| try expected.writeAll(text);
@@ -397,11 +423,12 @@ test "CLI-30 the defaults report is a function of its facts" {
                 readiness.set(provider_route.nameOf(.chatgpt), plan);
                 var output_buffer: [1024]u8 = undefined;
                 var output = std.Io.Writer.fixed(&output_buffer);
-                try writeSignIns(&output, &readiness, account, &names, null);
+                try writeSignIns(&output, &readiness, .{ .plan = account }, &names, null);
                 try std.testing.expectEqualStrings(expected, output.buffered());
             }
         }
         const unusable = [_]struct { Readiness, []const u8 }{
+            .{ .deferred_command, "ChatGPT: credential command will be checked at Host startup.\nOpenAI API key: missing.\n" },
             .{ .missing, "ChatGPT: not signed in; sign in with `rui auth login chatgpt` (add --device-code to use a code instead of the browser).\nOpenAI API key: missing.\n" },
             .{ .refresh_required, "ChatGPT: a renewal did not finish; sign in again with `rui auth login chatgpt`.\nOpenAI API key: missing.\n" },
             .{ .credential_error, "ChatGPT: error reading private Rui credential; inspect it before use.\nOpenAI API key: missing.\n" },
@@ -412,14 +439,37 @@ test "CLI-30 the defaults report is a function of its facts" {
                 readiness.set(provider_route.nameOf(.chatgpt), row[0]);
                 var output_buffer: [1024]u8 = undefined;
                 var output = std.Io.Writer.fixed(&output_buffer);
-                try writeSignIns(&output, &readiness, account, &names, null);
+                try writeSignIns(&output, &readiness, .{ .plan = account }, &names, null);
                 try std.testing.expectEqualStrings(row[1], output.buffered());
             }
         }
     }
 
     {
+        // Each sign-in line names its own account; the other sign-in's account never leaks onto it.
+        const plan_account: Account = .{ .email = "plan@example.com" };
+        const device_account: Account = .{ .email = "device@example.com" };
+        const cases = [_]struct { Readiness, Readiness, Accounts, []const u8 }{
+            .{ .missing, .configured, .{ .device = device_account }, "ChatGPT (device code): signed in as device@example.com (remote acceptance not checked).\nOpenAI API key: missing.\n" },
+            .{ .missing, .renewal_due, .{ .device = device_account }, "ChatGPT (device code): signed in as device@example.com; renewal due at dispatch (remote acceptance not checked).\nOpenAI API key: missing.\n" },
+            .{ .missing, .configured, .{ .plan = plan_account }, "ChatGPT (device code): signed in (remote acceptance not checked).\nOpenAI API key: missing.\n" },
+            .{ .configured, .configured, .{ .plan = plan_account, .device = device_account }, "ChatGPT: signed in as plan@example.com (remote acceptance not checked).\nChatGPT (device code): signed in as device@example.com (remote acceptance not checked).\nOpenAI API key: missing.\n" },
+            .{ .configured, .refresh_required, .{ .plan = plan_account, .device = device_account }, "ChatGPT: signed in as plan@example.com (remote acceptance not checked).\nChatGPT (device code): a renewal did not finish; sign in again with `rui auth login chatgpt --device-code`.\nOpenAI API key: missing.\n" },
+        };
+        for (cases) |case| {
+            var readiness = provider_selection.Readinesses.initFill(.missing);
+            readiness.set(provider_route.nameOf(.chatgpt), case[0]);
+            readiness.set(provider_route.nameOf(.codex), case[1]);
+            var output_buffer: [1024]u8 = undefined;
+            var output = std.Io.Writer.fixed(&output_buffer);
+            try writeSignIns(&output, &readiness, case[2], &names, null);
+            try std.testing.expectEqualStrings(case[3], output.buffered());
+        }
+    }
+
+    {
         const lines = [_]struct { Readiness, []const u8 }{
+            .{ .deferred_command, "OpenAI API key: credential command will be checked at Host startup.\n" },
             .{ .configured, "OpenAI API key: saved locally (remote acceptance not checked).\n" },
             .{ .renewal_due, "OpenAI API key: saved locally (remote acceptance not checked).\n" },
             .{ .missing, "OpenAI API key: missing.\n" },
@@ -431,7 +481,7 @@ test "CLI-30 the defaults report is a function of its facts" {
             readiness.set(provider_route.nameOf(.openai), row[0]);
             var output_buffer: [1024]u8 = undefined;
             var output = std.Io.Writer.fixed(&output_buffer);
-            try writeSignIns(&output, &readiness, null, &names, null);
+            try writeSignIns(&output, &readiness, .{}, &names, null);
             var expected_buffer: [1024]u8 = undefined;
             const expected = try std.fmt.bufPrint(&expected_buffer, "ChatGPT: not signed in; sign in with `rui auth login chatgpt` (add --device-code to use a code instead of the browser).\n{s}", .{row[1]});
             try std.testing.expectEqualStrings(expected, output.buffered());
@@ -450,7 +500,7 @@ test "CLI-30 the defaults report is a function of its facts" {
             readiness.set(provider_route.nameOf(.openai), row[0]);
             var output_buffer: [1024]u8 = undefined;
             var output = std.Io.Writer.fixed(&output_buffer);
-            try writeSignIns(&output, &readiness, null, &names, row[1]);
+            try writeSignIns(&output, &readiness, .{}, &names, row[1]);
             try std.testing.expect(std.mem.endsWith(u8, output.buffered(), row[2]));
         }
         const unreadable_rows = [_]struct { Readiness, ?KeySource, []const u8 }{
@@ -465,7 +515,7 @@ test "CLI-30 the defaults report is a function of its facts" {
             readiness.set(provider_route.nameOf(.openai), row[0]);
             var unreadable_buffer: [1024]u8 = undefined;
             var unreadable_out = std.Io.Writer.fixed(&unreadable_buffer);
-            try writeSignIns(&unreadable_out, &readiness, null, &names, row[1]);
+            try writeSignIns(&unreadable_out, &readiness, .{}, &names, row[1]);
             const got = unreadable_out.buffered();
             try std.testing.expect(got.len >= row[2].len);
             try std.testing.expectEqualStrings(row[2], got[got.len - row[2].len ..]);
@@ -549,6 +599,7 @@ test "CLI-30 the defaults report is a function of its facts" {
     }{
         .{ .provider = "", .model = "", .readiness = .missing, .provider_line = "Connection: not selected\n", .next = "Next Session: choose a connection with `rui defaults configure --connection codex|openai|chatgpt`; ChatGPT login: `rui auth login chatgpt`; OpenAI key: `rui auth login openai`.\n", .json = "\"next_session\":{\"status\":\"choose_provider\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .configured, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential configured; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"configured\"}" },
+        .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .deferred_command, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential command will be checked at Host startup; key not yet checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"deferred_command\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .renewal_due, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (local credential usable; renewal due at dispatch; remote acceptance not checked).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"renewal_due\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .missing, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential missing; run `rui auth login chatgpt --device-code`. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"missing\"}" },
         .{ .provider = "codex", .model = "gpt-6-luna", .readiness = .refresh_required, .provider_line = "Connection: ChatGPT (device code)\n", .next = "Next Session: ChatGPT (device code) / gpt-6-luna (credential refresh required; login may be required. No fallback).\n", .json = "\"next_session\":{\"status\":\"selected\",\"connection\":\"codex\",\"model\":\"gpt-6-luna\",\"local_credential\":\"refresh_required\"}" },

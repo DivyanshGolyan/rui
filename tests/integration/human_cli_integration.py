@@ -756,7 +756,8 @@ def persistent_copy_case():
     store = state / "store"
     here = state / "here"
     here.mkdir()
-    answer = "Run:\n```sh\nzig build\n```\nThen:\n```py\nprint('é')\n```\nDone."
+    code = "  print('é')"
+    answer = "Run:\n```sh\nzig build\n```\nThen:\n  ~~~~ py extra info\n" + code + "\n~~~~~ \t\nDone."
     limit = 75_000
     block = ("x" * 99 + "\n") * 749 + "x" * 100
     large = "```\n" + block + "\n```\nLarge done."
@@ -805,7 +806,10 @@ def persistent_copy_case():
                         b"\x1b[B" * 6 + b"\x1b[C" * 2 + b"\r")
             assert capture.clipboard[-1] == osc52(answer), capture.clipboard
             panel_frame(master, lambda frame: "Copy last answer" not in frame, b"\x1b")
-            assert sent("/copy code") == osc52("print('é')")
+            copied_code = sent("/copy code")
+            assert copied_code == osc52(code), copied_code
+            assert any(line.strip() == "print('é')" for line in lines), lines
+            assert not any("~~~~" in line for line in lines), lines
             name = f"rui-{session}-answer.md"
             terminal_step(master, "/copy file", f"Saved to ./{name}", composer=True)
             saved = here / name
@@ -1785,12 +1789,13 @@ def main(selected="all"):
     import canonical_fixture
     import fresh_tool_profile_cases
     import session_chrome_cases
+    import session_retry_cases
     import start_receipt_cases
     import terminal_restoration_cases
     import tool_intent_cases
     from terminal_process_test import prove_terminal_process
     split_callers = selected == "callers"
-    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
+    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "session-retry", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
     if selected in ("all", "callers", "caller-core", "start-receipt"):
         start_receipt_cases.main()
     if selected == "start-receipt":
@@ -1805,7 +1810,9 @@ def main(selected="all"):
         return
     if selected in ("all", "renderer", "session-chrome"):
         session_chrome_cases.main()
-    if selected == "session-chrome":
+    if selected in ("all", "renderer", "session-chrome", "session-retry"):
+        session_retry_cases.main()
+    if selected in ("session-chrome", "session-retry"):
         return
     if selected in ("all", "renderer", "clipboard-paste", "clipboard-protocol"):
         clipboard_paste_case(protocol_only=selected == "clipboard-protocol")

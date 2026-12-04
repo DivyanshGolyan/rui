@@ -1,5 +1,5 @@
 //! How a list row is lit, as plain values: every list and picker asks `row` and paints the look it returns, so the row
-//! Enter acts on, hover and a cursor kept while the keyboard is elsewhere read the same on every screen (DESIGN.md 5).
+//! Enter acts on, hover and a cursor kept while the keyboard is elsewhere read the same on every screen.
 //! It lives under widgets/ because widgets may import only std, vaxis and widgets/ files.
 
 /// Where a row stands relative to the keyboard cursor. `enter` is the row Enter would act on now, including while a

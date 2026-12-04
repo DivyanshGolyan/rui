@@ -16,6 +16,7 @@ const SessionEnvironments = @import("SessionEnvironments.zig");
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const UsageAsks = @import("UsageAsks.zig");
 const server_host = @import("server_host.zig");
 const execution_owner = @import("execution_owner.zig");
 const server_reply = @import("server_reply.zig");
@@ -64,6 +65,7 @@ pub const Shared = struct {
     retention: *output_retention.Queue,
     model_lists: *ModelLists,
     usage: *ConnectionUsage,
+    usage_asks: *UsageAsks,
     scratch_used: *const std.atomic.Value(u64),
     environments: ?*SessionEnvironments,
 };
@@ -79,9 +81,9 @@ pub const Facts = struct {
     bash_home: ?[]const u8,
 };
 
-fn readingsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: *[connection.max_served]?protocol.UsageReading) []const ?protocol.UsageReading {
-    for (entries, 0..) |entry, index| out[index] = usage.get(entry.name);
-    return out[0..entries.len];
+/// Each connection's reading and account from one snapshot, so a reading is never shown under another account.
+fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: []protocol.UsageFact) void {
+    for (entries, out) |entry, *fact| fact.* = usage.fact(entry.name);
 }
 
 pub const Replies = struct {
@@ -89,6 +91,7 @@ pub const Replies = struct {
     allocator: std.mem.Allocator,
     lists: *ModelLists,
     usage: *ConnectionUsage,
+    usage_asks: *UsageAsks,
     lease: *const platform.StoreLease,
     store: *store_module.Store,
     lifecycle: *Lifecycle,
@@ -116,6 +119,7 @@ pub const Replies = struct {
             .allocator = shared.allocator,
             .lists = shared.model_lists,
             .usage = shared.usage,
+            .usage_asks = shared.usage_asks,
             .lease = shared.lease,
             .store = shared.store,
             .lifecycle = shared.lifecycle,
@@ -157,7 +161,7 @@ pub const Replies = struct {
             .host_stop => |stop| try Replies.replyHostStop(self, reply, stop, prepared.drop),
             .configure => |*command| try Replies.prepareConfigure(self, reply, prepared.drop, command),
             .message => |*command| try Replies.replyMessage(self, reply, command, prepared.drop, prepared.environment, prepared.parts),
-            inline .session_stop, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
+            inline .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
             .read_result => |*command| try Replies.replyReadResult(self, reply, command),
@@ -291,6 +295,7 @@ pub const Replies = struct {
             .session_stop => self.store.stopSession(command, faults),
             .session_archive => self.store.archiveSession(command, faults),
             .session_pin => self.store.pinSession(command, faults),
+            .session_retry => self.store.retrySession(command, faults),
             .model_interruption => self.store.interruptModel(command, faults),
             .permission_decision => self.store.decidePermission(command, faults),
             .action_background => self.store.backgroundAction(.{ .command = command }, faults),
@@ -327,8 +332,13 @@ pub const Replies = struct {
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
         const entries = self.served.items();
-        var readings: [connection.max_served]?protocol.UsageReading = undefined;
-        const usage = readingsOf(self.usage, entries, &readings);
+        // Reading the Host's usage asks for fresher readings; the execution thread reads each stale device-code connection.
+        if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
+        // Off the worker's stack: sixteen facts with their emails are over a Host frame's 8 KiB.
+        const allocator = server_reply.allocatorOf(fd);
+        const facts = try allocator.alloc(protocol.UsageFact, entries.len);
+        defer allocator.free(facts);
+        factsOf(self.usage, entries, facts);
         try replyJson(fd, 200, protocol.max_host_info_response_bytes, host_reply.renderHostInfo, .{host_reply.HostInfo{
             .store = self.lease.paths.store_identity.slice(),
             .instance = self.instance,
@@ -339,7 +349,7 @@ pub const Replies = struct {
             .custody_occupied = self.execution.facts().custody_occupied,
             .paused = self.lifecycle.turnsHeld(),
             .connections = entries,
-            .usage = usage,
+            .facts = facts,
             .doublewrite = self.store.admissionDiagnostic().doublewrite,
             .settings_digest = self.settings_digest,
         }});
@@ -720,19 +730,20 @@ fn overlayConfiguration(base: *wire_request.Configuration, override: *const wire
     if (override.preferences) |preferences| base.preferences = preferences;
 }
 
-test "CM-67 host info reads each served connection's usage by its name, in served order" {
+test "CM-67 host info reads each served connection's usage and account by its name, in served order" {
     var usage: ConnectionUsage = .init(std.testing.io);
     const week: @import("provider.zig").AllowanceWindow = .{ .used = .{ .value = 7 }, .minutes = .{ .value = 10080 } };
     const work = connection.Name.parse("work").?;
+    usage.nameAccount(work, 0, "ada@example.com");
     usage.record(.{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .status = 200, .observed_at = 9, .primary = week, .secondary = .{} });
     var served: provider_route.Served = .{};
     try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true });
     try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true });
-    var out: [connection.max_served]?protocol.UsageReading = undefined;
-    const readings = readingsOf(&usage, served.items(), &out);
-    try std.testing.expectEqual(@as(usize, 2), readings.len);
-    try std.testing.expectEqual(@as(?protocol.UsageReading, null), readings[0]);
-    try std.testing.expectEqual(@as(u64, 9), readings[1].?.observed_at);
+    var facts: [2]protocol.UsageFact = undefined;
+    factsOf(&usage, served.items(), &facts);
+    try std.testing.expectEqualDeep(protocol.UsageFact{}, facts[0]);
+    try std.testing.expectEqual(@as(u64, 9), facts[1].reading.?.observed_at);
+    try std.testing.expectEqualStrings("ada@example.com", facts[1].account.slice());
 }
 
 test "MRF-10 the model-list reply marks a model under the connection that refused it, a success clears the mark, and a newer epoch ends it" {
@@ -783,6 +794,38 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     }
 }
 
+test "a refresh observation names why a connection's model list could not be read, and only then" {
+    const io = std.testing.io;
+    const providers_module = @import("providers.zig");
+    const protocol_reply = @import("protocol_reply.zig");
+    const work = connection.Name.parse("work").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } }, .list = .openai });
+    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    defer lists.deinit();
+    var usage: ConnectionUsage = .init(io);
+    const instance: protocol.InstanceId = @splat(0xab);
+    var bytes: [8192]u8 = undefined;
+    const Case = struct { result: anyerror![]const u8, status: protocol.ModelRefreshStatus, cause: protocol.ModelRefreshCause };
+    const cases = [_]Case{
+        .{ .result = error.ListingUnauthorized, .status = .failed, .cause = .unauthorized },
+        .{ .result = error.ListingNotFound, .status = .failed, .cause = .not_found },
+        .{ .result = "{\"data\":[{\"id\":\"m\"}]}", .status = .succeeded, .cause = .none },
+    };
+    for (cases) |case| {
+        const generation = lists.request(work).?;
+        try std.testing.expectEqual(generation, lists.startRefresh(work).?);
+        lists.publishGeneration(work, generation, case.result);
+        var request: @FieldType(wire_request.Request, "model_list") = .{ .mode = .observe, .connection = work, .instance = instance, .generation = generation };
+        var out = std.Io.Writer.fixed(&bytes);
+        try renderModelRefresh(.{ .writer = &out }, &lists, &usage, instance, &request, generation, &.{});
+        var reply = try protocol_reply.modelRefresh(std.testing.allocator, out.buffered(), .{ .instance = instance, .generation = generation });
+        defer reply.menu.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.status, reply.status);
+        try std.testing.expectEqual(case.cause, reply.cause);
+    }
+}
+
 test "preset overlay retains or replaces the whole preferences object" {
     var base: wire_request.Configuration = .{ .preferences = .{} };
     base.preferences.?.reasoning_effort.state = .value;
@@ -805,6 +848,7 @@ pub const testing_parts = if (builtin.is_test) struct {
             .retention = host.retention,
             .model_lists = &host.model_lists,
             .usage = &host.usage,
+            .usage_asks = &host.usage_asks,
             .scratch_used = &host.scratch_used,
             .environments = host.environments,
         };
@@ -826,7 +870,7 @@ pub const testing_parts = if (builtin.is_test) struct {
 
 fn controlSubject(comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind))) host_reply.MutationSubject(kind) {
     return switch (kind) {
-        .session_stop, .session_archive, .session_pin => command.session.slice(),
+        .session_stop, .session_archive, .session_pin, .session_retry => command.session.slice(),
         .model_interruption => .{ .session = command.session, .turn_id = command.turn_id, .operation_id = command.operation_id },
         .permission_decision => .{ .session = command.session, .action_id = command.action_id, .decision = command.decision },
         .action_background, .action_stop => .{ .session = command.session, .action_id = command.action_id },
@@ -858,6 +902,7 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *Connect
     const writer = out.writer;
     writer.writeAll(protocol.model_refresh_reply.head) catch return error.BufferTooLarge;
     var status: []const u8 = "accepted";
+    var cause: protocol.ModelRefreshCause = .none;
     if (request.mode == .observe) {
         if (!std.mem.eql(u8, &request.instance.?, &instance_id)) {
             status = "stale_instance";
@@ -865,11 +910,12 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *Connect
         } else {
             const result = lists.render(writer, facts, usage, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
             status = @tagName(result);
-            if (result != .succeeded and result != .failed) writer.writeAll("[]") catch return error.BufferTooLarge;
+            if (result == .failed) cause = result.failed;
+            if (result == .pending or result == .superseded or result == .unknown) writer.writeAll("[]") catch return error.BufferTooLarge;
         }
     } else writer.writeAll("[]") catch return error.BufferTooLarge;
     const instance = std.fmt.bytesToHex(instance_id, .lower);
-    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\"}}", .{ &instance, generation, status }) catch return error.BufferTooLarge;
+    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ &instance, generation, status, @tagName(cause) }) catch return error.BufferTooLarge;
 }
 
 fn renderActionValueReceipt(out: protocol.JsonOut, receipt: anytype) !void {
@@ -1427,7 +1473,7 @@ test "every accepted control publishes exactly one hint before reply handling" {
     }
     const expected: std.EnumSet(command_spec.CommandKind) = .initMany(&.{
         .session_stop, .session_archive,   .model_interruption, .permission_decision,
-        .session_pin,  .action_background, .action_stop,
+        .session_pin,  .action_background, .action_stop,        .session_retry,
     });
     try std.testing.expectEqual(expected, covered);
 }
@@ -1515,6 +1561,7 @@ pub const MutationWitness = struct {
             .session_stop => if (wrong) .configure else .session_stop,
             .session_archive => .{ .session_archive = .{ .archived = !wrong } },
             .session_pin => .{ .session_pin = .{ .pinned = wrong } },
+            .session_retry => .{ .session_retry = .{ .retry_offer = if (wrong) 18 else 17 } },
             .model_interruption => .{ .model_interruption = .{ .turn = 3, .operation = if (wrong) 12 else 11 } },
             .permission_decision => .{ .permission_decision = .{ .action = 7, .decision = if (wrong) .allow_once else .deny } },
             .action_background => .{ .action_background = if (wrong) 8 else 7 },
@@ -1529,6 +1576,7 @@ pub const MutationWitness = struct {
             .session_stop => .{ .replayed = false, .selection = .{ .selected_turn_id = 19, .admission_cutoff = 23 }, .completion = .pending },
             .session_archive => .{ .replayed = false, .archived = true, .completion = .pending },
             .session_pin => .{ .replayed = false, .pinned = false },
+            .session_retry => .{ .replayed = false, .retry_offer = 17 },
             .model_interruption, .permission_decision => .{ .replayed = false },
             .action_background => .{ .replayed = false, .action_id = 7, .selection = .{ .kind = .background, .position = 29 } },
             .action_stop => .{ .replayed = false, .action_id = 7, .resolution = 29 },

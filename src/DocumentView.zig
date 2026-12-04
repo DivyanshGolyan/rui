@@ -61,7 +61,7 @@ pub const Selection = struct {
     head: Spot,
     dragging: bool = false,
     edge: enum { none, up, down } = .none,
-    ticking: bool = false,
+    scroll_at: ?u64 = null,
     view: viewport.Position = .{},
 };
 
@@ -89,12 +89,12 @@ pub fn present(self: *Self, props: Props) void {
 }
 
 pub fn continuation(self: *const Self) ?viewport.Position {
-    if (self.drawn.document != self.props.document or self.drawn.replacements != self.props.document.replacements) return null;
+    if (!self.sameDrawnDocument(self.props.document)) return null;
     return self.drawn.continuation;
 }
 
 pub fn drawnNow(self: *const Self) bool {
-    return self.drawn.document == self.props.document and self.drawn.replacements == self.props.document.replacements and self.drawn.width != 0 and self.drawn.height != 0;
+    return self.sameDrawnDocument(self.props.document) and self.drawn.width != 0 and self.drawn.height != 0;
 }
 
 pub fn dragging(self: *const Self) bool {
@@ -109,31 +109,41 @@ pub fn cancelSelection(self: *Self) bool {
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    try self.handleEvent(ctx, input, @intCast(@max(std.Io.Clock.awake.now(ctx.io).toMilliseconds(), 0)));
+}
+
+fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, now_ms: u64) !void {
     try self.hover.handleEvent(ctx, input);
     switch (input) {
-        .mouse => |value| try self.mouse(ctx, value),
+        .mouse => |value| try self.mouse(ctx, value, now_ms),
         // vxfw sends no release once the pointer has left; focus loss likewise
         // cancels the held gesture without copying.
         .mouse_leave, .focus_out => {
             const happened: interruption.Interruption = if (input == .focus_out) .focus_lost else .pointer_left;
             if (interruption.cancels(happened, .document_copy) and self.cancelSelection()) ctx.redraw = true;
         },
-        .tick => {
-            const selection = if (self.selection) |*value| value else return;
-            if (!selection.dragging or selection.edge == .none) {
-                selection.ticking = false;
-                return;
-            }
-            const handler = self.handler orelse return;
-            try handler.on_scroll(handler.userdata, ctx, selection.edge == .up);
-            ctx.redraw = true;
-            try ctx.tick(edge_interval_ms, self.widget());
-        },
         else => {},
     }
 }
 
-const edge_interval_ms = 50;
+fn sameDrawnDocument(self: *const Self, document: *const viewport.Document) bool {
+    return self.drawn.document == document and self.drawn.replacements == document.replacements;
+}
+
+pub fn advance(self: *Self, ctx: *vxfw.EventContext, now_ms: u64, document: *const viewport.Document) !void {
+    const selection = if (self.selection) |*value| value else return;
+    if (!self.sameDrawnDocument(document)) {
+        _ = self.cancelSelection();
+        ctx.redraw = true;
+        return;
+    }
+    const due = selection.scroll_at orelse return;
+    if (now_ms < due) return;
+    const handler = self.handler orelse return;
+    selection.scroll_at = selecting.nextEdgeScroll(due, now_ms);
+    try handler.on_scroll(handler.userdata, ctx, selection.edge == .up);
+    ctx.redraw = true;
+}
 
 fn drawHover(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void {
     self.hover.targets = &.{};
@@ -170,7 +180,7 @@ fn hovering(self: *const Self, cells: []vaxis.Cell) void {
     for (cells) |*cell| cell.style = Hover.look(cell.style, self.look.hover_style);
 }
 
-fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) anyerror!void {
+fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) anyerror!void {
     const handler = self.handler orelse return;
     if (!self.drawnNow()) {
         self.selection = null;
@@ -191,10 +201,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) anyerror!void
             selection.head = try self.spotAt(ctx.alloc, at);
             selection.view = self.first;
             selection.edge = if (at.row <= 0) .up else if (at.row >= self.drawn.height - 1) .down else .none;
-            if (selection.edge != .none and !selection.ticking) {
-                selection.ticking = true;
-                try ctx.tick(edge_interval_ms, self.widget());
-            }
+            if (selection.edge == .none) selection.scroll_at = null else if (selection.scroll_at == null) selection.scroll_at = now_ms + selecting.edge_scroll_ms;
             ctx.consumeAndRedraw();
         },
         .release => {
@@ -290,7 +297,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const remaining = try std.fmt.allocPrint(ctx.arena, "… {d} more lines", .{below - drawn.rows});
         _ = window.child(.{ .y_off = text.height, .height = 1 }).print(&.{.{ .text = remaining, .style = quiet }}, .{ .wrap = .none });
     }
-    if (self.drawn.document != self.props.document or self.drawn.replacements != self.props.document.replacements) self.selection = null;
+    if (!self.sameDrawnDocument(self.props.document)) self.selection = null;
     self.drawn = .{
         .document = self.props.document,
         .replacements = self.props.document.replacements,
@@ -424,6 +431,7 @@ const Harness = struct {
     notices: std.ArrayList([]const u8) = .empty,
     clicks: std.ArrayList(viewport.Position) = .empty,
     scrolls: i32 = 0,
+    now_ms: u64 = 0,
     size: vxfw.Size,
 
     fn init(text: []const u8, size: vxfw.Size) !*Harness {
@@ -459,7 +467,12 @@ const Harness = struct {
     }
 
     fn send(self: *Harness, kind: vaxis.Mouse.Type, col: i16, row: i16) !void {
-        try self.transcript.widget().handleEvent(&self.ctx, .{ .mouse = .{ .col = col, .row = row, .button = if (kind == .motion) .none else .left, .mods = .{}, .type = kind } });
+        try self.transcript.handleEvent(&self.ctx, .{ .mouse = .{ .col = col, .row = row, .button = if (kind == .motion) .none else .left, .mods = .{}, .type = kind } }, self.now_ms);
+    }
+
+    fn elapsed(self: *Harness, ms: u64) !void {
+        self.now_ms += ms;
+        try self.transcript.advance(&self.ctx, self.now_ms, self.document);
     }
 
     fn drag(self: *Harness, from: [2]i16, to: [2]i16) !void {
@@ -624,30 +637,30 @@ test "a drag held at an edge scrolls one row a tick and selects the rows it brin
     _ = try h.frame();
     var copied: [128]u8 = undefined;
     try h.drag(.{ 9, 1 }, .{ 2, 0 });
-    try std.testing.expect(h.transcript.selection.?.ticking);
-    var ticks: usize = 0;
-    for (h.ctx.cmds.items) |command| ticks += @intFromBool(command == .tick);
-    try std.testing.expectEqual(@as(usize, 1), ticks);
-    h.clearCommands();
-    for (0..2) |_| {
-        try h.transcript.widget().handleEvent(&h.ctx, .tick);
-        _ = try h.frame();
-    }
+    try std.testing.expectEqual(@as(usize, 0), h.ctx.cmds.items.len);
+    try h.elapsed(49);
+    try std.testing.expectEqual(@as(i32, 0), h.scrolls);
+    try h.elapsed(1);
+    try h.elapsed(0);
+    try std.testing.expectEqual(@as(i32, -1), h.scrolls);
+    _ = try h.frame();
+    try h.elapsed(50);
+    _ = try h.frame();
     try std.testing.expectEqual(@as(i32, -2), h.scrolls);
     try h.send(.release, 2, 0);
     try std.testing.expectEqualStrings("line 2\nline 3\nline 4\nline 5", h.copies(&copied));
-    try h.transcript.widget().handleEvent(&h.ctx, .tick);
+    try h.elapsed(50);
     try std.testing.expectEqual(@as(i32, -2), h.scrolls);
     try std.testing.expectEqual(@as(usize, 0), h.ctx.cmds.items.len);
     try h.drag(.{ 0, 1 }, .{ 3, 5 });
-    try h.transcript.widget().handleEvent(&h.ctx, .tick);
+    try h.elapsed(50);
     _ = try h.frame();
     try h.send(.release, 3, 5);
     try std.testing.expectEqual(@as(i32, -1), h.scrolls);
     try std.testing.expectEqualStrings("line 3\nline 4\nline 5", h.copies(&copied));
 }
 
-test "DocumentView active edge drag survives zero one and two row resizes with queued ticks" {
+test "DocumentView active edge drag survives zero one and two row resizes as deadlines advance" {
     var text: [32 * 7]u8 = undefined;
     for (0..32) |index| _ = try std.fmt.bufPrint(text[index * 7 ..][0..7], "line{d:0>2}\n", .{index});
     for ([_]u16{ 10, 46 }) |width| for ([_]bool{ false, true }) |up| {
@@ -658,7 +671,6 @@ test "DocumentView active edge drag survives zero one and two row resizes with q
         _ = try h.frame();
         try h.drag(.{ 0, 0 }, .{ 0, if (up) -1 else 4 });
         try std.testing.expect(h.transcript.selection.?.dragging);
-        try std.testing.expect(h.transcript.selection.?.ticking);
         const anchor = h.transcript.selection.?.anchor;
 
         for ([_]u16{ 0, 1, 2, 0, 2, 1 }) |height| {
@@ -666,7 +678,7 @@ test "DocumentView active edge drag survives zero one and two row resizes with q
             _ = try h.frame();
             h.clearCommands();
             const before = h.scrolls;
-            try h.transcript.widget().handleEvent(&h.ctx, .tick);
+            try h.elapsed(50);
             const surface = try h.frame();
             try std.testing.expectEqual(before + @as(i32, if (up) -1 else 1), h.scrolls);
             try std.testing.expectEqual(height, surface.size.height);
@@ -680,15 +692,13 @@ test "DocumentView active edge drag survives zero one and two row resizes with q
                 try std.testing.expect(h.transcript.continuation() != null);
                 try std.testing.expectEqualStrings("…", surface.readCell(0, 1).char.grapheme);
             }
-            var ticks: usize = 0;
-            for (h.ctx.cmds.items) |command| ticks += @intFromBool(command == .tick);
-            try std.testing.expectEqual(@as(usize, 1), ticks);
+            try std.testing.expectEqual(@as(usize, 0), h.ctx.cmds.items.len);
         }
         try h.send(.release, 0, 0);
         try std.testing.expect(!h.transcript.dragging());
         const after_release = h.scrolls;
         h.clearCommands();
-        try h.transcript.widget().handleEvent(&h.ctx, .tick);
+        try h.elapsed(50);
         try std.testing.expectEqual(after_release, h.scrolls);
         try std.testing.expectEqual(@as(usize, 0), h.ctx.cmds.items.len);
     };
@@ -699,13 +709,13 @@ test "a drag on an edge row keeps the pointer's column until the view scrolls" {
     defer h.deinit();
     var copied: [64]u8 = undefined;
     try h.drag(.{ 6, 0 }, .{ 9, 0 });
-    try h.transcript.widget().handleEvent(&h.ctx, .tick);
+    try h.elapsed(50);
     _ = try h.frame();
     try h.send(.release, 9, 0);
     try std.testing.expectEqualStrings("beta", h.copies(&copied));
     h.clearCommands();
     try h.drag(.{ 1, 2 }, .{ 3, 2 });
-    try h.transcript.widget().handleEvent(&h.ctx, .tick);
+    try h.elapsed(50);
     _ = try h.frame();
     try h.send(.release, 3, 2);
     try std.testing.expectEqualStrings("psi", h.copies(&copied));

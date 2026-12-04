@@ -55,7 +55,7 @@ test("session lists keep archive visibility across pages and expose independent 
 			}));
 		} });
 		const options: ListSessionsOptions | undefined = archive === undefined ? undefined : { archive };
-		assert.deepEqual(await sessions.list(options), ["09azvw", "k7m2qx"].map((id) => ({ id, label: null, parent: null, creator: null, state: "idle", canStop: false, decide: null, interruptTarget: null, archiveState: "archived", stateChangeAt: "1", subtreeStateChangeAt: "1", descendantCount: "0", descendantNeedsYouCount: "0" })));
+		assert.deepEqual(await sessions.list(options), ["09azvw", "k7m2qx"].map((id) => ({ id, label: null, parent: null, creator: null, state: "idle", canStop: false, decide: null, interruptTarget: null, retryOffer: null, archiveState: "archived", stateChangeAt: "1", subtreeStateChangeAt: "1", descendantCount: "0", descendantNeedsYouCount: "0" })));
 		assert.deepEqual(requests.map(({ archive, workspace, after, ceiling }) => ({ archive, workspace, after, ceiling })), [
 			{ archive: archive ?? "active", workspace: null, after: "0", ceiling: "0" },
 			{ archive: archive ?? "active", workspace: null, after: "8", ceiling: "23" },

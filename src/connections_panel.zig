@@ -8,13 +8,22 @@ const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
 const provider_route = @import("provider_route.zig");
 const Panel = @import("widgets/Panel.zig");
+const Check = @import("model_refresh_state.zig").Check;
 
 const max_line = 96;
-const lines_per_connection = 7;
+const lines_per_connection = 10;
+/// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
+const max_account_cells = 37;
 const max_lines = connection.max_served * lines_per_connection;
 const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
+
+/// What a reorder just did to this connection's place in host.json; the running Host serves the old order until it restarts.
+pub const Moved = enum { moving, up, down, first, last, absent, failed, uncertain };
+
+/// What Settings knows about one connection beyond the Host's facts.
+pub const Note = struct { check: Check = .idle, moved: ?Moved = null };
 
 pub const Rows = struct {
     fields: [max_lines]Panel.Field = undefined,
@@ -32,13 +41,14 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, now: u64, unicode: bool) []const Panel.Field {
+    /// `notes` pair with `facts` by position; a connection past its end has none.
+    pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
         rows.len = 0;
         rows.span_count = @min(facts.len, connection.max_served);
         for (facts[0..rows.span_count], 0..) |fact, index| {
             if (index > 0) rows.add("", "", .{});
             const first = rows.len;
-            rows.addConnection(index, fact, now, unicode);
+            rows.addConnection(index, fact, if (index < notes.len) notes[index] else .{}, now, unicode);
             rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
@@ -48,7 +58,7 @@ pub const Rows = struct {
         return rows.spans[0..rows.span_count];
     }
 
-    fn addConnection(rows: *Rows, index: usize, fact: protocol.ConnectionFact, now: u64, unicode: bool) void {
+    fn addConnection(rows: *Rows, index: usize, fact: protocol.ConnectionFact, note: Note, now: u64, unicode: bool) void {
         // Copied, because the fields outlive this call's fact.
         const name = fact.name.slice();
         @memcpy(rows.names[index][0..name.len], name);
@@ -56,15 +66,33 @@ pub const Rows = struct {
         const label = fact.label.slice();
         @memcpy(rows.labels[index][0..label.len], label);
         rows.fields[rows.len - 1].right = rows.labels[index][0..label.len];
+        // The account tells two connections signed in to different ChatGPT accounts apart.
+        if (fact.account) |account| {
+            const email = account.slice();
+            if (email.len <= max_account_cells) {
+                rows.add("", "  {s}", .{email});
+            } else {
+                const mark = if (unicode) "…" else "...";
+                const kept = max_account_cells - (if (unicode) 1 else mark.len);
+                rows.add("", "  {s}{s}", .{ email[0..kept], mark });
+            }
+        }
+        if (checkText(note.check, unicode)) |said| rows.add("", "  {s}", .{said});
+        if (note.moved) |moved| rows.add("", "  {s}", .{movedText(moved)});
         const reading = fact.usage orelse {
-            // A browser sign-in sends no usage headers; any other connection simply has not reported yet.
-            rows.add("", "  {s}", .{if (fact.route == .chatgpt_plan) "no usage for browser sign-ins" else "no usage seen yet"});
+            // Only a device-code sign-in reports usage windows; a browser sign-in sends no usage headers, and an API
+            // key or a plain endpoint bills per use with no window to show.
+            rows.add("", "  {s}", .{switch (fact.route) {
+                .chatgpt_device => "no usage seen yet",
+                .chatgpt_plan => "no usage for browser sign-ins",
+                .key_file, .endpoint, .unserved => "no usage limits to show",
+            }});
             return;
         };
         var age_bytes: [32]u8 = undefined;
         var age: std.Io.Writer = .fixed(&age_bytes);
         writeAge(&age, now -| reading.observed_at) catch {};
-        rows.add("", "  {s}", .{age.buffered()});
+        rows.add("", "  updated {s}", .{age.buffered()});
         var widest: usize = 0;
         inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
             widest = @max(widest, nameWidth(window.minutes));
@@ -84,6 +112,41 @@ pub const Rows = struct {
     }
 };
 
+/// What a check says in one row, plain enough to act on: what to look at, not which code came back. Each is short enough
+/// for the narrowest dialog.
+fn checkText(check: Check, unicode: bool) ?[]const u8 {
+    return switch (check) {
+        .idle => null,
+        .checking => if (unicode) "checking access…" else "checking access...",
+        .done => |found| switch (found) {
+            .reachable => "access ok",
+            .unlisted => "no model list to check",
+            .unanswered => "no answer from the Host; try again",
+            .failed => |cause| switch (cause) {
+                .none => "access ok",
+                .no_answer => "no answer from the base URL",
+                .unauthorized => "key or sign-in rejected",
+                .not_found => "address not found (404)",
+                .refused => "request refused",
+                .unreadable => "answered, but no model list",
+            },
+        },
+    };
+}
+
+fn movedText(moved: Moved) []const u8 {
+    return switch (moved) {
+        .moving => "saving the new order",
+        .up => "moved up; restart to apply",
+        .down => "moved down; restart to apply",
+        .first => "already first",
+        .last => "already last",
+        .absent => "not in host.json; can't move",
+        .failed => "could not save the new order",
+        .uncertain => "saved, unconfirmed; check first",
+    };
+}
+
 fn nameWidth(minutes: u64) usize {
     var bytes: [32]u8 = undefined;
     var out: std.Io.Writer = .fixed(&bytes);
@@ -98,11 +161,9 @@ fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize
     const used = std.math.clamp(window.used_percent, 0, 100);
     const filled: usize = @intFromFloat(@round(used / 100.0 * bar_cells));
     for (0..bar_cells) |cell| try out.writeAll(if (cell < filled) (if (unicode) "█" else "#") else (if (unicode) "░" else "-"));
-    if (window.used_percent >= 100) {
-        try out.writeAll("  full");
-    } else {
-        try out.print("  {d:.0}%", .{window.used_percent});
-    }
+    // Always the part used, named as used, so it never reads as the part left; only a window at its limit says 100.
+    const shown_percent: u8 = if (window.used_percent >= 100) 100 else @intFromFloat(@min(@round(used), 99));
+    try out.print("  {d}% used", .{shown_percent});
 }
 
 fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
@@ -138,6 +199,13 @@ fn served(name: []const u8, label: []const u8, route: protocol.Route, usage: ?pr
     return .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(label).?, .route = route, .usage = usage };
 }
 
+fn signedIn(fact: protocol.ConnectionFact, email: []const u8) protocol.ConnectionFact {
+    var with = fact;
+    with.account = .{};
+    with.account.?.set(email) catch unreachable;
+    return with;
+}
+
 fn rowCells(field: Panel.Field) usize {
     var width: usize = 1 + cellCount(field.label);
     if (field.label.len > 0 and field.value.len > 0) width += 3;
@@ -164,17 +232,19 @@ test "SUI-183 the Connections reference draws each connection as a block with it
     const full: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 300, .reset_at = now + 7 * 60 };
     const odd: protocol.UsageWindow = .{ .used_percent = 3, .minutes = 90, .reset_at = null };
     const facts = [_]protocol.ConnectionFact{
-        served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 12 * 60, .primary = week, .secondary = full }),
+        signedIn(served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 12 * 60, .primary = week, .secondary = full }), "ada@example.com"),
         served("home", "ChatGPT", .chatgpt_plan, null),
         served("lab", "ChatGPT (device code)", .chatgpt_device, null),
         served("odd", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 5, .primary = odd, .secondary = null }),
+        served("team", "API key", .key_file, null),
     };
     const expected = [_][]const u8{
         "work||ChatGPT (device code)",
-        "|  12 m ago",
-        "|  weekly  █████░░░░░  47%",
+        "|  ada@example.com",
+        "|  updated 12 m ago",
+        "|  weekly  █████░░░░░  47% used",
         "|          resets in 3 d 4 h",
-        "|  5-hour  ██████████  full",
+        "|  5-hour  ██████████  100% used",
         "|          resets in 7 m",
         "|",
         "home||ChatGPT",
@@ -184,16 +254,19 @@ test "SUI-183 the Connections reference draws each connection as a block with it
         "|  no usage seen yet",
         "|",
         "odd||ChatGPT (device code)",
-        "|  just now",
-        "|  90-minute  ░░░░░░░░░░  3%",
+        "|  updated just now",
+        "|  90-minute  ░░░░░░░░░░  3% used",
+        "|",
+        "team||API key",
+        "|  no usage limits to show",
     };
     var rows: Rows = .{};
-    const shown = rows.build(&facts, now, true);
+    const shown = rows.build(&facts, &.{}, now, true);
     try std.testing.expectEqual(expected.len, shown.len);
     var buffer: [128]u8 = undefined;
     for (expected, shown) |want, got| try std.testing.expectEqualStrings(want, text(got, &buffer));
     var ascii: Rows = .{};
-    try std.testing.expectEqualStrings("|  weekly  #####-----  47%", text(ascii.build(&facts, now, false)[2], &buffer));
+    try std.testing.expectEqualStrings("|  weekly  #####-----  47% used", text(ascii.build(&facts, &.{}, now, false)[3], &buffer));
 }
 
 test "SUI-183 the Connections blocks cover each connection's rows in served order for zero, one, many and sixteen connections" {
@@ -201,14 +274,14 @@ test "SUI-183 the Connections blocks cover each connection's rows in served orde
     const served_name = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b0", "b1", "b2", "b3", "b4", "b5" };
     var facts: [connection.max_served]protocol.ConnectionFact = undefined;
     var rows: Rows = .{};
-    try std.testing.expectEqual(@as(usize, 0), rows.build(facts[0..0], now, true).len);
+    try std.testing.expectEqual(@as(usize, 0), rows.build(facts[0..0], &.{}, now, true).len);
     try std.testing.expectEqual(@as(usize, 0), rows.blocks().len);
     facts[0] = served("a0", "ChatGPT", .chatgpt_plan, null);
-    _ = rows.build(facts[0..1], now, true);
+    _ = rows.build(facts[0..1], &.{}, now, true);
     try std.testing.expectEqualSlices(Panel.Block, &.{.{ .first = 0, .end = 2 }}, rows.blocks());
     for ([_]usize{ 3, connection.max_served }) |count| {
         for (served_name[0..count], 0..) |name, index| facts[index] = served(name, "ChatGPT", .chatgpt_plan, null);
-        const shown = rows.build(facts[0..count], now, true);
+        const shown = rows.build(facts[0..count], &.{}, now, true);
         const blocks = rows.blocks();
         try std.testing.expectEqual(count, blocks.len);
         try std.testing.expectEqual(count * 2 + (count - 1), shown.len);
@@ -228,16 +301,104 @@ test "SUI-183 every Connections row fits the narrowest dialog for the longest na
     const long_minutes: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 999 * 1440 - 1, .reset_at = now + 99 * 86400 + 23 * 3600 };
     const unnamed: protocol.UsageWindow = .{ .used_percent = 0, .minutes = std.math.maxInt(u64), .reset_at = null };
     const facts = [_]protocol.ConnectionFact{
-        served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 400 * 86400, .primary = worst, .secondary = worst }),
+        signedIn(served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 400 * 86400, .primary = worst, .secondary = worst }), &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*)),
         served("x", "ChatGPT", .chatgpt_plan, null),
         served("long", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = long_minutes, .secondary = unnamed }),
     };
     var rows: Rows = .{};
     for ([_]bool{ true, false }) |unicode| {
-        for (rows.build(&facts, now, unicode)) |field| {
+        for (rows.build(&facts, &.{}, now, unicode)) |field| {
             if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
             try std.testing.expect(rowCells(field) <= width);
         }
+    }
+}
+
+test "SUI-250 a check row sits under the connection it asked about, says what to look at, and fits the narrowest dialog for every outcome" {
+    const now: u64 = 1_800_000_000;
+    const facts = [_]protocol.ConnectionFact{
+        served("work", "API key", .key_file, null),
+        served("home", "ChatGPT", .chatgpt_plan, null),
+    };
+    const Case = struct { check: Check, want: []const u8 };
+    const cases = [_]Case{
+        .{ .check = .checking, .want = "|  checking access…" },
+        .{ .check = .{ .done = .reachable }, .want = "|  access ok" },
+        .{ .check = .{ .done = .unlisted }, .want = "|  no model list to check" },
+        .{ .check = .{ .done = .unanswered }, .want = "|  no answer from the Host; try again" },
+        .{ .check = .{ .done = .{ .failed = .no_answer } }, .want = "|  no answer from the base URL" },
+        .{ .check = .{ .done = .{ .failed = .unauthorized } }, .want = "|  key or sign-in rejected" },
+        .{ .check = .{ .done = .{ .failed = .not_found } }, .want = "|  address not found (404)" },
+        .{ .check = .{ .done = .{ .failed = .refused } }, .want = "|  request refused" },
+        .{ .check = .{ .done = .{ .failed = .unreadable } }, .want = "|  answered, but no model list" },
+    };
+    var rows: Rows = .{};
+    var buffer: [128]u8 = undefined;
+    for (cases) |case| {
+        const shown = rows.build(&facts, &.{ .{ .check = case.check }, .{} }, now, true);
+        // Name, check, usage line; a blank row; then the unchecked connection's two rows.
+        try std.testing.expectEqual(@as(usize, 6), shown.len);
+        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
+        try std.testing.expectEqualSlices(Panel.Block, &.{ .{ .first = 0, .end = 3 }, .{ .first = 4, .end = 6 } }, rows.blocks());
+        for ([_]bool{ true, false }) |unicode| {
+            for (rows.build(&facts, &.{ .{}, .{ .check = case.check } }, now, unicode)) |field| {
+                if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
+                try std.testing.expect(rowCells(field) <= 40);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), rows.build(&facts, &.{}, now, true).len);
+    try std.testing.expectEqual(@as(usize, 5), rows.build(&facts, &.{ .{}, .{} }, now, true).len);
+}
+
+test "SUI-252 a reorder result sits under the connection it moved, says whether a restart applies it, and fits the narrowest dialog" {
+    const now: u64 = 1_800_000_000;
+    const facts = [_]protocol.ConnectionFact{
+        served("work", "API key", .key_file, null),
+        served("home", "ChatGPT", .chatgpt_plan, null),
+    };
+    const Case = struct { moved: Moved, want: []const u8 };
+    const cases = [_]Case{
+        .{ .moved = .moving, .want = "|  saving the new order" },
+        .{ .moved = .up, .want = "|  moved up; restart to apply" },
+        .{ .moved = .down, .want = "|  moved down; restart to apply" },
+        .{ .moved = .first, .want = "|  already first" },
+        .{ .moved = .last, .want = "|  already last" },
+        .{ .moved = .absent, .want = "|  not in host.json; can't move" },
+        .{ .moved = .failed, .want = "|  could not save the new order" },
+        .{ .moved = .uncertain, .want = "|  saved, unconfirmed; check first" },
+    };
+    var rows: Rows = .{};
+    var buffer: [128]u8 = undefined;
+    for (cases) |case| {
+        const shown = rows.build(&facts, &.{ .{ .moved = case.moved }, .{} }, now, true);
+        try std.testing.expectEqual(@as(usize, 6), shown.len);
+        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
+        // With a check too, the check reads first and the move second.
+        const both = rows.build(&facts, &.{ .{ .check = .{ .done = .reachable }, .moved = case.moved }, .{} }, now, true);
+        try std.testing.expectEqualStrings("|  access ok", text(both[1], &buffer));
+        try std.testing.expectEqualStrings(case.want, text(both[2], &buffer));
+        for (both) |field| try std.testing.expect(rowCells(field) <= 40);
+    }
+}
+
+test "SUI-183 an account row shows the whole email when it fits the narrowest dialog and cuts it with a mark when not" {
+    const now: u64 = 1_800_000_000;
+    const exact = &(@as([max_account_cells - 12]u8, @splat('a')) ++ "@example.com".*);
+    const over = &(@as([max_account_cells - 11]u8, @splat('b')) ++ "@example.com".*);
+    var buffer: [128]u8 = undefined;
+    var rows: Rows = .{};
+    const cases = [_]struct { email: []const u8, unicode: bool, want: []const u8 }{
+        .{ .email = "x@y", .unicode = true, .want = "|  x@y" },
+        .{ .email = exact, .unicode = true, .want = "|  " ++ exact },
+        .{ .email = over, .unicode = true, .want = "|  " ++ over[0 .. max_account_cells - 1] ++ "…" },
+        .{ .email = over, .unicode = false, .want = "|  " ++ over[0 .. max_account_cells - 3] ++ "..." },
+    };
+    for (cases) |case| {
+        const facts = [_]protocol.ConnectionFact{signedIn(served("w", "ChatGPT (device code)", .chatgpt_device, null), case.email)};
+        const shown = rows.build(&facts, &.{}, now, case.unicode);
+        try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
+        try std.testing.expect(rowCells(shown[1]) <= 40);
     }
 }
 
@@ -254,7 +415,7 @@ test "SUI-209 a Connections name is drawn whole and its sign-in label fits what 
                 const label = label_bytes[0..label_len];
                 const facts = [_]protocol.ConnectionFact{served(name, label, .chatgpt_device, null)};
                 var rows: Rows = .{};
-                const fields = rows.build(&facts, now, true);
+                const fields = rows.build(&facts, &.{}, now, true);
                 var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks() };
 
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -289,6 +450,28 @@ test "SUI-183 a reset row fits the narrowest dialog for every window name agains
     for (lengths) |minutes| for (resets) |reset_at| for ([_]bool{ true, false }) |unicode| {
         const window: protocol.UsageWindow = .{ .used_percent = 100, .minutes = minutes, .reset_at = reset_at };
         const facts = [_]protocol.ConnectionFact{served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = window })};
-        for (rows.build(&facts, now, unicode)) |field| try std.testing.expect(rowCells(field) <= 40);
+        for (rows.build(&facts, &.{}, now, unicode)) |field| try std.testing.expect(rowCells(field) <= 40);
     };
+}
+
+test "SUI-183 a bar names the part used, and only a window at its limit reads 100% used" {
+    const now: u64 = 1_800_000_000;
+    const cases = [_]struct { f64, []const u8 }{
+        .{ 0, "|  5-hour  ░░░░░░░░░░  0% used" },
+        .{ 0.4, "|  5-hour  ░░░░░░░░░░  0% used" },
+        .{ 22, "|  5-hour  ██░░░░░░░░  22% used" },
+        .{ 99.4, "|  5-hour  ██████████  99% used" },
+        .{ 99.6, "|  5-hour  ██████████  99% used" },
+        .{ 100, "|  5-hour  ██████████  100% used" },
+        .{ 250, "|  5-hour  ██████████  100% used" },
+    };
+    for (cases) |case| {
+        const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = null };
+        const facts = [_]protocol.ConnectionFact{served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = null })};
+        var rows: Rows = .{};
+        const shown = rows.build(&facts, &.{}, now, true);
+        var buffer: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("|  updated just now", text(shown[1], &buffer));
+        try std.testing.expectEqualStrings(case[1], text(shown[2], &buffer));
+    }
 }

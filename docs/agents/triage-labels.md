@@ -1,13 +1,9 @@
 # Triage Labels
 
-The engineering skills use these five canonical triage roles.
+The engineering skills (from mattpocock/skills) name five canonical triage roles; Rui uses the same label names.
 
-| Label in mattpocock/skills | Label in Rui | Meaning |
-| --- | --- | --- |
-| `needs-triage` | `needs-triage` | Maintainer needs to evaluate this issue |
-| `needs-info` | `needs-info` | Waiting on reporter for more information |
-| `ready-for-agent` | `ready-for-agent` | Fully specified and ready for an AFK agent |
-| `ready-for-human` | `ready-for-human` | Requires human implementation or judgment |
-| `wontfix` | `wontfix` | Will not be actioned |
-
-When a skill names a canonical role, use its corresponding Rui label.
+- `needs-triage`: a maintainer must still evaluate the issue.
+- `needs-info`: waiting on the reporter for more information.
+- `ready-for-agent`: fully specified and ready for an AFK agent.
+- `ready-for-human`: needs human implementation or judgment.
+- `wontfix`: will not be actioned.

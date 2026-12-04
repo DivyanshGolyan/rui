@@ -8,6 +8,7 @@ const chatgpt_plan_wire = @import("chatgpt_plan_wire.zig");
 const model_list = @import("model_list.zig");
 const credential_policy = @import("codex_credential_policy.zig");
 const provider_transport = @import("provider.zig");
+const host_headers = @import("host_headers.zig");
 const turn_states = @import("turn_states.zig");
 const provider_route = @import("provider_route.zig");
 const provider_name = @import("provider_name.zig");
@@ -148,6 +149,7 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
 }
 
 pub const api_models_endpoint = responsesBase(api_endpoint).? ++ "/models";
+pub const managed_usage_endpoint = @import("usage_fetch.zig").managedUrl(managed_endpoint);
 
 pub const Authentication = codex_auth.Source;
 
@@ -291,7 +293,7 @@ fn validateAuthenticationEndpoint(target: []const u8, ca_file: ?[]const u8, auth
 const validateKeyEndpoint = @import("endpoint_value.zig").validateKeyEndpoint;
 
 pub const Headers = struct {
-    entries: [4]http.Field = undefined,
+    entries: [4 + connection.max_extra_headers]http.Field = undefined,
     length: usize = 0,
     credentials: *provider_transport.Credentials = undefined,
     credential: ?*provider_transport.SharedCredential = null,
@@ -304,7 +306,7 @@ pub const Headers = struct {
                 !std.mem.eql(u8, access, codex_auth.fixture_access_token) or
                 !std.mem.eql(u8, account_id, codex_auth.fixture_account_id))
                 return error.InvalidManagedFixture;
-        } else if (!std.mem.eql(u8, target, managed_endpoint)) return error.ManagedEndpointMismatch;
+        } else if (!std.mem.eql(u8, target, managed_endpoint) and !std.mem.eql(u8, target, managed_usage_endpoint)) return error.ManagedEndpointMismatch;
         if (access.len == 0 or account_id.len == 0)
             return error.InvalidCredentialHeader;
         for (access) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidCredentialHeader;
@@ -357,6 +359,20 @@ pub const Headers = struct {
         self.length = 2;
     }
 
+    /// Appends a connection's own headers after the credential's. The caller has checked them: literal values only,
+    /// at most `max_extra_headers`, none of them host-owned names.
+    fn addExtra(self: *Headers, extra: []const connection.Header) error{UnservedHeader}!void {
+        if (extra.len > connection.max_extra_headers) return error.UnservedHeader;
+        for (extra) |header| {
+            const value = switch (header.from) {
+                .literal => |text| text,
+                .claim => return error.UnservedHeader,
+            };
+            self.entries[self.length] = .{ .name = header.name, .value = value, .borrowed = true };
+            self.length += 1;
+        }
+    }
+
     pub fn fields(self: *const Headers) []const http.Field {
         return self.entries[0..self.length];
     }
@@ -380,6 +396,13 @@ pub const Served = struct {
     web_search: bool = false,
     list: ?Listing = null,
     policy: ?*const connection.Connection = null,
+
+    /// Every header a request to this connection carries besides the codec's: the credential's, then the
+    /// connection's own extras. Model calls and model listings both come through here.
+    pub fn requestHeaders(self: Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
+        try self.credential.fields(url, ca_file, lease, shared, headers);
+        if (self.policy) |own| try headers.addExtra(own.headers);
+    }
 };
 
 pub const none: Providers = .{};
@@ -472,6 +495,46 @@ fn testRecord(account_id: []const u8, fedramp: bool, access: []const u8, generat
     try record.account_id.set(account_id);
     try record.access_token.set(access);
     return record;
+}
+
+test "a connection's literal headers follow its credential's, claims and overflow are refused, codec headers are host-owned" {
+    var credentials: provider_transport.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    const mine = [_]connection.Header{
+        .{ .name = "x-team", .from = .{ .literal = "payments" } },
+        .{ .name = "x-region", .from = .{ .literal = "in" } },
+    };
+    var served: Served = .{ .endpoint = "https://gateway.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-test", .fixture = false } } };
+    var own: connection.Connection = undefined;
+    own.headers = &mine;
+    served.policy = &own;
+    {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try served.requestHeaders(served.endpoint, null, null, &credentials, &headers);
+        const entries = headers.fields();
+        try std.testing.expectEqual(@as(usize, 4), entries.len);
+        try std.testing.expectEqualStrings("authorization", entries[0].name);
+        try std.testing.expectEqualStrings("x-team", entries[2].name);
+        try std.testing.expectEqualStrings("payments", entries[2].value);
+        try std.testing.expectEqualStrings("x-region", entries[3].name);
+    }
+    const claim = [_]connection.Header{.{ .name = "x-id", .from = .{ .claim = "account_id" } }};
+    own.headers = &claim;
+    {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(served.endpoint, null, null, &credentials, &headers));
+    }
+    const too_many: [connection.max_extra_headers + 1]connection.Header = @splat(.{ .name = "x-a", .from = .{ .literal = "a" } });
+    own.headers = &too_many;
+    {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(served.endpoint, null, null, &credentials, &headers));
+    }
+    inline for (.{ @import("codecs/responses.zig").RequestHeader, @import("codecs/messages.zig").RequestHeader }) |Names| {
+        for (std.enums.values(Names)) |name| try std.testing.expect(host_headers.reservedForConnection(@tagName(name)));
+    }
 }
 
 test "an API key goes only over https or to a loopback fixture, with no account" {
@@ -575,6 +638,25 @@ test "a Host's served set names each provider it serves and its credential" {
     try std.testing.expectEqual(Authentication{ .path = "/c", .wire = .codex_device }, providers.get(provider_route.nameOf(.codex)).?.credential.signIn().?);
     try std.testing.expectEqual(Authentication{ .path = "/p", .wire = .chatgpt_plan }, providers.get(provider_route.nameOf(.chatgpt)).?.credential.signIn().?);
     try std.testing.expect(!acceptsOutputSchema(.chatgpt_device) and acceptsOutputSchema(.chatgpt_plan));
+}
+
+test "USG-6 a device-code sign-in sends its credential to ChatGPT's responses and usage URLs only" {
+    var lease: Lease = undefined;
+    lease.record = try testRecord("device-account", false, "device-access", 4);
+    var credentials: provider_transport.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    const device: Credential = .{ .chatgpt_device = .{ .path = "/c" } };
+    try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/wham/usage", managed_usage_endpoint);
+    for ([_][]const u8{ managed_endpoint, managed_usage_endpoint }) |target| {
+        var headers: Headers = .{};
+        defer headers.deinit();
+        try device.fields(target, null, &lease, &credentials, &headers);
+        try std.testing.expectEqualStrings("Bearer device-access", headers.fields()[0].value);
+        try std.testing.expectEqualStrings("device-account", headers.fields()[1].value);
+    }
+    var refused: Headers = .{};
+    for ([_][]const u8{ api_endpoint, api_models_endpoint, "https://chatgpt.com/backend-api/wham/usage/x", "https://chatgpt.com/backend-api/codex/models", "http://chatgpt.com/backend-api/wham/usage" }) |target|
+        try std.testing.expectError(error.ManagedEndpointMismatch, device.fields(target, null, &lease, &credentials, &refused));
+    try std.testing.expectEqual(@as(?*provider_transport.SharedCredential, null), credentials.head);
 }
 
 test "a ChatGPT plan sign-in sends a bearer and user-agent, only to OpenAI's API" {

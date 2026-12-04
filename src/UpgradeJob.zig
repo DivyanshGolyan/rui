@@ -182,8 +182,8 @@ fn runsFrom(executable: []const u8, build: []const u8) bool {
     return executable.len > build.len and std.mem.startsWith(u8, executable, build) and executable[build.len] == '/';
 }
 
-pub fn hasGuidance(self: *const Self) bool {
-    return upgrade_run.guidance(self.facts(), self.cleanup.any(), if (self.checked) |checked| checked.path.state == .selected else true);
+pub fn hasWindowGuidance(self: *const Self) bool {
+    return upgrade_run.windowGuidance(self.facts(), self.cleanup.any(), if (self.checked) |checked| checked.path.state == .selected else true);
 }
 
 pub fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
@@ -445,7 +445,7 @@ test "the run's status: checking, the release found, each restart step, then how
     job.phase.store(.preparing, .release);
     const found: upgrade_status.Found = .{ .host = .none };
     try std.testing.expectEqualDeep(upgrade_status.Run{ .installing = .{ .found = found } }, job.status());
-    job.checked.?.hosts = .{ .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .{ .unsupported = .incompatible } } }}) };
+    job.checked.?.hosts = .{ .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .{ .unsupported = .of(.incompatible) } } }}) };
     try std.testing.expectEqual(upgrade_status.Host{ .running = 1 }, job.status().installing.found.host);
     job.checked.?.hosts = .{};
     for ([_]struct { upgrade.Phase, upgrade_status.Step }{
@@ -517,49 +517,77 @@ test "relaunch uses only an installed receipt selection and keeps every guidance
     for ([_]bool{ false, true }) |installed| {
         var job: Self = .{ .finished = true, .result = .{ .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = .not_needed } }}) }, .store = "/store" } };
         if (installed) try std.testing.expectEqualStrings("/published/selection", job.relaunchBuild().?) else try std.testing.expect(job.relaunchBuild() == null);
-        try std.testing.expect(!job.hasGuidance());
+        try std.testing.expect(!job.hasWindowGuidance());
         job.failure = error.ConnectionRefused;
-        try std.testing.expect(job.hasGuidance());
+        try std.testing.expect(job.hasWindowGuidance());
         job.failure = null;
         inline for (std.enums.values(upgrade.CleanupReceipts.Phase)) |phase| {
             job.cleanup = .{};
             const reporter = job.cleanup.reporter(phase);
             reporter.report(reporter.context, .{ .primary = null, .secondary = error.AccessDenied, .retained_path = "/retained" });
-            try std.testing.expect(job.hasGuidance());
+            try std.testing.expect(job.hasWindowGuidance());
         }
         job.cleanup = .{};
         var checked: upgrade.Check = news_check;
         inline for (.{ .selected, .shadowed, .missing, .unavailable }) |state| {
             checked.path = .{ .state = state };
             job.checked = checked;
-            try std.testing.expectEqual(state != .selected, job.hasGuidance());
+            try std.testing.expectEqual(state != .selected, job.hasWindowGuidance());
         }
     }
 }
 
-test "relaunch job retains the result owner's guidance for every activation and installation" {
+test "window guidance ignores only other Store warnings after selected Host readiness" {
     const Installation = @import("Installation.zig");
+    const host_report = @import("host_restart_report.zig");
     const HostLifecycle = @import("HostLifecycle.zig");
     const receipt: Installation.Receipt = .{ .operation_build = "/prepared", .selected_after = "/selected", .selected_version = .{ .schema = 60, .patch = 1 } };
-    const info = @typeInfo(HostLifecycle.ActivationOutcome).@"union";
-    inline for (info.field_names, info.field_types) |name, Payload| {
-        const activation = @unionInit(HostLifecycle.ActivationOutcome, name, std.mem.zeroes(Payload));
-        for ([_]bool{ false, true }) |installed| {
-            const result: upgrade.Result = .{
-                .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt },
-                .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = activation } }}) },
-                .store = "/store",
-            };
-            const job: Self = .{ .finished = true, .result = result };
-            try std.testing.expectEqual(upgrade.hasGuidance(&result), job.hasGuidance());
-        }
-    }
+    const selected_rows = [_]struct { outcome: HostLifecycle.ActivationOutcome, ready: bool = false, guidance: bool = false }{
+        .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 1 } }, .ready = true },
+        .{ .outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1 } }, .ready = true },
+        .{ .outcome = .{ .client_incompatible = 1 }, .ready = true },
+        .{ .outcome = .not_needed },
+        .{ .outcome = .superseded },
+        .{ .outcome = .{ .unsupported = .of(.application_owned) }, .guidance = true },
+        .{ .outcome = .{ .failed = .starting }, .guidance = true },
+    };
+    const warnings = [_]struct { entry: ?host_report.Entry = null, failure: ?anyerror = null, scope: enum { none, other, local_or_unknown } }{
+        .{ .scope = .none },
+        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } }, .scope = .other },
+        .{ .entry = .{ .store = "/other", .state = .{ .outcome = .{ .failed = .starting } } }, .scope = .other },
+        .{ .entry = .{ .directory = "/other", .socket = "/other.sock", .pid = 2, .state = .{ .failed = .of(.discovery, error.ConnectionRefused) } }, .scope = .other },
+        .{ .entry = .{ .store = "/store", .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } }, .scope = .local_or_unknown },
+        .{ .entry = .{ .socket = "/unknown.sock", .state = .{ .failed = .of(.observation, error.AccessDenied) } }, .scope = .local_or_unknown },
+        .{ .entry = .{ .directory = "store", .pid = 2, .state = .{ .failed = .of(.discovery, error.HostServeStoreRelative) } }, .scope = .local_or_unknown },
+        .{ .entry = .{ .directory = "/unresolved", .pid = 2, .state = .{ .failed = .of(.discovery, error.AccessDenied) } }, .scope = .local_or_unknown },
+        .{ .failure = error.HostRestartFailed, .scope = .local_or_unknown },
+        .{ .failure = error.Cancelled, .scope = .local_or_unknown },
+    };
+    for (selected_rows) |row| for (warnings) |warning| for ([_]bool{ false, true }) |installed| {
+        var entries = [_]host_report.Entry{
+            .{ .store = "/store", .state = .{ .outcome = row.outcome } },
+            warning.entry orelse .{ .state = .{ .outcome = .not_needed } },
+        };
+        const result: upgrade.Result = .{
+            .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt },
+            .hosts = .{ .entries = entries[0..if (warning.entry == null) 1 else 2], .failure = warning.failure },
+            .store = "/store",
+        };
+        const job: Self = .{ .finished = true, .result = result };
+        try std.testing.expectEqual(row.guidance or warning.scope != .none, upgrade.hasGuidance(&result));
+        const expect_guidance = row.guidance or switch (warning.scope) {
+            .none => false,
+            .other => !row.ready,
+            .local_or_unknown => true,
+        };
+        try std.testing.expectEqual(expect_guidance, job.hasWindowGuidance());
+    };
 }
 
 test "a failed release check never offers a relaunch" {
     const job: Self = .{ .started = true, .finished = true, .failure = error.ReleaseDownloadFailed };
     try std.testing.expect(job.relaunchBuild() == null);
-    try std.testing.expect(job.hasGuidance());
+    try std.testing.expect(job.hasWindowGuidance());
     try std.testing.expectEqualDeep(upgrade_status.Ended{ .failed = .download }, job.ending());
 }
 
@@ -570,13 +598,13 @@ test "#1792 Esc while preparing ends cancelled without failure guidance" {
     try job.writeReport(&writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Upgrade cancelled; nothing changed.") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "failed") == null);
-    try std.testing.expect(!job.hasGuidance());
+    try std.testing.expect(!job.hasWindowGuidance());
     const raced: Self = .{ .started = true, .finished = true, .operation = .install, .failure = error.ReleaseChecksumMismatch, .cancelling = true };
     writer = std.Io.Writer.fixed(&buffer);
     try raced.writeReport(&writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Upgrade installation failed:") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "nothing changed") == null);
-    try std.testing.expect(raced.hasGuidance());
+    try std.testing.expect(raced.hasWindowGuidance());
 }
 
 test "the Upgrade ending uses every Host result not the selected Store supersession" {
@@ -602,7 +630,7 @@ test "Upgrade publication version survives cancellation and restart discovery or
         job.finish();
         const ended = job.status().ended.how;
         try std.testing.expectEqualDeep(upgrade_status.Version{ .schema = 61, .patch = 2 }, if (failure == error.Cancelled) ended.upgraded.version else ended.incompatible);
-        try std.testing.expect(job.hasGuidance());
+        try std.testing.expect(job.hasWindowGuidance());
     }
 }
 
@@ -626,7 +654,7 @@ test "SH-76 Upgrade job adapts joined errors and receipts through the shared own
         const value = job.facts();
         try std.testing.expectEqualDeep(upgrade_run.Published{ .changed = changed, .selected = .{ .schema = 60, .patch = 1 } }, value.published.?.ok);
         try std.testing.expectEqual(@as(usize, 1), value.hosts.?.ok.counts.failed);
-        try std.testing.expect(value.hosts.?.ok.guidance);
+        try std.testing.expect(value.hosts.?.ok.guidance == .local_or_unknown);
     };
 }
 

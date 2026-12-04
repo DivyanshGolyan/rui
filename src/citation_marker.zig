@@ -39,6 +39,13 @@ pub const Filter = struct {
     head: usize = 0,
     tail: usize = 0,
 
+    /// Returns bytes known to pass unchanged before a possible citation or caller boundary.
+    pub fn unchangedPrefix(self: *const Filter, bytes: []const u8, boundary: u8) []const u8 {
+        if (self.state != .idle) return bytes[0..0];
+        const end = std.mem.indexOfAny(u8, bytes, &.{ lead[0], boundary }) orelse bytes.len;
+        return bytes[0..end];
+    }
+
     pub fn feed(self: *Filter, byte: u8, out: anytype) !void {
         self.buf[self.tail] = byte;
         self.tail += 1;
@@ -131,7 +138,7 @@ fn markerEnd(text: []const u8, start: usize) ?usize {
     var at = start + lead.len;
     while (true) {
         const id_start = at;
-        while (at < text.len and idByte(text[at])) at += 1;
+        while (at < text.len and std.mem.indexOfScalar(u8, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-", text[at]) != null) at += 1;
         if (at == id_start) return null;
         const rest = text[at..];
         if (std.mem.startsWith(u8, rest, close)) return if (at + close.len - start <= max_held) at + close.len else null;
@@ -140,16 +147,24 @@ fn markerEnd(text: []const u8, start: usize) ?usize {
     }
 }
 
-fn run(text: []const u8, out: *Collect) void {
+fn expectFiltered(input: []const u8, expected: []const u8, split: usize, boundary: ?u8) !void {
+    var actual: Collect = .{};
     var filter: Filter = .{};
-    for (text) |byte| filter.feed(byte, out) catch unreachable;
-    filter.finish(out) catch unreachable;
-}
-
-fn expectFiltered(input: []const u8, expected: []const u8) !void {
-    var out: Collect = .{};
-    run(input, &out);
-    try std.testing.expectEqualStrings(expected, out.slice());
+    for ([_][]const u8{ input[0..split], input[split..] }) |part| {
+        var remaining = part;
+        while (remaining.len > 0) {
+            if (boundary) |stop| {
+                const pass = filter.unchangedPrefix(remaining, stop);
+                for (pass) |byte| try actual.put(byte);
+                remaining = remaining[pass.len..];
+                if (remaining.len == 0) break;
+            }
+            try filter.feed(remaining[0], &actual);
+            remaining = remaining[1..];
+        }
+    }
+    try filter.finish(&actual);
+    try std.testing.expectEqualStrings(expected, actual.slice());
 }
 
 const Random = struct {
@@ -164,38 +179,59 @@ const Random = struct {
     }
 };
 
-test "SUI-167 a complete provider citation marker is removed from answer text and nothing else is" {
+test "SUI-167 citation filtering removes only complete bounded markers across feeds" {
     const marker = "\u{e200}cite\u{e202}turn0search0\u{e202}turn0search1\u{e201}";
-    const cases = [_]struct { input: []const u8, expected: []const u8 }{
-        .{ .input = "Rust is fast." ++ marker ++ " Zig too.", .expected = "Rust is fast. Zig too." },
+    const id: [256 - lead.len - close.len]u8 = @splat('x');
+    const accepted = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "Rust is fast." ++ marker ++ "\nZig too.", .expected = "Rust is fast.\nZig too." },
         .{ .input = marker ++ marker, .expected = "" },
         .{ .input = "a\u{e200}cite\u{e202}x-y_1\u{e201}b", .expected = "ab" },
-        .{ .input = "a\u{e200}cite", .expected = "a\u{e200}cite" },
-        .{ .input = "a\u{e200}cite\u{e202}turn0", .expected = "a\u{e200}cite\u{e202}turn0" },
-        .{ .input = "a\u{e200}cite\u{e202}\u{e201}b", .expected = "a\u{e200}cite\u{e202}\u{e201}b" },
-        .{ .input = "a\u{e200}cite\u{e201}b", .expected = "a\u{e200}cite\u{e201}b" },
-        .{ .input = "a\u{e200}cite\u{e202}x y\u{e201}b", .expected = "a\u{e200}cite\u{e202}x y\u{e201}b" },
-        .{ .input = "a\u{e200}cite\u{e202}x\u{e202}\u{e201}b", .expected = "a\u{e200}cite\u{e202}x\u{e202}\u{e201}b" },
-        .{ .input = "a\u{e200}entity\u{e202}x\u{e201}b", .expected = "a\u{e200}entity\u{e202}x\u{e201}b" },
-        .{ .input = "a\u{e200}citation\u{e202}x\u{e201}b", .expected = "a\u{e200}citation\u{e202}x\u{e201}b" },
-        .{ .input = "a\u{e203}cite\u{e202}x\u{e201}b", .expected = "a\u{e203}cite\u{e202}x\u{e201}b" },
-        .{ .input = "a\u{e200}cite\u{e202}\u{e9}\u{e201}b", .expected = "a\u{e200}cite\u{e202}\u{e9}\u{e201}b" },
-        .{ .input = "a\xff\xee\x88b\xee", .expected = "a\xff\xee\x88b\xee" },
         .{ .input = "a\u{e200}cite\u{e202}x" ++ marker ++ "b", .expected = "a\u{e200}cite\u{e202}xb" },
         .{ .input = "\u{e200}cite" ++ marker, .expected = "\u{e200}cite" },
+        .{ .input = "a" ++ lead ++ id[0 .. id.len - 1].* ++ close ++ "b", .expected = "ab" },
+        .{ .input = "a" ++ lead ++ id ++ close ++ "b", .expected = "ab" },
     };
-    for (cases) |case| try expectFiltered(case.input, case.expected);
-}
+    const literal = [_][]const u8{
+        "plain text\nsecond line",
+        "a\u{e200}cx",
+        "a\u{e200}cite\u{e202}\u{e201}b",
+        "a\u{e200}cite\u{e201}b",
+        "a\u{e200}cite\u{e202}x y\u{e201}b",
+        "a\u{e200}cite\u{e202}x\u{e202}\u{e201}b",
+        "a\u{e200}entity\u{e202}x\u{e201}b",
+        "a\u{e200}citation\u{e202}x\u{e201}b",
+        "a\u{e203}cite\u{e202}x\u{e201}b",
+        "a\u{e200}cite\u{e202}\u{e9}\u{e201}b",
+        "a\u{e200}cite\u{e202}t1\xee\x89b",
+        "a\u{e200}cite\u{e202}t1\xee\x88x",
+        "a\xff\xee\x88b\xee",
+        "a" ++ lead ++ id ++ "x" ++ close ++ "b",
+    };
+    for ([_]?u8{ null, '\n' }) |boundary| {
+        for (accepted) |case| {
+            for (0..case.input.len + 1) |split| try expectFiltered(case.input, case.expected, split, boundary);
+        }
+        for (literal) |input| {
+            for (0..input.len + 1) |split| try expectFiltered(input, input, split, boundary);
+        }
+        // Every truncated opening, ID, separator, and closing prefix is literal at EOF.
+        for (0..marker.len) |end| {
+            const prefix = marker[0..end];
+            for (0..prefix.len + 1) |split| try expectFiltered(prefix, prefix, split, boundary);
+        }
+    }
+    // Every byte at every position tests the grammar through the public feed seam.
+    for (0..marker.len) |index| {
+        for (0..256) |byte| {
+            var input = ("x\n" ++ marker ++ "\ny").*;
+            input[2 + index] = @intCast(byte);
+            var expected: Collect = .{};
+            oracle(&input, &expected);
+            try expectFiltered(&input, expected.slice(), 2 + index, '\n');
+        }
+    }
 
-test "SUI-167 a marker longer than the hold bound stays text" {
-    const ids: [max_held - lead.len - close.len]u8 = @splat('x');
-    try expectFiltered("a" ++ lead ++ ids ++ close ++ "b", "ab");
-    const too_long = "a" ++ lead ++ ids ++ "x" ++ close ++ "b";
-    try expectFiltered(too_long, too_long);
-}
-
-test "SUI-167 the stream filter agrees with the whole-text definition over generated text" {
-    const alphabet = [_]u8{ 'c', 'i', 't', 'e', 'a', '7', '-', '_', ' ', 0xee, 0x88, 0x80, 0x81, 0x82, 0x83, 0xc3, 0xa9 };
+    const alphabet = [_]u8{ 'c', 'i', 't', 'e', 'a', '7', '-', '_', ' ', '\n', 0xee, 0x88, 0x80, 0x81, 0x82, 0x83, 0xc3, 0xa9 };
     var random: Random = .{ .state = 0x6d61726b };
     var text: [160]u8 = undefined;
     for (0..4000) |_| {
@@ -210,69 +246,9 @@ test "SUI-167 the stream filter agrees with the whole-text definition over gener
         }
         var expected: Collect = .{};
         oracle(text[0..length], &expected);
-        var actual: Collect = .{};
-        run(text[0..length], &actual);
-        try std.testing.expectEqualStrings(expected.slice(), actual.slice());
-    }
-}
-
-test "SUI-204 the marker filter removes complete markers, byte by byte, and passes every other byte" {
-    const cases = [_]struct { input: []const u8, expected: []const u8 }{
-        .{ .input = "plain text", .expected = "plain text" },
-        .{ .input = "a\u{e200}cite\u{e202}t1\u{e201}b", .expected = "ab" },
-        .{ .input = "a\u{e200}cite\u{e202}t1\u{e202}t2\u{e201}b", .expected = "ab" },
-        .{ .input = "a\u{e200}cx", .expected = "a\u{e200}cx" },
-        .{ .input = "a\u{e200}cite\u{e202}\u{e201}b", .expected = "a\u{e200}cite\u{e202}\u{e201}b" },
-        .{ .input = "a\u{e200}cite\u{e202}x y\u{e201}b", .expected = "a\u{e200}cite\u{e202}x y\u{e201}b" },
-        .{ .input = "a\u{e200}cite\u{e202}t1\xee\x89b", .expected = "a\u{e200}cite\u{e202}t1\xee\x89b" },
-        .{ .input = "a\u{e200}cite\u{e202}t1\xee\x88x", .expected = "a\u{e200}cite\u{e202}t1\xee\x88x" },
-        .{ .input = "a\u{e200}cite", .expected = "a\u{e200}cite" },
-        .{ .input = "a\u{e200}cite\u{e202}", .expected = "a\u{e200}cite\u{e202}" },
-        .{ .input = "a\u{e200}cite\u{e202}turn0", .expected = "a\u{e200}cite\u{e202}turn0" },
-        .{ .input = "a\u{e200}cite\u{e202}t1\xee", .expected = "a\u{e200}cite\u{e202}t1\xee" },
-        .{ .input = "a\u{e200}cite\u{e202}t1\xee\x88", .expected = "a\u{e200}cite\u{e202}t1\xee\x88" },
-    };
-    for (cases) |case| try expectFiltered(case.input, case.expected);
-    const ids: [max_held - lead.len - close.len]u8 = @splat('x');
-    try expectFiltered("a" ++ lead ++ ids ++ close ++ "b", "ab");
-    const too_long = "a" ++ lead ++ ids ++ "x" ++ close ++ "b";
-    try expectFiltered(too_long, too_long);
-
-    const Row = struct { from: State, byte: u8, held: usize, next: State, step: Step };
-    const rows = [_]Row{
-        .{ .from = .idle, .byte = 'a', .held = 0, .next = .idle, .step = .pass },
-        .{ .from = .idle, .byte = lead[0], .held = 0, .next = .lead, .step = .keep },
-        .{ .from = .idle, .byte = 'a', .held = max_held, .next = .idle, .step = .pass },
-        .{ .from = .lead, .byte = lead[1], .held = 1, .next = .lead, .step = .keep },
-        .{ .from = .lead, .byte = lead[9], .held = 9, .next = .id_start, .step = .keep },
-        .{ .from = .lead, .byte = 'x', .held = 3, .next = .idle, .step = .reject },
-        .{ .from = .lead, .byte = lead[1], .held = max_held, .next = .idle, .step = .reject },
-        .{ .from = .id_start, .byte = 'x', .held = 10, .next = .id, .step = .keep },
-        .{ .from = .id_start, .byte = '-', .held = 10, .next = .id, .step = .keep },
-        .{ .from = .id_start, .byte = ' ', .held = 10, .next = .idle, .step = .reject },
-        .{ .from = .id, .byte = '_', .held = 11, .next = .id, .step = .keep },
-        .{ .from = .id, .byte = separator[0], .held = 12, .next = .mark_1, .step = .keep },
-        .{ .from = .id, .byte = ' ', .held = 12, .next = .idle, .step = .reject },
-        .{ .from = .id, .byte = 'x', .held = max_held, .next = .idle, .step = .reject },
-        .{ .from = .mark_1, .byte = separator[1], .held = 13, .next = .mark_2, .step = .keep },
-        .{ .from = .mark_1, .byte = 'x', .held = 13, .next = .idle, .step = .reject },
-        .{ .from = .mark_2, .byte = separator[2], .held = 14, .next = .id_start, .step = .keep },
-        .{ .from = .mark_2, .byte = close[2], .held = 14, .next = .idle, .step = .drop },
-        .{ .from = .mark_2, .byte = 'x', .held = 14, .next = .idle, .step = .reject },
-    };
-    for (std.enums.values(State)) |state| {
-        var seen = false;
-        for (rows) |row| seen = seen or row.from == state;
-        try std.testing.expect(seen);
-    }
-    for (std.enums.values(Step)) |step| {
-        var seen = false;
-        for (rows) |row| seen = seen or row.step == step;
-        try std.testing.expect(seen);
-    }
-    for (rows) |row| {
-        const moved = row.from.move(row.byte, row.held);
-        try std.testing.expectEqual(row.next, moved.next);
-        try std.testing.expectEqual(row.step, moved.step);
+        const split = random.below(length + 1);
+        const boundary: u8 = @intCast(random.below(256));
+        try expectFiltered(text[0..length], expected.slice(), split, null);
+        try expectFiltered(text[0..length], expected.slice(), split, boundary);
     }
 }

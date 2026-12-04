@@ -204,8 +204,9 @@ def run():
         interrupted = Login(url)
         interrupted.link(base)
         interrupted.process.send_signal(signal.SIGINT)
-        code, _, _ = interrupted.finish()
+        code, _, shown = interrupted.finish()
         assert code == 1 and not credential_file.exists() and not endpoint.token_requests, code
+        assert "Sign-in cancelled. Nothing was saved." in shown and "internal" not in shown, shown
         real = Login(None)
         real_link = real.link(ISSUER, "/api/accounts/authorize?")
         assert real_link["client_id"] == "dynamic_agent_client" and "id_token_hint" not in real_link, real_link
@@ -344,7 +345,7 @@ def run():
         status = subprocess.run([str(fixture.RUI), "auth", "status"], capture_output=True, text=True, timeout=15)
         lines = status.stdout.splitlines()
         assert status.returncode == 0 and lines[0].startswith("ChatGPT: signed in as " + EMAIL), status
-        assert lines[1] == "ChatGPT (device code): signed in (remote acceptance not checked).", status
+        assert lines[1].startswith("ChatGPT (device code): signed in; access token expires ") and lines[1].endswith(" (remote acceptance not checked)."), status
         assert "Codex" not in status.stdout, status
         fixture.message(state, store, "third", session, "after signing in again")
         fixture.wait_for(lambda: fixture.completed_observation(store, "third"), "answer after signing in again")

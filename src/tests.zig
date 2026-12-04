@@ -102,6 +102,7 @@ test {
     _ = @import("mysql_url.zig");
     _ = @import("openapi.zig");
     _ = @import("mcp/Exchange.zig");
+    _ = @import("mcp/stdio_test.zig");
     _ = @import("mcp/Call.zig");
     _ = @import("mcp/result_text.zig");
     _ = @import("mcp/result_text_golden_test.zig");
@@ -163,6 +164,7 @@ test {
     _ = @import("provider_selection.zig");
     _ = @import("providers.zig");
     _ = @import("turn_states.zig");
+    _ = @import("UsageAsks.zig");
     _ = @import("preferences.zig");
     _ = @import("codecs_tests.zig");
     _ = @import("output_decode.zig");

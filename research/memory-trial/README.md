@@ -25,7 +25,7 @@ Open `instruments/host.trace` in Instruments. Allocations describes retained ver
 - Observe cleanup separately from footprint reduction: an allocator or library may retain memory after an object is freed.
 - This workload does not qualify 1,000 requests, TLS, history growth, repeated churn or Linux. Keep unanswered ownership questions explicit.
 
-When an implementation changes allocation, buffers, threads or resource lifetimes, use the owning verification requirements and refresh the affected evidence and explanation. Do not impose a threshold or a full profiling campaign on unrelated changes. [VERIFICATION.md](../../VERIFICATION.md) owns required evidence; this directory documents collection and recorded observations only.
+When an implementation changes allocation, buffers, threads or resource lifetimes, use the owning verification requirements and refresh the affected evidence and explanation. Do not impose a threshold or a full profiling campaign on unrelated changes. VERIFICATION.md owns required evidence; this directory documents collection and recorded observations only.
 
 ### Recorded chart provenance
 

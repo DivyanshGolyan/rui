@@ -1282,3 +1282,109 @@ test "ordinary MCP physical eligibility cannot hide later no-credit core work" {
         }
     }.run);
 }
+
+test "a Session retry resumes its saved peer task and tool result before later input, including after compaction" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |compact| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "receiver");
+                var path: [protocol.max_workspace_bytes]u8 = undefined;
+                var config = try completeConfiguration("sender", "", try canonicalCwd(std.testing.io, &path), "model-a");
+                config.configuration.tools = try .of(&.{"message_agent"});
+                const sender = (try storage.configure(&config, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, "delegate", "delegate", sender.slice(), "Delegate this task");
+                const delegation = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                var args_buf: [128]u8 = undefined;
+                const args = try std.fmt.bufPrint(&args_buf, "{{\"id\":\"{s}\",\"text\":\"Inspect the report\"}}", .{session.slice()});
+                var encoded_buf: [160]u8 = undefined;
+                const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
+                try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
+                const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
+                try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(send, session.slice(), "Inspect the report", .{}));
+                const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+                try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
+
+                const task = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                try settleCallsForTesting(&storage, &tmp, task, "inspect", &.{.{ .item_id = "read", .name = "bash", .encoded_call_id = "inspect", .decoded_call_id = "inspect", .encoded_arguments = "{\\\"description\\\":\\\"Read the report\\\",\\\"cmd\\\":\\\"cat report\\\"}", .decoded_arguments = "{\"description\":\"Read the report\",\"cmd\":\"cat report\"}" }});
+                const action = (try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})).?.permit.binding;
+                try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(action, .succeeded, "Saved report contents", .{})).outcome);
+                const failed = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(failed, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+                const view = try store_core.activityPageForTesting(&storage, .{ .session = session });
+                var retry: protocol.SessionRetryCommand = .{ .retry_offer = view.work.work.actions.retry_offer orelse return error.MissingRetryOffer };
+                try retry.session.set(session.slice());
+                try retry.key.set("retry");
+                try std.testing.expect(storage.retrySession(&retry, .{}) == .accepted);
+                const pending = try store_core.activityPageForTesting(&storage, .{ .session = session });
+                try std.testing.expectEqual(view.count, pending.count);
+                try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(session.slice())).pending_messages);
+
+                var patch: wire_request.ConfigureCommand = .{};
+                try patch.key.set("change-threshold");
+                try patch.session.set(session.slice());
+                patch.configuration.compaction_trigger.state = .value;
+                try patch.configuration.compaction_trigger.value.set(if (compact) "1" else "10000");
+                patch.configuration.output_reservation.state = .value;
+                try patch.configuration.output_reservation.value.set("1");
+                try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                const later: [50000]u8 = @splat('x');
+                try submitTestMessage(&storage, &tmp, "later", "later", session.slice(), &later);
+                const report = try shared_fixtures.testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+                defer std.testing.allocator.free(report);
+                var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, report, .{});
+                defer parsed.deinit();
+                const estimate = try std.fmt.parseInt(u64, parsed.value.object.get("session").?.object.get("context_estimate").?.string, 10);
+                try std.testing.expectEqual(compact, estimate >= (if (compact) @as(u64, 1) else 10000));
+                try std.testing.expectError(error.InjectedAttemptCommitFailure, storage.admitModelAttempt(.message, .{ .attempt_before_commit = true }));
+                try storage.close();
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                try std.testing.expect(first.turn_id != failed.turn_id);
+                try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE command_key='retry'", .{}));
+                const response = if (compact) response: {
+                    try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(first));
+                    try settleCompactionForTesting(&storage, &tmp, first, &.{.compaction});
+                    try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+                    break :response (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+                } else first;
+                try std.testing.expectEqual(first.turn_id, response.turn_id);
+                var history: TestingPage = undefined;
+                history.open(&storage, response);
+                defer history.close();
+                var settings: HistoricalSettings = undefined;
+                try history.settings(&settings);
+                try std.testing.expectEqual(ModelOperationKind.assistant_response, settings.operation);
+                try std.testing.expectEqual(@as(?u64, if (compact) 1 else 10000), settings.compaction_trigger);
+                var cursor: TestingHistoryCursor = .{};
+                const original = (try cursor.next(&history)).?;
+                try std.testing.expectEqual(historical_domain.HistoricalEntryKind.user, original.kind);
+                try std.testing.expectEqualStrings(sender.slice(), original.sender.?.slice());
+                var bytes: [128]u8 = undefined;
+                try std.testing.expectEqualStrings("Inspect the report", try renderTestingEntry(&history, original, &bytes));
+                try std.testing.expectEqual(historical_domain.HistoricalEntryKind.provider_output, (try cursor.next(&history)).?.kind);
+                try std.testing.expectEqual(historical_domain.HistoricalEntryKind.tool_results, (try cursor.next(&history)).?.kind);
+                var out = std.Io.Writer.fixed(&bytes);
+                try shared_fixtures.readTestingContent(&history, (try history.nextToolResult()).?.output.?, &out);
+                try std.testing.expectEqualStrings("Saved report contents", out.buffered());
+                try std.testing.expect((try history.nextToolResult()) == null);
+                if (compact) try std.testing.expectEqual(historical_domain.HistoricalEntryKind.provider_output, (try cursor.next(&history)).?.kind);
+                try std.testing.expect((try cursor.next(&history)) == null);
+                try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(session.slice())).pending_messages);
+                try store_testing.settleAnswerTestTurn(&storage, &tmp, response, "retry-answer", &.{.{ .encoded = "done", .decoded = "done" }});
+                var joined = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                if (try storage.modelOperationKind(joined) == .compaction) {
+                    try settleCompactionForTesting(&storage, &tmp, joined, &.{.compaction});
+                    joined = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                }
+                try std.testing.expectEqual(response.turn_id, joined.turn_id);
+                const applied = try store_testing.observeCommandForTesting(&storage, "later");
+                try std.testing.expect(applied.requestState().? == .processing);
+            }
+        }
+    }.run);
+}

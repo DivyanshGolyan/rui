@@ -264,7 +264,7 @@ class VerifyRuiTest(unittest.TestCase):
                                 "wait_request": lambda *_args: None}
                 with patch.dict(new.__globals__, replacements), patch.object(run_type, "rui_cmd", rui_cmd), \
                         patch.object(run_type, "own"), patch("subprocess.Popen", fixture), \
-                        patch.dict(sys.modules, {"codex_integration": types.SimpleNamespace(credentials=lambda _path: None)}), \
+                        patch.dict(sys.modules, {"codex_integration": types.SimpleNamespace(credentials=lambda _path, id_token=None: None, EMAIL_ID="email-id-token")}), \
                         patch.object(sys, "argv", sys.argv[:]), patch.object(sys, "path", sys.path[:]), \
                         contextlib.redirect_stdout(io.StringIO()):
                     new(args)
@@ -1592,7 +1592,8 @@ while True:
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
         self.assertIn("✓ 3 steps", states["chat"]["expect"])
-        self.assertIn("2 failed", states["chat"]["expect"])
+        for name in ("chat", "empty-answer-after-tools", "tools-steps-running"):
+            self.assertIn("[·] [0-9]+ failed", states[name]["absent_regex"])
         self.assertIn("× Fail with exit 127", states["chat"]["absent"])
 
     def test_tool_frames_require_adjacent_rows_without_exit_fields(self):

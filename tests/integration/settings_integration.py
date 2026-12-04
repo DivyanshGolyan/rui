@@ -18,6 +18,8 @@ import time
 import host_process
 import model_fixture as model
 import os_semantics
+from command_key_cases import command_key_cases
+from stdin_lifetime_cases import run as stdin_lifetime_cases
 from preset_creation_cases import preset_creation
 from empty_creation_cases import empty_creation
 from preferences_bridge_cases import preferences_bridge
@@ -278,7 +280,7 @@ def credential_location_matrix():
             if kind == "openai":
                 line = "OpenAI API key: saved locally (remote acceptance not checked)." if expected_client else "OpenAI API key: missing."
             else:
-                line = "ChatGPT (device code): signed in (remote acceptance not checked)." if expected_client else "ChatGPT: not signed in;"
+                line = "ChatGPT (device code): signed in" if expected_client else "ChatGPT: not signed in;"
             assert line in status.stdout, (case, line, status.stdout, status.stderr)
             store = case / "store"
             with host_process.short_interface_directory() as runtime:
@@ -407,6 +409,8 @@ def main(network, ci):
     flag_start_failures(root)
     token_endpoint_refusals(root)
     credential_location_matrix()
+    command_key_cases(RUI)
+    stdin_lifetime_cases(RUI)
     signin_dispatch_matrix()
 
     other = root / "other"
