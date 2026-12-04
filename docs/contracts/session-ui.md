@@ -37,7 +37,6 @@ Keys are read while output waits for terminal credit, so Ctrl-C still leaves.
 The overview paints its own look; the conversation and the shell keep the terminal's.
 The background query sends DA1 after OSC 11, so a terminal without OSC 11 ends the wait.
 Windows Terminal is recognised by a non-empty `WT_SESSION`, which WSL forwards when it drops `COLORTERM`.
-Frames end in an SGR reset so no exit path has colours to restore.
 Leaving resets the terminal's background with OSC 111.
 
 Empty-Session creation captures `require_model` rather than binding to an observed Host instance, because the receiving Host and Store own capability admission and replay.
