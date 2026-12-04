@@ -18,6 +18,7 @@ import sys
 import tokenize
 
 import build_files
+from caller_errors import lex, production
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -250,6 +251,25 @@ def self_executable_violations(root=ROOT):
     return found
 
 
+# The variables src/terminal.zig's Environment reads, plus the ones it reads through its `known` table.
+TERMINAL_OWNER = "src/terminal.zig"
+TERMINAL_VARIABLES = ("TERM", "LC_ALL", "LC_CTYPE", "LANG", "NO_COLOR", "COLORTERM", "WT_SESSION", "TERM_PROGRAM")
+
+
+def terminal_environment_violations(root=ROOT):
+    found = []
+    for file in sorted(root.glob("src/**/*.zig")):
+        path = file.relative_to(root).as_posix()
+        if path == TERMINAL_OWNER:
+            continue
+        for token in production(lex(file.read_text())):
+            name = token.text[1:-1] if token.text.startswith('"') else ""
+            if name in TERMINAL_VARIABLES:
+                found.append(f"{path}:{token.line}: reads {name} from the environment; "
+                             f"take the terminal's answer from {TERMINAL_OWNER}")
+    return found
+
+
 HOST_ENDPOINT_OWNER = "src/host_endpoint.zig"
 UNLINK_CALLS = ("deleteFile", "deleteFileAbsolute", "unlink", "unlinkat")
 ENDPOINT_NAMES = ('"rui.sock"', '"rui.lock"', "socket_name")
@@ -463,7 +483,7 @@ def main():
     builds = [(path.relative_to(ROOT).as_posix(), path.read_text()) for path in build_files.files()]
     messages = ([message for name, source in builds if not mac_path(name) for message in build_violations(source, name)]
                 + violations(sites()) + bind_violations(bind_sites()) + flag_violations() + self_executable_violations()
-                + host_socket_unlink_violations() + quic_violations() + system_proxy_violations()
+                + terminal_environment_violations() + host_socket_unlink_violations() + quic_violations() + system_proxy_violations()
                 + [message for folder in ("integration", "qualification")
                    for path in sorted((ROOT / "tests" / folder).rglob("*.py"))
                    for message in pty_close_violations(path.read_text(), path.relative_to(ROOT).as_posix())])
