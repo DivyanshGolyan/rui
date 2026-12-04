@@ -89,7 +89,7 @@ def zig_sites(source):
         'HostLifecycle.zig': {"observe", "activate", "awaitRetirement"},
         'host_coordinator.zig': {"restart", "restartAll", "run"},
         'host_restart_all.zig': {"discover", "restart", "run"},
-        'host_identity.zig': {"generation", "peer", "snapshot"},
+        'host_identity.zig': {"generation", "peer", "retired", "snapshot"},
         'host_start.zig': {"spawn"},
     }
     def module_name(token):
@@ -103,7 +103,7 @@ def zig_sites(source):
         following = tokens[i + 1:i + 3]
         if token == '"/bin/ps"' or token.startswith(('"/proc/', '"/proc"')):
             sites += 1
-        elif token in ("rui_launch_detached_reported", "rui_process_generation", "rui_process_snapshot"):
+        elif token in ("rui_launch_detached_reported", "rui_process_generation", "rui_process_retired", "rui_process_snapshot"):
             sites += 1
         elif (token in lifecycle_aliases and following[:1] == ["."]
               and following[1] in lifecycle_aliases[token]):
@@ -113,8 +113,6 @@ def zig_sites(source):
               and tokens[i + 5] in lifecycle_calls[module_name(tokens[i + 2])]):
             sites += 1
         elif token == "StoreLease" and following == [".", "observe"]:
-            sites += 1
-        elif token == "upgradeGenerationRetired" and following[:1] == ["("]:
             sites += 1
         elif token == "builtin" and following == [".", "os"]:
             sites += 1

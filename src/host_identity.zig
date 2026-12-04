@@ -2,6 +2,7 @@ const std = @import("std");
 
 extern "c" fn rui_host_peer_pid(socket: c_int, pid: *c_int) c_int;
 extern "c" fn rui_process_generation(pid: c_int, started: *c_ulonglong) c_int;
+extern "c" fn rui_process_retired(pid: c_int, started: c_ulonglong, retired: *c_int) c_int;
 extern "c" fn rui_process_footprint(pid: c_int, bytes: *c_ulonglong) c_int;
 extern "c" fn rui_process_children(pid: c_int, pids: [*]c_int, cap: usize, count: *usize) c_int;
 extern "c" fn rui_process_snapshot(pid: c_int, exe: [*]u8, exe_cap: usize, data: [*]u8, cap: usize, length: *usize, argc: *usize, env_offset: *usize, started: *c_ulonglong) c_int;
@@ -29,6 +30,14 @@ pub fn generation(pid: c_int) !u64 {
     var started: c_ulonglong = 0;
     if (rui_process_generation(pid, &started) != 0 or started == 0) return error.HostProcessSnapshotUnavailable;
     return started;
+}
+
+/// One kernel read: true once the process with this generation has exited,
+/// been reaped, or had its PID reused.
+pub fn retired(pid: c_int, started: u64) !bool {
+    var reading: c_int = 0;
+    if (rui_process_retired(pid, started, &reading) != 0) return error.HostProcessSnapshotUnavailable;
+    return reading != 0;
 }
 
 pub const Processes = struct {
@@ -237,6 +246,42 @@ test "host identity native snapshot observes only a gated synthetic child" {
     try std.testing.expect((try child.wait(io)).success());
     try std.testing.expectError(error.HostProcessSnapshotUnavailable, snapshot(allocator, exited_pid));
     try std.testing.expectError(error.HostProcessSnapshotUnavailable, generation(exited_pid));
+}
+
+test "a Host process is retired only once it exits, is reaped, or its PID is reused" {
+    const poll = @import("test_poll");
+    const phase_timeout: std.Io.Duration = .fromSeconds(5);
+    const io = std.testing.io;
+    try std.testing.expectError(error.HostProcessSnapshotUnavailable, retired(-1, 1));
+    try std.testing.expectError(error.HostProcessSnapshotUnavailable, retired(1, 0));
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf R; read gate" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    var buffer: [64]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &buffer);
+    try std.testing.expectEqual(@as(u8, 'R'), try reader.interface.takeByte());
+    const pid = child.id.?;
+    const started = try generation(pid);
+    try std.testing.expect(!try retired(pid, started));
+    try std.testing.expect(try retired(pid, started +% 1));
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const Wait = struct {
+        pid: c_int,
+        started: u64,
+        fn ready(self: *@This()) !bool {
+            return retired(self.pid, self.started);
+        }
+    };
+    const exit_deadline = poll.after(io, phase_timeout);
+    var wait: Wait = .{ .pid = pid, .started = started };
+    try poll.waitUntil(io, exit_deadline, &wait, Wait.ready);
+    _ = try child.wait(io);
+    try std.testing.expect(try retired(pid, started));
 }
 
 test "host identity native Unix peer is same effective user and actual process" {
