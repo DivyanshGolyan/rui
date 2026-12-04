@@ -2767,6 +2767,7 @@ test "startup model picker owns focus on its first frame and accepts a typed ID"
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
         defer rig.close();
         const root = &rig.overview.root;
+        _ = try view.step(&rig.overview.state, .{ .launch_start = launchIntent(rig.overview.options) });
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try root.widget().handleEvent(&ctx, .init);

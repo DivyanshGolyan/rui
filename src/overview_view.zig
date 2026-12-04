@@ -2428,7 +2428,10 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
         .presentation_presented => state.started(.presented),
         .presentation_tick => |frame| state.started(.{ .presentation_tick = .{ .now_ms = frame.now_ms, .list_visible = frame.list_visible, .host_unavailable = frame.host_unavailable } }),
-        .launch_start => |intent| state.started(.{ .start = .{ .intent = intent, .free = !state.left and state.conversing == null } }),
+        .launch_start => |intent| {
+            const needs_model = if (state.default) |binding| binding.needsModel() else false;
+            state.started(.{ .start = .{ .intent = intent, .free = !state.left and state.conversing == null and !needs_model } });
+        },
         .launch_size => |frame| {
             state.size = frame.size;
             state.started(.{ .sized = .{ .width = frame.size.width, .wide = frame.wide } });
@@ -4404,7 +4407,6 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
 pub const LaunchChoice = union(enum) { reopen: Reference, create, wait };
 
 pub fn chooseLaunch(intent: LaunchIntent, default: ?Default, rows: []const Row) LaunchChoice {
-    if (default) |binding| if (binding.needsModel()) return .wait;
     const reference = switch (intent) {
         .defaults => newestEmpty(rows, null),
         .named => if (default) |binding| newestEmpty(rows, binding) else return .wait,
@@ -8987,7 +8989,10 @@ test "startup model applies only to its pending connection and creates once afte
         defer state.deinit();
         const provider = connection.Name.parse("loopback").?;
         state.default = .{ .provider = provider, .model = .{} };
-        try std.testing.expect(chooseLaunch(intent, state.default, state.rows.items) == .wait);
+        try expectEffects(&.{}, try step(&state, .{ .launch_start = intent }));
+        try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
+        try expectEffects(&.{}, try step(&state, .launch_poll));
+        try std.testing.expect(!state.hidesOverview());
         try expectEffects(&.{.{ .choose_startup_model = provider }}, try submit(&state));
         const model = try Bounded(model_capability.max_model_bytes).from("loopback-model");
         try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = pn(.openai), .model = model } }));
