@@ -502,7 +502,9 @@ pub fn addHttp(
     addPinnedPaths(b, target, pinned, module, bindings);
     if (pinned.link_objects) {
         linkNghttp2(b, module, pinned);
-        if (target.result.os.tag == .macos) darwin.linkTrust(module);
+        if (target.result.os.tag == .macos) {
+            darwin.linkTrust(module);
+        }
     }
     return module;
 }
