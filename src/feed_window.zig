@@ -1754,8 +1754,11 @@ test "grouped activities share a gutter and only rows with details can open" {
         const expandable_entry: Entry = .{ .key = .{ .position = if (reverse) 1 else 2 }, .text = Text.fromDocument(&expandable), .tight = true, .step = .ok };
         try window.append(if (reverse) &.{ expandable_entry, brief_entry } else &.{ brief_entry, expandable_entry });
         try window.toggleGroup(.{ .position = 1 });
+        _ = window.heights(layout);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
         var screen: TestScreen = .{};
-        try window.drawWith(.{ .first = 0 }, screen.window(layout.width, 4), false, .{}, .{}, .{}, testing.allocator);
+        try window.drawWith(.{ .first = 0 }, screen.window(layout.width, 4), false, .{}, .{}, .{}, arena.allocator());
         var storage: [128]u8 = undefined;
         try testing.expect(std.mem.startsWith(u8, screen.row(if (reverse) 2 else 1, &storage), "    ✓ Open example.com"));
         try testing.expect(std.mem.startsWith(u8, screen.row(if (reverse) 1 else 2, &storage), "  › ✓ Check local tools"));
