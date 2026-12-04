@@ -164,12 +164,11 @@ pub fn build(b: *std.Build) void {
         break :shared null;
     };
     const release_safe_compile = if (pr_actor_core) |core|
-        product.linkPrActor(b, core, "rui-pr-check", product.buildIdentity(b))
+        product.linkPrActor(b, core, "rui-pr-check", product.buildIdentity(b), if (link_host_serve) host_profile else null, pinned_transport)
     else if (pr_ci)
         product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b))
     else
         production_safe;
-    if (link_host_serve) release_safe_compile.root_module.addObject(host_profile);
     // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
@@ -408,10 +407,9 @@ pub fn build(b: *std.Build) void {
     var upgrade_identity = product.buildIdentity(b);
     upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)});
     const upgrade_release = if (pr_actor_core) |core|
-        product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity)
+        product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity, if (link_host_serve) host_profile else null, pinned_transport)
     else
         product.addIntegrationRui(b, target, "rui-upgrade-release-fixture", pinned_transport, pr_ci, upgrade_identity);
-    if (link_host_serve) upgrade_release.root_module.addObject(host_profile);
     // Keep PR archive work representative of stripped Linux release payloads.
     if (pr_ci) upgrade_release.root_module.strip = true;
     const upgrade_fixture_step = b.step("upgrade-fixture", "Build the same-source native actor with synthetic release identity for upgrade evidence");
