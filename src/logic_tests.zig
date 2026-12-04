@@ -302,6 +302,7 @@ test "positional I/O errors retain provenance across the whole domain" {
 }
 
 test "functional cores stay within the core boundary" {
+    @setEvalBranchQuota(cores.len * 10_000);
     var previous: ?[]const u8 = null;
     inline for (cores) |core| {
         if (previous) |path| {
