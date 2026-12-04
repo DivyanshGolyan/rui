@@ -618,6 +618,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn printLine(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) u16 {
+            return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "");
+        }
+
+        /// Appends a plain suffix to a wrapping reading line in the same layout pass as its text.
+        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8) u16 {
             const end = self.lineEnd(offset);
             const after = end + @intFromBool(end < self.length);
             const kind = self.lineKind(offset, self.lineMarker(offset));
@@ -631,7 +636,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const can_colour = colour and !colours.no_depth;
             // Geometry depends on the line kind and its text cells alone, so measuring, drawing and selection agree at every colour depth.
             const geometry = self.lineBox(window.width, offset, kind);
-            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry);
+            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry, suffix);
             if (commit and kind == .user_message) {
                 if (top) paintCap(window, row, geometry.band, can_colour, base, colours);
                 if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), geometry.band, can_colour, base, colours);
@@ -650,7 +655,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             window.child(.{ .x_off = band.x, .y_off = row, .width = band.width, .height = 1 }).fill(.{ .style = style });
         }
 
-        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box) u16 {
+        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8) u16 {
             const end = self.lineEnd(offset);
             const mark = self.lineMarker(offset);
             const content_start = if (mark) |value| value.end else offset;
@@ -658,7 +663,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const output = kind == .output;
             const plain = kind.style(colour, base, colours);
             if (commit and kind.paintsBand(colour)) {
-                const used = self.printBody(window, row, offset, false, colour, base, colours, geometry);
+                const used = self.printBody(window, row, offset, false, colour, base, colours, geometry, suffix);
                 const first_row: i32 = @max(row, 0);
                 const last_row: i32 = @min(@as(i32, row) + used, window.height);
                 if (last_row > first_row) window.child(.{ .x_off = geometry.band.x, .y_off = @intCast(first_row), .width = geometry.band.width, .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
@@ -668,8 +673,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 var leading: usize = offset;
                 while (leading < end and (self.bytes[leading] == ' ' or self.bytes[leading] == '\t')) leading += 1;
                 const indent = @min(display_text.width(self.bytes[offset..leading], .{ .viewport = self.width_method }), line.width -| 1);
-                if (commit) _ = self.printRange(line.child(.{ .width = indent, .height = 1 }), offset, leading, .word, false, true, colour, plain, colours);
-                return rowsUsed(self.printRange(line.child(.{ .x_off = indent }), leading, end, .word, false, commit, colour, plain, colours));
+                if (commit) _ = self.printRange(line.child(.{ .width = indent, .height = 1 }), offset, leading, .word, false, true, colour, plain, colours, "");
+                return rowsUsed(self.printRange(line.child(.{ .x_off = indent }), leading, end, .word, false, commit, colour, plain, colours, ""));
             }
             var single = styled and end != offset;
             var note: ?struct { start: usize, end: usize } = null;
@@ -691,8 +696,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 return 1;
             }
             const split = self.hanging(content_start, end, body.width);
-            if (commit) _ = self.printRange(body.child(.{ .y_off = row, .height = 1 }), content_start, content_start + split.bytes, .none, false, true, colour, plain, colours);
-            const rows = rowsUsed(self.printRange(body.child(.{ .x_off = split.cells, .y_off = row }), content_start + split.bytes, end, .word, false, commit, colour, plain, colours));
+            if (commit) _ = self.printRange(body.child(.{ .y_off = row, .height = 1 }), content_start, content_start + split.bytes, .none, false, true, colour, plain, colours, "");
+            const rows = rowsUsed(self.printRange(body.child(.{ .x_off = split.cells, .y_off = row }), content_start + split.bytes, end, .word, false, commit, colour, plain, colours, suffix));
             if (commit and self.quotes and split.quoted) for (1..rows) |index| {
                 const quote_mark = body.child(.{ .x_off = split.mark_column, .y_off = row + @as(i17, @intCast(index)), .width = 1, .height = 1 });
                 _ = quote_mark.printSegment(.{ .text = "┆", .style = self.segmentStyle(split.mark, colour, plain, colours) }, .{ .wrap = .none });
@@ -727,7 +732,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         fn printTruncated(self: *const Self, line: vaxis.Window, from: usize, end: usize, colour: bool, plain: vaxis.Style, colours: Colours) void {
             const text_bytes = self.bytes[from..end];
             if (self.shownCells(from, end) <= line.width) {
-                _ = self.printRange(line, from, end, .none, false, true, colour, plain, colours);
+                _ = self.printRange(line, from, end, .none, false, true, colour, plain, colours, "");
             } else if (line.width != 0) {
                 var clusters = unicode.graphemeIterator(text_bytes);
                 var used: u16 = 0;
@@ -738,12 +743,12 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     used += width;
                     cut = from + cluster.start + cluster.len;
                 }
-                _ = self.printRange(line, from, cut, .none, false, true, colour, plain, colours);
+                _ = self.printRange(line, from, cut, .none, false, true, colour, plain, colours, "");
                 _ = line.child(.{ .x_off = used, .width = 1 }).print(&.{.{ .text = "…", .style = self.segmentStyle(from, colour, plain, colours) }}, .{ .wrap = .none });
             }
         }
 
-        fn printRange(self: *const Self, window: vaxis.Window, from: usize, end: usize, wrap: @FieldType(vaxis.PrintOptions, "wrap"), notes: bool, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours) vaxis.Window.PrintResult {
+        fn printRange(self: *const Self, window: vaxis.Window, from: usize, end: usize, wrap: @FieldType(vaxis.PrintOptions, "wrap"), notes: bool, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours, suffix: []const u8) vaxis.Window.PrintResult {
             var segments: [32]vaxis.Segment = undefined;
             var count: usize = 0;
             var result: vaxis.Window.PrintResult = .{ .row = 0, .col = 0, .overflow = false };
@@ -761,12 +766,17 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     count += 1;
                 }
                 start = stop;
-                if (count != 0 and (count == segments.len or start == end)) {
+                if (count == segments.len) {
                     result = window.print(segments[0..count], .{ .wrap = wrap, .row_offset = result.row, .col_offset = result.col, .commit = commit });
                     count = 0;
-                    if (result.overflow) break;
+                    if (result.overflow) return result;
                 }
             }
+            if (suffix.len != 0) {
+                segments[count] = .{ .text = suffix, .style = plain };
+                count += 1;
+            }
+            if (count != 0) result = window.print(segments[0..count], .{ .wrap = wrap, .row_offset = result.row, .col_offset = result.col, .commit = commit });
             return result;
         }
 
@@ -818,9 +828,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {
+            return self.lineRowsWithSuffix(layout, offset, "");
+        }
+
+        pub fn lineRowsWithSuffix(self: *const Self, layout: Layout, offset: usize, suffix: []const u8) u16 {
             if (@import("builtin").is_test) measured_lines += 1;
             var screen: vaxis.Screen = undefined;
-            return self.printLine(layout.measuring(&screen), 0, offset, false, false, .{}, .{});
+            return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix);
         }
 
         pub fn draw(self: *const Self, window: vaxis.Window, from: Position, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours) struct { rows: usize, next: Position } {

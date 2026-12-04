@@ -1464,7 +1464,7 @@ noinline fn startUsageReads(run: *Run, reactor: ?*provider.Reactor, works: *list
         const found = usageRead(run.settings.providers, kind) orelse continue;
         const work = works.getPtr(kind);
         if (active.listings.get(kind) != null or work.auth != .none) continue;
-        if (active.listing_endpoints.get(kind) == null or !usage_fetch.stale(run.shared.usage.get(found.name), now)) continue;
+        if (active.listing_endpoints.get(kind) == null or !usage_fetch.stale(run.shared.usage.fact(found.name).reading, now)) continue;
         if (found.served.credential.leased()) {
             work.auth = .waiting;
             continue;
@@ -1533,11 +1533,11 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
 /// A usage read's windows are admitted exactly as a model call's usage headers are, under the epoch it was sent with.
 fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
     const windows = usage_fetch.parse(body, scratch);
+    run.shared.usage.nameAccount(name, epoch, account.slice() orelse "");
     run.shared.usage.record(.{
         .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")),
         .provider = name,
         .epoch = epoch,
-        .account = account,
         .status = 200,
         .observed_at = std.Io.Clock.real.now(run.shared.io).toSeconds(),
         .seen = @intCast(std.Io.Clock.awake.now(run.shared.io).nanoseconds),
@@ -2797,7 +2797,6 @@ fn launchPreparedRequest(
     active.transfer.start(reactor, request, binding, .{
         .fields = headers.fields(),
         .observe_allowance = served.credential.signIn() != null,
-        .account = if (lease) |held| held.accountEmail() else "",
         .timing = run.custody.modelTiming(token) catch unreachable,
         .credential = headers.takeCredential(),
         .routing = .{ .turn_id = binding.turn_id, .owner = served.credential.routingOwner(lease) },
@@ -2822,6 +2821,7 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
+    if (lease) |held| if (active.transfer.allowanceEpoch()) |epoch| run.shared.usage.nameAccount(request.provider, epoch, held.accountEmail());
     run.shared.probes.noteTransferStarted();
     if (comptime test_pause.enabled) reachModel(run, .model_before_handoff, binding);
     run.shared.probes.holdAt(.{ .model_launch = binding });
@@ -5595,6 +5595,10 @@ test "an encode failure settles unanswered and releases request scratch" {
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+        var page: @import("activity_facts.zig").Page = undefined;
+        try storage.activityPage(&.{ .session = configured.accepted.session, .kinds = .initOne(.turn_ended) }, &page);
+        const expected_offer: ?u64 = if (ordered_limit) null else binding.turn_id;
+        try std.testing.expectEqual(expected_offer, page.work.work.actions.retry_offer);
         var observed: store_module.Observed = undefined;
         if (ordered_limit) {
             try counted.pump();
@@ -5609,7 +5613,6 @@ test "an encode failure settles unanswered and releases request scratch" {
                 "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2 AND attempt_ordinal=?3 AND turn_id=?4 AND resolution_code=?5 AND resolved_at IS NOT NULL AND retry_due_at_ms IS NULL AND attempt_at IS NULL AND request_id IS NULL",
                 .{ binding.operation_id, configured.accepted.session.slice(), binding.attempt_ordinal, binding.turn_id, "local_ordered_input_limit" },
             ));
-            try std.testing.expect(@import("marks.zig").cause("local_ordered_input_limit", null).retry == false);
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
             try std.testing.expect(!storage.isFenced());
             continue;

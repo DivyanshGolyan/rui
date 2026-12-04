@@ -28,6 +28,8 @@ pub const Projection = struct { len: usize, modal: bool = false };
 pub const FocusOwner = struct {
     context: *anyopaque,
     changed: *const fn (*anyopaque) void,
+    /// The root committed a frame in which the Session pane is absent or covered.
+    hidden_frame: ?*const fn (*anyopaque) void = null,
     cancel_pointer: ?*const fn (*anyopaque) void = null,
     accepts_tab: ?*const fn (*anyopaque) bool = null,
     modal: ?*const fn (*anyopaque) bool = null,
@@ -557,6 +559,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;
+    var session_shown = false;
+    defer if (!session_shown) {
+        if (self.session_focus) |owner| if (owner.hidden_frame) |hidden| hidden(owner.context);
+    };
     self.bottom = @import("draft_layout.zig").fixedBottom(size.height, 0, .overview);
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
         return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
@@ -597,6 +603,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.projectFocus(child, layout);
     // A dialog clears the screen: the pane behind is still laid out for focus, but only the dialog is shown.
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
+    session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     self.frames += 1;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
 }
@@ -1021,7 +1028,7 @@ test "App root keeps settings focus while a hidden Session ticks and retains oth
             if (input != .tick) return;
             self.ticks += 1;
             try ctx.requestFocus(self.widget());
-            try ctx.tick(7, self.widget());
+            try ctx.addCmd(.{ .copy_to_clipboard = "hidden Session" });
             ctx.redraw = true;
         }
     };
@@ -1039,8 +1046,8 @@ test "App root keeps settings focus while a hidden Session ticks and retains oth
     try std.testing.expect(ctx.redraw);
     try std.testing.expectEqual(@as(usize, 3), ctx.cmds.items.len);
     try std.testing.expect(ctx.cmds.items[0].request_focus.eql(root.settings_page.widget()));
-    try std.testing.expect(ctx.cmds.items[1] == .tick);
-    try std.testing.expect(ctx.cmds.items[2] == .tick);
+    try std.testing.expectEqualStrings("hidden Session", ctx.cmds.items[1].copy_to_clipboard);
+    try std.testing.expect(ctx.cmds.items[2].tick.widget.eql(root.widget()));
     try root.showMain(&ctx);
     try std.testing.expect(!root.input.layer.settingsOpen());
     try std.testing.expect(root.session.?.eql(hidden.widget()));
@@ -1048,6 +1055,12 @@ test "App root keeps settings focus while a hidden Session ticks and retains oth
     ctx.cmds.clearRetainingCapacity();
     try root.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(ctx.cmds.items[0].request_focus.eql(hidden.widget()));
+    var replacement: Hidden = .{};
+    root.session = replacement.widget();
+    ctx.cmds.clearRetainingCapacity();
+    try root.widget().handleEvent(&ctx, .tick);
+    try std.testing.expectEqual(@as(usize, 2), hidden.ticks);
+    try std.testing.expectEqual(@as(usize, 1), replacement.ticks);
 }
 
 test "App root relaunch departure stops child ticks and scheduling at the first quit" {

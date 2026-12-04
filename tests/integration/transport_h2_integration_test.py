@@ -196,7 +196,7 @@ class MessageObservationTests(unittest.TestCase):
             "kind": "message", "state": "queued",
             "queue": {"admission": "1", "admitted_at": "90"},
             "work": {"state": {"kind": "pending", "since": "90"}, "first_action": None,
-                     "actions": {"stop": True, "interrupt": None, "decide": None}},
+                     "actions": {"stop": True, "interrupt": None, "decide": None, "retry_offer": None}},
         }
         with patch.object(transport.dispatch, "command") as command, \
                 patch.object(transport.dispatch.time, "time") as clock:
@@ -211,7 +211,7 @@ class MessageObservationTests(unittest.TestCase):
                             transport.dispatch.observe("/store", "key")
 
             work = {"state": {"kind": "approval", "since": "90"}, "first_action": None,
-                    "actions": {"stop": True, "interrupt": None, "decide": None}}
+                    "actions": {"stop": True, "interrupt": None, "decide": None, "retry_offer": None}}
             cases = [("complete", None)] + [("work", name) for name in work] + [
                 ("actions", name) for name in work["actions"]]
             for state, kind in (("queued", "pending"), ("processing", "working"), ("waiting_for_permission", "approval")):

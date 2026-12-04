@@ -42,7 +42,6 @@ pub const marks = std.enums.EnumArray(Mark, struct { unicode: []const u8, ascii:
 pub const Cause = struct {
     words: []const u8,
     place: ?[]const u8 = null,
-    retry: bool = false,
     /// The failure's own report says why, in Rui's or the provider's words, and is shown after the cause.
     detail: bool = false,
 };
@@ -50,20 +49,20 @@ pub const Cause = struct {
 pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
     if (std.mem.eql(u8, code, failure_class.ordered_input_not_supported)) return .{ .words = "This Host cannot send this input yet; no provider request was sent" };
     if (std.mem.eql(u8, code, failure_class.ordered_input_limit)) return .{ .words = "Input exceeds this Host's request limit; no provider request was sent" };
-    if (std.mem.eql(u8, code, "malformed_provider_output")) return .{ .words = "The model's reply didn't come through", .retry = true };
+    if (std.mem.eql(u8, code, "malformed_provider_output")) return .{ .words = "The model's reply didn't come through" };
     return switch (failure_class.of(code)) {
         .policy => .{ .words = "Refused by the provider" },
         .quota => .{ .words = "Out of quota", .place = (if (provider) |known| if (provider_route.builtInOf(known)) |built_in| built_in.facts().usage else null else null) orelse "Settings" },
         .plan => .{ .words = "Model not in plan", .place = "Settings" },
-        .model => .{ .words = "Model not served", .retry = true },
+        .model => .{ .words = "Model not served" },
         .sign_in => .{ .words = "Sign-in expired", .place = "Settings" },
         .api_key => .{ .words = "API key rejected", .place = "Settings" },
         .overflow => .{ .words = "Context full" },
-        .unreachable_provider => .{ .words = "Provider unreachable", .retry = true, .detail = true },
-        .retries_exhausted => .{ .words = "Retries ran out", .retry = true, .detail = true },
+        .unreachable_provider => .{ .words = "Provider unreachable", .detail = true },
+        .retries_exhausted => .{ .words = "Retries ran out", .detail = true },
         .interrupted => .{ .words = turn_ending.TurnEnding.stopped.words().? },
-        .refused => .{ .words = "Provider refused the request", .retry = true },
-        .other => .{ .words = "That didn't work", .retry = true },
+        .refused => .{ .words = "Provider refused the request" },
+        .other => .{ .words = "That didn't work" },
     };
 }
 
@@ -106,37 +105,35 @@ test "MRK-1 status marks and spinner represent their states" {
 }
 
 test "MRK-2 failure causes provide the appropriate explanation and advice" {
-    const Case = struct { code: []const u8, provider: ?connection.Name = null, words: []const u8, retry: bool, place: ?[]const u8 = null };
+    const Case = struct { code: []const u8, provider: ?connection.Name = null, words: []const u8, place: ?[]const u8 = null };
     const cases = [_]Case{
-        .{ .code = "malformed_provider_output", .words = "The model's reply didn't come through", .retry = true },
-        .{ .code = "provider_policy", .words = "Refused by the provider", .retry = false },
-        .{ .code = "provider_quota", .words = "Out of quota", .retry = false, .place = "Settings" },
-        .{ .code = "provider_quota", .words = "Out of quota", .provider = connection.Name.parse("codex"), .retry = false, .place = "Settings" },
-        .{ .code = "provider_quota", .words = "Out of quota", .provider = connection.Name.parse("openai"), .retry = false, .place = "Settings" },
-        .{ .code = "provider_quota", .words = "Out of quota", .provider = connection.Name.parse("chatgpt"), .retry = false, .place = "Manage usage: https://chatgpt.com/settings/usage" },
-        .{ .code = "provider_plan", .words = "Model not in plan", .retry = false, .place = "Settings" },
-        .{ .code = "provider_plan", .words = "Model not in plan", .provider = connection.Name.parse("chatgpt"), .retry = false, .place = "Settings" },
-        .{ .code = "provider_model_unavailable", .words = "Model not served", .retry = true },
-        .{ .code = "provider_http_401", .words = "Sign-in expired", .retry = false, .place = "Settings" },
-        .{ .code = "provider_http_401", .words = "Sign-in expired", .provider = connection.Name.parse("chatgpt"), .retry = false, .place = "Settings" },
-        .{ .code = "provider_api_key_rejected", .words = "API key rejected", .retry = false, .place = "Settings" },
-        .{ .code = "ResourceExceeded", .words = "Context full", .retry = false },
-        .{ .code = "provider_tls_verification_failed", .words = "Provider unreachable", .retry = true },
-        .{ .code = "retry_exhausted", .words = "Retries ran out", .retry = true },
-        .{ .code = "cancelled", .words = "Stopped", .retry = false },
-        .{ .code = "provider_http_400", .words = "Provider refused the request", .retry = true },
-        .{ .code = "unknown", .words = "That didn't work", .retry = true },
+        .{ .code = "malformed_provider_output", .words = "The model's reply didn't come through" },
+        .{ .code = "provider_policy", .words = "Refused by the provider" },
+        .{ .code = "provider_quota", .words = "Out of quota", .place = "Settings" },
+        .{ .code = "provider_quota", .words = "Out of quota", .provider = connection.Name.parse("codex"), .place = "Settings" },
+        .{ .code = "provider_quota", .words = "Out of quota", .provider = connection.Name.parse("openai"), .place = "Settings" },
+        .{ .code = "provider_quota", .words = "Out of quota", .provider = connection.Name.parse("chatgpt"), .place = "Manage usage: https://chatgpt.com/settings/usage" },
+        .{ .code = "provider_plan", .words = "Model not in plan", .place = "Settings" },
+        .{ .code = "provider_plan", .words = "Model not in plan", .provider = connection.Name.parse("chatgpt"), .place = "Settings" },
+        .{ .code = "provider_model_unavailable", .words = "Model not served" },
+        .{ .code = "provider_http_401", .words = "Sign-in expired", .place = "Settings" },
+        .{ .code = "provider_http_401", .words = "Sign-in expired", .provider = connection.Name.parse("chatgpt"), .place = "Settings" },
+        .{ .code = "provider_api_key_rejected", .words = "API key rejected", .place = "Settings" },
+        .{ .code = "ResourceExceeded", .words = "Context full" },
+        .{ .code = "provider_tls_verification_failed", .words = "Provider unreachable" },
+        .{ .code = "retry_exhausted", .words = "Retries ran out" },
+        .{ .code = "cancelled", .words = "Stopped" },
+        .{ .code = "provider_http_400", .words = "Provider refused the request" },
+        .{ .code = "unknown", .words = "That didn't work" },
     };
     var seen: std.enums.EnumSet(failure_class.Class) = .empty;
     for (cases) |case| {
         seen.insert(failure_class.of(case.code));
         const shown = cause(case.code, case.provider);
         try std.testing.expectEqualStrings(case.words, shown.words);
-        try std.testing.expectEqual(case.retry, shown.retry);
         if (case.place) |place| {
             try std.testing.expectEqualStrings(place, shown.place orelse return error.MissingPlace);
         } else try std.testing.expectEqual(@as(?[]const u8, null), shown.place);
-        if (shown.place != null) try std.testing.expect(!shown.retry);
     }
     try std.testing.expect(seen.eql(.full));
     {
@@ -149,7 +146,6 @@ test "MRK-2 failure causes provide the appropriate explanation and advice" {
                 const provider = connection.Name.parse(@tagName(built_in)).?;
                 const shown = cause(code, provider);
                 try std.testing.expectEqualStrings(unknown.words, shown.words);
-                try std.testing.expectEqual(unknown.retry, shown.retry);
                 const usage = if (failure_class.of(code) == .quota) built_in.facts().usage else null;
                 try std.testing.expectEqualStrings(usage orelse unknown.place orelse "", shown.place orelse "");
             }
@@ -159,10 +155,9 @@ test "MRK-2 failure causes provide the appropriate explanation and advice" {
     {
         const local = cause(failure_class.ordered_input_limit, null);
         try std.testing.expectEqualStrings("Input exceeds this Host's request limit; no provider request was sent", local.words);
-        try std.testing.expect(!local.retry and local.place == null);
+        try std.testing.expect(local.place == null);
         const unsupported = cause(failure_class.ordered_input_not_supported, null);
         try std.testing.expectEqualStrings("This Host cannot send this input yet; no provider request was sent", unsupported.words);
-        try std.testing.expect(!unsupported.retry and unsupported.place == null);
-        try std.testing.expect(cause("provider_http_400", null).retry);
+        try std.testing.expect(unsupported.place == null);
     }
 }

@@ -351,8 +351,14 @@ test "SH-179 a statement binding a value to a column the column refuses fails be
     command.key = &key_long;
     try std.testing.expectError(error.ColumnRuleRefused, admit(W, &command));
     command.key = "k";
-    command.kind = 10;
-    try std.testing.expectError(error.ColumnRuleRefused, admit(W, &command));
+    for (0..256) |code| {
+        command.kind = code;
+        if (@import("command_replay.zig").kindOf(@intCast(code)) != null) {
+            try admit(W, &command);
+        } else {
+            try std.testing.expectError(error.ColumnRuleRefused, admit(W, &command));
+        }
+    }
     const UpdateArgs = struct { label: ?[]const u8, session: rsql.SessionHead };
     const Update = rsql.Write(.{
         .sql = "UPDATE session SET label=?1 WHERE session_ref=@session(?2)",
@@ -586,6 +592,25 @@ fn referenceName(arena: std.mem.Allocator, table: schema.Table, key: schema.Fore
     return std.fmt.allocPrint(arena, "{s}({s})->{s}", .{ table.name, joined, key.references });
 }
 
+test "Store check counts missing Message payloads, payloads on retries, and retries of another Session or a live Turn" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    const db = try plainDatabase(&raw);
+    const all = comptime store_check.checks(.sqlite);
+    try sqlite.exec(db, "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) VALUES(1,'aaaaaa','message',1,NULL),(2,'aaaaaa','retry',2,1)");
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "session_admission.cause"));
+    try sqlite.exec(db, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) VALUES(1,'aaaaaa','message',1,1,1)");
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "session_admission.cause"));
+    try sqlite.exec(db, "UPDATE message_admission SET admission_id=2");
+    try std.testing.expectEqual(@as(u32, 2), try countOf(db, all, "session_admission.cause"));
+    try sqlite.exec(db, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) VALUES(1,'aaaaaa',1,1,1)");
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "session_admission.failed_turn"));
+    try sqlite.exec(db, "UPDATE turn SET outcome_code='provider_failure'");
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "session_admission.failed_turn"));
+    try sqlite.exec(db, "UPDATE turn SET session_ref='bbbbbb'");
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "session_admission.failed_turn"));
+}
+
 test "SH-184 store check holds exactly one statement per rule and reference the schema holds" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -607,6 +632,10 @@ test "SH-184 store check holds exactly one statement per rule and reference the 
             inline for (0..table.checks.len) |position| {
                 expected += 1;
                 try std.testing.expect(names.contains(try std.fmt.allocPrint(arena, "{s}#{d}", .{ table.name, position })));
+            }
+            inline for (table.relation_checks) |check| {
+                expected += 1;
+                try std.testing.expect(names.contains(table.name ++ "." ++ check.name));
             }
             inline for (table.foreign_keys) |key| {
                 expected += 1;

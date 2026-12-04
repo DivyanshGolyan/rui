@@ -1,108 +1,4 @@
-# Canonical verification gates
-
-[Verification](../../VERIFICATION.md) owns shared evidence rules and the subsystem index.
-
-## Canonical gates
-
-Integration fixtures require Python 3.11 or newer on PATH, with the packages pinned in [tests/integration/requirements.txt](../../tests/integration/requirements.txt) (python-h2 serves every loopback fixture over h2c); the composed driver rejects older interpreters and records the one selected.
-PTY fixtures read the screen through libghostty-vt, from the test-only package in [screen-emulator](../../screen-emulator/build.zig.zon); build.zig builds it with a child `zig build` for the steps that run the observer and names it in `RUI_TEST_GHOSTTY_VT`.
-The first such step fetches its pinned release tarball and packages into `screen-emulator/zig-pkg` and takes a few minutes; installs never fetch it.
-On macOS, do not use `/usr/bin/python3`.
-Diagnose interpreter failures apart from product assertions.
-
-Run fixtures as a non-root user.
-Root bypasses the file and socket permission denials that fixtures assert, so a root run fails them or proves nothing.
-Every fixture entry enters the boundary in [host_process.py](../../tests/integration/host_process.py) before it starts anything.
-A Python fixture calls `host_process.enter()` first in its main block.
-Anything else runs through `python3 tests/integration/host_process.py exec COMMAND...`, which enters and then executes the command: `admission_integration.sh` re-enters itself this way, `check.sh` runs its native test binary this way, and build.zig runs every Go `measure-*` step this way.
-`check.sh` also enters once before any case starts.
-Entering stops a root process with that instruction, whether a build step or a person launched it.
-It also replaces the process environment with the variables `INHERITED` names there (PATH, HOME, TMPDIR, locale and named fixture inputs, each with its reason) plus `TERM=xterm-256color`, so a caller's `RUI_*`, TLS trust or proxy settings cannot change what a fixture proves.
-A fixture sets its own variables after entering, and its children inherit only those.
-`host_process.py exec-mysql COMMAND...` additionally holds the shared MySQL socket lease across exec; the TypeScript process tests use it to exclude the Store shard-zero prelude of server-global tests, two long history fixtures and the exact session Handler-read comparisons.
-Importing host_process changes nothing, so tests/ci and fixture libraries can use it freely.
-`FixtureEntryTest` in [test_harness_contracts.py](../../tests/ci/test_harness_contracts.py) finds every fixture entry (each shell script, and each Python module with a main block), runs it with root simulated and requires that refusal.
-It also requires that every `measure-*` step goes through the exec entry.
-Where the shell is root, as in many containers, run the command through `.agents/as-fixture-user LANE [--ref REF] -- COMMAND...`, for example `.agents/as-fixture-user pr4 -- python3 tests/integration/host_process_test.py`.
-On first use it creates the ordinary account `rui-LANE`, which owns its home, its checkout of the committed REF (HEAD by default), its Zig cache and its Python 3.12 environment from the pinned requirements; later runs reuse them, and `.agents/as-fixture-user --remove LANE` deletes them.
-Each lane has its own account, so concurrent lanes never share a checkout, a Host or a Store.
-Neither `run_selected.py` nor `prepush.py` sweeps Host sockets: the census and Host start remove dead endpoints (a free directory lock) in `src/host_endpoint.zig`, so a run under one uid never needs a harness pass for them.
-The account reads nothing of root's in place: root exports REF, `origin/main` and the `v*` tags into a repository only that account's group reads, copies the files and directories the caller's trust variables name beside it (each entry of an `SSL_CERT_DIR` list separately), and copies any Python 3.12, Zig or Go whose binary lies outside `/usr`, `/bin` and `/sbin`, with the trees the tool reports reading (`sys.base_prefix`, `zig env`'s lib directory, `go env GOROOT`), made readable by every user, all under `/var/lib/rui-fixture`, so the source checkout and toolchains may stay root-private.
-COMMAND starts from an empty environment with the caller's proxy and trust variables, each trust variable the caller set pointing at the copy of what it named and no other set; [network_variables.py](../../tests/integration/network_variables.py) names the proxy and OpenSSL ones, which `host_process.py` still withholds from fixtures, and [fixture_user.py](../../tests/ci/fixture_user.py) names the tools' own and everything else the run keeps.
-Every process the account runs gets its values through its environment, never its command line, which other accounts can read.
-
-A fixture starts every process on a PTY through `spawn` in [terminal_process.py](../../tests/integration/terminal_process.py), never `subprocess.Popen`.
-`spawn` runs the process as the foreground job of a session leader that owns the PTY ([terminal_leader.py](../../tests/integration/terminal_leader.py)), as a terminal's shell runs a program: `/dev/tty` is that PTY, and the PTY keeps the job's termios after it exits.
-The process is never a session leader itself, because on macOS a session leader's exit revokes its terminal and resets the termios that restoration checks compare.
-Closing the master hangs up the job, and so does the fixture's exit.
-`spawn` takes Popen's arguments except `preexec_fn`; pass `default_signals=` and `rlimits=` instead.
-An ignored signal stays ignored in the job, as in a Popen child, so a case that sends ^C passes `default_signals=(signal.SIGINT,)`.
-The screen observer is the only terminal that answers the process's queries (DA1, DECRQM, OSC 11 and the rest libghostty-vt answers); `answers_to` in terminal_process.py sends each answer to the PTY the process reads.
-A capture made with no `reply` is a silent terminal, for a fixture that answers that terminal itself.
-
-| Change class | Required gate or evidence |
-| --- | --- |
-| Documentation | Review references and consistency. The plan runs `git diff --check` on the committed candidate diff. Only nonempty, exclusively allowlisted regular nonexecutable documentation and asset changes qualify for the [documentation lane](../../tests/ci/docs_only.py); executable, unknown and mixed changes keep normal verification. Source sentence layout remains optional |
-| Runtime behavior | Selected Linux checks on the PR candidate. macOS and full Debug recovery on the exact main SHA before stable promotion. A skip is not evidence |
-| Build or dependency | Linux `check-full` and mapped checks before merge; `typecheck-macos` in the scheduled or manual promotion batch that holds the change; macOS `check-full` in promotion; manual empty-cache acceptance |
-| Resource owner | Comparable measurements and lifecycle evidence on applicable runners |
-
-The executable minimum is [select_tests.py](../../tests/ci/select_tests.py), using targets from [build.zig](../../build.zig) and its modules under `build/`.
-[Evidence](../../CODING_STANDARDS.md#evidence) owns cheap local feedback, opt-in diagnostics and evidence reuse. Local receipts never establish hosted acceptance.
-
-### Two tiers
-
-The [selector](../../tests/ci/select_tests.py) owns target and path selection.
-[Check](../../.github/workflows/check.yml) owns PR job order and failure handling.
-A manual Selected checks run uses the PR target selection and single Linux job for its chosen diff. Set `full_selection=true` to run the broader Linux selection, or pass `linux_targets` and `native_targets` to name the cases to replay.
-[Promote](../../.github/workflows/promote.yml) runs broader qualification on main; see [landing cadence](release.md#landing-cadence) for what must pass before release.
-
-Read the affected subsystem’s [required evidence](../../VERIFICATION.md#contract-index) for behavior the selected checks must demonstrate.
-Build or dependency changes need manual empty-cache evidence.
-Live provider checks require opt-in.
-
-The verify-rui feature map is policy input: `test_verify_rui_map.py` checks that every named frame belongs to one linked feature recipe with the required sections.
-Changes under `.claude/skills/verify-rui/features/` use the normal policy lane so documentation classification cannot skip this check; local feedback also selects it for those files and `scripts/frames.json`.
-
-Syntax checks, probe compilation and unrelated product tests do not qualify a resource claim.
-
-## Composed gates
-
-[Build targets](../../build.zig), the [composed fixture driver](../../tests/integration/check.sh) and the workflows define what runs.
-Required functional assertions stay required when their fixture changes.
-Run the unsplit `zig build check-full` for single-machine isolated latency or release evidence.
-In Promote, the required installed-release upgrade job owns the fresh detached-startup check on the qualified Linux and macOS executables. The Linux check uses the same macOS-shaped temporary path as the caller suite. Standalone checks still run their own startup fixture.
-Serial execution reduces unrelated load but does not establish scheduler order. Use owner-visible outcomes or handshakes for ordering claims.
-Fixture elapsed-time logs measure fixture cost. Isolated latency, CPU time and speedup require their own measurements.
-
-## Renderer contracts
-
-[Renderer contracts](../../.github/workflows/renderer-contracts.yml) run build targets in every promotion and on manual dispatch, never on pull requests: `renderer-contracts-selftest`, the synthetic `direct-pty` key matrix and Ghostty vectors, `direct-pty-controls` and `input-equivalence`.
-No gate root imports their sources, and neither Selected checks nor merging requires them; a red result is a defect to fix, not a waiver.
-Every promotion requires them, and a failing contract's suspects come from the batch.
-Manual dispatch adds the [renderer mutation runner](../../tests/ci/renderer_mutation.py) for `test` and `test-logic`.
-Only a promotion files issues.
-Its anchors are checked per change: [`renderer_mutation_test.py`](../../tests/ci/renderer_mutation_test.py), run by the Selected `policy` job, requires each mutation's anchor exactly once in current source, so moving a protection re-anchors its mutation in the same change.
-
-Injected PTYs are not physical keyboard, terminal-emulator or display qualification.
-
-## Long witnesses
-
-Long witnesses are explicit qualification steps outside `check` and `check-full`.
-Run them apart from load-generating suites.
-Changes to their build wiring or fixtures need both routine and long-step evidence.
-
-| Witness | Required cadence | Retained or deferred evidence |
-| --- | --- | --- |
-| `zig build test-full` | Client response-wait, inactivity or timeout-default changes, relevant toolchain or platform changes, release qualification | The 61-second witness checks the production 60-second setting in real time. Routine runs report this one skip |
-
-`check-full` alone does not claim exact-duration evidence.
-Release evidence requires `check-full`, the long step and applicable platform and resource gates.
-On a hosted promotion worker that selects both `test-full` and `server-delivery-integration`, the two real-clock witnesses run together from verified compiled inputs. Both full-duration assertions must pass.
-
-Optional `cross-check-linux` and `cross-check-macos` compile supported and experimental architectures.
-They are not native evidence or a support promise.
-The Mac cross-build requires an Apple SDK.
+# CI gates
 
 ## CI artifacts and caches
 
@@ -150,7 +46,7 @@ Compile-only producers prepare pinned Zig and the selected screen observer sourc
 A ready PR's single `linux pr` job instead compiles its closure in place with `build_artifact.py compile` and transfers no artifact. It restores a trusted main build snapshot read-only, choosing `compiled-unit` when it only needs the native or Store unit roots and `compiled` when it also builds integrations. The Linux unit producers use stable fixture identities across main and PR compiles. The worker still validates inputs through Zig and executes every selected test freshly.
 For the five-target PR batch covering human CLI, model picker, overview, portable logic and native units, with that same compile scope and no live MySQL requirement, one Zig graph compiles and executes the selected targets. Each target waits for its own prerequisites. The job requires both the policy verdict and fresh acceptance, and finishes the pinned dependency fetch before admission.
 Linux x86_64 producers use eight Zig async job slots so subprocess waits do not serialize independent compiles. `-Dpr-ci` still selects the PR integration products.
-Changes to the shared artifact producer select the full Linux build gate and Debug admission, which promotion runs with native macOS; a PR runs `test-logic` through the changed producer ([Two tiers](#two-tiers)).
+Changes to the shared artifact producer select the full Linux build gate and Debug admission, which promotion runs with native macOS; a PR runs `test-logic` through the changed producer (Two tiers).
 On Linux, when the selection compiles the single-threaded unit test binary alongside other gates, one producer builds only that binary (`-Dci-part=unit`) and another builds the rest (`-Dci-part=rest`); build.zig refuses a split whose selection never reaches the unit compile. macOS never splits: one producer builds every part (`-Dci-part=all`).
 [build_artifact.py](../../tests/ci/build_artifact.py) transfers the executables and pinned package sources through immutable same-run artifacts that expire after one day.
 Workers accept either one whole part or exactly the unit and rest parts, with disjoint executable inventories that together match the extracted tree, and verify each exact artifact ID, archive digest, run, source and tree, an attempt no later than their own (a rerun of failed jobs keeps its passed producer's artifact), platform selection, OS, architecture, compiler digest and executable hashes before use; runner image versions are logged, not compared.
@@ -260,7 +156,7 @@ An expired entry blocks again: fix the race and remove the entry in the commit t
 
 The [Review](../../CODING_STANDARDS.md#review) checks the change's completed caller flow against the following tenets.
 This design review is not a landing gate.
-Required behavior, recovery and resource proof remains in the [canonical gates](#canonical-gates).
+Required behavior, recovery and resource proof remains in the canonical gates.
 
 - **Simplicity:** explain the required behavior or demonstrated cost that justifies each added module, durable fact, cache or queue.
   Check for duplicate authority and caller-owned coordination that belongs inside an existing owner; compare a simpler approach where one could preserve the required behavior.

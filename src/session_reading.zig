@@ -19,7 +19,6 @@ pub const Inspection = enum { copy, command, other };
 pub const Shows = enum {
     message,
     recalled,
-    retried,
     staged,
     copy,
     page,
@@ -31,7 +30,6 @@ pub fn shows(phase: ReadPhase, inspection: Inspection) Shows {
         .message => .message,
         .tool => .tool,
         .recall => .recalled,
-        .retry => .retried,
         .activity, .fill, .permission => .staged,
         .inspection => if (inspection == .copy) .copy else .page,
     };
@@ -49,7 +47,6 @@ pub fn unavailable(phase: ReadPhase, inspection: Inspection) Unavailable {
         .message => .{ .say = .attention("Message unavailable.") },
         .tool => .{ .say = .attention("Tool output unavailable.") },
         .recall => .{ .say = .attention("Sent message unavailable.") },
-        .retry => .{ .say = .attention("Retry unavailable; nothing sent.") },
         .inspection => if (inspection == .copy) .copy else .{ .say = .attention("Inspection unavailable.") },
     };
 }
@@ -104,7 +101,6 @@ test "a completed read shows what its phase read; only /copy's inspection copies
         .{ .message, .copy, .message },
         .{ .tool, .other, .tool },
         .{ .recall, .other, .recalled },
-        .{ .retry, .other, .retried },
         .{ .activity, .other, .staged },
         .{ .fill, .other, .staged },
         .{ .permission, .copy, .staged },
@@ -125,7 +121,6 @@ test "a read that failed while preparing says which page is unavailable" {
     try say_text.expect("! Message unavailable.", unavailable(.message, .other).say);
     try say_text.expect("! Tool output unavailable.", unavailable(.tool, .other).say);
     try say_text.expect("! Sent message unavailable.", unavailable(.recall, .other).say);
-    try say_text.expect("! Retry unavailable; nothing sent.", unavailable(.retry, .other).say);
     try say_text.expect("! Inspection unavailable.", unavailable(.inspection, .command).say);
     try std.testing.expect(unavailable(.inspection, .copy) == .copy);
     try say_text.expect("! Messages unavailable; scroll to retry.", unavailable(.fill, .copy).say);

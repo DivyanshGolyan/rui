@@ -18,7 +18,8 @@
         }
       ],
       "steps": [],
-      "expect": ["✓ 3 steps", "2 failed"],
+      "expect": ["✓ 3 steps"],
+      "absent_regex": ["[·] [0-9]+ failed"],
       "expect_next": {"✓ 3 steps": "╭"}
     },
     {
@@ -3190,10 +3191,9 @@
           "wait": "The project has a README"
         }
       ],
-      "absent_regex": ["\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
+      "absent_regex": ["[·] [0-9]+ failed", "\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
         "\u2713 3 steps",
-        "2 failed",
         "The project has a README",
         "retry policy notes"
       ],
@@ -3893,6 +3893,52 @@
       ]
     },
     {
+      "name": "markdown-links",
+      "note": "A titled local link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+      "open": "Link specimen",
+      "cast": [
+        {
+          "label": "Link specimen",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": ["Show the inline link specimen."]
+        }
+      ],
+      "steps": [{"wait": "guide."}],
+      "expect": ["See retry notes.", "Preview `badge status.", "Build `badge details", "Read a]`b guide."],
+      "absent": ["[retry notes]", "draft title", "img.svg", "example.com", "[status]", "[details]", "[``"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "markdown-blocks",
+      "note": "Setext with a rejected table candidate, a thematic break, a list continuation, and a confirmed table",
+      "open": "Markdown blocks",
+      "cast": [
+        {
+          "label": "Markdown blocks",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Show the markdown block specimen."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Checks complete."
+        }
+      ],
+      "expect": ["Retry policy", "| before rollout", "───", "Keep the guard:", "---", "Late", "Reject"],
+      "absent": ["=============", "* * *", "| Case | Result |"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "markdown-fence",
       "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
       "open": "Fence specimen",
@@ -4184,10 +4230,10 @@
       ],
       "expect": [
         "✓ 2 steps",
-        "1 failed",
         "◝ Run the slow tests",
         "▪ stop"
       ],
+      "absent_regex": ["[·] [0-9]+ failed"],
       "absent": [
         "List project files"
       ],
@@ -4331,6 +4377,16 @@
           "wait": "\u00d7 The model's reply didn't come through \u00b7 ctrl+r retries"
         }
       ],
+      "expect_viewport": {
+        "46x30": {
+          "expect": [
+            "ctrl+r retries"
+          ],
+          "expect_regex": [
+            "\u00d7 The model's reply didn't come through \u00b7 *\\n +ctrl\\+r retries *$"
+          ]
+        }
+      },
       "absent": [
         "asks before Bash/MCP",
         "Type a message",
@@ -7354,6 +7410,32 @@
       ],
       "absent_sidebar_regex": [
         "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-retried",
+      "note": "Ctrl-R retries the failed chat and leaves its draft in the composer after the answer arrives",
+      "open": "Retry the upload test",
+      "cast": [
+        {
+          "label": "Retry the upload test",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": ["chat info specimen: retry after refusal"]
+        }
+      ],
+      "steps": [
+        {"wait": "ctrl+r"},
+        {"wait": "retries"},
+        {"text": "keep this draft"},
+        {"wait": "keep this draft"},
+        {"keys": ["C-r"]},
+        {"wait": "The retry draft is ready."}
+      ],
+      "expect": ["The retry draft is ready.", "keep this draft"],
+      "absent": ["ctrl+r"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {

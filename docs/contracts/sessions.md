@@ -1,37 +1,33 @@
 # Session stops and outcomes
 
-[Architecture](../../ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
-[Verification](../../VERIFICATION.md) owns global evidence rules and gates.
-
 ## Accepted contract
 
 ### Session provenance
 
-A Session's nullable `creator` is the Session named by validated creation `parent` input, else the Session that sent its first admitted Message through `message_agent`, whether the Session was created empty or by that call (Divyansh, 2026-11-20).
-A first Message from a person or script, including `rui session send` or `rui session start` run from a Session's Bash, leaves it null, and later Messages never set it.
-The Store saves it once as `session.creator_ref`, for attached and detached Sessions alike, and replay and later configuration preserve it; a sender creator brings no lifecycle parent.
+A Session's nullable `creator` is the Session named by validated creation `parent` input, else the Session that sent its first admitted Message through `message_agent`, whether the Session was created empty or by that call.
+A first Message from a person or script, including `rui session send` or `rui session start` run from a Session's Bash, leaves it null; later Messages never set it.
+The Store saves it once as `session.creator_ref`, for attached and detached Sessions alike; replay and later configuration preserve it, and a sender creator brings no lifecycle parent.
 Labels, shared Workspaces and peer Messages after the first never establish a creator.
 
 Creator is provenance; `session.parent_ref` is lifecycle attachment.
 Only attachment controls parent-caused stops, child-ending Messages and ancestor Activity forwarding; a creator alone grants none of them ([Agent identity and peer composition](model-io.md#agent-identity-and-peer-composition) owns those rules).
-[Store format and upgrades](store.md#store-format-and-upgrades) owns migration: existing parent links give a known creator, and format 88 applies the first-Message sender rule to earlier Sessions.
-[Session listing](cli.md#session-listing) and [public Session activity](inspection.md#public-session-activity) expose this fact.
+Migration is owned by [Store format and upgrades](store.md#store-format-and-upgrades).
 
 ### App lane
 
 A Session's `app_lane` names the lane root whose app tool declaration it runs on; a Session with no parent is its own root, and a root with no declaration, or one whose row is gone, offers no app tools.
-Only a lane root declares app tools: `appTools` on a child is refused `app_tools_on_child`.
+Only a lane root declares app tools; a child carrying `appTools` is refused.
+Enforced by `clients/ts/test/app-tools.test.ts`.
 Every Session in one tree shares its root's lane, attached or detached.
 The Store saves the lane at creation and never updates it, so configuring a child or replaying its creation leaves it unchanged.
-`session.app_tool_set_id` is the content-addressed set a lane root declares; NULL means none.
-[Store format and upgrades](store.md#store-format-and-upgrades) owns the migration step that adds the columns.
 
 ### Stops and terminal outcomes
 
 #### Stopping selected work
 
 A **Session stop** selects current work once; its saved selection prevents that work from advancing but does not close the reusable Session.
-It binds the key, Session, active Turn (if any), queued admission cutoff, Action cutoff and answer with stop authority, and excludes unselected input through the cutoff, including between failure and successor admission. Input after the cutoff and earlier committed results are unaffected.
+It binds the key, Session, active Turn (if any), queued admission cutoff, Action cutoff and answer with stop authority, and excludes unselected input through the cutoff, including between failure and successor admission.
+Input after the cutoff and earlier committed results are unaffected.
 
 Acknowledgment confirms the saved intent and selection, not that the work has finished.
 Completion is the selected Turn's terminal outcome with atomic occupancy release, plus each selected Action's terminal outcome through the Action cutoff; with neither, the queued-input exclusion commit completes the stop.
@@ -45,18 +41,20 @@ Concurrent use of one Session by retrying callers is outside expected usage.
 #### Pinning a Session
 
 Pinning is shared organization for one Store, independent of configuration, work and model Messages.
-Its desired state is explicit, so repeating pin with a fresh key is an accepted no-op that keeps the first pin order and repeating unpin is harmless; unpin then pin gives the newest order.
+Its desired state is explicit: repeating pin with a fresh key is an accepted no-op that keeps the first pin order, repeating unpin is harmless, and unpin then pin gives the newest order.
 An unknown Session rejects either value; pinning an archiving or archived Session rejects, while unpinning an archived one is accepted.
 Replay classifies the saved key and semantic digest before current state and returns the historical answer, never applying an old pin after unpin or archive; reusing a key for another target or value conflicts.
 
 Pinned rows appear once below New Session, newest pin first, and activity never reorders them; `overview_view` owns the one order, and the client keeps no optimistic pin state or second comparator.
-The row gesture sends the desired value captured in the drawn frame and never opens the row or moves focus, selection or draft. There is no pin marker or menu.
+The row gesture sends the desired value captured in the drawn frame and never opens the row or moves focus, selection or draft.
+There is no pin marker or menu.
 Admitting archive intent clears the pin in the same transaction, even while its stop is pending; restore and Message-unarchive never resurrect it, and ordinary stop never clears it.
 Parents and children organize independently.
 
 #### Archiving a Session
 
-Archive organization is independent of derived work state: the archive intent points to an ordinary durable Session stop, so an incomplete stop derives `archiving` and a completed one `archived` (`active` means unarchived, not necessarily running). There is no archive worker or recovery queue.
+Archive organization is independent of derived work state: the archive intent points to an ordinary durable Session stop, so an incomplete stop derives `archiving` and a completed one `archived` (`active` means unarchived, not necessarily running).
+There is no archive worker or recovery queue.
 A request atomically saves intent, clears the pin and selects current work for stop, with the stop's usual guarantee; the Session stays in the unarchived view while pending, and Host restart retains intent and stop.
 
 A new Message during `archiving` rejects `session_archiving`; one to an `archived` Session clears the intent in the same admission transaction.
@@ -102,31 +100,3 @@ Applied means entry into model context, not provider consumption; unapplied cont
 Established bindings and exclusions are final, and untouched admissions stay pending across another Turn's failure.
 A command fixed to the old Turn rejects.
 Crash alone is neither failure nor cancellation: reopening invents no terminal outcome.
-
-#### Example: pending input after failure or stop
-
-B admitted while A runs stays queued if A fails before selecting it, is failed with the Turn that selected it (never requeued), or is cancelled and never revives if stop excluded it first. Retrying B's key never adds another B.
-
-## Required evidence
-
-### Provenance reads
-
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| [Creator provenance](#session-provenance) on listing and Activity | `protocol_reply.zig` `Session list facts own complete rows and render semantic output after scratch reuse`; `activity_golden_tests.zig` `activity golden every kind`; `clients/ts/test/unit.test.ts` `session summaries preserve independent creator and parent references and nulls`; `creator_tests.zig`; `sqlite_tests/migration.zig` `schema 88 creator migration names the Session that sent each Session's first Message` | Listing and Activity checks cover public values and decoding only; persistence and backfill are the last two |
-
-### Durable controls
-
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| [Control replay and conflicts](admission.md#recovering-a-submission-after-a-lost-reply) | `'exact model interruption'`, `'idle Session stop'`, `'controls remove scheduled retries'`, `'allow once survives'`, `'model revisions'` | Reopen is not crash recovery |
-| Native control replay | `control_integration.py`, `bash_integration.py`, `admission_integration.sh` | None |
-
-### Control races and acknowledgement
-
-| Contract | Canonical checks | Limits and exceptions |
-| --- | --- | --- |
-| Gated race ordering | `control_integration.py`, `human_cli_integration.py` `incomplete_input_case`, `dispatch_integration.py` | A first-call full-drain mutant must fail the unresolved-sentinel assertion. Pasted typeahead before readiness must not approve an Action |
-| First committed control wins; [hint grants no authority](inspection.md#live-control-notification) | `prove_pre_handoff_stop`, `prove_sealed_interruption_and_cleanup`, `'without a control hint'` | Not remote termination. Omitting `finishCustodyNow` on the superseded branch must fail the zero-custody deadline; no automated mutation located |
-| Release within eight seconds | `HostDiagnostics.wait_model_cleanup`, `wait_for_execution_release`, `host_process_test.py` | Not an idle-population census; no native macOS coverage |
-| [Stop excludes selected prefix](#stopping-selected-work) | `'Session stop freezes'` | Successor-selection race: none located |

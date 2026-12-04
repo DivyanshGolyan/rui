@@ -37,7 +37,7 @@ That also resolves the old client's protocol/restart hold; a failed or unconfirm
 If Rui must show recovery or repair instructions, follow the departure guidance instead; see the [Upgrade contract](contracts/store.md#store-format-and-upgrades).
 
 A selected source build or managed build with unknown release identity is refused before installation.
-The [standalone release installer](../README.md#install) can deliberately convert it to a release.
+The standalone release installer can deliberately convert it to a release.
 An unmanaged, custom, or packaged destination belongs to its application or package manager.
 Source and release installers run `rui host restart --all` after publishing.
 You can run it again yourself:

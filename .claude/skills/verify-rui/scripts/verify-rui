@@ -358,6 +358,15 @@ def fixture_answer(text, n, answers="echo"):
 - Backoff stays within time left.
 - The retry draft is ready.
 """
+    if "inline link specimen" in text:
+        return """See [retry notes](</tmp/Session retry.md:12> 'draft title').
+
+![Preview `badge [status](/tmp/status)](img.svg).
+
+[![Build `badge [details](/tmp/details)](img.svg)](https://example.com/a?x=1&amp;y=2 "Checks")
+
+Read [`` a]`b `` guide](/tmp/guide).
+"""
     if "top-level fence specimen" in text:
         return """Run these lines:
 
@@ -367,6 +376,22 @@ def fixture_answer(text, n, answers="echo"):
   ~~~~~
 
 Fence complete.
+"""
+    if "markdown block specimen" in text:
+        return """Retry policy
+| before rollout
+=============
+
+* * *
+
+- Keep the guard:
+  ---
+
+| Case | Result |
+| --- | --- |
+| Late | Reject |
+
+Checks complete.
 """
     if "compact rich answer" in text:
         return """## What I changed
@@ -466,6 +491,7 @@ def fixture_main(args):
     counter = {"n": 0}
     limited = set()
     unserved = set()
+    refused = set()
 
     def bash(call, cmd, description):
         return ("bash", call, json.dumps({"cmd": cmd, "description": description, "timeout_ms": None}))
@@ -504,6 +530,9 @@ def fixture_main(args):
                     if "rate limit" in user_text and user_text not in limited:
                         limited.add(user_text)
                         refusal = ("rate-limited", 429, b'{"error":{"message":"rate limited"}}')
+                    elif "retry after refusal" in user_text and user_text not in refused:
+                        refused.add(user_text)
+                        refusal = ("refused-once", 422, b'{"error":{"message":"fixture rejection"}}')
                     elif "model gone" in user_text and user_text not in unserved:
                         unserved.add(user_text)
                         refusal = ("model-not-found", 404, json.dumps({"error": {

@@ -6,7 +6,7 @@ Provider usage may incur charges.
 
 ## Install the client
 
-Use Node.js 22.6 or newer on a [supported platform](../README.md#install).
+Use Node.js 22.6 or newer on a supported platform.
 In your application project:
 
 ```sh
@@ -118,5 +118,5 @@ Use `settings.tools.mcp` to register named MCP servers and choose their discover
 The API also accepts Session output schemas and connect-time presets.
 See the [client guide](../clients/ts/README.md), [Host settings and client options](../clients/ts/src/client.ts), [Session API](../clients/ts/src/sessions.ts), and [activity feed](../clients/ts/src/feed.ts) for those interfaces.
 
-For a terminal conversation, return to [Start a conversation](../README.md#start-a-conversation).
+For a terminal conversation, return to Start a conversation.
 For agent coordination through the CLI, see [Using Rui from scripts and agents](scripting.md).

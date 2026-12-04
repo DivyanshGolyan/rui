@@ -234,7 +234,7 @@ test "a person's Message next to a position is a one-row page of admission rows,
     {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
-        try store_testing.sqlite_only.exec(&storage, "UPDATE message_admission SET sender_session_ref=?1,source_kind=2 WHERE command_key='from-peer'", .{peer.slice()});
+        try store_testing.sqlite_only.exec(&storage, "UPDATE message_admission SET sender_session_ref=?1,source_kind=2 WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='from-peer')", .{peer.slice()});
         try touchForTesting(&storage, session.slice());
         try touchForTesting(&storage, peer.slice());
     }
@@ -775,7 +775,7 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
         .queued_with_zero_admission_time => {
             const session = try configureTestSession(storage, "sl7-queued");
             try submitTestMessage(storage, tmp, "sl7-queued-file", "sl7-queued-message", session.slice(), "queued");
-            try store_testing.sqlite_only.exec(storage, "UPDATE message_admission SET admitted_at=0 WHERE session_ref=?1", .{session.slice()});
+            try store_testing.sqlite_only.exec(storage, "UPDATE session_admission SET admitted_at=0 WHERE session_ref=?1", .{session.slice()});
             return session;
         },
         .owed_zero_behind_queued => {

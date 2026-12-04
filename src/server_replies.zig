@@ -161,7 +161,7 @@ pub const Replies = struct {
             .host_stop => |stop| try Replies.replyHostStop(self, reply, stop, prepared.drop),
             .configure => |*command| try Replies.prepareConfigure(self, reply, prepared.drop, command),
             .message => |*command| try Replies.replyMessage(self, reply, command, prepared.drop, prepared.environment, prepared.parts),
-            inline .session_stop, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
+            inline .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => |*command, tag| try Replies.replyControl(self, reply, prepared.drop, prepared.accepted_at_ns, comptime @field(command_spec.CommandKind, @tagName(tag)), command),
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
             .read_result => |*command| try Replies.replyReadResult(self, reply, command),
@@ -295,6 +295,7 @@ pub const Replies = struct {
             .session_stop => self.store.stopSession(command, faults),
             .session_archive => self.store.archiveSession(command, faults),
             .session_pin => self.store.pinSession(command, faults),
+            .session_retry => self.store.retrySession(command, faults),
             .model_interruption => self.store.interruptModel(command, faults),
             .permission_decision => self.store.decidePermission(command, faults),
             .action_background => self.store.backgroundAction(.{ .command = command }, faults),
@@ -733,7 +734,8 @@ test "CM-67 host info reads each served connection's usage and account by its na
     var usage: ConnectionUsage = .init(std.testing.io);
     const week: @import("provider.zig").AllowanceWindow = .{ .used = .{ .value = 7 }, .minutes = .{ .value = 10080 } };
     const work = connection.Name.parse("work").?;
-    usage.record(.{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .account = .of("ada@example.com"), .status = 200, .observed_at = 9, .primary = week, .secondary = .{} });
+    usage.nameAccount(work, 0, "ada@example.com");
+    usage.record(.{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .status = 200, .observed_at = 9, .primary = week, .secondary = .{} });
     var served: provider_route.Served = .{};
     try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true });
     try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true });
@@ -868,7 +870,7 @@ pub const testing_parts = if (builtin.is_test) struct {
 
 fn controlSubject(comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind))) host_reply.MutationSubject(kind) {
     return switch (kind) {
-        .session_stop, .session_archive, .session_pin => command.session.slice(),
+        .session_stop, .session_archive, .session_pin, .session_retry => command.session.slice(),
         .model_interruption => .{ .session = command.session, .turn_id = command.turn_id, .operation_id = command.operation_id },
         .permission_decision => .{ .session = command.session, .action_id = command.action_id, .decision = command.decision },
         .action_background, .action_stop => .{ .session = command.session, .action_id = command.action_id },
@@ -1471,7 +1473,7 @@ test "every accepted control publishes exactly one hint before reply handling" {
     }
     const expected: std.EnumSet(command_spec.CommandKind) = .initMany(&.{
         .session_stop, .session_archive,   .model_interruption, .permission_decision,
-        .session_pin,  .action_background, .action_stop,
+        .session_pin,  .action_background, .action_stop,        .session_retry,
     });
     try std.testing.expectEqual(expected, covered);
 }
@@ -1559,6 +1561,7 @@ pub const MutationWitness = struct {
             .session_stop => if (wrong) .configure else .session_stop,
             .session_archive => .{ .session_archive = .{ .archived = !wrong } },
             .session_pin => .{ .session_pin = .{ .pinned = wrong } },
+            .session_retry => .{ .session_retry = .{ .retry_offer = if (wrong) 18 else 17 } },
             .model_interruption => .{ .model_interruption = .{ .turn = 3, .operation = if (wrong) 12 else 11 } },
             .permission_decision => .{ .permission_decision = .{ .action = 7, .decision = if (wrong) .allow_once else .deny } },
             .action_background => .{ .action_background = if (wrong) 8 else 7 },
@@ -1573,6 +1576,7 @@ pub const MutationWitness = struct {
             .session_stop => .{ .replayed = false, .selection = .{ .selected_turn_id = 19, .admission_cutoff = 23 }, .completion = .pending },
             .session_archive => .{ .replayed = false, .archived = true, .completion = .pending },
             .session_pin => .{ .replayed = false, .pinned = false },
+            .session_retry => .{ .replayed = false, .retry_offer = 17 },
             .model_interruption, .permission_decision => .{ .replayed = false },
             .action_background => .{ .replayed = false, .action_id = 7, .selection = .{ .kind = .background, .position = 29 } },
             .action_stop => .{ .replayed = false, .action_id = 7, .resolution = 29 },

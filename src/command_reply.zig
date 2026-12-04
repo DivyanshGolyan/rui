@@ -80,6 +80,7 @@ pub const CommandObservation = struct {
         session_pin: ?mutation_answer.SessionPinObservation,
         action_background: @import("action_control.zig").Observation,
         action_stop: @import("action_control.zig").StopObservation,
+        session_retry: ?mutation_answer.SessionRetryObservation,
     } = .{ .configure = .{} },
 
     pub fn requestState(self: *const CommandObservation) ?message_observation.MessageRequestState {
@@ -150,6 +151,13 @@ pub const SessionArchiveReply = union(enum) {
 pub const SessionPinReply = union(enum) {
     accepted: struct { replayed: bool, pinned: bool },
     rejected: struct { replayed: bool, code: mutation_answer.SessionPinRejection },
+    conflict,
+    infrastructure_failure,
+};
+
+pub const SessionRetryReply = union(enum) {
+    accepted: struct { replayed: bool, retry_offer: u64 },
+    rejected: struct { replayed: bool, code: mutation_answer.SessionRetryRejection },
     conflict,
     infrastructure_failure,
 };

@@ -1592,7 +1592,8 @@ while True:
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
         self.assertIn("✓ 3 steps", states["chat"]["expect"])
-        self.assertIn("2 failed", states["chat"]["expect"])
+        for name in ("chat", "empty-answer-after-tools", "tools-steps-running"):
+            self.assertIn("[·] [0-9]+ failed", states[name]["absent_regex"])
         self.assertIn("× Fail with exit 127", states["chat"]["absent"])
 
     def test_tool_frames_require_adjacent_rows_without_exit_fields(self):

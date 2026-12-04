@@ -122,8 +122,6 @@ pub const AllowanceObservation = struct {
     binding: attempt.AttemptBinding,
     provider: connection.Name,
     epoch: u64 = 0,
-    /// The account whose credential the observed request used, so its usage is never shown under another account.
-    account: AccountEmail = .{},
     status: u16,
     observed_at: i64,
     seen: i64 = 0,
@@ -164,7 +162,7 @@ pub const AllowanceObservation = struct {
     }
 };
 
-pub const AllowanceSource = struct { binding: attempt.AttemptBinding, provider: connection.Name, epoch: u64 = 0, account: AccountEmail = .{} };
+pub const AllowanceSource = struct { binding: attempt.AttemptBinding, provider: connection.Name, epoch: u64 = 0 };
 
 pub const HeaderObservation = struct {
     turn_state: ?TurnStateSink = null,
@@ -536,7 +534,6 @@ pub const Reactor = struct {
                         .binding = source.binding,
                         .provider = source.provider,
                         .epoch = source.epoch,
-                        .account = source.account,
                         .status = head.status,
                         .observed_at = now_seconds,
                         .seen = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds),
@@ -780,8 +777,6 @@ pub const Transfer = struct {
         timing: ?*AttemptTiming = null,
         response_workspace_bytes: usize = 0,
         observe_allowance: bool = false,
-        /// The email of the account the credential signs in as, carried onto the usage this request observes.
-        account: []const u8 = "",
     };
 
     const RetainedRequest = struct {
@@ -790,6 +785,11 @@ pub const Transfer = struct {
         structured_output: bool,
         codec: protocol.Codec,
     };
+
+    /// The owner epoch this transfer's allowance is read under, or null when it observes no allowance.
+    pub fn allowanceEpoch(self: *const Transfer) ?u64 {
+        return if (self.allowance_source) |source| source.epoch else null;
+    }
 
     pub fn start(
         self: *Transfer,
@@ -827,7 +827,7 @@ pub const Transfer = struct {
             .credential = options.credential,
             .timing = options.timing,
             .allowance_source = if (options.observe_allowance)
-                .{ .binding = binding, .provider = request.provider, .account = .of(options.account) }
+                .{ .binding = binding, .provider = request.provider }
             else
                 null,
         };

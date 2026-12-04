@@ -64,8 +64,16 @@ pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
             .{ .line = failure.say, .action = failure.key }
         else switch (original.state) {
             .not_started => .{ .line = .quiet("Not sent · " ++ comptime keyWords(.retry)), .action = .retry },
-            .submitting => .{ .line = if (original.kind == .decision) .quiet("Sending…") else null, .action = null },
-            .unconfirmed => .{ .line = if (original.kind == .decision) .attention("Decision not confirmed · " ++ comptime keyWords(.retry)) else .quiet("Not confirmed · " ++ comptime keyWords(.retry)), .action = .retry },
+            .submitting => .{ .line = switch (original.kind) {
+                .message => null,
+                .decision => .quiet("Sending…"),
+                .session_retry => .quiet("Retrying…"),
+            }, .action = null },
+            .unconfirmed => .{ .line = switch (original.kind) {
+                .decision => .attention("Decision not confirmed · " ++ comptime keyWords(.retry)),
+                .session_retry => .attention("Retry not confirmed · " ++ comptime keyWords(.retry)),
+                .message => .quiet("Not confirmed · " ++ comptime keyWords(.retry)),
+            }, .action = .retry },
             .rejected => .{ .line = .quiet("Rejected · " ++ comptime keyWords(.discard)), .action = .discard },
         };
         if (original.kind == .message) result.note = shown.line else result.status = shown.line;
@@ -80,7 +88,7 @@ pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
         result.details = original.state != .submitting;
         result.details_available = true;
         result.repair_details = result.details and original.failure != null and shown.action == .status;
-        result.in_flight = original.kind == .decision and original.state == .submitting;
+        result.in_flight = original.kind != .message and original.state == .submitting;
     }
     if (opening) {
         result.status = .quiet("Opening…");
@@ -161,18 +169,26 @@ pub fn follow(held: ?submission.State, published: bool, draft_empty: bool, actio
 
 test "SUI-14 a held original fixes its slot, action, details and in-flight over every kind and state, and opening or waiting supersedes it" {
     try std.testing.expectEqualDeep(Presentation{}, presentation(false, false, null));
-    for ([_]submission.Kind{ .message, .decision }) |kind| {
+    for (std.enums.values(submission.Kind)) |kind| {
         for ([_]submission.State{ .not_started, .submitting, .unconfirmed, .rejected }) |state| {
             const held: Held = .{ .kind = kind, .state = state };
             const shown = presentation(false, false, held);
             try std.testing.expect(shown.details_available);
             try std.testing.expectEqual(state != .submitting, shown.details);
             try std.testing.expect(!shown.repair_details);
-            try std.testing.expectEqual(kind == .decision and state == .submitting, shown.in_flight);
+            try std.testing.expectEqual(kind != .message and state == .submitting, shown.in_flight);
             const words: ?[]const u8 = switch (state) {
                 .not_started => "Not sent · ctrl+r retries original",
-                .submitting => if (kind == .decision) "Sending…" else null,
-                .unconfirmed => if (kind == .decision) "! Decision not confirmed · ctrl+r retries original" else "Not confirmed · ctrl+r retries original",
+                .submitting => switch (kind) {
+                    .message => null,
+                    .decision => "Sending…",
+                    .session_retry => "Retrying…",
+                },
+                .unconfirmed => switch (kind) {
+                    .message => "Not confirmed · ctrl+r retries original",
+                    .decision => "! Decision not confirmed · ctrl+r retries original",
+                    .session_retry => "! Retry not confirmed · ctrl+r retries original",
+                },
                 .rejected => "Rejected · /discard",
             };
             const line = if (kind == .message) shown.note else shown.status;
@@ -464,13 +480,13 @@ test "a refused chat Message names its unserved provider and the settings fix" {
     try std.testing.expectEqualStrings("This Session's provider isn't served by this Host. Check rui host settings, then rui host pause and rui host start.", writer.buffered());
 }
 
-test "SUI-172 a held original's line draws the sign from its tone: only a failure and an unconfirmed decision are attention" {
-    for ([_]submission.Kind{ .message, .decision }) |kind| {
+test "SUI-172 a held original's line draws the sign from its tone: a failure or unconfirmed control needs attention" {
+    for (std.enums.values(submission.Kind)) |kind| {
         for ([_]submission.State{ .not_started, .submitting, .unconfirmed, .rejected }) |state| {
             const shown = presentation(false, false, .{ .kind = kind, .state = state });
             const line = (if (kind == .message) shown.note else shown.status) orelse continue;
             try std.testing.expect(!std.mem.startsWith(u8, line.words, "!"));
-            try std.testing.expectEqualStrings(if (kind == .decision and state == .unconfirmed) "! " else "", line.sign());
+            try std.testing.expectEqualStrings(if (kind != .message and state == .unconfirmed) "! " else "", line.sign());
         }
         const refused = presentation(false, false, .{ .kind = kind, .state = .rejected, .failure = .{ .say = too_large, .key = .status } });
         const line = (if (kind == .message) refused.note else refused.status).?;

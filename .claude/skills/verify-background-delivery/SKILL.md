@@ -1,6 +1,6 @@
 ---
 name: verify-background-delivery
-description: Model-check how a background Action's final Resolution becomes Session input (exactly once, stop wins including an attached parent's owed stop, promotion keeps its credit, waits bounded by deadlines). Use when a change touches action_control.choose, sourced_input Final.admit, SettleAttempt/RecoverUncertain/DecidePermission admission, actionStoppedSql or eligibleSql, session_stop or session_stop_owed, or model_admission input selection.
+description: Model-check how a background Action's final Resolution becomes Session input (exactly once, stop wins including an attached parent's owed stop, promotion keeps its credit, waits bounded by deadlines). Use when a change touches action_control.choose, sourced_input Final.admit, SettleAttempt/RecoverUncertain/DecidePermission admission, the stop predicate sessionStopped in src/store/domain/action.zig, session_stop or session_stop_owed, or model_admission input selection.
 ---
 
 # Verify background final delivery
@@ -21,20 +21,18 @@ Delivery when due needs no rule of its own: in the code and the model, a backgro
 
 ## Run it
 
-`python3 tests/formal/check.py --trace` (Java 11+, TLC pinned and cached; see the `verify-mysql-ownership` skill for the runner). `Pr1550.cfg` and `OwedStopChecked.cfg` both require `StopWins`. `AdmitChecksOwed=TRUE` matches the shared `action.stoppedSql` predicate, used by final admission facts and model input selection/binding. Read results with the pstack `/statechart` skill.
+`python3 tests/formal/check.py --trace` (Java 11+; the runner is described in the `verify-mysql-ownership` skill). `Pr1550.cfg` and `OwedStopChecked.cfg` both require `StopWins`. `AdmitChecksOwed=TRUE` matches the shared stop predicate in `src/store/domain/action.zig`, used by final admission facts and model input selection. Read results with the pstack `/statechart` skill.
 
 ## Model steps and code
 
-Sync: #1550 with the shared saved/owed-stop predicate and its `background owed stop` regression tests.
-
 | Model action | Code |
 | --- | --- |
-| `Dispatch`, `WaiterRuns` | `store/domain/action.zig` `next_action_attempt` / `next_mcp_action` with `capacity.hasCredit()` |
-| `Promote` | `action_control.zig` `choose` (no capacity input) and `store/domain/action_control.zig` |
-| `Settle`, `Recover` | `action.zig` `SettleAttempt` (`settle_facts`), `RecoverUncertain` (`uncertain_facts`), then `sourced_input.Final.admit`; `command.zig` permission `deny` takes the same path |
-| `UserStops`, `OwedStopSettles` | `command.zig` `StopSession`: `insert_stop` with `admission_cutoff` and `action_cutoff`; owed settlement |
-| `ParentStops` | `turn.zig` inserts `session_stop_owed` (settled=0) for attached children |
-| `StartTurn`, `InputBoundary` | `model_admission.zig` `queuedInputSql`, `bind_messages` |
+| `Dispatch`, `WaiterRuns` | `src/store/domain/action.zig` `next_action_attempt` and `next_mcp_action`, reading `capacity.hasCredit()` |
+| `Promote` | `control.choose` in `src/store/domain/action_control.zig` (no capacity input) |
+| `Settle`, `Recover` | `src/store/domain/action.zig` `SettleAttempt` (`settle_facts`) and `RecoverUncertain` (`uncertain_facts`), then `sourced_input.Final.admit`; the permission `deny` in `src/store/domain/command.zig` `DecidePermission` takes the same path |
+| `UserStops`, `OwedStopSettles` | `src/store/domain/command.zig` `StopSession`, with `admission_cutoff` and `action_cutoff`; owed settlement sets `session_stop_owed.settled=1` |
+| `ParentStops` | `src/store/domain/turn.zig` inserts `session_stop_owed` (settled=0) for attached children |
+| `StartTurn`, `InputBoundary` | `src/store/domain/model_admission.zig` `queued_input_sql` |
 
 Every Store write is one serialized transaction, so each model action is one transaction. Left out: several Sessions, MCP/Bash differences, core tools (never Actions), the auto-background threshold (it calls the same promotion owner), and content.
 

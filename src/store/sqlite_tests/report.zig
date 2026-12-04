@@ -20,7 +20,6 @@ const answerTestTurn = store_testing.answerTestTurn;
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
-const pending_message_count_sql = command_domain.pending_message_count_sql;
 const session_stop_cutoff_sql = command_domain.session_stop_cutoff_sql;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
@@ -304,13 +303,17 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
 
     var costs: [2]i32 = undefined;
     for ([_]usize{ 100, 10_000 }, 0..) |history, index| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_stop", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM session_stop", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,turn_id,admitted_at,source_kind) " ++
-                "SELECT value,'{1s}',printf('excluded-%d',value),1,NULL,1,1 FROM sequence; " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,turn_id,admitted_at,source_kind) " ++
-                "VALUES({0}+1,'{1s}','eligible',1,NULL,1,1); " ++
+                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
+                "SELECT value,'{1s}',printf('excluded-%d',value),NULL,1 FROM sequence UNION ALL " ++
+                "SELECT value+{0},'{1s}',printf('bound-%d',value),1,1 FROM sequence UNION ALL " ++
+                "SELECT 2*{0}+1,'{1s}','eligible',NULL,1; " ++
+                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
+                "SELECT admission_id,session_ref,command_key,1,admitted_at,1 FROM session_admission; " ++
+                "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) " ++
+                "VALUES(2*{0}+2,'{1s}','queued-retry',1,1); " ++
                 "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) " ++
                 "VALUES('history-stop','{1s}',NULL,{0},1)",
             .{ history, session.slice() },
@@ -334,7 +337,7 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
         try sqlite.bindText(cutoff_statement, 1, session.slice());
         try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(cutoff_statement));
         const cutoff = c.sqlite3_column_int64(cutoff_statement, 0);
-        const count_statement = try sqlite.prepare(storage.sqliteDatabase(), pending_message_count_sql);
+        const count_statement = try sqlite.prepare(storage.sqliteDatabase(), command_domain.pending_messages.sql);
         defer _ = c.sqlite3_finalize(count_statement);
         try sqlite.bindText(count_statement, 1, session.slice());
         try sqlite.bindI64(count_statement, 2, cutoff);

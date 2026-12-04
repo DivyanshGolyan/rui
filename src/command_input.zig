@@ -385,6 +385,24 @@ pub const SessionPinCommand = struct {
     }
 };
 
+pub const SessionRetryCommand = struct {
+    store: Bounded(max_store_bytes) = .{},
+    key: Bounded(max_key_bytes) = .{},
+    session: Bounded(max_session_bytes) = .{},
+
+    retry_offer: u64 = 0,
+
+    pub fn semanticDigest(self: *const SessionRetryCommand) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hashField(&hash, "rui/core/session-retry/v1");
+        hashField(&hash, self.session.slice());
+        var value: [8]u8 = undefined;
+        std.mem.writeInt(u64, &value, self.retry_offer, .big);
+        hash.update(&value);
+        return hash.finalResult();
+    }
+};
+
 pub const ModelInterruptionCommand = struct {
     store: Bounded(max_store_bytes) = .{},
     key: Bounded(max_key_bytes) = .{},
