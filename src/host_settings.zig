@@ -295,7 +295,8 @@ pub const McpServer = struct {
 
 pub const McpStdio = struct {
     pub const max_environment = 16;
-    command: Text(max_path_bytes) = .{},
+    // A command is also a PATH lookup name, so its schema has a fixed text bound.
+    command: Text(1023) = .{},
     args: Arguments = .{},
     cwd: ?Path = null,
     env: Named(max_environment, Secret(.required)) = .{},
