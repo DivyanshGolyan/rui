@@ -47,15 +47,19 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           publish-caches: 'false'
-          # Released bytes never come from shared build caches.
+          # Compile every Rui object from this checkout in empty build caches.
           cold: 'true'
           reuse-release-maker: 'true'
+      - uses: ./.github/actions/setup/transport-cache
+        id: transport
+        if: ${{ inputs.platform == 'linux-x86_64' && runner.environment == 'github-hosted' }}
       - name: Build and check the tagged release
         env:
           VERSION: ${{ inputs.version }}
           SHA: ${{ inputs.sha }}
           PLATFORM: ${{ inputs.platform }}
           TARGET: ${{ inputs.target }}
+          TRANSPORT_BUNDLE: ${{ steps.transport.outputs.bundle }}
         run: |
           set -euo pipefail
           # build.zig reads the version from this local tag.
@@ -68,6 +72,9 @@ jobs:
           options=()
           if [ "$PLATFORM" = linux-x86_64 ] || [ "$PLATFORM" = darwin-arm64 ]; then
             options+=(-Dsplit-release-host=true)
+          fi
+          if [ -n "$TRANSPORT_BUNDLE" ]; then
+            options+=("-Dci-linux-transport=$TRANSPORT_BUNDLE")
           fi
           zig build -Doptimize=ReleaseSafe "-Dtarget=$TARGET" "${options[@]}" --prefix "$RUNNER_TEMP/$name" --summary all
           mkdir dist

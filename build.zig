@@ -48,8 +48,23 @@ pub fn build(b: *std.Build) void {
             @panic("Missing CI CPU identity");
         if (!std.mem.eql(u8, recorded, ci_cpu)) @panic("CI CPU identity mismatch");
     }
-    const pinned_transport = product.addPinnedTransport(b, target);
+    const pinned_transport = if (b.option([]const u8, "ci-linux-transport", "Verified Linux release transport libraries")) |directory| blk: {
+        if (ci_mode or optimize != .safe or target.result.os.tag != .linux or
+            target.result.cpu.arch != .x86_64 or target.result.abi != .gnu)
+            @panic("A verified transport bundle requires the x86_64 GNU/Linux ReleaseSafe build");
+        break :blk product.PinnedTransport{ .output = .{ .cwd_relative = directory } };
+    } else product.addPinnedTransport(b, target);
     product.addDependencyCacheSeed(b, target, pinned_transport);
+    if (b.option([]const u8, "ci-export-linux-transport", "Export the trusted Linux transport bundle")) |destination| {
+        const runner = b.graph.environ_map.get("RUNNER_TEMP") orelse @panic("Export requires the CI native tools identity");
+        const pack = b.addSystemCommand(&.{ "python3", "-B" });
+        pack.addFileArg(b.path("tests/ci/native_transport_bundle.py"));
+        pack.addArgs(&.{ "--compiler", b.graph.zig_exe, "--tools", b.pathJoin(&.{ runner, "rui-native-tools.txt" }), "pack" });
+        pack.addDirectoryArg2(pinned_transport.output, .{ .make_absolute = true });
+        pack.addArg(destination);
+        pack.has_side_effects = true;
+        b.step("ci-export-linux-transport", "Pack the pinned Linux transport libraries").dependOn(&pack.step);
+    }
 
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
     const split_release_host = b.option(bool, "split-release-host", "Compile the serving Host separately in the native release") orelse false;

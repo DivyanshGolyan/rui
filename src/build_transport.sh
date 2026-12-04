@@ -30,14 +30,14 @@ case "$target" in
         compiler_target=aarch64-linux-gnu
         host=aarch64-linux-gnu
         openssl_dir=/etc/ssl
-        cc="$zig cc -target $compiler_target"
+        cc="zig cc -target $compiler_target"
         ;;
     x86_64-linux)
         openssl_target=linux-x86_64
         compiler_target=x86_64-linux-gnu
         host=x86_64-linux-gnu
         openssl_dir=/etc/ssl
-        cc="$zig cc -target $compiler_target"
+        cc="zig cc -target $compiler_target"
         ;;
     *)
         echo "unsupported pinned transport target: $target" >&2
@@ -49,6 +49,16 @@ build_root=$(mktemp -d "${TMPDIR:-/tmp}/rui-transport.XXXXXX")
 openssl_build="$build_root/openssl"
 nghttp2_build="$build_root/nghttp2"
 log="$build_root/build.log"
+openssl_prefix="$prefix"
+openssl_destdir=
+case "$target" in
+    *-linux)
+        # OpenSSL records its module and engine paths in the static library.
+        # Stage the install separately so those paths do not name a build worker.
+        openssl_prefix=/usr/lib/rui/transport
+        openssl_destdir="$build_root/install"
+        ;;
+esac
 
 trap 'transport_cleanup "$?" "$build_root"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -101,6 +111,17 @@ PATH=$hidden_path
 export PATH
 unset PKG_CONFIG
 
+if [ -n "$openssl_destdir" ]; then
+    # OpenSSL's version record includes the compiler command and build date.
+    mkdir -p "$hidden_root/compiler"
+    ln -s "$zig" "$hidden_root/compiler/zig"
+    PATH="$hidden_root/compiler:$PATH"
+    release_date=$(sed -n 's/^RELEASE_DATE="\([^"]*\)"$/\1/p' "$openssl_source/VERSION.dat")
+    test -n "$release_date"
+    SOURCE_DATE_EPOCH=$(LC_ALL=C date -u -d "$release_date" +%s)
+    export SOURCE_DATE_EPOCH
+fi
+
 if [ "${sdk:-}" ]; then
     mkdir -p "$prefix/sdk/System/Library" "$prefix/sdk/usr"
     rm -f \
@@ -117,9 +138,12 @@ fi
     CC="$cc" AR="$zig ar" RANLIB="$zig ranlib" \
     perl "$openssl_source/Configure" "$openssl_target" \
         no-shared no-tests no-apps no-docs \
-        --prefix="$prefix" --openssldir="$openssl_dir" --libdir=lib || exit "$?"
+        --prefix="$openssl_prefix" --openssldir="$openssl_dir" --libdir=lib || exit "$?"
     make -j4 build_sw || exit "$?"
-    make install_sw || exit "$?"
+    make install_sw "DESTDIR=$openssl_destdir" || exit "$?"
+    if [ -n "$openssl_destdir" ]; then
+        cp -R "$openssl_destdir$openssl_prefix/." "$prefix/" || exit "$?"
+    fi
 ) >>"$log" 2>&1 || transport_report_failure "$?" "$log"
 
 (
