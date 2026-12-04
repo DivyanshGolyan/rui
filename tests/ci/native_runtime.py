@@ -67,7 +67,6 @@ def export_plans(binaries):
         subprocess.run([zig, "build-exe", "tests/ci/native_runtime_plan.zig", "-ODebug", "-fno-llvm", "-fstrip",
                         f"-femit-bin={reader}"], check=True)
         plans = {}
-        fixtures = set()
         for part in PARTS:
             [batch] = execution_batches(TARGETS, part)
             graph = subprocess.check_output([zig, "build", *batch, f"-Dci-artifacts={placeholder}",
@@ -78,13 +77,18 @@ def export_plans(binaries):
             for step in plan:
                 step["argv"] = [arg.replace(f"{placeholder}/", FIXTURES).replace(zig, ZIG) for arg in step["argv"]]
             plans[part] = plan
-            fixtures.update(plan_files(plan, part))
-        return plans, fixtures
+        return plans
 
 
 def pack(binaries, destination):
     start = time.monotonic()
-    plans, fixtures = export_plans(binaries)
+    pack_bundle(binaries, destination, export_plans(binaries), identity())
+    print(f"Packed shared native fixtures: {(destination / ARCHIVE).stat().st_size} bytes; "
+          f"{time.monotonic() - start:.3f}s", flush=True)
+
+
+def pack_bundle(binaries, destination, plans, binding):
+    fixtures = set().union(*(plan_files(plans[part], part) for part in PARTS))
     with tempfile.TemporaryDirectory(prefix="rui-runtime-bundle-", dir=destination.parent) as temporary:
         staged = Path(temporary)
         archive = staged / ARCHIVE
@@ -96,18 +100,16 @@ def pack(binaries, destination):
                     raise ValueError(f"Unexpected compiled fixture {name}")
                 entries[name] = [compiled.digest(path), path.stat().st_mode & 0o777]
                 payload.add(path, arcname=name, recursive=False)
-        (staged / PLAN).write_text(json.dumps(dict(identity=identity(), archive=compiled.digest(archive),
+        (staged / PLAN).write_text(json.dumps(dict(identity=binding, archive=compiled.digest(archive),
                                                    plans=plans, files=entries), sort_keys=True))
         staged.rename(destination)
-    print(f"Packed shared native fixtures: {(destination / ARCHIVE).stat().st_size} bytes; "
-          f"{time.monotonic() - start:.3f}s", flush=True)
 
 
-def unpack(zipped, scratch, binaries):
+def unpack(zipped, scratch, binaries, binding):
     if sorted(zipped.namelist()) != sorted((PLAN, ARCHIVE)) or zipped.getinfo(PLAN).file_size > 1024 * 1024:
         raise ValueError("Unexpected native runtime artifact inventory")
     receipt = json.loads(zipped.read(PLAN))
-    if receipt["identity"] != identity() or set(receipt["plans"]) != set(PARTS):
+    if receipt["identity"] != binding or set(receipt["plans"]) != set(PARTS):
         raise ValueError("Native runtime artifact identity differs")
     names = set().union(*(plan_files(receipt["plans"][part], part) for part in PARTS))
     if names != set(receipt["files"]):
@@ -144,7 +146,7 @@ def restore(artifact_id, release_id, version):
         output = staged / "bin"
         output.mkdir()
         with compiled.verified_zip(artifact_id) as (zipped, _):
-            unpack(zipped, staged, output)
+            unpack(zipped, staged, output, identity())
         release = compiled.fetch_native_release(release_id, "linux-x86_64", version, staged)
         compiled.install_release_actor(release, output, True)
         compiled.remove(binaries)

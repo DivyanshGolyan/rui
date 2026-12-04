@@ -65,7 +65,11 @@ jobs:
             git tag "v$VERSION" "$SHA"
           fi
           name="rui-$VERSION-$PLATFORM"
-          zig build -Doptimize=ReleaseSafe "-Dtarget=$TARGET" --prefix "$RUNNER_TEMP/$name" --summary all
+          options=()
+          if [ "$PLATFORM" = linux-x86_64 ] || [ "$PLATFORM" = darwin-arm64 ]; then
+            options+=(-Dsplit-release-host=true)
+          fi
+          zig build -Doptimize=ReleaseSafe "-Dtarget=$TARGET" "${options[@]}" --prefix "$RUNNER_TEMP/$name" --summary all
           mkdir dist
           if [ "$(uname -s)" = Linux ]; then
             # Debug info is most of a Linux executable, so it ships as a separate archive.

@@ -1,8 +1,11 @@
 from contextlib import redirect_stdout
+from datetime import date, timedelta
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -174,8 +177,9 @@ class RunSelectedTest(unittest.TestCase):
 
     def test_runtime_and_build_runner_apply_the_same_promotion_quarantine(self):
         picker = "tests/integration/model_picker_integration.py"
+        today = date.fromisoformat(quarantine.today())
         entry = dict(FLAKE, path=picker, signature=f"{picker}: assert ready raised AssertionError")
-        command = run_selected.command
+        entry.update(added=(today - timedelta(days=1)).isoformat(), expires=(today + timedelta(days=1)).isoformat())
         actor = native_runtime.FIXTURES + native_runtime.compiled.RELEASE_EXECUTABLE
 
         def failure(case, path):
@@ -191,7 +195,8 @@ class RunSelectedTest(unittest.TestCase):
             for label in ("build", "runtime"):
                 with self.subTest(log=log.splitlines()[0], runner=label), tempfile.TemporaryDirectory() as scratch:
                     directory = Path(scratch)
-                    (directory / "zig").symlink_to(sys.executable)
+                    shutil.copy2(quarantine.__file__, directory / "quarantine.py")
+                    (directory / "quarantine.json").write_text(json.dumps({"flakes": [entry]}))
                     plan = directory / native_runtime.PLAN
                     path = "tests/integration/check.sh"
                     argv = [sys.executable, "-c", f"print({log!r}, end=''); raise SystemExit({status})", path, actor]
@@ -202,29 +207,22 @@ class RunSelectedTest(unittest.TestCase):
                     build_log = log
                     if status:
                         build_log += f"error: process exited with code 1\nfailed command: sh {path}\n" + summary(1)
-
-                    def runner(batch, ci_artifacts=None, **options):
-                        if options.get("runtime"):
-                            return command(batch, ci_artifacts, **options)
-                        return [sys.executable, "-c", f"print({build_log!r}, end=''); raise SystemExit({status})"]
-
-                    cli = ["run_selected.py", '["check-full"]', "--check-part", "callers", "--quarantine", "promotion"]
+                    zig = directory / "zig"
+                    (directory / "stock-run.log").write_text(build_log)
+                    zig.write_text(f'#!/bin/sh\ncat "$(dirname "$0")/stock-run.log"\nexit {status}\n')
+                    zig.chmod(0o755)
+                    cli = [sys.executable, "-B", "-m", "run_selected", '["check-full"]',
+                           "--check-part", "callers", "--quarantine", "promotion"]
                     if label == "runtime":
                         cli += ["--ci-artifacts", scratch, "--runtime-plan", str(plan)]
-                    with (patch.dict(os.environ, PATH=f"{scratch}:{os.environ['PATH']}", RUNNER_TEMP=scratch,
-                                     GITHUB_STEP_SUMMARY=str(directory / "summary")),
-                          patch.object(quarantine, "entries", return_value=[entry]),
-                          patch.object(quarantine, "today", return_value="2026-11-10"),
-                          patch.object(run_selected, "command", side_effect=runner),
-                          patch.object(sys, "argv", cli), redirect_stdout(io.StringIO()) as output):
-                        if status:
-                            with self.assertRaises(SystemExit) as raised:
-                                run_selected.main()
-                            self.assertEqual(raised.exception.code, status)
-                        else:
-                            run_selected.main()
-                    self.assertEqual(output.getvalue().count("Executing: "), attempts)
-                    self.assertEqual("rerunning it once" in output.getvalue(), attempts == 2)
+                    environment = dict(os.environ, PATH=f"{scratch}{os.pathsep}{os.environ['PATH']}", RUNNER_TEMP=scratch,
+                                       PYTHONPATH=os.pathsep.join((scratch, str(ROOT / "tests/ci"))),
+                                       GITHUB_STEP_SUMMARY=str(directory / "summary"),
+                                       RUI_FAILURE_ARTIFACTS=str(directory / "failures"))
+                    result = subprocess.run(cli, cwd=ROOT, env=environment, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.stdout.count("Executing: "), attempts, result.stdout)
+                    self.assertEqual("rerunning it once" in result.stdout, attempts == 2)
 
     def test_the_first_red_batch_stops_the_rest_and_names_every_target_not_run(self):
         targets = '["host-launch-integration", "host-stop-integration", "test-native", "upgrade-integration"]'
