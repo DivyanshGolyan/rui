@@ -140,6 +140,10 @@ class LauncherTest(unittest.TestCase):
         scratch = self.directory / "workspace"
         scratch.mkdir()
         wrapper = ROOT / "tests/integration/host_process.py"
+        # The policy suite can run beside real live-engine acceptance.
+        isolated = (*shards.live_engines.VARIABLES, shards.MYSQL_ONLY)
+        environment = {name: value for name, value in os.environ.items() if name not in isolated}
+        environment.update(RUNNER_ENVIRONMENT="github-hosted", RUI_TEST_REQUIRE_ENGINES="sqlite")
         for status in (0, 1, 143):
             with self.subTest(status=status):
                 marker = self.directory / f"cwd-{status}"
@@ -161,7 +165,7 @@ class LauncherTest(unittest.TestCase):
                     f"raise SystemExit(shards.run_in_workspace({str(self.binary)!r}, [], 15, 'run', environ, None, Path({str(scratch)!r})))\n"
                 )
                 with subprocess.Popen([sys.executable, "-B", str(wrapper), "exec", sys.executable, "-B", "-c", code],
-                                      env=dict(os.environ, RUNNER_ENVIRONMENT="github-hosted"),
+                                      env=environment,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                     try:
                         if status == 143:
