@@ -1086,14 +1086,14 @@ def silent_read_edit_cases():
             original = termios.tcgetattr(slave)
             held, release = threading.Event(), threading.Event()
             try:
-                caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
-                    env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-                read_terminal(master)
                 def hold(response):
                     held.set()
                     assert release.wait(15), "silent read was not released"
                     return response
-                proxy = canonical.ReplyProxy(host, route, hold)
+                proxy = canonical.ReplyProxy(host, route, hold, match_record={"direction": "forward"})
+                caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
+                    env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
+                read_terminal(master)
                 terminal_gate(caller, master, held, ("silent observation", route))
                 os.write(master, "visible café!\x1b[D\x1b[DX".encode())
                 output = keyed_frame(master, b"", lambda screen, x, y: composer_text(screen) == "visible cafXé!", timeout=5)
