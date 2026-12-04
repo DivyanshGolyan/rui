@@ -2646,8 +2646,8 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         effects.add(.{ .list = restart.start.? });
         return;
     }
-    try readListing(state);
     try commit(state, answer);
+    try readListing(state);
     _ = state.walked(.{ .answered = answer.since }, effects);
     const held = state.holdsHost();
     state.upgrade.reobserved();
@@ -2660,12 +2660,15 @@ fn rejectPage(state: *State, page: Page, effects: *Effects) void {
     _ = state.walked(.{ .page_rejected = .{ .answered = page.answer != null } }, effects);
 }
 
+/// Reads each listed row's status from the row that `commit` settled, so a
+/// listing older than an activity read cannot set the status record back.
 fn readListing(state: *State) error{OutOfMemory}!void {
     const opening = state.walk.token == null;
     state.arrivals.items.len = 0;
     for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership() or incoming.archive_state == .archived) continue;
-        try state.readListed(incoming.reference, incoming.work(), opening);
+        const settled = if (state.find(incoming.reference)) |row| row.work() else incoming.work();
+        try state.readListed(incoming.reference, settled, opening);
     }
     try state.settleArrivals();
 }
@@ -5740,6 +5743,22 @@ test "older and newer activity reads settle by revision in either order before d
         try std.testing.expectEqualDeep(latest, row.state);
         try std.testing.expectEqual(latest.since(), shownSince(&state, row));
     };
+}
+
+test "a slower listing read never sets a status record back once a newer activity read has landed" {
+    const ref = "a1b2c3".*;
+    const waiting = session(&ref, .{ .approval = ago(0) }, .{ .label = "Waits", .turn = 1, .first_action = 3 });
+    for ([_]Delta{ .full, .changed }) |delta| {
+        var state = try opened(&.{waiting});
+        defer state.deinit();
+        var records: [8]StatusRecord = undefined;
+        _ = try step(&state, .{ .conversation = ref });
+        _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+        _ = try step(&state, .{ .observed = .{ .read_version = testToken(3), .reference = ref, .work = fixtureWork(.{ .state = .{ .finished = ago(0) }, .turn = 2, .operation = 2 }), .opening = false } });
+        _ = try respond(&state, delta, testToken(2), &.{waiting});
+        _ = try step(&state, .{ .conversation = null });
+        try expectRecords(&.{.{ .reference = ref, .name = "Waits", .status = .done }}, sentRecords(&state, &records));
+    }
 }
 
 fn stopCase3() !void {
