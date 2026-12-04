@@ -171,10 +171,10 @@ test "frozen launch hands MCP argv cwd and environment sources to the child Host
     defer owned.deinit(gpa);
     a.deinit();
     try std.testing.expectEqual(ProviderIntent.explicit, try decode(owned.bytes, "/host", b, gpa, checks, &failure));
-    const config = &b.tools.mcp.slice()[0].stdio.?;
+    const config = &b.tools.mcp.entries()[0].value.stdio.?;
     try std.testing.expectEqualStrings("local-mcp", config.command.slice());
     try std.testing.expectEqualStrings("--mode=serve", config.args.entries[0]);
     try std.testing.expectEqualStrings("", config.args.entries[1]);
     try std.testing.expectEqualStrings("/host/child\xff", config.cwd.?.slice());
-    try std.testing.expectEqualStrings("LOCAL_TOKEN", config.env.slice()[0].source.env.slice());
+    try std.testing.expectEqualStrings("LOCAL_TOKEN", config.env.entries()[0].value.source.env.slice());
 }

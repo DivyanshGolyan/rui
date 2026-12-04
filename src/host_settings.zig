@@ -179,11 +179,66 @@ pub fn Named(comptime capacity: usize, comptime V: type) type {
         pub const kind: Kind = .named;
         pub const Child = V;
         pub const max = capacity;
-        names: [capacity]Text(max_mcp_name_bytes) = @splat(.{}),
-        values: [capacity]V = @splat(.{}),
+        const Entry = struct {
+            name: Text(max_mcp_name_bytes) = .{},
+            value: V = .{},
+        };
+        const Backing = struct {
+            allocator: std.mem.Allocator,
+            slots: *[capacity]Entry,
+        };
+        backing: ?Backing = null,
         len: usize = 0,
-        pub fn slice(self: *const @This()) []const V {
-            return self.values[0..self.len];
+
+        fn slots(self: *const @This()) []Entry {
+            return if (self.backing) |backing| backing.slots else &.{};
+        }
+
+        pub fn entries(self: *const @This()) []const Entry {
+            return self.slots()[0..self.len];
+        }
+
+        pub fn entriesMut(self: *@This()) []Entry {
+            return self.slots()[0..self.len];
+        }
+
+        fn indexOf(self: *const @This(), name: []const u8) ?usize {
+            for (self.entries(), 0..) |*entry, i| {
+                if (std.mem.eql(u8, entry.name.slice(), name)) return i;
+            }
+            return null;
+        }
+
+        fn append(self: *@This(), gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!*V {
+            std.debug.assert(self.len < max);
+            if (self.backing == null) {
+                // A fixed span keeps populated slots from being copied by realloc.
+                const storage = try gpa.create([capacity]Entry);
+                std.crypto.secureZero(u8, std.mem.asBytes(storage));
+                for (storage) |*slot| slot.* = .{};
+                self.backing = .{ .allocator = gpa, .slots = storage };
+            }
+            const entry = &self.slots()[self.len];
+            entry.name.set(name) catch unreachable; // The reader has checked the byte bound.
+            self.len += 1;
+            return &entry.value;
+        }
+
+        fn remove(self: *@This(), index: usize) void {
+            if (self.len == 1) return self.deinit();
+            const live = self.entriesMut();
+            vacate(Entry, &live[index], .{});
+            for (index + 1..live.len) |next| moveSlot(Entry, &live[next - 1], &live[next]);
+            self.len -= 1;
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.backing) |backing| {
+                for (backing.slots) |*entry| dispose(V, &entry.value);
+                std.crypto.secureZero(u8, std.mem.asBytes(backing.slots));
+                backing.allocator.destroy(backing.slots);
+            }
+            self.* = .{};
         }
     };
 }
@@ -442,7 +497,7 @@ fn unresolvedValue(comptime T: type, value: *const T) bool {
                 return true;
             },
             .named => {
-                for (&value.values) |*entry| if (!unresolvedValue(T.Child, entry)) return false;
+                for (value.slots()) |*entry| if (!unresolvedValue(T.Child, &entry.value)) return false;
                 return true;
             },
             .providers => return unresolvedValue(T.Table, &value.entries),
@@ -1030,11 +1085,8 @@ fn readKind(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, r
             while (iterator.next()) |entry| {
                 const here = try childPath(read.arena, at, entry.key_ptr.*);
                 if (!validName(entry.key_ptr.*)) return refuse(read.failure, here, "invalid entry name");
-                const i = dest.len;
-                vacate(T.Child, &dest.values[i], .{});
-                try dest.names[i].set(entry.key_ptr.*);
-                dest.len += 1;
-                try readValue(T.Child, &dest.values[i], entry.value_ptr.*, here, read);
+                const child = try dest.append(read.gpa, entry.key_ptr.*);
+                try readValue(T.Child, child, entry.value_ptr.*, here, read);
             }
         },
         .providers => {
@@ -1176,28 +1228,16 @@ fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: []const u8
             },
             .named => {
                 if (!validName(head)) return refuse(read.failure, full, "invalid entry name");
-                var index: usize = 0;
-                while (index < dest.len and !std.mem.eql(u8, dest.names[index].slice(), head)) : (index += 1) {}
+                const index = dest.indexOf(head);
                 if (tail.len == 0 and std.mem.eql(u8, input, "null")) {
-                    if (index < dest.len) {
-                        vacate(T.Child, &dest.values[index], .{});
-                        vacate(@TypeOf(dest.names[index]), &dest.names[index], .{});
-                        var next = index + 1;
-                        while (next < dest.len) : (next += 1) {
-                            moveSlot(@TypeOf(dest.names[next]), &dest.names[next - 1], &dest.names[next]);
-                            moveSlot(T.Child, &dest.values[next - 1], &dest.values[next]);
-                        }
-                        dest.len -= 1;
-                    }
+                    if (index) |i| dest.remove(i);
                     return;
                 }
-                if (index == dest.len) {
+                const child = if (index) |i| &dest.entriesMut()[i].value else new: {
                     if (dest.len == T.max) return refuse(read.failure, full, "too many named entries");
-                    vacate(T.Child, &dest.values[index], .{});
-                    try dest.names[index].set(head);
-                    dest.len += 1;
-                }
-                return assignAt(T.Child, &dest.values[index], tail, input, full, read);
+                    break :new try dest.append(read.gpa, head);
+                };
+                return assignAt(T.Child, child, tail, input, full, read);
             },
             .presets => {
                 if (tail.len != 0) return unknown(read.failure, full);
@@ -1290,7 +1330,7 @@ fn wipeValue(comptime T: type, value: *T) void {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
             .text_list => value.deinit(),
-            .named => for (&value.values) |*entry| wipeValue(T.Child, entry),
+            .named => for (value.slots()) |*entry| wipeValue(T.Child, &entry.value),
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
                 inline for (info.field_names, info.field_types) |name, Field| wipeValue(Field, &@field(value.entries, name));
@@ -1316,8 +1356,7 @@ fn dispose(comptime T: type, value: *T) void {
     if (comptime isKind(T)) {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
-            .presets, .text_list => value.deinit(),
-            .named => for (&value.values) |*entry| dispose(T.Child, entry),
+            .presets, .text_list, .named => value.deinit(),
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
                 inline for (info.field_names, info.field_types) |name, Field| dispose(Field, &@field(value.entries, name));
@@ -1354,7 +1393,7 @@ fn anchorValue(comptime T: type, value: *T, host_dir: []const u8) error{Settings
             },
             .named => {
                 if (value.len > T.max) return error.SettingsInvalid;
-                for (value.values[0..value.len]) |*entry| try anchorValue(T.Child, entry, host_dir);
+                for (value.entriesMut()) |*entry| try anchorValue(T.Child, &entry.value, host_dir);
             },
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
@@ -1465,16 +1504,18 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
         }
     }
     try checkServedConnections(settings, failure);
-    for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
+    for (settings.tools.mcp.entries()) |*entry| {
+        const name = &entry.name;
+        const server = &entry.value;
         var buffer: [max_leaf_path_bytes]u8 = undefined;
         if (server.stdio) |*stdio| {
             if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
             if (stdio.command.slice().len == 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.command", .{name.slice()}) catch unreachable, "must name an executable");
-            for (stdio.env.names[0..stdio.env.len], stdio.env.slice()) |*key, *source| {
-                if (!secret_value.valid(source.value()))
-                    return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), key.slice() }) catch unreachable, "credential source has not been resolved");
+            for (stdio.env.entries()) |*env| {
+                if (!secret_value.valid(env.value.value()))
+                    return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), env.name.slice() }) catch unreachable, "credential source has not been resolved");
             }
         } else {
             if (server.url.slice().len == 0)
@@ -1528,11 +1569,11 @@ fn writeValue(comptime T: type, value: *const T, out: *std.Io.Writer) std.Io.Wri
             },
             .named => {
                 try out.writeByte('{');
-                for (value.names[0..value.len], value.values[0..value.len], 0..) |*name, *entry, i| {
+                for (value.entries(), 0..) |*entry, i| {
                     if (i != 0) try out.writeByte(',');
-                    try quoted(name.slice(), out);
+                    try quoted(entry.name.slice(), out);
                     try out.writeByte(':');
-                    try writeValue(T.Child, entry, out);
+                    try writeValue(T.Child, &entry.value, out);
                 }
                 try out.writeByte('}');
             },
@@ -1662,9 +1703,9 @@ fn expectSame(comptime T: type, a: *const T, b: *const T) !void {
             },
             .named => {
                 try std.testing.expectEqual(a.len, b.len);
-                for (a.names[0..a.len], b.names[0..b.len], a.slice(), b.slice()) |*an, *bn, *av, *bv| {
-                    try std.testing.expectEqualStrings(an.slice(), bn.slice());
-                    try expectSame(T.Child, av, bv);
+                for (a.entries(), b.entries()) |*left, *right| {
+                    try std.testing.expectEqualStrings(left.name.slice(), right.name.slice());
+                    try expectSame(T.Child, &left.value, &right.value);
                 }
             },
             .providers => {
@@ -1852,11 +1893,13 @@ fn validateShape(comptime T: type, value: *const T, at: []const u8, failure: *st
             },
             .named => {
                 if (value.len > T.max) return refuse(failure, at, "too many named entries");
-                for (value.names[0..value.len], value.slice(), 0..) |*name, *entry, i| {
+                const entries = value.entries();
+                for (entries, 0..) |*entry, i| {
                     var buffer: [max_leaf_path_bytes]u8 = undefined;
+                    const name = &entry.name;
                     if (name.len > max_mcp_name_bytes or !validName(name.slice())) return refuse(failure, at, "invalid entry name");
-                    for (value.names[0..i]) |*before| if (std.mem.eql(u8, before.slice(), name.slice())) return refuse(failure, at, "duplicate entry name");
-                    try validateShape(T.Child, entry, checkedPath(&buffer, at, name.slice()), failure);
+                    for (entries[0..i]) |*before| if (std.mem.eql(u8, before.name.slice(), name.slice())) return refuse(failure, at, "duplicate entry name");
+                    try validateShape(T.Child, &entry.value, checkedPath(&buffer, at, name.slice()), failure);
                 }
             },
             .providers => {
@@ -1965,7 +2008,25 @@ test "Host settings seal a single transport per MCP name after composition" {
     }
 }
 
-test "Host settings named sets replace and removed credentials are wiped" {
+test "Host settings empty named sets need only ownership metadata and allocate no backing" {
+    const Set = @FieldType(Tools, "mcp");
+    const Environment = @FieldType(McpStdio, "env");
+    try std.testing.expect(@sizeOf(Set) <= 8 * @sizeOf(usize));
+    try std.testing.expect(@sizeOf(Environment) <= 8 * @sizeOf(usize));
+
+    var settings: Settings = .{};
+    defer settings.deinit();
+    var buffer: [0]u8 = .{};
+    var empty: std.heap.FixedBufferAllocator = .init(&buffer);
+    const gpa = empty.allocator();
+    var failure: start_report.Failure = undefined;
+    const read: Read = .{ .arena = gpa, .gpa = gpa, .origin = .pipe, .checks = checkSample, .failure = &failure };
+    try readValue(Set, &settings.tools.mcp, .{ .object = .{} }, "tools.mcp", &read);
+    try assign(&settings, gpa, "tools.mcp.absent", "null", checkSample, &failure);
+    try std.testing.expectEqual(@as(usize, 0), settings.tools.mcp.entries().len);
+}
+
+test "Host settings named sets replace, preserve order, and reject excess entries" {
     const gpa = std.testing.allocator;
     const settings = try gpa.create(Settings);
     defer gpa.destroy(settings);
@@ -1977,15 +2038,14 @@ test "Host settings named sets replace and removed credentials are wiped" {
     inline for (@typeInfo(provider_name.Provider).@"enum".field_names) |name| try std.testing.expect(@field(settings.providers.entries, name) == null);
     try std.testing.expectEqual(@as(usize, 1), settings.tools.mcp.len);
     try apply(settings, gpa, "{\"execution\":{\"paused\":true}}", .pipe, checkSample, &failure);
-    try std.testing.expectEqualStrings("WIPE_THIS_TOKEN", settings.tools.mcp.values[0].bearer_token.value());
+    try std.testing.expectEqualStrings("WIPE_THIS_TOKEN", settings.tools.mcp.entries()[0].value.bearer_token.value());
     try apply(settings, gpa, "{\"tools\":{\"mcp\":{}}}", .pipe, checkSample, &failure);
     try std.testing.expectEqual(@as(usize, 0), settings.tools.mcp.len);
-    for (settings.tools.mcp.values[0].bearer_token.bytes.bytes) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
     try assign(settings, gpa, "tools.mcp.first.bearerToken", "env:FIRST", checkSample, &failure);
     try assign(settings, gpa, "tools.mcp.second.bearerToken", "env:SECOND", checkSample, &failure);
     try assign(settings, gpa, "tools.mcp.first", "null", checkSample, &failure);
     try std.testing.expectEqual(@as(usize, 1), settings.tools.mcp.len);
-    try std.testing.expectEqualStrings("second", settings.tools.mcp.names[0].slice());
+    try std.testing.expectEqualStrings("second", settings.tools.mcp.entries()[0].name.slice());
     var set: std.Io.Writer.Allocating = .init(gpa);
     defer set.deinit();
     try set.writer.writeAll("{\"tools\":{\"mcp\":{");
@@ -2354,10 +2414,36 @@ const VacancyWitness = struct {
     fn mysqlCopies(bytes: *const MysqlBytes) usize {
         return copies(bytes.raw) + if (bytes.parsed) |parsed| copies(std.mem.asBytes(parsed)) else @as(usize, 0);
     }
-    fn expectCopies(settings: *const Settings, expected: usize) !void {
-        var count = copies(std.mem.asBytes(settings));
-        if (settings.store == .mysql) count += mysqlCopies(&settings.store.mysql.url.bytes);
-        try std.testing.expectEqual(expected, count);
+    fn backingCopies(comptime T: type, value: *const T) usize {
+        if (comptime isList(T)) return 0;
+        if (@typeInfo(T) == .optional) {
+            return if (value.*) |*present| backingCopies(@typeInfo(T).optional.child, present) else 0;
+        }
+        if (comptime isKind(T)) return switch (T.kind) {
+            .secret => if (T.default_source == .mysql) mysqlCopies(&value.bytes) else 0,
+            .providers => backingCopies(T.Table, &value.entries),
+            .named => blk: {
+                const slots = value.slots();
+                var count = copies(std.mem.sliceAsBytes(slots));
+                for (slots) |*entry| count += backingCopies(T.Child, &entry.value);
+                break :blk count;
+            },
+            else => 0,
+        };
+        var count: usize = 0;
+        switch (@typeInfo(T)) {
+            .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| {
+                count += backingCopies(Field, &@field(value, name));
+            },
+            .@"union" => switch (value.*) {
+                inline else => |*payload| return backingCopies(@TypeOf(payload.*), payload),
+            },
+            else => unreachable,
+        }
+        return count;
+    }
+    fn expectCopies(comptime T: type, value: *const T, expected: usize) !void {
+        try std.testing.expectEqual(expected, copies(std.mem.asBytes(value)) + backingCopies(T, value));
     }
     fn markTails(comptime T: type, value: *T) void {
         if (@typeInfo(T) == .optional) {
@@ -2370,7 +2456,7 @@ const VacancyWitness = struct {
                     @memcpy(value.bytes.bytes[value.bytes.bytes.len - marker.len ..], marker);
                 },
                 .providers => markTails(T.Table, &value.entries),
-                .named => for (&value.values) |*entry| markTails(T.Child, entry),
+                .named => for (value.slots()) |*entry| markTails(T.Child, &entry.value),
                 else => {},
             }
         } else switch (@typeInfo(T)) {
@@ -2383,13 +2469,13 @@ const VacancyWitness = struct {
     }
     fn checkedApply(settings: *Settings, gpa: std.mem.Allocator, doc: []const u8, failure: *start_report.Failure) !void {
         apply(settings, gpa, doc, .pipe, checkSample, failure) catch |err| {
-            try expectCopies(settings, 0);
+            try expectCopies(Settings, settings, 0);
             return err;
         };
     }
     fn checkedAssign(settings: *Settings, gpa: std.mem.Allocator, at: []const u8, input: []const u8, failure: *start_report.Failure) !void {
         assign(settings, gpa, at, input, checkSample, failure) catch |err| {
-            try expectCopies(settings, 0);
+            try expectCopies(Settings, settings, 0);
             return err;
         };
     }
@@ -2421,7 +2507,7 @@ const VacancyWitness = struct {
         try document(settings, seed_gpa, at, literal, &failure);
         markTails(Settings, settings);
         const live_copies: usize = if (is_mysql) 3 else 2;
-        try expectCopies(settings, live_copies);
+        try expectCopies(Settings, settings, live_copies);
         switch (action) {
             .env => try checkedAssign(settings, operation_gpa, at, "env:NEW_\xff", &failure),
             .file => try checkedAssign(settings, operation_gpa, at, "file:/tmp/new-\xff", &failure),
@@ -2434,7 +2520,7 @@ const VacancyWitness = struct {
                         try document(settings, operation_gpa, "store", "{\"sqlite\":{}}", &failure);
                     } else try checkedAssign(settings, operation_gpa, "store.sqlite", "{}", &failure);
                 } else try checkedAssign(settings, operation_gpa, parent, "null", &failure);
-                try expectCopies(settings, 0);
+                try expectCopies(Settings, settings, 0);
                 if (action != .entry_null) try checkedAssign(settings, operation_gpa, at, "env:NEW_\xff", &failure);
             },
             .whole_empty => if (is_mysql) {
@@ -2451,7 +2537,7 @@ const VacancyWitness = struct {
                 try checkedApply(settings, operation_gpa, "{\"presets\":{\"first\":{\"model\":\"retained\"}}}", &failure);
                 try checkedApply(settings, operation_gpa, "{\"presets\":{\"second\":{\"model\":\"replacement\"}}}", &failure);
                 try checkedApply(settings, operation_gpa, "{\"presets\":{}}", &failure);
-                try expectCopies(settings, live_copies);
+                try expectCopies(Settings, settings, live_copies);
                 settings.wipe();
             },
             .refusal_apply => {
@@ -2465,7 +2551,7 @@ const VacancyWitness = struct {
             .wipe => settings.wipe(),
             .deinit => settings.deinit(),
         }
-        try expectCopies(settings, 0);
+        try expectCopies(Settings, settings, 0);
     }
     fn runActions(seed_gpa: std.mem.Allocator, operation_gpa: std.mem.Allocator) !void {
         inline for (leaves) |leaf| if (leaf.secret) {
@@ -2489,16 +2575,18 @@ const VacancyWitness = struct {
             const read: Read = .{ .arena = memory.allocator(), .gpa = gpa, .origin = .pipe, .checks = checkSample, .failure = &failure };
             for (0..population) |i| {
                 var name: [32]u8 = undefined;
-                try values.names[i].set(try std.fmt.bufPrint(&name, "entry{d}", .{i}));
-                values.len += 1;
-                const key = if (Child == McpServer) &values.values[i].bearer_token else &values.values[i].key;
+                const entry = try values.append(gpa, try std.fmt.bufPrint(&name, "entry{d}", .{i}));
+                const key = if (Child == McpServer) token: {
+                    entry.stdio = .{};
+                    break :token try entry.stdio.?.env.append(gpa, "TOKEN");
+                } else &entry.key;
                 @memcpy(key.bytes.bytes[0..marker.len], marker);
                 key.bytes.len = marker.len;
                 key.source = .literal;
                 if (Child != McpServer) {
-                    try values.values[i].login.bytes.set(gpa, mysql_login);
-                    values.values[i].retained.memory = .init(gpa);
-                    _ = try values.values[i].retained.memory.?.allocator().dupe(u8, "retained preset allocation");
+                    try entry.login.bytes.set(gpa, mysql_login);
+                    entry.retained.memory = .init(gpa);
+                    _ = try entry.retained.memory.?.allocator().dupe(u8, "retained preset allocation");
                 }
             }
             markTails(Set, values);
@@ -2509,25 +2597,28 @@ const VacancyWitness = struct {
                 try checkedAssign(owner, gpa, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}", .{at}), "null", &failure);
             } else try assignAt(Set, values, at, "null", at, &read);
             try std.testing.expectEqual(population - 1, values.len);
-            var total = copies(std.mem.asBytes(owner));
-            for (values.values[0..values.len], 0..) |*entry, i| {
-                try std.testing.expectEqualStrings(try std.fmt.bufPrint(&name, "entry{d}", .{if (i < removed) i else i + 1}), values.names[i].slice());
-                const key = if (Child == McpServer) &entry.bearer_token else &entry.key;
+            for (values.entries(), 0..) |*entry, i| {
+                try std.testing.expectEqualStrings(try std.fmt.bufPrint(&name, "entry{d}", .{if (i < removed) i else i + 1}), entry.name.slice());
+                const key = if (Child == McpServer) token: {
+                    const env = entry.value.stdio.?.env.entries();
+                    try std.testing.expectEqual(@as(usize, 1), env.len);
+                    try std.testing.expectEqualStrings("TOKEN", env[0].name.slice());
+                    break :token &env[0].value;
+                } else &entry.value.key;
                 try std.testing.expectEqualStrings(marker, key.value());
                 if (Child != McpServer) {
-                    try std.testing.expectEqualStrings(mysql_login, entry.login.value());
-                    try std.testing.expectEqualStrings(marker, entry.login.bytes.parsed.?.password.slice());
-                    total += mysqlCopies(&entry.login.bytes);
+                    try std.testing.expectEqualStrings(mysql_login, entry.value.login.value());
+                    try std.testing.expectEqualStrings(marker, entry.value.login.bytes.parsed.?.password.slice());
                 }
             }
-            try std.testing.expectEqual((population - 1) * @as(usize, if (Child == McpServer) 2 else 5), total);
-            const key_name = if (Child == McpServer) "bearerToken" else "key";
+            try expectCopies(Owner, owner, (population - 1) * @as(usize, if (Child == McpServer) 2 else 5));
+            const key_name = if (Child == McpServer) "stdio.env.TOKEN" else "key";
             try assignAt(Set, values, "replacement." ++ key_name, "env:NEW_\xff", "replacement." ++ key_name, &read);
             try std.testing.expectEqual(population, values.len);
             try readValue(Set, values, try parseJson(&read, "{\"new\":{}}", "set"), "set", &read);
-            try std.testing.expectEqual(@as(usize, 0), copies(std.mem.asBytes(owner)));
+            try expectCopies(Owner, owner, 0);
             try readValue(Set, values, .{ .object = .{} }, "set", &read);
-            try std.testing.expectEqual(@as(usize, 0), copies(std.mem.asBytes(owner)));
+            try expectCopies(Owner, owner, 0);
             try std.testing.expectEqual(@as(usize, 0), values.len);
         };
     }
@@ -2792,7 +2883,7 @@ const UnresolvedWitness = struct {
                 },
                 .named => {
                     var count: usize = 0;
-                    for (&value.values) |*entry| count += try visit(T.Child, entry, root, gpa);
+                    for (value.slots()) |*entry| count += try visit(T.Child, &entry.value, root, gpa);
                     return count;
                 },
                 .providers => return visit(T.Table, &value.entries, root, gpa),
@@ -2819,9 +2910,11 @@ test "Host settings unresolved proof checks every typed secret including vacant 
     defer gpa.destroy(settings);
     settings.* = .{ .store = .{ .mysql = .{} } };
     defer settings.deinit();
+    try std.testing.expect(unresolved(settings));
+    var failure: start_report.Failure = undefined;
+    try assign(settings, gpa, "tools.mcp.sample.stdio.env.TOKEN", "env:LOCAL_TOKEN", checkSample, &failure);
     const count = try UnresolvedWitness.visit(Settings, settings, settings, gpa);
-    try std.testing.expect(count > max_mcp_servers);
-    try std.testing.expectEqual(@as(usize, 0), settings.tools.mcp.len);
+    try std.testing.expect(count > max_mcp_servers + McpStdio.max_environment);
     try std.testing.expect(unresolved(settings));
     try settings.store.mysql.url.bytes.set(gpa, "mysql://user:credential@localhost/database");
     try std.testing.expect(!unresolved(settings));

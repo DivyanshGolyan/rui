@@ -156,7 +156,7 @@ fn allocationFailureCase(gpa: std.mem.Allocator) !void {
         "\"presets\":{\"reader\":" ++ spec ++ "}}";
     try hs.apply(settings, gpa, input, .pipe, checks, &failure);
     try std.testing.expectEqualStrings("mysql://user:PRIVATE_PASSWORD@localhost/database", settings.store.mysql.url.value());
-    try std.testing.expectEqualStrings("PRIVATE_MCP_TOKEN", settings.tools.mcp.values[0].bearer_token.value());
+    try std.testing.expectEqualStrings("PRIVATE_MCP_TOKEN", settings.tools.mcp.entries()[0].value.bearer_token.value());
     try hs.assign(settings, gpa, "presets.writer", changed_spec, checks, &failure);
     try hs.assign(settings, gpa, "presets.reader", changed_spec, checks, &failure);
     try std.testing.expectEqual(@as(usize, 2), settings.presets.specs.len);

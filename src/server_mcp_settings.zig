@@ -150,18 +150,17 @@ const StdioLaunch = struct {
         argv[0] = try gpa.dupeSentinel(u8, options.command.slice(), 0);
         for (argv[1..], options.args.entries) |*slot, arg| slot.* = try gpa.dupeSentinel(u8, arg, 0);
 
-        const sources = options.env.slice();
-        const names = options.env.names[0..sources.len];
-        const has_path = for (names) |*name| {
-            if (std.mem.eql(u8, name.slice(), "PATH")) break true;
+        const environment = options.env.entries();
+        const has_path = for (environment) |*entry| {
+            if (std.mem.eql(u8, entry.name.slice(), "PATH")) break true;
         } else false;
-        const envp = try gpa.allocSentinel(?[*:0]const u8, sources.len + @intFromBool(!has_path), null);
+        const envp = try gpa.allocSentinel(?[*:0]const u8, environment.len + @intFromBool(!has_path), null);
         @memset(envp, null);
         errdefer freeVector(gpa, envp);
-        for (envp[0..sources.len], names, sources) |*slot, *name, *source| {
-            slot.* = try std.fmt.allocPrintSentinel(gpa, "{s}={s}", .{ name.slice(), source.value() }, 0);
+        for (envp[0..environment.len], environment) |*slot, *entry| {
+            slot.* = try std.fmt.allocPrintSentinel(gpa, "{s}={s}", .{ entry.name.slice(), entry.value.value() }, 0);
         }
-        if (!has_path) envp[sources.len] = try gpa.dupeSentinel(u8, "PATH=" ++ system_path.fixed, 0);
+        if (!has_path) envp[environment.len] = try gpa.dupeSentinel(u8, "PATH=" ++ system_path.fixed, 0);
         const cwd = try gpa.dupeSentinel(u8, if (options.cwd) |*path| path.slice() else host_directory, 0);
         return .{ .argv = argv, .envp = envp, .cwd = cwd };
     }
@@ -185,15 +184,17 @@ pub const Connections = struct {
     servers: []Server = &.{},
 
     pub fn init(gpa: std.mem.Allocator, settings: *const hs.Settings, host_directory: []const u8) !Connections {
-        const servers = try gpa.alloc(Server, settings.tools.mcp.len);
+        const configured = settings.tools.mcp.entries();
+        const servers = try gpa.alloc(Server, configured.len);
         var made: usize = 0;
         errdefer {
             for (servers[0..made]) |*server| freeServer(gpa, server);
             gpa.free(servers);
         }
-        for (servers, settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice(), 1..) |*dest, *name, *source, generation| {
+        for (servers, configured, 1..) |*dest, *entry, generation| {
+            const source = &entry.value;
             dest.* = .{ .timeout_ms = source.call_timeout_ms.value };
-            dest.label.set(name.slice()) catch unreachable;
+            dest.label.set(entry.name.slice()) catch unreachable;
             if (source.stdio) |*options| {
                 dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, host_directory), .next_generation = generation } };
             } else {

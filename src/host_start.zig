@@ -1190,13 +1190,15 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     supersedeProviders(settings);
     try resolveProviders(init, settings, failure);
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
-    for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
+    for (settings.tools.mcp.entriesMut()) |*entry| {
+        const name = &entry.name;
+        const server = &entry.value;
         if (server.stdio) |*stdio| {
-            for (stdio.env.names[0..stdio.env.len], stdio.env.values[0..stdio.env.len]) |*key, *source| {
-                resolve(init, source) catch |err| {
+            for (stdio.env.entriesMut()) |*env| {
+                resolve(init, &env.value) catch |err| {
                     var path_buffer: [start_report.max_refusal_message_bytes]u8 = undefined;
-                    const path = try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), key.slice() });
-                    return resolutionFailure(failure, path, source.source, err);
+                    const path = try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), env.name.slice() });
+                    return resolutionFailure(failure, path, env.value.source, err);
                 };
             }
         } else if (server.url.slice().len != 0) {
@@ -2872,10 +2874,10 @@ fn relativeBelow(comptime T: type, value: *const T, name: *LeafName) bool {
                 .file => |*file| relativeLeaf(@TypeOf(file.*), file, name),
                 else => false,
             },
-            .named => for (value.names[0..value.len], value.values[0..value.len]) |*entry_name, *entry| {
+            .named => for (value.entries()) |*entry| {
                 name.len = at;
-                name.push(entry_name.slice());
-                if (relativeLeaf(T.Child, entry, name)) break true;
+                name.push(entry.name.slice());
+                if (relativeLeaf(T.Child, &entry.value, name)) break true;
             } else false,
             .providers => relativeLeaf(T.Table, &value.entries, name),
             else => false,
