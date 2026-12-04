@@ -659,7 +659,7 @@ test "agents md changed keeps an unreadable file's earlier text, so restoring th
     try std.testing.expectEqual(@as(usize, 0), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
 }
 
-test "agents md changed holds one file at a time while it skips unchanged ones" {
+test "agents md changed holds one file at a time and charges only changed files to the byte limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -695,4 +695,14 @@ test "agents md changed holds one file at a time while it skips unchanged ones" 
     try std.testing.expect(scratch.peak < places.len * size / 2);
     try std.testing.expect(kept.peak < size);
     try std.testing.expectEqual(@as(usize, 0), scratch.live);
+
+    // 768 KiB of unchanged files ahead of two small edits: had they been charged, only the first edit would come back.
+    try writeFixture(tmp.dir, "d14/AGENTS.md", "small edit");
+    try writeFixture(tmp.dir, "d15/AGENTS.md", "another small edit");
+    try std.testing.expectEqual(@as(usize, 2), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
+    // Edits that together pass the limit stop the reload early; the rest wait for the next one.
+    @memset(body, 's');
+    for (0..8) |index| try writeFixture(tmp.dir, try std.fmt.allocPrint(arena, "d{d}/AGENTS.md", .{index}), body);
+    const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
+    try std.testing.expect(edits.len > 1 and edits.len < 8);
 }
