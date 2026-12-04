@@ -14,8 +14,7 @@ Actions have no Step or group entity.
 No model intent or per-tool option selects backgrounding.
 MCP calls are unordered against each other, limited only by call slots and Active Capacity credits; a model that needs order makes the second call after the first returns (Divyansh, 2026-11-19, #1913).
 
-**Published values.** A publication never finishes the Action or changes its Resolution.
-Ordinary stdout and stderr are not publications.
+**Published values.** Ordinary stdout and stderr are not publications.
 
 **Stopping one Action.** Selection acknowledges durable intent, not runner cleanup.
 
@@ -27,7 +26,6 @@ The provider does not check a call against its schema; Rui does.
 The **Tool Catalog** holds definitions, schemas and result contracts, never execution authority.
 A model known not to accept images omits `read_image` from a fresh Session.
 The Host never supplies a tools list (D104), and existing Sessions keep their saved sets.
-A stop cancels an unattempted core tool.
 The agent's Bash starts from the caller's client environment, installed as the task commits.
 
 `watch_github_pr` has no per-Session or per-Host limit.
@@ -96,7 +94,6 @@ Captures waiting for the workspace keep their custody without another payload qu
 
 Only the committing owner publishes semantic consequences; Attempt admission hands one-shot launch authority, not canonical-state ownership, to the execution owner.
 These rules cover process crashes; [Store durability](store.md#store-durability) states OS-crash and power-loss behavior, and a completed sync call promises nothing about storage hardware.
-After Authorization commits without an Attempt, capacity selection rechecks applicability before admission.
 A policy-authorized replacement of an uncertain model Attempt may duplicate cost.
 Stop completion follows its semantic obligations, not provider or billing termination.
 Uncertainty alone requires neither User intervention nor Turn termination, and SQLite cannot transact external effects.

@@ -557,6 +557,33 @@ test "INS-20 a Session's switch of connection is an Activity row naming the conn
     }.run);
 }
 
+test "Permission Mode persists across Host restart until a configure changes it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var storage_open = true;
+            defer if (storage_open) storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "mode-persist", "bypass");
+            try storage.close();
+            storage_open = false;
+            var reopened: Store = undefined;
+            try store_testing.testingStore(case, &reopened, &tmp, std.testing.io);
+            defer reopened.close() catch unreachable;
+            try std.testing.expectEqualStrings("bypass", (try reopened.inspectSessionForTesting(session.slice())).permission_mode.slice());
+            var change: wire_request.ConfigureCommand = .{};
+            try change.key.set("mode-persist-change");
+            try change.session.set(session.slice());
+            change.configuration.permission_mode.state = .value;
+            try change.configuration.permission_mode.value.set("ask");
+            try std.testing.expect(try reopened.configure(&change, .{}) == .accepted);
+            try std.testing.expectEqualStrings("ask", (try reopened.inspectSessionForTesting(session.slice())).permission_mode.slice());
+        }
+    }.run);
+}
+
 test "an unserved connection name rejects mixed configuration atomically and replays exact shape" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
