@@ -37,7 +37,7 @@ pub const Presence = union(enum) {
     }
 };
 
-pub const ReadPhase = enum { activity, fill, inspection, permission, message, tool, recall };
+pub const ReadPhase = enum { activity, fill, inspection, permission, message, tool, recall, hint };
 pub const Mode = enum { active, inspection, final_exit };
 pub const ReadEnd = union(enum) {
     absent,

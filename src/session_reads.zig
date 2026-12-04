@@ -261,7 +261,7 @@ pub const Job = struct {
     status_taken: ?*status_page.Session = null,
     status_actions: std.Io.File = undefined,
     line_read: ?Moment = null,
-    hint_wanted: bool = false,
+    hint_first: ?Line.First = null,
     provider: ?@import("connection.zig").Name = null,
     result: struct {
         work: protocol.PageWork = .{},
@@ -447,6 +447,23 @@ fn pageCursor(job: *const Job, plan: FeedPolicy.Page) protocol_reply.ActivityCur
     return cursor;
 }
 
+// The title is optional; transport loss, canonical Store failure and cancellation still
+// reach the reader owner. Other failures settle as an absent hint.
+pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
+    const job: *Job = @ptrCast(@alignCast(raw));
+    job.result.hint = .absent;
+    const requests = task.requests();
+    const paths = requests.resolveActivityRoute(job.store, job.session, .{}) catch |err| switch (@as(anyerror, err)) {
+        error.CanonicalStoreFailure, error.Cancelled => return err,
+        else => return,
+    };
+    const reads = client.SessionReads.bound(requests, &paths, job.session);
+    job.result.hint = readHint(reads, job, job.hint_first.?) catch |err| switch (err) {
+        error.CanonicalStoreFailure, error.Cancelled => return err,
+        else => if (task.result.failure_origin == .host_transport) return err else return,
+    };
+}
+
 pub fn scan(raw: *anyopaque, task: *Task) !void {
     return scanWorker(raw, task, false);
 }
@@ -508,9 +525,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
                 }
             }
         }
-        if (job.result.line) |*line| if (job.hint_wanted and line.label == null) if (line.first) |first| {
-            job.result.hint = try readHint(reads, job, first);
-        };
         const aggregates = page.facts.aggregates orelse return error.InvalidActivityPage;
         job.result.live = View.Live.init(aggregates.call_activity);
         job.result.queued = aggregates.queued;
@@ -1221,6 +1235,8 @@ const FakeHost = struct {
     held: bool = false,
     work_state: ?protocol.WorkState = null,
     refuse_content: bool = false,
+    canonical_content: bool = false,
+    drop_content: bool = false,
     content_texts: ?[]const []const u8 = null,
     parts: ?*value_reads.PartsHost = null,
     pages: usize = 0,
@@ -1356,7 +1372,9 @@ const FakeHost = struct {
             fake_host.respond(fd, "200 OK", "application/json", "", out.written());
         } else if (request.is("/v1/activity-content")) {
             self.contents += 1;
+            if (self.drop_content) return;
             if (self.refuse_content) return fake_host.refuse(fd, .activity_unavailable, "ContentNotFound");
+            if (self.canonical_content) return fake_host.respond(fd, "500 Internal Server Error", "application/json", "", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}");
             fake_host.respondContent(fd, if (self.content_texts) |texts| texts[@intCast(position - 1)] else text);
         } else self.others += 1;
     }
@@ -1728,6 +1746,7 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
             } else {
                 try std.testing.expectEqual(@as(?u64, 2), job.result.action);
                 try std.testing.expectEqual(@as(usize, 1), host.current_count);
+                try std.testing.expectEqual(@as(usize, 0), host.content_count);
                 try std.testing.expectEqual(@as(usize, 1), host.arguments_count);
             }
         }
@@ -1758,6 +1777,48 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
     invalid.session = "k7m2qx";
     invalid.feed_page = .{ .direction = .forward, .kinds = .all, .started_from = null, .from = null, .limit = 0 };
     try std.testing.expectError(error.InvalidCursor, scan(&invalid, &task));
+}
+
+test "session_reads optional first message hint reads separately and tolerates refusal" {
+    for ([_]bool{ false, true }) |refuse| {
+        var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .refuse_content = refuse };
+        var job: Job = .{ .hint_first = .{ .position = 1, .content = FakeHost.textValue() } };
+        try host.readWith(&job, readTitleHint);
+        try std.testing.expectEqual(@as(usize, 0), host.pages);
+        try std.testing.expectEqual(@as(usize, 1), host.contents);
+        if (refuse) {
+            try std.testing.expect(job.result.hint.? == .absent);
+        } else {
+            try std.testing.expectEqualStrings("please wait", job.result.hint.?.line.slice());
+        }
+    }
+    const Canonical = struct {
+        pub fn run(_: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
+            const file = try dir.createFile(std.testing.io, "hint-parts", .{ .read = true });
+            defer file.close(std.testing.io);
+            var job: Job = .{ .store = root, .session = "k7m2qx", .hint_first = .{ .position = 1, .content = FakeHost.textValue() } };
+            job.files.parts = file;
+            var task: Task = .{ .io = std.testing.io };
+            try std.testing.expectError(error.CanonicalStoreFailure, readTitleHint(&job, &task));
+        }
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .canonical_content = true };
+    var action: Canonical = .{};
+    try host.withHost(&action);
+    const Disconnect = struct {
+        pub fn run(_: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
+            const file = try dir.createFile(std.testing.io, "hint-parts", .{ .read = true });
+            defer file.close(std.testing.io);
+            var job: Job = .{ .store = root, .session = "k7m2qx", .hint_first = .{ .position = 1, .content = FakeHost.textValue() } };
+            job.files.parts = file;
+            var task: Task = .{ .io = std.testing.io };
+            try std.testing.expectError(error.TruncatedResponse, readTitleHint(&job, &task));
+            try std.testing.expectEqual(client.FailureOrigin.host_transport, task.result.failure_origin);
+        }
+    };
+    var disconnected: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .drop_content = true };
+    var disconnect: Disconnect = .{};
+    try disconnected.withHost(&disconnect);
 }
 
 test "session_reads opening reads one Activity page whatever the history before it" {
@@ -2115,7 +2176,7 @@ test "SUI-52 visible fills leave live read state unchanged" {
     const tail = [_]FakeHost.Tail{.{ .value = FakeHost.message(1) }};
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .held = true };
     const edge: Key = .{ .position = 1, .ordinal = std.math.maxInt(u64) };
-    var job: Job = .{ .cursor = .{ .position = 80 }, .feed_page = .{ .direction = .backward, .kinds = .visible, .started_from = edge, .from = edge }, .open_status = true, .hint_wanted = true };
+    var job: Job = .{ .cursor = .{ .position = 80 }, .feed_page = .{ .direction = .backward, .kinds = .visible, .started_from = edge, .from = edge }, .open_status = true };
     try host.read(&job);
     try std.testing.expectEqual(@as(usize, 1), host.pages);
     try std.testing.expectEqual(@as(usize, 0), host.contents);
