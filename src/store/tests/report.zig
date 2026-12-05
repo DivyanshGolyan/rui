@@ -202,6 +202,113 @@ test "the full report reads Conversation entries other than Messages whose conte
     }.run);
 }
 
+test "every Conversation entry kind reads deleted content as unavailable in the full report and fences on private content" {
+    try store_testing.forEachEngine(struct {
+        const agents_md = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+        const Damage = enum { deleted, private };
+        // `estimated`: deleting the row lowers the context estimate, which does not count assistant output.
+        const cases = [_]struct { kind: u64, damage: Damage, bytes: []const u8 = "", estimated: bool = true }{
+            .{ .kind = 1, .damage = .deleted, .bytes = "question /demo" },
+            .{ .kind = 3, .damage = .deleted, .bytes = "the output", .estimated = false },
+            .{ .kind = 4, .damage = .deleted, .bytes = "demo body" },
+            .{ .kind = 5, .damage = .deleted, .bytes = agents_md },
+            .{ .kind = 1, .damage = .private },
+            .{ .kind = 2, .damage = .private },
+            .{ .kind = 3, .damage = .private },
+            .{ .kind = 4, .damage = .private },
+            .{ .kind = 5, .damage = .private },
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            for (cases) |entry| damaged(case, entry.kind, entry.damage, entry.bytes, entry.estimated) catch |err| {
+                std.debug.print("entry kind {d} with {s} content\n", .{ entry.kind, @tagName(entry.damage) });
+                return err;
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, kind: u64, damage: Damage, bytes: []const u8, estimated: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "damaged-entry");
+            // A revision after the first carries its instructions into the Conversation as an entry.
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var update = try store_testing.completeConfiguration("damaged-entry-instructions", session.slice(), try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            const instructions = "be brief";
+            update.configuration.instructions = .{ .state = .value, .borrowed = instructions.ptr, .length = instructions.len, .digest = protocol.contentDigest(instructions) };
+            try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+            const text = "question /demo";
+            var message = try store_testing.completeMessage("damaged-entry-one", session.slice(), try tmp.dir.createFile(std.testing.io, "damaged-entry-one", .{ .read = true }), text);
+            try message.text.file.?.writeStreamingAll(std.testing.io, text);
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            const capture: skills_domain.MessageCapture = .{ .bound = .{
+                .skills = &.{.{ .name = "demo", .bytes = "demo body" }},
+                .agents_md = &.{.{ .directory = "/repo", .text = agents_md }},
+            } };
+            try std.testing.expect(storage.submitMessageCapturedSkills(&message, null, null, &capture, .{}) == .accepted);
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            // The first output text is its own content; the last is also the Turn's outcome, which stays.
+            const items = [_][]const u8{
+                "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"the output\",\"n\":0}]}",
+                "{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}",
+            };
+            try store_testing.settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
+            const before = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+            defer std.testing.allocator.free(before);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=?2 " ++
+                "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind }));
+            switch (damage) {
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND entry_kind=?2) " ++
+                        "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind });
+                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                    try std.testing.expect(storage.isFenced());
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND entry_kind=?2) " ++
+                        "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind });
+                    const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+                    defer std.testing.allocator.free(after);
+                    try std.testing.expect(!storage.isFenced());
+
+                    // The estimate counts what the model reads, which no longer holds the deleted bytes.
+                    const estimate = "\"context_estimate\":\"";
+                    const old = quoted(before, estimate);
+                    const new = quoted(after, estimate);
+                    const dropped = try std.fmt.parseInt(u64, new[estimate.len..], 10) < try std.fmt.parseInt(u64, old[estimate.len..], 10);
+                    try std.testing.expectEqual(estimated, dropped);
+                    const reestimated = try std.mem.replaceOwned(u8, std.testing.allocator, before, old, new);
+                    defer std.testing.allocator.free(reestimated);
+                    const digest = std.fmt.bytesToHex(protocol.contentDigest(bytes), .lower);
+                    var length: [20]u8 = undefined;
+                    const reference = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"type\":\"text\",\"bytes\":\"", try std.fmt.bufPrint(&length, "{d}", .{bytes.len}), "\",\"sha256\":\"", &digest, "\"" });
+                    defer std.testing.allocator.free(reference);
+                    const with_text = try std.mem.concat(std.testing.allocator, u8, &.{ reference, ",\"text\":\"", bytes, "\"}" });
+                    defer std.testing.allocator.free(with_text);
+                    const stored = try std.mem.concat(std.testing.allocator, u8, &.{ reference, "}" });
+                    defer std.testing.allocator.free(stored);
+                    const unavailable = "{\"type\":\"unavailable\"}";
+                    try std.testing.expect(std.mem.count(u8, reestimated, stored) >= 1);
+                    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, reestimated, unavailable));
+                    const inline_text = try std.mem.replaceOwned(u8, std.testing.allocator, reestimated, with_text, unavailable);
+                    defer std.testing.allocator.free(inline_text);
+                    const expected = try std.mem.replaceOwned(u8, std.testing.allocator, inline_text, stored, unavailable);
+                    defer std.testing.allocator.free(expected);
+                    try std.testing.expectEqualStrings(expected, after);
+                },
+            }
+        }
+
+        /// `key` and the quoted value after it.
+        fn quoted(json: []const u8, comptime key: []const u8) []const u8 {
+            const at = std.mem.indexOf(u8, json, key).?;
+            return json[at .. at + key.len + std.mem.indexOfScalar(u8, json[at + key.len ..], '"').?];
+        }
+    }.run);
+}
+
 test "Current preserves empty Message identity across queue, active Turn and history" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
