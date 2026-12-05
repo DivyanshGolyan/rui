@@ -378,7 +378,7 @@ const Intake = struct {
                     const header = self.header_bytes.items;
                     if (self.route == null and std.mem.endsWith(u8, header, "\r\n")) {
                         self.route = try HeaderReader.parseRoute(header[0 .. header.len - 2]);
-                        {
+                        if (self.owner.facts.intake_capacity < product_defaults.intake_capacity) {
                             var ordinary: usize = 0;
                             var control: usize = 0;
                             var discovery: usize = 0;
@@ -777,7 +777,9 @@ const Intake = struct {
             if (!listener_open.* and self.exchanges.items.len == 0 and self.lines.count == 0) return failure orelse error.EffectAwareShutdown;
             if (!listener_open.* or self.polls.items[0].revents == 0) continue;
             for (0..16) |_| {
-                if (self.exchanges.items.len >= self.facts.intake_capacity + 3) {
+                if (self.facts.intake_capacity < product_defaults.intake_capacity and
+                    self.exchanges.items.len >= self.facts.intake_capacity + 3)
+                {
                     for (self.exchanges.items, 0..) |peer, peer_index| {
                         if (peer.state == .header and peer.route == null) {
                             const destroyed = peer.destroy();
@@ -810,7 +812,8 @@ const Intake = struct {
                     _ = self.lifecycle.advance(.stopping);
                     break;
                 }
-                if (self.exchanges.items.len >= self.facts.intake_capacity + 3) break;
+                if (self.facts.intake_capacity < product_defaults.intake_capacity and
+                    self.exchanges.items.len >= self.facts.intake_capacity + 3) break;
             }
         }
     }
