@@ -8903,12 +8903,22 @@ test "historical empty Session opens blank then hides on leave without deleting 
 }
 
 test "historical empty Session saves a real model choice then still hides on leave" {
+    const Host = struct {
+        fn configure(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
+            _ = try EmptySessionOwner.configure(init, read, store, reference, attempt);
+            return .{ .outcome = .{ .accepted = .{
+                .store = try .from(store),
+                .choice = .{ .connection = view.pn(.codex), .model = EmptySessionOwner.canonical(reference).model, .effort = .high },
+            } } };
+        }
+    };
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
+    fixture.rig.overview.hooks.configure = Host.configure;
     const reference = try fixture.resumeHistoricalEmpty();
     try fixture.chooseModel();
     const saved = try preferences.load(fixture.home());
-    const remembered = saved.lastChat(fixture.home()).?;
+    const remembered = saved.lastChat(fixture.home()) orelse return error.ExpectedRememberedChoice;
     try std.testing.expectEqualStrings("gpt-5.5", remembered.model.slice());
     try std.testing.expectEqualStrings("codex", remembered.connection.slice());
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.configurations);
@@ -9079,7 +9089,13 @@ test "a prospective composer resumes after its Overview rereads the listing on u
         stage = "check retained draft";
         try std.testing.expectEqualStrings("Unsent café", chat.input.composition().bytes);
         try std.testing.expectEqual(cursor, chat.input.composition().cursor);
-        try std.testing.expectEqualDeep(creation, chat.draftCreation().?);
+        const resumed = chat.draftCreation().?;
+        try std.testing.expectEqualStrings(creation.route.connection.slice(), resumed.route.connection.slice());
+        try std.testing.expectEqualStrings(creation.route.model.slice(), resumed.route.model.slice());
+        try std.testing.expectEqual(creation.route.effort, resumed.route.effort);
+        try std.testing.expectEqualStrings(creation.workspace.slice(), resumed.workspace.slice());
+        try std.testing.expectEqual(creation.preferences, resumed.preferences);
+        try std.testing.expectEqual(creation.defaults_revision, resumed.defaults_revision);
         try overview.state.host.?.served.insert(view.pn(.codex));
         stage = "edit again";
         try choose(backend.context, .{ .effort = .medium });

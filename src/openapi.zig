@@ -2290,10 +2290,20 @@ test "Configure choice Host replies conform and decode with their request bindin
     const built = try document.build();
     const schemas = built.object.get("components").?.object.get("schemas").?.object;
     const session = try protocol.Bounded(protocol.max_session_bytes).from("k7m2qx");
-    var choice: @import("chat_choice.zig").Choice = .{
-        .connection = @import("connection.zig").Name.parse("marlin-2").?,
-        .model = try .from("model/\"quoted\""),
+    const Choice = @import("chat_choice.zig").Choice;
+    const Check = struct {
+        fn choice(expected: Choice, decoded: Choice) !void {
+            try std.testing.expectEqualStrings(expected.connection.slice(), decoded.connection.slice());
+            try std.testing.expectEqualStrings(expected.model.slice(), decoded.model.slice());
+            try std.testing.expectEqual(expected.effort, decoded.effort);
+        }
     };
+    var choice: Choice = .{
+        .connection = @import("connection.zig").Name.parse("marlin-2").?,
+        .model = try .from("model/\"quoted\"-superseded"),
+    };
+    // A shorter model does not clear the old bytes outside its logical value.
+    try choice.model.set("model/\"quoted\"");
     var out: std.Io.Writer.Allocating = .init(allocator);
     for ([_]?protocol.ReasoningEffort{ null, .high }) |effort| {
         choice.effort = effort;
@@ -2307,7 +2317,7 @@ test "Configure choice Host replies conform and decode with their request bindin
         const direct = try client.decodeMutationReply(mutation, session.slice(), .configure).answer;
         try std.testing.expectEqual(effort != null, direct.replayed);
         try std.testing.expectEqual(@as(u64, 37), direct.result.accepted.configure.revision);
-        try std.testing.expectEqualDeep(choice, direct.result.accepted.configure.choice.?);
+        try Check.choice(choice, direct.result.accepted.configure.choice.?);
         try std.testing.expectError(error.RequestBindingMismatch, client.decodeMutationReply(mutation, "09azvw", .configure).answer);
         try std.testing.expectError(error.RequestBindingMismatch, client.decodeMutationReply(mutation, "", .configure).answer);
         const direct_json = try std.json.parseFromSliceLeaky(Value, allocator, out.written(), .{});
@@ -2320,7 +2330,7 @@ test "Configure choice Host replies conform and decode with their request bindin
         const facts = (try client.ObservationReply.parse(full, "k", null)).observation.facts;
         try std.testing.expectEqualStrings(session.slice(), facts.target.?.slice());
         try std.testing.expectEqual(@as(?u64, 37), facts.revision);
-        try std.testing.expectEqualDeep(choice, facts.choice.?);
+        try Check.choice(choice, facts.choice.?);
         try std.testing.expectError(error.RequestBindingMismatch, client.ObservationReply.parse(full, "other", null));
         const observed_json = try std.json.parseFromSliceLeaky(Value, allocator, out.written(), .{});
         try std.testing.expect(conforms(schemas, schemas.get("ObserveCommandReply").?, observed_json));

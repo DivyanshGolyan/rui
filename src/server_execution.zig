@@ -58,6 +58,7 @@ const child_environment = @import("child_environment.zig");
 const find_tools = @import("find_tools.zig");
 const http = @import("http");
 const read_transcript = @import("read_transcript.zig");
+const search_sessions = @import("search_sessions_tool.zig");
 const session_skills = @import("session_skills.zig");
 const agents_md = @import("agents_md.zig");
 const bash_paths = @import("bash_paths.zig");
@@ -1909,7 +1910,8 @@ noinline fn runNextCoreAction(run: *Run, attempts: action_attempt.Parts, mcp: *s
             .find_tools => runFindTools(run, input),
             .message_agent => runMessageAgent(run, input),
             .stop_action => runStopAction(run, input),
-            .read_transcript => runReadTranscript(run, input),
+            .read_transcript => runCoreRead(run, input, read_transcript),
+            .search_sessions => runCoreRead(run, input, search_sessions),
             .start_agent => runStartAgent(run, input),
             .skill => runSkill(run, input),
         },
@@ -2053,14 +2055,14 @@ fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
     return out.written();
 }
 
-noinline fn runReadTranscript(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
+noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, comptime reader: type) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena.deinit();
-    read_transcript.run(run.shared.store, arena.allocator(), input, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    reader.run(run.shared.store, arena.allocator(), input, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         error.StaleActionAttemptBinding => return .admitted,
         else => {
-            run.shared.lifecycle.fenceDispatch("read_transcript core command", err);
+            run.shared.lifecycle.fenceDispatch(@tagName(input.tool), err);
             return .retry_later;
         },
     };

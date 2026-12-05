@@ -1798,41 +1798,31 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseSessionSearch(self: *Parser, out: *session_search.Request, members: *Members) !void {
-            const Field = enum { query, cursor, kinds, archive, limit };
-            var seen: std.enums.EnumSet(Field) = .empty;
-            var start: session_search.Start = .{ .query = .{} };
-            var cursor: session_search.Cursor = .{};
-            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
-                .query => try self.readSmallString(&start.query),
-                .cursor => try self.readSmallString(&cursor),
+            var fields: session_search.Arguments = .{};
+            while (try self.nextCommandField(session_search.Arguments.Key, members, &fields.seen)) |field| switch (field) {
+                .query => try self.readSmallString(&fields.start.query),
+                .cursor => try self.readSmallString(&fields.cursor),
                 .archive => {
                     var text: Bounded(16) = .{};
                     try self.readSmallString(&text);
-                    start.archive = std.meta.stringToEnum(session_search.Archive, text.slice()) orelse return error.InvalidQuery;
+                    fields.start.archive = std.meta.stringToEnum(session_search.Archive, text.slice()) orelse return error.InvalidQuery;
                 },
-                .limit => start.limit = std.math.cast(u8, try self.readCanonicalU64()) orelse return error.InvalidCursor,
+                .limit => fields.start.limit = std.math.cast(u8, try self.readCanonicalU64()) orelse return error.InvalidCursor,
                 .kinds => {
                     try self.expectByte('[');
-                    start.kinds = .empty;
+                    fields.start.kinds = .empty;
                     if (!try self.consumeIf(']')) while (true) {
                         var name: Bounded(16) = .{};
                         try self.readSmallString(&name);
                         const kind = std.meta.stringToEnum(session_search.Kind, name.slice()) orelse return error.InvalidQuery;
-                        if (start.kinds.contains(kind)) return error.InvalidJsonShape;
-                        start.kinds.insert(kind);
+                        if (fields.start.kinds.contains(kind)) return error.InvalidJsonShape;
+                        fields.start.kinds.insert(kind);
                         if (try self.consumeIf(']')) break;
                         try self.expectByte(',');
                     };
                 },
             };
-            if (seen.contains(.cursor)) {
-                if (seen.count() != 1 or cursor.len == 0) return error.InvalidCursor;
-                out.* = .{ .continue_from = cursor };
-            } else {
-                if (!seen.contains(.query) or start.query.len == 0) return error.InvalidQuery;
-                if (start.limit == 0 or start.limit > session_search.max_hits or start.kinds.count() == 0) return error.InvalidQuery;
-                out.* = .{ .start = start };
-            }
+            out.* = try fields.request();
         }
 
         fn parseActivityPage(self: *Parser, out: *ActivityPage, members: *Members) !void {

@@ -46,16 +46,6 @@ report() {
   fi
 }
 
-typescript_client() (
-  set -euo pipefail
-  cd clients/ts
-  # The single PR job's setup already installed these from the same lockfile, and its
-  # ts-client fixture may be using them while policy runs.
-  [ -d node_modules ] || npm ci --ignore-scripts --no-audit --no-fund
-  npm run check
-  npm test
-)
-
 workflows() (
   set -euo pipefail
   for workflow in .github/workflows/*.yml; do
@@ -82,7 +72,7 @@ check "Check the build's link table was generated from the current build inputs"
 check "Run tests/ci, less self-checks whose inputs are unchanged" python3 -B tests/ci/policy_suite.py --skips "$SKIPS"
 # ruff is pinned in tests/ci/requirements.txt, which the pre-push hook installs too.
 check "Reject undefined fixture names before native builds" python3 -m ruff check --select F821 tests
-check "Check the TypeScript client's generated wire types and type-check it" typescript_client
+check "Check the TypeScript client's generated wire types and type-check it" python3 -B tests/ci/typescript_policy.py
 check "Validate workflows with pinned-linter compatibility exceptions" workflows
 
 report

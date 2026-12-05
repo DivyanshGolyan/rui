@@ -28,6 +28,7 @@ The **Tool Catalog** holds definitions, schemas and result contracts, never exec
 A model known not to accept images omits `read_image` from a fresh Session.
 The Host never supplies a tools list (D104), and existing Sessions keep their saved sets.
 The agent's Bash starts from the caller's client environment, installed as the task commits.
+`search_sessions` searches public Activity in the current Store. An agent can pass a hit’s Session ID, position and ordinal to `read_transcript` for the full entry. See [Search Session history](inspection.md#search-session-history).
 
 `watch_github_pr` has no per-Session or per-Host limit.
 The watch is a signal to look, never a merge-readiness verdict.

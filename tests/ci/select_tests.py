@@ -700,7 +700,7 @@ POLICY_SELF_CHECKS = (
     ("test_release_publication", ("tests/ci/*",)),
     ("test_build_artifact", ("tests/ci/*",)),
     ("test_client_locality", CLIENT_LOCALITY_INPUTS),
-    ("test_formal_models", ("tests/formal/*", "tests/ci/test_formal_models.py")),
+    ("test_formal_models", ("tests/formal/*", "tests/ci/test_formal_models.py", "tests/ci/formal_evidence.py")),
     ("test_promotion", CI_CODE_INPUTS),
     ("test_store_engine_boundary", (*CI_CODE_INPUTS, "src/store*")),
 )
