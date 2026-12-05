@@ -127,9 +127,9 @@ test "canonical report and Action read failures fence later commands" {
     try testingStore(&report_store, &report_tmp, std.testing.io);
     defer report_store.close() catch unreachable;
     const allocated_session_0 = try configureTestSession(&report_store, "report-corrupt-config");
-    try sqlite.exec(report_store.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&report_store, "UPDATE session SET instructions_content_id=9223372036854775807 WHERE session_ref=?1", .{allocated_session_0.slice()});
-    try sqlite.exec(report_store.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+    // A deleted instructions row reads as unavailable (#2371); a private one is corrupt.
+    const instructions = try store_testing.sqlite_only.queryU64(&report_store, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{allocated_session_0.slice()});
+    try store_testing.sqlite_only.exec(&report_store, "UPDATE content SET private=1 WHERE content_id=?1", .{instructions});
     var report_root: [protocol.max_store_bytes]u8 = undefined;
     const report_root_length = try report_tmp.dir.realPath(std.testing.io, &report_root);
     var report_used = std.atomic.Value(u64).init(0);

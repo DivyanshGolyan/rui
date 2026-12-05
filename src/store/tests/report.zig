@@ -209,6 +209,7 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
         // `estimated`: deleting the row lowers the context estimate, which does not count assistant output.
         const cases = [_]struct { kind: u64, damage: Damage, bytes: []const u8 = "", estimated: bool = true }{
             .{ .kind = 1, .damage = .deleted, .bytes = "question /demo" },
+            .{ .kind = 2, .damage = .deleted, .bytes = "be brief" },
             .{ .kind = 3, .damage = .deleted, .bytes = "the output", .estimated = false },
             .{ .kind = 4, .damage = .deleted, .bytes = "demo body" },
             .{ .kind = 5, .damage = .deleted, .bytes = agents_md },
@@ -305,6 +306,150 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
         fn quoted(json: []const u8, comptime key: []const u8) []const u8 {
             const at = std.mem.indexOf(u8, json, key).?;
             return json[at .. at + key.len + std.mem.indexOfScalar(u8, json[at + key.len ..], '"').?];
+        }
+    }.run);
+}
+
+test "deleted Session instructions and output schema read as unavailable in every report profile and private ones fence" {
+    try store_testing.forEachEngine(struct {
+        const earlier = "first rules";
+        const instructions = "second rules";
+        const schema = "{}";
+        const Damage = enum { deleted, private };
+        /// `current`: the Current profile shows this content, as the Session's own settings.
+        const Target = struct { bytes: []const u8, lookup: [:0]const u8, current: bool };
+        const targets = [_]Target{
+            .{ .bytes = instructions, .lookup = "SELECT instructions_content_id FROM session WHERE session_ref=?1", .current = true },
+            .{ .bytes = schema, .lookup = "SELECT output_schema_content_id FROM session WHERE session_ref=?1", .current = true },
+            .{ .bytes = earlier, .lookup = "SELECT instructions_content_id FROM session_revision WHERE session_ref=?1 AND revision=1", .current = false },
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            inline for (targets) |target| for ([_]Damage{ .deleted, .private }) |damage| for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
+                damaged(case, target, damage, profile) catch |err| {
+                    std.debug.print("{s} {s} in the {s} report\n", .{ target.bytes, @tagName(damage), @tagName(profile) });
+                    return err;
+                };
+            };
+        }
+
+        fn configure(storage: *Store, key: []const u8, session: []const u8, rules: []const u8, output_schema: ?[]const u8) !protocol.Bounded(protocol.max_session_bytes) {
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var command = try store_testing.completeConfiguration(key, session, try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            command.configuration.instructions = .{ .state = .value, .borrowed = rules.ptr, .length = rules.len, .digest = protocol.contentDigest(rules) };
+            if (output_schema) |bytes| command.configuration.output_schema = .{ .state = .value, .borrowed = bytes.ptr, .length = bytes.len, .digest = protocol.contentDigest(bytes) };
+            const reply = try storage.configure(&command, .{});
+            try std.testing.expect(reply == .accepted);
+            return reply.accepted.session;
+        }
+
+        fn damaged(case: *store_testing.Case, comptime target: Target, damage: Damage, profile: protocol.ReportProfile) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configure(&storage, "damaged-settings-first", "", earlier, null);
+            _ = try configure(&storage, "damaged-settings-second", session.slice(), instructions, schema);
+            const before = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
+            defer std.testing.allocator.free(before);
+            const content_id = try store_testing.queryU64(&storage, target.lookup, .{session.slice()});
+            const shown = profile == .full or target.current;
+            switch (damage) {
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    if (shown) {
+                        try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile));
+                        try std.testing.expect(storage.isFenced());
+                        return;
+                    }
+                    const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
+                    defer std.testing.allocator.free(after);
+                    try std.testing.expect(!storage.isFenced());
+                    try std.testing.expectEqualStrings(before, after);
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
+                    defer std.testing.allocator.free(after);
+                    try std.testing.expect(!storage.isFenced());
+                    const digest = std.fmt.bytesToHex(protocol.contentDigest(target.bytes), .lower);
+                    const reference = std.fmt.comptimePrint("{{\"type\":\"text\",\"bytes\":\"{d}\",\"sha256\":\"", .{target.bytes.len});
+                    // The full report writes a revision's own content inline with its text, and the Session's settings as a reference.
+                    const with_text = try std.mem.concat(std.testing.allocator, u8, &.{ reference, &digest, "\",\"text\":\"" ++ target.bytes ++ "\"}" });
+                    defer std.testing.allocator.free(with_text);
+                    const stored = try std.mem.concat(std.testing.allocator, u8, &.{ reference, &digest, "\"}" });
+                    defer std.testing.allocator.free(stored);
+                    const unavailable = "{\"type\":\"unavailable\"}";
+                    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, before, unavailable));
+                    try std.testing.expectEqual(@as(usize, if (profile == .full) 1 else 0), std.mem.count(u8, before, with_text));
+                    try std.testing.expectEqual(@as(usize, if (target.current) 1 else 0), std.mem.count(u8, before, stored));
+                    const inline_text = try std.mem.replaceOwned(u8, std.testing.allocator, before, with_text, unavailable);
+                    defer std.testing.allocator.free(inline_text);
+                    const expected = try std.mem.replaceOwned(u8, std.testing.allocator, inline_text, stored, unavailable);
+                    defer std.testing.allocator.free(expected);
+                    try std.testing.expect(shown != std.mem.eql(u8, before, expected));
+                    try std.testing.expectEqualStrings(expected, after);
+                },
+            }
+        }
+    }.run);
+}
+
+test "a deleted Turn answer reads as unavailable in every report profile and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { deleted, private };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]Damage{ .deleted, .private }) |damage| for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
+                damaged(case, damage, profile) catch |err| {
+                    std.debug.print("{s} answer in the {s} report\n", .{ @tagName(damage), @tagName(profile) });
+                    return err;
+                };
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, damage: Damage, profile: protocol.ReportProfile) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "damaged-answer");
+            try submitTestMessage(&storage, &tmp, "damaged-answer-message", "damaged-answer-message", session.slice(), "question");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}"};
+            try store_testing.settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
+            const before = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
+            defer std.testing.allocator.free(before);
+            const content_id = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{});
+            switch (damage) {
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile));
+                    try std.testing.expect(storage.isFenced());
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
+                    defer std.testing.allocator.free(after);
+                    try std.testing.expect(!storage.isFenced());
+                    // The Current profile shows the latest outcome; the full report also shows each Turn's and Message's outcome and
+                    // the answer's Conversation entry, and the model operation's resolution with its text.
+                    const reference = "{\"type\":\"text\",\"bytes\":\"6\",\"sha256\":\"" ++ std.fmt.bytesToHex(protocol.contentDigest("answer"), .lower) ++ "\"";
+                    const stored = reference ++ "}";
+                    const with_text = reference ++ ",\"text\":\"answer\"}";
+                    const unavailable = "{\"type\":\"unavailable\"}";
+                    try std.testing.expectEqual(@as(usize, if (profile == .full) 4 else 1), std.mem.count(u8, before, stored));
+                    try std.testing.expectEqual(@as(usize, if (profile == .full) 1 else 0), std.mem.count(u8, before, with_text));
+                    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, before, unavailable));
+                    const inline_text = try std.mem.replaceOwned(u8, std.testing.allocator, before, with_text, unavailable);
+                    defer std.testing.allocator.free(inline_text);
+                    const expected = try std.mem.replaceOwned(u8, std.testing.allocator, inline_text, stored, unavailable);
+                    defer std.testing.allocator.free(expected);
+                    try std.testing.expectEqualStrings(expected, after);
+                },
+            }
         }
     }.run);
 }

@@ -23,6 +23,7 @@ const action_domain = @import("action.zig");
 const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
+const content_parts = @import("content_parts.zig");
 const model_admission_domain = @import("model_admission.zig");
 const reads_domain = @import("reads.zig");
 const report_domain = @import("report.zig");
@@ -324,8 +325,8 @@ fn runCurrent(a: *ReadAccess) !void {
 
 const CurrentFacts = struct {
     archive: archive_state.Result = null,
-    instructions: content_domain.content_metadata.Row = undefined,
-    output_schema: content_domain.content_metadata.Row = undefined,
+    instructions: content_domain.content_field.Result = null,
+    output_schema: content_domain.content_field.Result = null,
     counts: SessionCounts,
     compaction: model_admission_domain.CompactionRead,
     work: WorkRead,
@@ -333,7 +334,7 @@ const CurrentFacts = struct {
     first_row: report_domain.first_message.Result = null,
     active: reads_domain.First(SelectedRow) = .{},
     queued: reads_domain.First(SelectedRow) = .{},
-    outcome: content_domain.content_metadata.Row = undefined,
+    outcome: content_domain.content_field.Result = null,
     tools: *ToolNames,
     tools_found: store_access.Found = undefined,
 };
@@ -361,6 +362,11 @@ const set_names = rsql.Read(.{
     .cardinality = .optional,
 });
 
+/// Content the report reads by id, which a database team may have deleted (#2371).
+fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Result) error{CorruptStore}!@import("../../content_value.zig").Available {
+    return content_parts.publicAvailable(.ofMetadata(content_id, metadata), null);
+}
+
 const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 
 noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
@@ -375,7 +381,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     };
     const instructions_id = current.instructions_id.?;
     if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
-    const metadata = content_domain.content_metadata;
+    const metadata = content_domain.content_field;
     a.read(metadata, .{ .content_id = @intCast(instructions_id) }, &facts.instructions);
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.output_schema);
     a.read(archive_state, .{ .session = session_ref }, &facts.archive);
@@ -439,8 +445,8 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .loaded_tools = loaded_tools,
         .app_tools = declared,
         .permission_mode = permission_mode,
-        .instructions = .{ .length = facts.instructions.byte_length, .digest = facts.instructions.digest },
-        .output_schema = if (current.output_schema_id != null) .{ .length = facts.output_schema.byte_length, .digest = facts.output_schema.digest } else null,
+        .instructions = try publicAvailable(@intCast(instructions_id), facts.instructions),
+        .output_schema = if (current.output_schema_id) |content_id| try publicAvailable(@intCast(content_id), facts.output_schema) else null,
         .label = if (current.label) |*label| label.slice() else null,
         .created_at = current.created_at,
         .archive_state = if (facts.archive) |row| row.archive_state else .active,
@@ -448,7 +454,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .work = work,
         .latest_outcome = if (outcome) |found| .{
             .code = found.code,
-            .content = if (found.content_id != null) .{ .length = facts.outcome.byte_length, .digest = facts.outcome.digest } else null,
+            .content = if (found.content_id) |content_id| try publicAvailable(content_id, facts.outcome) else null,
         } else null,
         .peers = .{ .from_person_at = if (facts.person) |found| found.admitted_at.get() else null },
         .first_message = first_message,

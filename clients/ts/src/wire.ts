@@ -3748,7 +3748,7 @@ export interface components {
         };
         domainreportCurrentJsonOutcome: {
             code: string;
-            content: components["schemas"]["ContentValue"] | null;
+            content: components["schemas"]["AvailableContent"] | null;
         };
         domainreportCurrentJsonRecent: {
             turn: components["schemas"]["Decimal"];
@@ -3803,8 +3803,8 @@ export interface components {
             app_tools: string[];
             /** @enum {string} */
             permission_mode: "ask" | "bypass";
-            instructions: components["schemas"]["ContentValue"];
-            output_schema: components["schemas"]["ContentValue"] | null;
+            instructions: components["schemas"]["AvailableContent"];
+            output_schema: components["schemas"]["AvailableContent"] | null;
             label: string | null;
             created_at: components["schemas"]["Decimal"];
         };
@@ -3874,6 +3874,17 @@ export interface components {
             resolution: string | null;
             result: components["schemas"]["domainreport_full_shapeFullStored"] | null;
             acceptance_position: components["schemas"]["Decimal"] | null;
+        };
+        domainreport_full_shapeFullAvailableInline: {
+            /** @constant */
+            type: "text";
+            bytes: components["schemas"]["Decimal"];
+            sha256: string;
+            /** @description Text of any length, saved as content. */
+            text: string;
+        } | {
+            /** @constant */
+            type: "unavailable";
         };
         domainreport_full_shapeFullCall: {
             operation: components["schemas"]["Decimal"];
@@ -3953,11 +3964,11 @@ export interface components {
         };
         domainreport_full_shapeFullOutcome: {
             code: string;
-            content: components["schemas"]["ContentValue"] | null;
+            content: components["schemas"]["AvailableContent"] | null;
         };
         domainreport_full_shapeFullResolution: {
             code: string;
-            content: components["schemas"]["domainreport_full_shapeFullInline"] | null;
+            content: components["schemas"]["domainreport_full_shapeFullAvailableInline"] | null;
         };
         domainreport_full_shapeFullResult: {
             operation: components["schemas"]["Decimal"];
@@ -4004,6 +4015,9 @@ export interface components {
                 /** @enum {string} */
                 field: "instructions" | "output_schema";
             };
+        } | {
+            /** @constant */
+            type: "unavailable";
         };
         domainreport_full_shapeFullStop: {
             command_key: string;
