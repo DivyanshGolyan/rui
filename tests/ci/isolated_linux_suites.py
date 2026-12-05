@@ -1,4 +1,4 @@
-"""Run the existing promoted process and settings suites on one hosted Linux worker."""
+"""Run two compatible acceptance groups on one hosted Linux worker."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -54,8 +54,8 @@ def init(environment, *command):
 
 
 def lanes(groups):
-    if [isolated_lane(group) for group in groups] != ['processes', 'settings']:
-        raise ValueError('isolated suites require the checked process and live settings groups')
+    if tuple(isolated_lane(group) for group in groups) not in (('processes', 'settings'), ('cli', 'typescript')):
+        raise ValueError('isolated suites require two compatible acceptance groups')
     return groups
 
 
@@ -68,6 +68,8 @@ def group_command(group, env):
         command.extend(('--runtime-plan', env['RUNTIME_PLAN']))
     if env.get('CLOCK_WITNESSES'):
         command.append('--parallel-clock-witnesses')
+    if env.get('RETRY'):
+        command.append('--retry')
     return command
 
 
@@ -87,6 +89,8 @@ def run_group(group, command, temporary, root):
         for key in ('RUI_TEST_REQUIRE_ENGINES', 'RUI_TEST_MYSQL_ROOT_PASSWORD', 'RUI_TEST_MYSQL_SOCKET',
                     'RUI_TEST_MYSQL_RECORD'):
             env.pop(key, None)
+    if lane_name == 'typescript':
+        env.setdefault('npm_config_cache', str(Path(env['HOME']) / '.npm'))
     env.update(HOME=str(lane / 'home'), RUNNER_TEMP=str(lane), GITHUB_STEP_SUMMARY=str(lane / 'summary.md'),
                RUI_FAILURE_ARTIFACTS=str(Path(env['RUI_FAILURE_ARTIFACTS']) / name))
     state = lane / 'env.json'

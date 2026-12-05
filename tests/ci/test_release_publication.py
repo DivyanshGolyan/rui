@@ -648,7 +648,7 @@ class StableRepairTest(RepositoryTest):
 
         with (
             mock.patch.object(publication, "git", side_effect=advance_before_push),
-            self.assertRaises(subprocess.CalledProcessError),
+            self.assertRaisesRegex(subprocess.CalledProcessError, r"\[rejected\]"),
         ):
             publication.repair_stable(self.second)
         self.assertEqual(pushes, [("push", "origin", f"{self.second}:refs/heads/stable")])
