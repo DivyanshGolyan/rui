@@ -3843,47 +3843,41 @@ fn showStaged(self: *Self) !?Attached {
     const page = self.job.request.feed_page orelse return null;
     const read = self.job.request.feed_read;
     const window = &self.screen.feed;
-    const provisional = window.firstProvisional();
-    const edge = if (read == .fill_above) window.low else window.high;
-    if (self.job.request.reveal == null and !FeedPolicy.applies(read, page.started_from, page.replace_from, edge, provisional)) return null;
     const result = &self.job.result;
     const rows = result.shownRows();
+    const landing = try FeedPolicy.land(read, page, self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional() }, rows);
+    if (landing == .stale) return null;
+    if (read == .scan and !self.screen.anchor.following()) self.new_below += result.new_rows;
+    const stage = switch (landing) {
+        .stale, .count_only => return null,
+        .stage => |stage| stage,
+    };
     var attached: ?Attached = null;
     const old_open_pin: ?feed_window.Key = if (self.screen.anchor.anchor == .at and window.groupOpenContaining(self.screen.anchor.anchor.at.key)) self.screen.anchor.anchor.at.key else null;
-    if (read == .scan) {
-        const scan = FeedPolicy.applyScan(window.high, page.started_from, page.replace_from, provisional, result.new_rows);
-        if (!self.screen.anchor.following()) self.new_below += result.new_rows;
-        if (scan.rows == .count_only) return null;
-    }
-    if (self.job.request.reveal) |key| {
-        window.beginReveal();
-        self.screen.anchor = .{};
-        self.screen.anchor.apply(.{ .pin = .{ .key = key } });
-        self.reading.fills = .{};
-    } else if (read == .opening) {
-        self.queue_horizon = .{};
-        self.live.queued = .{};
-        window.trim(window.count, 0);
-        self.screen.anchor.follow();
-        self.new_below = 0;
-    } else if (page.replace_from != null and !page.continuing and read != .fill_above) {
-        try window.replaceFrom(page.replace_from.?, &.{});
+    switch (stage.reset) {
+        .none => {},
+        .reveal => |key| {
+            window.beginReveal();
+            self.screen.anchor = .{};
+            self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+            self.reading.fills = .{};
+        },
+        .opening => {
+            self.queue_horizon = .{};
+            self.live.queued = .{};
+            window.trim(window.count, 0);
+            self.screen.anchor.follow();
+            self.new_below = 0;
+        },
+        .replace_from => |key| try window.replaceFrom(key, &.{}),
     }
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
-    const backward = page.direction == .backward;
     var complete = true;
     var inserted: usize = 0;
-    const target_index: ?usize = if (self.job.request.reveal) |key| blk: {
-        for (rows, 0..) |row, index| {
-            if (row.key.order(key) == .eq) break :blk index;
-        }
-        return error.ActivityTargetMissing;
-    } else null;
     for (0..rows.len) |step| {
-        const prepend = if (target_index) |index| step != 0 and step <= index else backward;
-        const index = if (target_index) |target| (if (step == 0) target else if (step <= target) target - step else step) else if (backward) rows.len - step - 1 else step;
-        const row = &rows[index];
+        const at_step = stage.row(step, rows.len);
+        const row = &rows[at_step.index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
         var target_count: usize = 0;
@@ -3895,7 +3889,7 @@ fn showStaged(self: *Self) !?Attached {
             }
         }
         const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group };
-        if (!self.insertFeed(entry, prepend)) {
+        if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
         }
@@ -3920,10 +3914,9 @@ fn showStaged(self: *Self) !?Attached {
     }
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
     const settled: feed_window.Window.Settled = .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end };
-    if (target_index != null) {
-        window.settleReveal(settled, page.started_from == null);
-    } else {
-        window.settle(if (backward) .backward else .forward, read == .opening, settled);
+    switch (stage.settle) {
+        .reveal => |reveal| window.settleReveal(settled, reveal.first_page),
+        .edge => |edge| window.settle(if (edge.backward) .backward else .forward, edge.opening, settled),
     }
     if (self.job.request.reveal orelse old_open_pin) |key| {
         window.openGroupContaining(key) catch {
@@ -3931,7 +3924,7 @@ fn showStaged(self: *Self) !?Attached {
         };
     }
     if (self.job.request.reveal) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
-    if (backward) {
+    if (stage.backward) {
         self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
         self.screen.anchor.append(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
