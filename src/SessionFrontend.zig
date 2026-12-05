@@ -4430,7 +4430,7 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
 
 fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.info_page.page() == null) return;
-    if (self.job.result.status) _ = self.info_page.update(.{ .stored = self.job.status_taken.? });
+    if (self.job.result.status) _ = self.info_page.update(.stored);
     if (self.job.open_status) {
         self.owesStatus(.served);
         self.info_effect = info_save.step(self.info_effect, .status_refreshed);

@@ -20,8 +20,8 @@ pub const Status = struct {
         command_started: struct { panel_open: bool, awaited: bool },
         /// A message was sent; `awaited` says a save waits for the page.
         message_sent: struct { awaited: bool },
-        /// A read stored a page into the one `taking` named.
-        stored: *const status_page.Session,
+        /// A read stored a page into the one `taking` names.
+        stored,
     };
 
     pub const Effect = enum { none, poll_now };
@@ -40,10 +40,7 @@ pub const Status = struct {
             .message_sent => |sent| if (!sent.awaited) {
                 self.owed = false;
             },
-            .stored => |written| {
-                std.debug.assert(written == &self.pages[0] or written == &self.pages[1]);
-                self.shown = @intFromBool(written == &self.pages[1]);
-            },
+            .stored => self.shown = self.taking().index,
         }
         return .none;
     }
@@ -72,6 +69,8 @@ test "whether the chat owes a status read, across asks, answers, commands and me
         .{ .name = "a command keeps an ask a save waits for", .steps = &.{ .ask, .{ .command_started = .{ .panel_open = false, .awaited = true } } }, .owed = true },
         .{ .name = "a message drops an ask nothing waits for, even with the panel open", .steps = &.{ .ask, .{ .message_sent = .{ .awaited = false } } }, .owed = false },
         .{ .name = "a message keeps an ask a save waits for", .steps = &.{ .ask, .{ .message_sent = .{ .awaited = true } } }, .owed = true },
+        .{ .name = "a command keeps an ask both an open panel and a save wait for", .steps = &.{ .ask, .{ .command_started = .{ .panel_open = true, .awaited = true } } }, .owed = true },
+        .{ .name = "a stored page leaves the ask owed", .steps = &.{ .ask, .stored }, .owed = true },
         .{ .name = "nothing owed stays unowed", .steps = &.{ .{ .command_started = .{ .panel_open = true, .awaited = true } }, .{ .message_sent = .{ .awaited = true } } }, .owed = false },
     };
     for (cases) |case| {
@@ -94,7 +93,7 @@ test "a read writes the page not on show, and the page it stored then shows" {
         if (before) |shown| try std.testing.expect(shown != taken.page);
         status_page.sample(taken.page);
         try taken.page.label.set(if (round % 2 == 0) "even" else "odd");
-        _ = status.update(.{ .stored = taken.page });
+        _ = status.update(.stored);
         try std.testing.expectEqual(taken.page, @constCast(status.page().?));
         try std.testing.expectEqualStrings(if (round % 2 == 0) "even" else "odd", status.page().?.label.slice());
     }
