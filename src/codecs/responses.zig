@@ -1240,7 +1240,13 @@ const UsageKey = enum { input_tokens, output_tokens, input_tokens_details };
 const ItemKey = enum { type, id, phase, name, call_id, arguments };
 
 fn subset(comptime T: type, key: Key) ?T {
-    return std.meta.stringToEnum(T, @tagName(key));
+    const table = comptime table: {
+        @setEvalBranchQuota(20_000);
+        var by_key: std.enums.EnumArray(Key, ?T) = undefined;
+        for (std.meta.tags(Key)) |tag| by_key.set(tag, std.meta.stringToEnum(T, @tagName(tag)));
+        break :table by_key;
+    };
+    return table.get(key);
 }
 
 const Named = struct {
