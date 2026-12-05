@@ -162,10 +162,11 @@ pub fn linkPrActor(b: *std.Build, core: *std.Build.Step.Compile, name: []const u
 }
 
 pub fn addSplitReleaseRui(b: *std.Build, target: std.Build.ResolvedTarget, transport: PinnedTransport) *std.Build.Step.Compile {
+    const fast_backend = target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
     const actors: ActorLink = .{
-        .cli = addActorObject(b, target, transport, .split_cli, false),
-        .separate_host = .{ .object = addActorObject(b, target, transport, .split_host, false), .transport = transport },
-        .fast_backend = false,
+        .cli = addActorObject(b, target, transport, .split_cli, fast_backend),
+        .separate_host = .{ .object = addActorObject(b, target, transport, .split_host, fast_backend), .transport = transport },
+        .fast_backend = fast_backend,
     };
     return actors.link(b, "rui", buildIdentity(b));
 }
@@ -409,10 +410,14 @@ pub fn addHttp1Root(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.
 pub fn addSettingsReader(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget) *std.Build.Module {
     const module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = .ReleaseSafe });
     configurePosix(b, module);
+    configureSettingsImports(b, module);
+    return module;
+}
+
+pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("url", addUrl(b));
     module.addImport("mysql_limits", addMysqlLimits(b));
     module.addImport("http1", addHttp1(b));
-    return module;
 }
 
 /// The MySQL credential bounds. A named module because the `mysql_connection` module roots at

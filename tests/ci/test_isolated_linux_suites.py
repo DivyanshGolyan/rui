@@ -18,6 +18,8 @@ from steps import failures
 @unittest.skipUnless(sys.platform == 'linux', 'requires Linux namespaces')
 class NamespaceInitTest(unittest.TestCase):
     def namespace(self, program):
+        if os.getuid() == 0:
+            self.skipTest('the gate runs as the ordinary runner UID; init refuses root')
         unshare = ['unshare', '--pid', '--fork', '--mount-proc', '--kill-child=TERM']
         invocations = [[*unshare, '--user', '--map-current-user']]
         if shutil.which('sudo'):

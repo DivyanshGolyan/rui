@@ -65,6 +65,10 @@ pub const Endpoint = struct {
     dialect: Codec,
     path: ?[]const u8 = null,
     web_search: bool,
+
+    pub fn requestPath(self: Endpoint) []const u8 {
+        return self.path orelse self.family.defaultPath();
+    }
 };
 
 pub const Match = union(enum) {
@@ -212,6 +216,11 @@ pub const Connection = struct {
         };
     }
 
+    pub fn onlyResponses(self: *const Connection) ?Endpoint {
+        if (self.formats.len != 1 or self.formats[0].family != .responses) return null;
+        return self.formats[0];
+    }
+
     /// Cleartext `http://` is allowed only for a keyless connection, and only to a loopback host.
     fn cleartext(self: *const Connection) endpoint_value.Cleartext {
         return switch (self.credential) {
@@ -294,11 +303,7 @@ pub const Refusal = struct {
 pub const HostField = *const fn (name: []const u8) bool;
 
 pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
-    if (urlProblem(c.base_url, c.cleartext())) |reason| return refusal(reason, "base_url");
-    if (std.meta.activeTag(c.credential) == .none) {
-        const parsed = url.parseUrl(c.base_url) catch return refusal(.invalid_url, "base_url");
-        if (!url.isLoopbackHost(parsed.host)) return refusal(.keyless_not_loopback, "credential");
-    }
+    if (baseProblem(c.base_url, c.cleartext())) |problem| return problem;
     const base = std.mem.trimEnd(u8, c.base_url, "/");
     switch (c.credential) {
         .oauth => |oauth| {
@@ -320,11 +325,8 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
         for (c.formats[0..index]) |earlier| {
             if (earlier.family == endpoint.family) return refusal(.duplicate_format, "formats");
         }
-        const path = endpoint.path orelse endpoint.family.defaultPath();
-        if (endpoint.path) |text| if (!validPath(text)) return refusal(.invalid_path, "path");
-        if (std.mem.endsWith(u8, base, "/v1") and (std.mem.eql(u8, path, "/v1") or std.mem.startsWith(u8, path, "/v1/"))) {
-            return refusal(.doubled_path_segment, "path");
-        }
+        const path = endpoint.requestPath();
+        if (pathProblem(base, path)) |reason| return refusal(reason, "path");
         var joined: [endpoint_value.max_endpoint_bytes]u8 = undefined;
         _ = joinUnder(&joined, c.base_url, path, c.cleartext()) catch return refusal(.invalid_url, "base_url");
     }
@@ -378,6 +380,21 @@ fn urlProblem(text: []const u8, cleartext: endpoint_value.Cleartext) ?Refusal.Re
     return null;
 }
 
+fn baseProblem(base: []const u8, cleartext: endpoint_value.Cleartext) ?Refusal {
+    if (urlProblem(base, cleartext)) |reason| return refusal(reason, "base_url");
+    if (cleartext == .loopback) {
+        const parsed = url.parseUrl(base) catch return refusal(.invalid_url, "base_url");
+        if (!url.isLoopbackHost(parsed.host)) return refusal(.keyless_not_loopback, "credential");
+    }
+    return null;
+}
+
+fn pathProblem(trimmed_base: []const u8, path: []const u8) ?Refusal.Reason {
+    if (!validPath(path)) return .invalid_path;
+    if (std.mem.endsWith(u8, trimmed_base, "/v1") and (std.mem.eql(u8, path, "/v1") or std.mem.startsWith(u8, path, "/v1/"))) return .doubled_path_segment;
+    return null;
+}
+
 fn validPath(text: []const u8) bool {
     if (text.len == 0 or text[0] != '/') return false;
     for (text) |byte| {
@@ -402,8 +419,15 @@ pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ Amb
     return .{
         .family = endpoint.family,
         .codec = endpoint.dialect,
-        .url = try joinUnder(buffer, c.base_url, endpoint.path orelse endpoint.family.defaultPath(), c.cleartext()),
+        .url = try joinUnder(buffer, c.base_url, endpoint.requestPath(), c.cleartext()),
     };
+}
+
+/// Preview the served Responses URL from draft fields without inspecting credentials or making a request.
+pub fn previewResponsesUrl(buffer: []u8, base: []const u8, path: []const u8, keyless: bool) ?[]const u8 {
+    const cleartext: endpoint_value.Cleartext = if (keyless) .loopback else .refused;
+    if (baseProblem(base, cleartext) != null or pathProblem(std.mem.trimEnd(u8, base, "/"), path) != null) return null;
+    return joinUnder(buffer, base, path, cleartext) catch null;
 }
 
 fn choose(c: *const Connection, model: ModelFacts) ?Endpoint {
@@ -1425,7 +1449,7 @@ pub const Connections = struct {
     pub fn unserved(self: *const Connections) ?Unserved {
         for (self.entries) |*entry| {
             const name = entry.value.name.slice();
-            if (entry.value.formats.len != 1 or entry.value.formats[0].family != .responses) return .{ .name = name, .field = "formats", .why = "this Rui version serves exactly one format, of the responses family" };
+            const responses = entry.value.onlyResponses() orelse return .{ .name = name, .field = "formats", .why = "this Rui version serves exactly one format, of the responses family" };
             if (entry.value.headers.len > max_extra_headers) return .{ .name = name, .field = "headers", .why = "this Rui version serves at most 4 extra headers" };
             for (entry.value.headers) |header| {
                 if (header.from == .claim) return .{ .name = name, .field = "headers", .why = "this Rui version serves only literal extra headers" };
@@ -1434,8 +1458,8 @@ pub const Connections = struct {
                 .key => |key| {
                     if (key.placement != .bearer) return .{ .name = name, .field = "credential", .why = "this Rui version sends a key only as a bearer token" };
                 },
-                .oauth => if (entry.value.formats[0].dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
-                .@"openai-device" => if (entry.value.formats[0].dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },
+                .oauth => if (responses.dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" },
+                .@"openai-device" => if (responses.dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" },
                 .none => {},
             }
         }

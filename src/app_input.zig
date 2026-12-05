@@ -187,6 +187,7 @@ pub const Input = union(enum) {
     colors,
     other,
     back_to_list,
+    focus_search,
     session_closed,
     focus_chat,
     focus_input,
@@ -303,6 +304,11 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             state.area = .list;
             return .{ .focus = .list, .redraw = true };
         },
+        .focus_search => {
+            if (state.layer != .main) return .{};
+            state.area = .list;
+            return .{ .focus = .list, .redraw = true };
+        },
         .session_closed => {
             state.area = .list;
             return if (state.layer == .main) .{ .focus = .main, .redraw = true } else .{};
@@ -367,6 +373,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         const page = facts.settings;
         const key = input.key;
         if (state.pasting) return if (page.takes_paste) .{} else .{ .route = .swallow };
+        if (key.named == .ctrl_c or key.named == .ctrl_d) return .{ .route = app_keys, .redraw = true };
         const closes = key.named == .escape or key.named == .ctrl_g;
         if (closes and page.reference_open) return .{ .page = .close_reference, .route = .swallow, .redraw = true };
         if (closes and page.choice_open) return .{ .page = .cancel_choice, .route = .swallow, .redraw = true };
@@ -648,6 +655,20 @@ pub fn sui4RootRouting() !void {
         try std.testing.expectEqual(expected.effects, step(&state, Case.facts(false, .plain, .enter), expected.input));
         try std.testing.expectEqual(Case.layer(expected.layer), state.layer);
         try std.testing.expectEqual(expected.pasting, state.pasting);
+    }
+}
+
+test "Settings gives exit keys to the app even while a form takes input" {
+    const input_to_paste = [_]bool{ false, true };
+    for ([_]keymap.Key{ .ctrl_c, .ctrl_d }) |exit_key| {
+        for (input_to_paste) |takes_paste| {
+            const facts: Facts = .{ .settings = .{ .takes_key = true, .takes_paste = takes_paste, .upgrade_takes_escape = true } };
+            const input: Input = .{ .key = .{ .named = exit_key } };
+            var state: State = .{ .layer = .settings, .pasting = true };
+            try std.testing.expectEqual(@as(Effects.Route, if (takes_paste) .pass else .swallow), step(&state, facts, input).route);
+            _ = step(&state, facts, .paste_end);
+            try std.testing.expectEqual(app_keys, step(&state, facts, input).route);
+        }
     }
 }
 
