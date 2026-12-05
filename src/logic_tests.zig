@@ -44,6 +44,7 @@ const cores = .{
     .{ "codex_credential_policy.zig", @import("codex_credential_policy.zig") },
     .{ "codex_token_wire.zig", @import("codex_token_wire.zig") },
     .{ "command_input.zig", @import("command_input.zig") },
+    .{ "command_queue.zig", @import("command_queue.zig") },
     .{ "command_reply.zig", @import("command_reply.zig") },
     .{ "command_spec.zig", @import("command_spec.zig") },
     .{ "command_value.zig", @import("command_value.zig") },
