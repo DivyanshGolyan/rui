@@ -1,4 +1,5 @@
 const std = @import("std");
+const first_line = @import("first_line.zig");
 const activity_facts = @import("activity_facts.zig");
 const model_catalog = @import("model_catalog.zig");
 const protocol = @import("protocol.zig");
@@ -1071,7 +1072,7 @@ pub const Current = struct {
             attempted_at: ?Id,
             background_at: Id,
             values: Count,
-            latest_value: ?struct { ordinal: Id, published_at: Id, text: Reference },
+            latest_value: ?struct { ordinal: Id, published_at: Id, text: Reference, line: JsonString(first_line.max_line_bytes) },
 
             pub fn jsonStringify(self: @This(), jw: anytype) !void {
                 try Current.writeObject(self, jw);
@@ -4390,7 +4391,7 @@ test "Current facts retain settings selected empty key and ten recent bindings" 
 
 const background_reference = "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @bitCast(@as([4][16]u8, @splat("0123456789abcdef".*)))) ++ "\"}";
 const background_presentation = "{\"line\":{\"before\":\"Run parser tests\",\"peer\":null,\"after\":null},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}";
-const background_latest = "{\"ordinal\":\"1\",\"published_at\":\"1792925450\",\"text\":" ++ background_reference ++ "}";
+const background_latest = "{\"ordinal\":\"1\",\"published_at\":\"1792925450\",\"text\":" ++ background_reference ++ ",\"line\":\"watching the release\"}";
 
 fn backgroundReport(comptime rows: []const u8) []const u8 {
     return "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[" ++ rows ++ "],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";

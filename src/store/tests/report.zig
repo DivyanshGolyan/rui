@@ -1383,7 +1383,7 @@ test "Current lists each unresolved background Action with its start, value coun
             const waiting = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
             try std.testing.expect(waiting != running.action_id);
 
-            const Expected = struct { action: u64, attempted: bool, values: u64, latest: ?[]const u8 };
+            const Expected = struct { action: u64, attempted: bool, values: u64, latest: ?[]const u8, line: []const u8 = "" };
             const check = struct {
                 fn report(s: *Store, dir: *std.testing.TmpDir, reference: []const u8, expected: []const Expected) !void {
                     const bytes = try shared_fixtures.testingSessionReportWithProfile(s, dir, reference, 1024 * 1024, .current);
@@ -1404,6 +1404,8 @@ test "Current lists each unresolved background Action with its start, value coun
                             try std.testing.expectEqual(want.values, try std.fmt.parseInt(u64, latest.object.get("ordinal").?.string, 10));
                             try std.testing.expect(try std.fmt.parseInt(u64, latest.object.get("published_at").?.string, 10) > 0);
                             try std.testing.expectEqual(text.len, try std.fmt.parseInt(u64, latest.object.get("text").?.object.get("bytes").?.string, 10));
+                            // The first line rides along, cut, so a list names the value without reading it.
+                            try std.testing.expectEqualStrings(want.line, latest.object.get("line").?.string);
                         } else try std.testing.expect(latest == .null);
                     }
                 }
@@ -1423,9 +1425,22 @@ test "Current lists each unresolved background Action with its start, value coun
             var input: ActionExecutionInput = undefined;
             try storage.readActionExecutionInput(.bash, running, &input);
             try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "one")) == .accepted);
-            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "second value")) == .accepted);
+            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "\r\n  second value\nmore detail")) == .accepted);
             try check.report(&storage, &tmp, session.slice(), &.{
-                .{ .action = running.action_id, .attempted = true, .values = 2, .latest = "second value" },
+                .{ .action = running.action_id, .attempted = true, .values = 2, .latest = "\r\n  second value\nmore detail", .line = "second value" },
+                .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
+            });
+
+            // A first line longer than the line bound is cut on a character with an ellipsis, past the bytes the Host reads.
+            const long_bytes: [2 * 700]u8 = @bitCast(@as([700][2]u8, @splat("é".*)));
+            const long: []const u8 = &long_bytes;
+            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "third", long)) == .accepted);
+            const first_line = @import("../../first_line.zig");
+            const shown = first_line.cut(first_line.max_line_bytes, long);
+            const cut = shown.slice();
+            try std.testing.expect(std.mem.endsWith(u8, cut, first_line.ellipsis) and std.unicode.utf8ValidateSlice(cut));
+            try check.report(&storage, &tmp, session.slice(), &.{
+                .{ .action = running.action_id, .attempted = true, .values = 3, .latest = long, .line = cut },
                 .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
             });
 

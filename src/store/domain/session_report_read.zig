@@ -3,6 +3,7 @@ const provider_route = @import("../../provider_route.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const session_id = @import("../../session_id.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
+const first_line = @import("../../first_line.zig");
 const built_in_tool = @import("../../built_in_tool.zig");
 const cli_value = @import("../../cli_value.zig");
 const content_string = @import("../../content_string.zig");
@@ -141,7 +142,7 @@ const recent_messages = rsql.Read(.{
 fn backgroundBranchSql(comptime index: []const u8) []const u8 {
     return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
-        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest " ++
+        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest,substr(@payload(value),1," ++ std.fmt.comptimePrint("{d}", .{latest_head_bytes}) ++ ") AS latest_head " ++
         "FROM action_operation a @index(" ++ index ++ ") " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
@@ -175,6 +176,7 @@ const background_actions = rsql.Read(.{
         latest_at: ?rsql.Positive,
         latest_length: ?u64,
         latest_digest: ?[32]u8,
+        latest_head: ?Bounded(latest_head_bytes),
     },
     .cardinality = .each,
 });
@@ -216,6 +218,8 @@ const unresolved_actions = rsql.Read(.{
 });
 
 const Description = Bounded(tool_presentation.max_description_bytes);
+/// The bytes of a published value read to find its first line: a line longer than this is cut anyway.
+const latest_head_bytes = 4 * first_line.max_line_bytes;
 
 const publications_sql = "WITH publications AS (SELECT operation.operation_id," ++
     "CASE WHEN count(*)=count(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") " ++
@@ -581,12 +585,14 @@ fn reportedTool(tool: []const u8, digest: *const [32]u8, server: ?[]const u8) Va
 }
 
 fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.Row {
+    const head = row.latest_head orelse Bounded(latest_head_bytes){};
     const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
     const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
     const latest: ?session_report.Background.Value = if (row.latest_ordinal) |ordinal| .{
         .ordinal = ordinal.get(),
         .published_at = (row.latest_at orelse return error.CorruptStore).get(),
         .text = .{ .length = row.latest_length orelse return error.CorruptStore, .digest = row.latest_digest orelse return error.CorruptStore },
+        .line = first_line.cut(first_line.max_line_bytes, first_line.firstTextLine(head.slice())),
     } else null;
     return .{
         .background_actions = .{
