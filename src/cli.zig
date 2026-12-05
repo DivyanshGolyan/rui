@@ -2123,6 +2123,9 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     const destination = try snapshot.destination(home, &fallback);
     entry.placement = null;
     entry.recovery = null;
+    entry.binding = null;
+    entry.launch = null;
+    entry.login_at = null;
     if (try host_start.invalidSavedSettings(init, destination.path)) |incident| {
         entry.recovery = .{ .incident = incident, .selection = snapshot };
         return;
@@ -2133,9 +2136,7 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     const remembered = if (paths) |*selected| snapshot.rememberedBinding(selected.store_identity.slice()) else null;
     entry.binding = remembered orelse try snapshot.resolve(&served);
     if (entry.binding == null) _ = try host_start.inspectConnection(init, destination.path);
-    entry.login_at = null;
     try entry.store.set(destination.path);
-    entry.launch = null;
     if (entry.binding) |binding| {
         entry.launch = .failed(.setup, error.HostLaunchFailed);
         var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
@@ -5996,8 +5997,8 @@ test "Host launch saved MySQL preflight needs no running Host or login" {
     try preflightNewSession(io, dir, true);
 }
 
-test "Host launch chosen usable bindings attach before startup document admission" {
-    const Document = enum { missing, standard, custom, malformed, insecure, unreadable };
+test "Host recovery gates New Session before launch for explicit and saved selections" {
+    const Document = enum { missing, standard, custom, malformed, insecure, unreadable, detached_invalid };
     const io = std.testing.io;
     const usable: provider_selection.Readinesses = .initFill(.configured);
     inline for ([_]protocol.Provider{ .codex, .chatgpt, .openai }) |provider| for ([_]bool{ false, true }) |saved_selector| for ([_]bool{ false, true }) |ready| for (std.enums.values(Document)) |document| {
@@ -6034,7 +6035,7 @@ test "Host launch chosen usable bindings attach before startup document admissio
             defer init.gpa.destroy(scratch);
             try codex_credentials.install(path, record, null, scratch);
         }
-        if (saved_selector) _ = try preferences.update(home, .{ .provider = .{ .set = @tagName(provider) }, .model = .{ .set = "saved-model" } }, &usable);
+        if (saved_selector) _ = try preferences.update(home, .{ .store = .{ .set = store }, .provider = .{ .set = @tagName(provider) }, .model = .{ .set = "saved-model" } }, &usable);
         switch (document) {
             .missing => {},
             .unreadable => try directory.createDir(io, "host.json", .fromMode(0o700)),
@@ -6046,36 +6047,44 @@ test "Host launch chosen usable bindings attach before startup document admissio
                 try file.writeStreamingAll(io, switch (document) {
                     .custom => "{\"providers\":{\"openai\":{\"endpoint\":\"https://custom.example/responses\"},\"codex\":{},\"chatgpt\":{}}}",
                     .malformed => "{",
+                    .detached_invalid => "{\"interface\":{\"lifetime\":\"stdin\"}}",
                     else => "{}",
                 });
             },
         }
-        var fixture: LaunchFixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
         const entry = try init.gpa.create(OverviewEntry);
         defer init.gpa.destroy(entry);
-        try prepareOverviewUsing(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider), .model = "explicit-model" }, entry, fixture.ops(), null);
-        try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
-        try std.testing.expectEqualStrings("explicit-model", entry.binding.?.model.slice());
-        const invalid = document == .malformed or document == .insecure or document == .unreadable;
-        const launch = &entry.launch.?;
-        if (!ready and invalid) {
-            try std.testing.expect(launch.outcome == .failed);
-            try std.testing.expectEqual(HostLaunchResult.Cause.Kind.child_refused, launch.outcome.failed.cause.kind);
-            try std.testing.expectEqual(error.HostStartupFailed, launch.outcome.failed.cause.err);
-            try std.testing.expectEqual(start_report.StartError.settings_invalid, launch.outcome.failed.detail.refusal.code);
-            try std.testing.expectEqualStrings(store, launch.outcome.failed.store.slice());
-            try std.testing.expectEqual(@as(usize, 0), fixture.launches);
-        } else {
-            try std.testing.expect(launch.outcome == .ready);
-            try std.testing.expectEqual(ready, launch.outcome.ready.adopted);
-            try std.testing.expectEqual(@as(usize, if (ready) 0 else 1), fixture.launches);
+        for ([_]?[]const u8{ "explicit-model", null }) |model| {
+            var fixture: LaunchFixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
+            const options: NewSessionOptions = .{ .store = if (saved_selector) null else store, .provider = if (saved_selector) null else @tagName(provider), .model = model };
+            try prepareOverviewUsing(init, options, entry, fixture.ops(), null);
+            switch (document) {
+                .malformed, .insecure, .unreadable, .detached_invalid => {
+                    const repair = entry.recovery.?;
+                    try std.testing.expectEqualStrings(store, repair.incident.directory.slice());
+                    try std.testing.expectEqual(start_report.StartError.settings_invalid, repair.incident.failure.code);
+                    try std.testing.expectEqual(document == .malformed or document == .detached_invalid, repair.incident.revision != null);
+                    try std.testing.expectEqualDeep(options.store, repair.selection.intent.store);
+                    try std.testing.expectEqualDeep(options.provider, repair.selection.intent.provider);
+                    try std.testing.expectEqualDeep(model, repair.selection.intent.model);
+                    try std.testing.expectEqualStrings(if (saved_selector) store else "", repair.selection.defaults.store.slice());
+                    try std.testing.expect(entry.binding == null and entry.launch == null and entry.placement == null);
+                    try std.testing.expectEqual(@as(usize, 0), fixture.observations);
+                    try std.testing.expectEqual(@as(usize, 0), fixture.launches);
+                    try std.testing.expectError(error.FileNotFound, directory.statFile(io, "rui.sqlite3", .{}));
+                },
+                .missing, .standard, .custom => {
+                    try std.testing.expect(entry.recovery == null);
+                    try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
+                    try std.testing.expectEqualStrings(model orelse if (saved_selector) "saved-model" else if (provider == .openai) "" else product_defaults.recommended_model, entry.binding.?.model.slice());
+                    const launch = &entry.launch.?;
+                    try std.testing.expect(launch.outcome == .ready);
+                    try std.testing.expectEqual(ready, launch.outcome.ready.adopted);
+                    try std.testing.expectEqual(@as(usize, if (ready) 0 else 1), fixture.launches);
+                    if (ready) try std.testing.expectEqual(@as(usize, 1), fixture.observations);
+                },
+            }
         }
-        if (ready) try std.testing.expectEqual(@as(usize, 1), fixture.observations);
-        fixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
-        try prepareOverviewUsing(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, fixture.ops(), null);
-        try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
-        try std.testing.expectEqualStrings(if (saved_selector) "saved-model" else if (provider == .openai and (ready or !invalid)) "" else product_defaults.recommended_model, entry.binding.?.model.slice());
-        try std.testing.expectEqual(ready or !invalid, entry.launch.?.outcome == .ready);
     };
 }
 

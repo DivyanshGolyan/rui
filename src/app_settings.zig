@@ -277,6 +277,9 @@ fn permissionMode(self: *const Self) protocol.PermissionMode {
 fn value(self: *const Self, row: Row) []const u8 {
     if (row == .keys or row == .memory or row == .connections) return "";
     if (row == .version) return self.version;
+    if (row == .sign_in) if (self.backend) |backend| {
+        if (backend.sign_in == null) return "Reopen Rui first";
+    };
     if (self.read_failed) return "unavailable";
     return switch (row) {
         .model => self.model(),
@@ -937,6 +940,7 @@ const Fixture = struct {
     /// What the saved document last answered, per connection moved.
     move_shown: ?connections_panel.Moved = null,
     restarts: usize = 0,
+    sign_in_opens: usize = 0,
     restart_shown: Restart = .{},
     requested_detail: ?DetailRequest = null,
     removed: ?struct { name: connection.Name, revision: host_settings.SavedRevision } = null,
@@ -948,7 +952,11 @@ const Fixture = struct {
     status: ?upgrade_status.Run = .{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 0 } }, .outcome = .unchanged } },
 
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .moved_of = movedOf, .restart_host = restartHost, .restart_of = restartOf, .seconds = seconds };
+        return .{ .context = self, .read = read, .save = saveEdit, .save_state = saveState, .upgrade = upgrade, .run = run, .caps = caps, .sign_in = openSignIn, .memory = memory, .connections = connections, .ask_connections = askConnections, .check_connection = checkConnection, .check_of = checkOf, .move_connection = moveConnection, .moved_of = movedOf, .restart_host = restartHost, .restart_of = restartOf, .seconds = seconds };
+    }
+    fn openSignIn(raw: *anyopaque, _: *vxfw.EventContext) !void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.sign_in_opens += 1;
     }
     fn requestDetail(raw: *anyopaque, request: DetailRequest) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1119,6 +1127,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     fixture.last_edit = null;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
+    try std.testing.expectEqual(@as(usize, 1), fixture.sign_in_opens);
     page.select(.version);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.upgrades);

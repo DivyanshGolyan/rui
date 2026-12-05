@@ -1476,7 +1476,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
-    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in and hooks.activate != null) .{ .sign_in = .{ .over = .main } } else .main } };
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
@@ -1661,7 +1661,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = if (self.hooks.activate != null) Callbacks.signIn else null, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -2818,7 +2818,7 @@ const Rig = struct {
         errdefer std.testing.allocator.destroy(rig.screen);
         try rig.screen.init(std.testing.io, &rig.environ, true);
         errdefer rig.screen.deinit();
-        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = undefined, .start_host = undefined }, ops, interrupted);
+        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = undefined, .activate = if (options.placement == null) activationUnexpected else null, .start_host = undefined }, ops, interrupted);
         rig.overview.caps = .{ .depth = .none };
         rig.overview.session_screen = rig.screen;
         rig.out = .init(std.testing.allocator);
@@ -2827,6 +2827,10 @@ const Rig = struct {
         rig.overview.state.read_instance = @splat(1);
         _ = try view.step(&rig.overview.state, .{ .layout = .{ .size = .{ .width = 80, .height = 24 } } });
         return rig;
+    }
+
+    fn activationUnexpected(_: std.process.Init, _: new_session_selection.Intent, _: ?*const @import("host_start.zig").Connection) anyerror!SignIn.Activation {
+        @panic("unexpected sign-in activation in Overview test");
     }
 
     fn scratch(_: std.process.Init) !std.Io.File {
@@ -7958,10 +7962,13 @@ test "Overview pinned New Session hover survives unchanged frames without select
         try std.testing.expect(!rig.overview.app_new_session.row.inner.hover.pointing);
     }
 }
-test "App settings Sign-in Enter and click use the Overview owner and return to settings" {
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |click| for ([_]bool{ false, true }) |busy| {
-        errdefer std.debug.print("settings sign-in width={d} click={} busy={}\n", .{ width, click, busy });
-        const rig = try openOverview();
+test "App settings Sign-in opens only with activation, for Enter and click" {
+    const Condition = enum { available, busy, pinned };
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |click| for (std.enums.values(Condition)) |condition| {
+        errdefer std.debug.print("settings sign-in width={d} click={} condition={s}\n", .{ width, click, @tagName(condition) });
+        var cancellation: client.Cancellation = .{};
+        const placement: platform.Paths = .{};
+        const rig = try Rig.open(.{ .placement = if (condition == .pinned) &placement else null, .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         var ctx = rig.context();
@@ -7969,10 +7976,9 @@ test "App settings Sign-in Enter and click use the Overview owner and return to 
         try overview.root.openSettings(&ctx);
         const page = &overview.root.settings_page;
         try std.testing.expect(page.backend.?.models != null);
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        _ = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
-        if (busy) overview.defaults_save = .pending;
+        var shown = try rig.shown(width, 24);
+        defer shown.deinit();
+        if (condition == .busy) overview.defaults_save = .pending;
         ctx.cmds.clearRetainingCapacity();
         if (click) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 3, .row = @intCast(page.panel.body.top + @as(u16, @backingInt(AppSettings.Row.sign_in))), .button = .left, .type = .press, .mods = .{} } });
@@ -7980,11 +7986,23 @@ test "App settings Sign-in Enter and click use the Overview owner and return to 
             page.select(.sign_in);
             try app_events.send(&ctx, "\r", overview.root.widget(), page.widget());
         }
-        try std.testing.expectEqual(!busy, overview.root.input.layer.signInOpen());
+        try std.testing.expectEqual(condition == .available, overview.root.input.layer.signInOpen());
         try std.testing.expect(overview.root.input.layer.settingsOpen());
         try std.testing.expect(!page.hasChoice());
-        if (busy) {
-            try std.testing.expectEqualStrings(" · settings busy", page.failures.get(.sign_in).?);
+        if (condition != .available) {
+            if (condition == .busy) {
+                try std.testing.expectEqualStrings(" · settings busy", page.failures.get(.sign_in).?);
+            } else {
+                try std.testing.expect(page.backend.?.sign_in == null);
+                const text = try shown.text();
+                var rows = std.mem.splitScalar(u8, text, '\n');
+                while (rows.next()) |row| {
+                    if (std.mem.indexOf(u8, row, "Sign-in") == null) continue;
+                    try std.testing.expect(std.mem.indexOf(u8, row, "Reopen Rui first") != null);
+                    break;
+                } else return error.TestExpectedEqual;
+                try std.testing.expect(overview.sign_in.task.thread == null);
+            }
             for (ctx.cmds.items) |command| try std.testing.expect(command != .request_focus);
             continue;
         }

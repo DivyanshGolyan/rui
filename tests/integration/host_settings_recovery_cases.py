@@ -86,6 +86,18 @@ def main():
             with terminal() as master:
                 broken(master)
                 composer(master, b"\x1b[B\r")
+                settings.write_text(json.dumps(drifted))
+                workspace_screen = panel_frame(master, lambda frame: "Settings" in frame and "What shall we work on?" in frame)
+                row, line = next((i, line) for i, line in enumerate(workspace_screen.splitlines(), 1) if "Settings" in line)
+                col = line.index("Settings") + 1
+                click = f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
+                hint = lambda frame: "Sign-in" in frame and "Reopen Rui first" in frame
+                panel_frame(master, hint, click)
+                panel_frame(master, hint, b"\x1b[B" * 4 + b"\r")
+                composer(master, b"\x1b")
+                assert not other.exists(), "Sign-in tried to activate a different Store"
+                assert sign_in.read_text() == "{}"
+                settings.write_bytes(proven)
             assert settings.read_bytes() == proven
             assert call("host", "status")["instance"] == ready["instance"]
 
