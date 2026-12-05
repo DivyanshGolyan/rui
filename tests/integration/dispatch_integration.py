@@ -2324,6 +2324,31 @@ def main(mode="all", correlation_case="all"):
         database.close()
         stop_endpoint(retry_endpoint, endpoints)
 
+        # A 429 pauses its connection for every chat on it: a second chat waits out the Retry-After
+        # without sending, so it spends no attempt.
+        paced_sse, _, _ = sse_answer("paced-response", "paced-reasoning", "paced-message-item", "paced answer")
+        paced_endpoint = SuccessEndpoint([ResponseSpec(b"rate limited", {"Retry-After": "2"}, 429), paced_sse, paced_sse])
+        paced_thread = threading.Thread(target=paced_endpoint.serve_forever, daemon=True)
+        endpoints[paced_endpoint] = paced_thread
+        paced_thread.start()
+        paced_store = state / "paced-store"
+        paced_host = start_host(paced_store, f"http://127.0.0.1:{paced_endpoint.server_port}/responses")
+        processes.append(paced_host)
+        limited_session = configure(state, paced_store, "limited-config", None, "gpt-6-sol")
+        waiting_session = configure(state, paced_store, "waiting-config", None, "gpt-6-sol")
+        message(state, paced_store, "limited-message", limited_session, "first in")
+        wait_for(lambda: len(paced_endpoint.requests) == 1, "the rate-limited request", timeout=8)
+        message(state, paced_store, "waiting-message", waiting_session, "second in")
+        limited_complete = wait_for(lambda: completed_observation(paced_store, "limited-message"), "limited chat answered", timeout=10)
+        waiting_complete = wait_for(lambda: completed_observation(paced_store, "waiting-message"), "waiting chat answered", timeout=10)
+        assert len(paced_endpoint.requests) == 3, len(paced_endpoint.requests)
+        assert min(paced_endpoint.request_times[1:]) - paced_endpoint.request_times[0] >= 1.9, paced_endpoint.request_times
+        assert limited_complete["binding"]["attempt"] == "2", limited_complete
+        assert waiting_complete["binding"]["attempt"] == "1", waiting_complete
+        stop_host(paced_host)
+        processes.remove(paced_host)
+        stop_endpoint(paced_endpoint, endpoints)
+
         dated_failure = ResponseSpec(
             b"123456789012345678", {}, 503,
             retry_date_seconds=4, chunk_delay=1,
