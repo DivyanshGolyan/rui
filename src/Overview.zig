@@ -2873,7 +2873,7 @@ const fake_operations: Operations = .{
                 row.reference.set(reference) catch unreachable;
                 row.workspace.set("/work") catch unreachable;
                 row.model.set("gpt-5.5") catch unreachable;
-                row.first_message = .{ .position = 1, .admission = 4, .admitted_at = since, .sender = null, .content = .{ .text = .{ .length = 27, .digest = @splat(0) } } };
+                row.first_message = .{ .position = 1, .admission = 4, .admitted_at = since, .sender = null, .content = .{ .value = .{ .text = .{ .length = 27, .digest = @splat(0) } } } };
                 row.peers.from_person_at = since;
                 row.pin_order = if (at < Seen.now.pinned) 7 else null;
             }
@@ -5437,7 +5437,7 @@ test "a wheel over the Archived list reports one viewport, after the draw that a
             _ = requests;
             _ = asked;
             const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
-            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } }, .first_prefix = null };
+            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
             var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
             var out = std.Io.Writer.fixed(&json);
             try wire.writeJson(&out);
@@ -5485,7 +5485,7 @@ test "overview Archived window effect runs one job and its reply becomes the win
             calls += 1;
             last = asked.cursor;
             const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5c) };
-            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } }, .first_prefix = null };
+            const wire: protocol.ArchivedRow.Fields = .{ .reference = "k7m2qx", .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 9, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 9 } } } } }, .first_prefix = null };
             var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
             var out = std.Io.Writer.fixed(&json);
             try wire.writeJson(&out);
@@ -5538,7 +5538,7 @@ test "overview archive effects preserve server filter, pending visibility, and r
             page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = 0 };
             if (Listing.archive_state != .archived) return null;
             page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = 1, .first = 42, .last = 42, .more_above = false, .more_below = false };
-            page.rows[0] = .{ .reference = .{ .value = protocol.Bounded(protocol.max_session_bytes).from("k7m2qx") catch unreachable }, .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 4, .admitted_at = 1, .sender = null, .content = .{ .text = .{ .length = 1, .digest = @splat(0x1) } } }, .first_prefix = null };
+            page.rows[0] = .{ .reference = .{ .value = protocol.Bounded(protocol.max_session_bytes).from("k7m2qx") catch unreachable }, .archive_seq = 42, .stopped_at = test_now_s, .label = null, .first = .{ .position = 3, .admission = 4, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(0x1) } } } }, .first_prefix = null };
             return null;
         }
     };
@@ -7593,7 +7593,7 @@ fn sidebarLateListing() !void {
     for ([_]bool{ false, true }) |unicode| for ([_][]const u8{ "", "one\ntwo\nthree" }) |draft| for ([_]bool{ false, true }) |panel| {
         overview.caps.unicode = unicode;
         try std.testing.expect(frontend.input.editors[frontend.input.active].set(draft, draft.len) == null);
-        frontend.info_open = panel;
+        frontend.panel.open = panel;
         for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| {
             var shown = try rig.shown(width, height);
             defer shown.deinit();
@@ -7625,7 +7625,7 @@ fn sidebarLateListing() !void {
             try std.testing.expectEqualStrings(draft, frontend.input.composition().bytes);
         };
     };
-    frontend.info_open = false;
+    frontend.panel.open = false;
     var focus_ctx = rig.context();
     defer focus_ctx.cmds.deinit(std.testing.allocator);
     try overview.root.focusChat(&focus_ctx);
@@ -7637,7 +7637,7 @@ fn sidebarLateListing() !void {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
         frontend.notice.update(.dismiss);
         frontend.submission.intent = null;
-        frontend.info_open = mode == .info;
+        frontend.panel.open = mode == .info;
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
             frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
@@ -7663,7 +7663,7 @@ fn sidebarLateListing() !void {
             try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Settings") != null);
         }
     };
-    frontend.info_open = false;
+    frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
         frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .decision = .allow_once } } else null;
         frontend.submission.state = .unconfirmed;
@@ -7682,7 +7682,7 @@ fn sidebarLateListing() !void {
         if (height >= 2) try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, height - 1).?.char.grapheme);
     };
     frontend.submission.intent = null;
-    frontend.info_open = false;
+    frontend.panel.open = false;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     _ = try overview.event(.{ .conversation = null });
@@ -8880,7 +8880,7 @@ const EmptySessionOwner = struct {
     fn firstMessageLine(_: *Self, _: client.Requests, reference: []const u8, position: u64, value: content_value.Value, buffer: []u8) !protocol_reply.ActivityPrefixReply {
         const row = canonical(reference);
         try std.testing.expectEqual(row.first_message.?.position, position);
-        try std.testing.expectEqualDeep(row.first_message.?.content, value);
+        try std.testing.expectEqualDeep(row.first_message.?.content.value, value);
         @memcpy(buffer[0..message.len], message);
         return .{ .line = buffer[0..message.len] };
     }
@@ -8943,7 +8943,7 @@ const EmptySessionOwner = struct {
         const chat = self.frontend();
         const row = canonical(chat.session);
         try std.testing.expect(chat.reader.thread == null);
-        const session = &chat.inspection.sessions[if (chat.inspection.status) |shown| ~shown else 0];
+        const session = chat.panel.status.taking().page;
         @import("status_page.zig").sample(session);
         session.revision = row.revision;
         try session.session.set(row.reference.slice());
@@ -9404,7 +9404,7 @@ test "historical empty Session promotes the same row only after a canonical firs
     try std.testing.expect(fixture.rig.overview.state.rows.items[0].first == null);
     try fixture.expectSelectedName(reference, "New chat");
     const row = EmptySessionOwner.canonical(&reference);
-    row.first_message = .{ .position = 2, .admission = 37, .admitted_at = test_now_s, .sender = null, .content = .{ .text = .{ .length = EmptySessionOwner.message.len, .digest = protocol.contentDigest(EmptySessionOwner.message) } } };
+    row.first_message = .{ .position = 2, .admission = 37, .admitted_at = test_now_s, .sender = null, .content = .{ .value = .{ .text = .{ .length = EmptySessionOwner.message.len, .digest = protocol.contentDigest(EmptySessionOwner.message) } } } };
     row.end = 2;
     row.revision += 1;
     row.peers.from_person_at = test_now_s;
@@ -9679,7 +9679,7 @@ test "App list selection consumes the core projection through arrivals covered S
 
     const second = try fixture.resumeHistoricalEmpty();
     for (EmptySessionOwner.rows[0..EmptySessionOwner.count]) |*row| {
-        row.first_message = .{ .position = 1, .admission = 37, .admitted_at = test_now_s, .sender = null, .content = .{ .text = .{ .length = EmptySessionOwner.message.len, .digest = protocol.contentDigest(EmptySessionOwner.message) } } };
+        row.first_message = .{ .position = 1, .admission = 37, .admitted_at = test_now_s, .sender = null, .content = .{ .value = .{ .text = .{ .length = EmptySessionOwner.message.len, .digest = protocol.contentDigest(EmptySessionOwner.message) } } } };
         row.end = 1;
         row.revision += 1;
         row.peers.from_person_at = test_now_s;
@@ -10292,7 +10292,7 @@ test "wide launch waits for listing and opens the newest empty Session without c
                 row.model.set("gpt-5.5") catch unreachable;
             }
             page.rows[2].archive_state = .archived;
-            for (page.rows[3..5]) |*row| row.first_message = .{ .position = 1, .admission = 4, .admitted_at = test_now_s, .sender = null, .content = .{ .text = .{ .length = 1, .digest = @splat(0) } } };
+            for (page.rows[3..5]) |*row| row.first_message = .{ .position = 1, .admission = 4, .admitted_at = test_now_s, .sender = null, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(0) } } } };
             return null;
         }
     };
@@ -10710,7 +10710,7 @@ fn archivedLaterWindowCase() !void {
             try r.model.set("gpt-5.5");
             r.end = 1;
             const admission: u64 = if (target_row) 4 else @as(u64, reference[0]) + 100;
-            r.first_message = .{ .position = 1, .admission = admission, .admitted_at = test_now_s, .sender = null, .content = .{ .text = .{ .length = 7, .digest = @splat(0) } } };
+            r.first_message = .{ .position = 1, .admission = admission, .admitted_at = test_now_s, .sender = null, .content = .{ .value = .{ .text = .{ .length = 7, .digest = @splat(0) } } } };
             r.peers.from_person_at = test_now_s;
         }
 
@@ -10739,7 +10739,7 @@ fn archivedLaterWindowCase() !void {
 
         fn window(_: *Self, _: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
             try std.testing.expect(asked.cursor == .head);
-            const wire: protocol.ArchivedRow.Fields = .{ .reference = &target, .archive_seq = 42, .stopped_at = test_now_s, .label = "Archive target", .first = .{ .position = 1, .admission = 4, .admitted_at = 1, .sender = null, .content = .{ .text = .{ .length = 7, .digest = @splat(0) } } }, .first_prefix = "A" };
+            const wire: protocol.ArchivedRow.Fields = .{ .reference = &target, .archive_seq = 42, .stopped_at = test_now_s, .label = "Archive target", .first = .{ .position = 1, .admission = 4, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .text = .{ .length = 7, .digest = @splat(0) } } } }, .first_prefix = "A" };
             var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
             var out = std.Io.Writer.fixed(&json);
             try wire.writeJson(&out);
@@ -10823,7 +10823,7 @@ fn archivedLaterRestoreCase() !void {
             try r.model.set("gpt-5.5");
             r.end = 1;
             const admission: u64 = if (std.mem.eql(u8, reference, &target)) 200 else @as(u64, @intCast(index)) + 100;
-            r.first_message = .{ .position = 1, .admission = admission, .admitted_at = test_now_s, .sender = null, .content = .{ .text = .{ .length = 7, .digest = @splat(0) } } };
+            r.first_message = .{ .position = 1, .admission = admission, .admitted_at = test_now_s, .sender = null, .content = .{ .value = .{ .text = .{ .length = 7, .digest = @splat(0) } } } };
             r.peers.from_person_at = test_now_s;
         }
 
@@ -10848,7 +10848,7 @@ fn archivedLaterRestoreCase() !void {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             for ([_][]const u8{ &target, &other }, [_]u64{ 42, 41 }, 0..) |ref, seq, i| {
-                const wire: protocol.ArchivedRow.Fields = .{ .reference = ref, .archive_seq = seq, .stopped_at = test_now_s, .label = null, .first = .{ .position = 1, .admission = if (i == 0) 200 else 500, .admitted_at = 1, .sender = null, .content = .{ .text = .{ .length = 7, .digest = @splat(0) } } }, .first_prefix = "A" };
+                const wire: protocol.ArchivedRow.Fields = .{ .reference = ref, .archive_seq = seq, .stopped_at = test_now_s, .label = null, .first = .{ .position = 1, .admission = if (i == 0) 200 else 500, .admitted_at = 1, .sender = null, .content = .{ .value = .{ .text = .{ .length = 7, .digest = @splat(0) } } } }, .first_prefix = "A" };
                 var json: [protocol.ArchivedRow.Fields.max_json_bytes]u8 = undefined;
                 var out = std.Io.Writer.fixed(&json);
                 try wire.writeJson(&out);

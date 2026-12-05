@@ -152,8 +152,8 @@ test "Session settings Current report and typed Settings round trip every settin
     try std.testing.expectEqualStrings("low", @tagName(current.reasoning_effort.?.value));
     try std.testing.expectEqualStrings("low", @tagName(current.reasoning_effort_override.?.value));
     try std.testing.expectEqualStrings("Every setting", current.label.?.slice());
-    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(protocol.contentDigest("Every setting instructions."), .lower), &std.fmt.bytesToHex(current.instructions.value.text.digest, .lower));
-    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(protocol.contentDigest("{}"), .lower), &std.fmt.bytesToHex(current.output_schema.?.value.text.digest, .lower));
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(protocol.contentDigest("Every setting instructions."), .lower), &std.fmt.bytesToHex(current.instructions.value.value.text.digest, .lower));
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(protocol.contentDigest("{}"), .lower), &std.fmt.bytesToHex(current.output_schema.?.value.value.text.digest, .lower));
 }
 
 const PromotedApproval = struct {

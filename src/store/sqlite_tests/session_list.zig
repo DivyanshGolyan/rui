@@ -349,9 +349,8 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         const second = try configureTestSession(&storage, "render-order-second");
         try submitTestMessage(&storage, &tmp, "render-order-input", "render-order-message", second.slice(), "q");
         _ = (try storage.admitNextModelAttempt(.{})).?;
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{second.slice()});
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+        // A deleted first Message reads as unavailable (#2371); private content stays a corrupt row.
+        try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{second.slice()});
         var used = std.atomic.Value(u64).init(0);
         if (!armed) {
             try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 4));
@@ -365,18 +364,16 @@ test "a list page whose settings read fails reports SessionReadFailed before any
     }
 }
 
-test "a list row whose first Message is missing is CorruptStore" {
+test "a list row whose first Message's content is private is CorruptStore" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const session = try configureTestSession(&storage, "missing-first-config");
-    try submitTestMessage(&storage, &tmp, "missing-first-input", "missing-first-message", session.slice(), "q");
+    const session = try configureTestSession(&storage, "private-first-config");
+    try submitTestMessage(&storage, &tmp, "private-first-input", "private-first-message", session.slice(), "q");
     _ = (try storage.admitNextModelAttempt(.{})).?;
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{session.slice()});
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{session.slice()});
     var used = std.atomic.Value(u64).init(0);
     try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 5));
 }

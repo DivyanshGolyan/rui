@@ -967,8 +967,8 @@ pub const Current = struct {
         loaded_tools: ReportTools,
         app_tools: ReportTools,
         permission_mode: JsonEnum(enum { ask, bypass }),
-        instructions: Reference,
-        output_schema: ?Reference,
+        instructions: JsonAvailableContent,
+        output_schema: ?JsonAvailableContent,
         compaction_trigger: ?Id,
         context_estimate: OmittableJson(?Count) = .{},
         output_reservation: Count,
@@ -989,7 +989,7 @@ pub const Current = struct {
         operation: ?Id,
         first_action: ?Id,
         actions: JsonWorkActions,
-        latest_outcome: ?struct { code: JsonString(protocol.max_code_bytes), content: ?Reference },
+        latest_outcome: ?struct { code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent },
 
         pub fn jsonStringify(self: Work, jw: anytype) !void {
             try writeObject(self, jw);
@@ -1243,7 +1243,7 @@ pub const Current = struct {
             (if (settings.parent) |parent| !protocol.validSessionId(parent.slice()) or parent.eql(session) else false) or
             (if (settings.label) |label| !protocol.validLabel(label.slice()) else false) or
             (if (settings.context_estimate.value) |estimate| estimate != null and settings.compaction_trigger == null else false) or
-            settings.instructions.value != .text or (if (settings.output_schema) |schema| schema.value != .text else false) or
+            !settings.instructions.isText() or (if (settings.output_schema) |schema| !schema.isText() else false) or
             execution.status.value != .partial or execution.reason.value != null or execution.dispatch_fenced.value == null or
             execution.custody_occupied.value == null or execution.scratch_used_bytes.value == null or execution.unavailable.value == null) return error.InvalidObservation;
         const work = wire.work.value orelse return error.InvalidObservation;
@@ -1251,7 +1251,7 @@ pub const Current = struct {
         const peers = wire.peers.value orelse return error.InvalidObservation;
         if ((work.turn == null) != (work.operation == null) or (work.latest_outcome != null and work.turn == null)) return error.InvalidObservation;
         if (work.latest_outcome) |outcome| {
-            if (outcome.code.slice().len == 0 or (if (outcome.content) |content| content.value != .text else false)) return error.InvalidObservation;
+            if (outcome.code.slice().len == 0 or (if (outcome.content) |content| !content.isText() else false)) return error.InvalidObservation;
         }
         const recent = wire.recent_messages.value orelse return error.InvalidObservation;
         const actions = wire.actions.value orelse return error.InvalidObservation;
@@ -2086,7 +2086,7 @@ pub const JsonFirstMessage = struct {
     value: protocol.FirstMessage,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        const Wire = struct { position: JsonString(20), admission: JsonString(20), admitted_at: JsonString(20), sender: ?JsonPeer, content: JsonContentValue };
+        const Wire = struct { position: JsonString(20), admission: JsonString(20), admitted_at: JsonString(20), sender: ?JsonPeer, content: JsonAvailableContent };
         const wire = try std.json.innerParse(Wire, allocator, source, options);
         return .{ .value = .{
             .position = ActivityPage.id(wire.position, false) catch return error.InvalidCharacter,
@@ -2154,6 +2154,21 @@ pub const JsonAvailableContent = struct {
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const wire = try mutation_answer.AvailableWire.jsonParse(allocator, source, options);
         return .{ .value = try wire.available(protocol.max_sqlite_content_bytes) };
+    }
+
+    /// Text content, or content that was deleted and so has no form.
+    pub fn isText(self: JsonAvailableContent) bool {
+        return switch (self.value) {
+            .value => |value| value == .text,
+            .unavailable => true,
+        };
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        var buffer: [protocol.AvailableContentJson.max_json_bytes]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        (protocol.AvailableContentJson{ .value = self.value }).writeJson(&out) catch unreachable;
+        try jw.print("{s}", .{out.buffered()});
     }
 };
 
@@ -3683,7 +3698,7 @@ fn listValidationCase2() !void {
     try maximal.workspace.set(&workspace);
     try maximal.model.set(&model);
     try maximal.label.?.set(&text);
-    maximal.first_message = .{ .position = largest, .admission = largest, .admitted_at = largest, .sender = .{ .session = .{} }, .content = .{ .parts = .{ .identity = .{ .length = protocol.max_sqlite_content_bytes, .digest = @splat(0xff) }, .owner = .{ .message = largest } } } };
+    maximal.first_message = .{ .position = largest, .admission = largest, .admitted_at = largest, .sender = .{ .session = .{} }, .content = .{ .value = .{ .parts = .{ .identity = .{ .length = protocol.max_sqlite_content_bytes, .digest = @splat(0xff) }, .owner = .{ .message = largest } } } } };
     try maximal.first_message.?.sender.?.session.set("zzzzzz");
     const call_text = @as([protocol.max_tool_description_bytes]u8, @splat(1));
     var description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
@@ -4161,6 +4176,37 @@ test "Current excludes conditional replies and requires explicit full null token
     }
 }
 
+test "Current reads deleted instructions, output schema and answer as unavailable and still refuses parts" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "current", .{ .read = true });
+    defer file.close(io);
+    const unavailable = "{\"type\":\"unavailable\"}";
+    const session = "{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ unavailable ++ ",\"output_schema\":" ++ unavailable ++ ",\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"}";
+    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":" ++ session ++ ",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"finished\",\"since\":\"1\"},\"turn\":\"1\",\"operation\":\"1\",\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":{\"code\":\"completed\",\"content\":" ++ unavailable ++ "}},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+    try file.writePositionalAll(io, report, 0);
+    const reply = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } });
+    try std.testing.expect(reply.current.settings.instructions.value == .unavailable);
+    try std.testing.expect(reply.current.settings.output_schema.?.value == .unavailable);
+    try std.testing.expect(reply.current.work.latest_outcome.?.content.?.value == .unavailable);
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try reply.current.writeJson(io, file, &writer);
+    for ([_][]const u8{ "\"instructions\":" ++ unavailable, "\"output_schema\":" ++ unavailable, "\"content\":" ++ unavailable }) |written| {
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), written) != null);
+    }
+    // These fields hold text: parts content stays refused wherever deleted content is allowed.
+    const parts = "{\"type\":\"parts\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\",\"owner\":{\"message\":\"1\"}}";
+    inline for (.{ "\"instructions\":", "\"output_schema\":", "\"content\":" }) |field| {
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, report, field ++ unavailable, field ++ parts);
+        defer std.testing.allocator.free(changed);
+        try std.testing.expect(!std.mem.eql(u8, report, changed));
+        try file.writePositionalAll(io, changed, 0);
+        try std.testing.expectError(error.InvalidObservation, CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = changed.len } }));
+    }
+}
+
 test "Current settings preserve decimal token heuristics in projections" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4315,7 +4361,7 @@ test "Current facts retain settings selected empty key and ten recent bindings" 
     try std.testing.expectEqualStrings("exact\x01model", facts.settings.model.slice());
     try std.testing.expectEqualStrings("p33rs1", facts.settings.parent.?.slice());
     try std.testing.expectEqual(@as(u64, 17), facts.settings.revision.value);
-    try std.testing.expectEqual(@as(u64, 7), facts.settings.instructions.value.text.length);
+    try std.testing.expectEqual(@as(u64, 7), facts.settings.instructions.value.value.text.length);
     try std.testing.expect(facts.settings.reasoning_effort == null and facts.settings.reasoning_effort_override == null and facts.selected_message != null);
     try std.testing.expectEqualStrings("", facts.selected_message.?.slice());
     try std.testing.expectEqual(@as(u64, 91), facts.work.operation.?.value);
@@ -4873,7 +4919,14 @@ test "WIR-4 available content reads back as a content value or as unavailable, a
         var out = std.Io.Writer.fixed(&buffer);
         try (protocol.AvailableContentJson{ .value = value }).writeJson(&out);
         if (value == .unavailable) try std.testing.expectEqualStrings("{\"type\":\"unavailable\"}", out.buffered());
-        try std.testing.expectEqualDeep(value, (try std.json.parseFromSliceLeaky(JsonAvailableContent, arena.allocator(), out.buffered(), .{})).value);
+        const decoded = try std.json.parseFromSliceLeaky(JsonAvailableContent, arena.allocator(), out.buffered(), .{});
+        try std.testing.expectEqualDeep(value, decoded.value);
+        try std.testing.expectEqual(value == .unavailable or value.value == .text, decoded.isText());
+        var again: [protocol.AvailableContentJson.max_json_bytes]u8 = undefined;
+        var again_out = std.Io.Writer.fixed(&again);
+        var stringify: std.json.Stringify = .{ .writer = &again_out };
+        try stringify.write(decoded);
+        try std.testing.expectEqualStrings(out.buffered(), again_out.buffered());
     }
     const head = "\"bytes\":\"7\",\"sha256\":\"" ++ digest ++ "\"";
     for ([_][]const u8{
@@ -5044,8 +5097,9 @@ test "Archived window wire: a slim row reads back with its first Message and raw
     const digest: [32]u8 = @splat(0x5a);
     const identity: content_value.Reference = .{ .length = 7, .digest = digest };
     const cases = [_]struct { label: ?[]const u8, first: ?protocol.FirstMessage, prefix: ?[]const u8 }{
-        .{ .label = "Review", .first = .{ .position = 1, .admission = 2, .admitted_at = 30, .sender = null, .content = .{ .text = identity } }, .prefix = "hello\n  and more" },
-        .{ .label = null, .first = .{ .position = 9, .admission = 8, .admitted_at = 31, .sender = .{ .session = protocol.Bounded(protocol.max_session_bytes).from("p3q4r5") catch unreachable }, .content = .{ .parts = .{ .identity = identity, .owner = .{ .message = 8 } } } }, .prefix = null },
+        .{ .label = "Review", .first = .{ .position = 1, .admission = 2, .admitted_at = 30, .sender = null, .content = .{ .value = .{ .text = identity } } }, .prefix = "hello\n  and more" },
+        .{ .label = null, .first = .{ .position = 9, .admission = 8, .admitted_at = 31, .sender = .{ .session = protocol.Bounded(protocol.max_session_bytes).from("p3q4r5") catch unreachable }, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 8 } } } } }, .prefix = null },
+        .{ .label = null, .first = .{ .position = 4, .admission = 3, .admitted_at = 32, .sender = null, .content = .unavailable }, .prefix = null },
         .{ .label = null, .first = null, .prefix = null },
     };
     for (cases) |case| {
