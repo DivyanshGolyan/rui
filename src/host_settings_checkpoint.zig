@@ -26,11 +26,19 @@ pub const Pending = struct {
     document: ?[]u8 = null,
 
     pub fn begin(io: std.Io, gpa: std.mem.Allocator, directory: []const u8) !Pending {
-        const path = try std.fs.path.join(gpa, &.{ directory, filename });
-        errdefer gpa.free(path);
         const buffer = try gpa.alloc(u8, max_bytes + 1);
         defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
-        return .{ .path = path, .previous = revision(try private_file.read(io, path, buffer)) };
+        return observe(io, gpa, directory, buffer, null);
+    }
+
+    /// Recovery derives placement and the publication comparison from the
+    /// same private read. An invalid record can be superseded, not trusted.
+    pub fn observe(io: std.Io, gpa: std.mem.Allocator, directory: []const u8, buffer: []u8, applied: ?*?Read) !Pending {
+        const path = try std.fs.path.join(gpa, &.{ directory, filename });
+        errdefer gpa.free(path);
+        const bytes = try private_file.read(io, path, buffer);
+        if (applied) |out| out.* = if (bytes) |record| Read.fromBytes(record, directory) catch null else null;
+        return .{ .path = path, .previous = revision(bytes) };
     }
 
     pub fn deinit(self: *Pending, gpa: std.mem.Allocator) void {

@@ -51,9 +51,9 @@ def main():
                 stop_process(process, timeout=5)
                 close_pty(master)
 
-        def broken(master):
+        def broken(master, expected_store=data):
             panel_frame(master, lambda frame: "Rui couldn’t start" in frame and "Restore last working settings" in frame
-                        and str(data) in frame and str(interface / "rui.sock") in frame)
+                        and str(expected_store) in frame and str(interface / "rui.sock") in frame)
 
         def composer(master, key):
             panel_frame(master, lambda frame: "What shall we work on?" in frame and "recovery-model" in frame, key)
@@ -63,7 +63,8 @@ def main():
         ready = call("host", "start")
         try:
             assert ready["store"] == str(data), ready
-            assert (directory / "host.applied").is_file()
+            checkpoint = directory / "host.applied"
+            loaded_checkpoint = checkpoint.read_bytes()
             prior = call("session", "configure", "--connection", "alpha", "--model", "history-model")["answer"]["session"]
             settings.write_bytes(malformed)
             with terminal() as master:
@@ -106,6 +107,7 @@ def main():
             assert call("host", "status")["instance"] == ready["instance"]
             assert call("session", "inspect", "--session", prior)["session"]["model"] == "history-model"
             assert not (directory / "rui.sqlite3").exists(), "the settings folder became a Store"
+            assert checkpoint.read_bytes() == loaded_checkpoint, "attaching to the running Host advanced its checkpoint"
             print("Recovery Retry, Restore and Reset kept the exact Host, history and sign-in")
         finally:
             settings.write_bytes(proven)
@@ -114,8 +116,11 @@ def main():
         unknown, new_store = root / "unknown-host", root / "selected-new-store"
         unknown.mkdir(mode=0o700)
         unknown_settings = unknown / "host.json"
-        unknown_settings.write_bytes(malformed)
+        detached_invalid = json.dumps({**document, "interface": {**document["interface"], "lifetime": "stdin"}}).encode()
+        unknown_settings.write_bytes(detached_invalid)
         unknown_settings.chmod(0o600)
+        cleanup_settings = detached_invalid
+        checkpoint = unknown / "host.applied"
         try:
             with terminal(unknown) as master:
                 def no_restore(frame):
@@ -125,20 +130,54 @@ def main():
                 panel_frame(master, lambda frame: "Choose a Store location" in frame
                             and "Choose a new Store location" in frame, b"\x1b[B\r")
                 panel_frame(master, no_restore, b"\r")
-                assert unknown_settings.read_bytes() == malformed
+                assert unknown_settings.read_bytes() == detached_invalid
                 assert not list(unknown.glob("host.json.invalid-*"))
                 assert not (unknown / "rui.sqlite3").exists()
                 repaired = {**document, "store": {"sqlite": {"dir": str(new_store)}}}
-                unknown_settings.write_text(json.dumps(repaired))
+                cleanup_settings = json.dumps(repaired).encode()
+                unknown_settings.write_bytes(cleanup_settings)
                 panel_frame(master, lambda frame: "Confirm Store location" in frame and "Create a new Store here" in frame
                             and str(new_store) in frame and str(interface / "rui.sock") in frame, b"\r")
-                assert not new_store.exists() and not (interface / "rui.sock").exists()
+                assert not new_store.exists() and not (interface / "rui.sock").exists() and not checkpoint.exists()
                 composer(master, b"\x1b[B\r")
                 assert call("host", "status", at=unknown)["store"] == str(new_store)
                 assert (new_store / "rui.sqlite3").is_file() and not (unknown / "rui.sqlite3").exists()
-            print("Cold recovery created only the explicitly confirmed Store")
+            first_checkpoint = checkpoint.read_bytes()
+            assert checkpoint.stat().st_mode & 0o777 == 0o600
+            prior = call("session", "configure", "--connection", "alpha", "--model", "cold-history", at=unknown)["answer"]["session"]
+            assert call("host", "pause", at=unknown)["retirement"] == "confirmed"
+
+            moved_store = root / "moved-store"
+            unknown_settings.write_bytes(malformed)
+            with terminal(unknown) as master:
+                broken(master, new_store)
+                cleanup_settings = json.dumps({**document, "store": {"sqlite": {"dir": str(moved_store)}}}, indent=2).encode()
+                unknown_settings.write_bytes(cleanup_settings)
+                panel_frame(master, lambda frame: "Confirm Store location" in frame and "Create a new Store here" in frame
+                            and str(moved_store) in frame and str(interface / "rui.sock") in frame, b"\r")
+                assert not moved_store.exists() and checkpoint.read_bytes() == first_checkpoint
+                composer(master, b"\x1b[B\r")
+            moved = call("host", "status", at=unknown)
+            assert moved["store"] == str(moved_store)
+            assert (moved_store / "rui.sqlite3").is_file()
+            moved_checkpoint = checkpoint.read_bytes()
+            assert moved_checkpoint != first_checkpoint
+            unknown_settings.write_bytes(malformed)
+            with terminal(unknown) as master:
+                broken(master, moved_store)
+                composer(master, b"\x1b[B\r")
+            assert unknown_settings.read_bytes() == cleanup_settings, "Restore did not use the exact moved-Store document"
+            assert checkpoint.read_bytes() == moved_checkpoint
+            assert call("host", "status", at=unknown)["instance"] == moved["instance"]
+            assert call("host", "pause", at=unknown)["retirement"] == "confirmed"
+            cleanup_settings = json.dumps(repaired).encode()
+            unknown_settings.write_bytes(cleanup_settings)
+            assert call("host", "start", at=unknown)["store"] == str(new_store)
+            assert call("session", "inspect", "--session", prior, at=unknown)["session"]["model"] == "cold-history"
+            print("Cold recovery created only confirmed Stores and restored the latest proven settings after a move")
         finally:
             if (interface / "rui.sock").is_socket():
+                unknown_settings.write_bytes(cleanup_settings)
                 assert call("host", "pause", at=unknown)["retirement"] == "confirmed"
 
 

@@ -2883,7 +2883,7 @@ pub fn invalidSavedSettings(init: std.process.Init, selected: []const u8) !?Inva
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, selected, &canonical);
     var incident: InvalidSavedSettings = .{ .directory = .{}, .failure = undefined, .revision = null };
-    _ = readSourcesAt(init, directory, .{ .dir = directory }, settings, &incident.failure, .{ .revision = &incident.revision }) catch |err| {
+    _ = readStartAt(init, directory, .{ .dir = directory }, settings, &incident.failure, .{ .revision = &incident.revision }) catch |err| {
         if (err != error.SettingsInvalid) return err;
         try incident.directory.set(directory);
         return incident;
@@ -3126,10 +3126,12 @@ pub const RecoveryCandidate = struct {
     frame: settings_handoff.Owned,
     paths: platform.Paths,
     previously_applied: bool,
+    pending: ?checkpoint.Pending,
     target: ?RecoveryTarget = null,
 
     pub fn deinit(self: *RecoveryCandidate, gpa: std.mem.Allocator) void {
         self.frame.deinit(gpa);
+        if (self.pending) |*pending| pending.deinit(gpa);
         self.* = undefined;
     }
 };
@@ -3148,10 +3150,20 @@ pub fn checkRecoveryRetry(init: std.process.Init, incident: *const InvalidSavedS
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const directory = try platform.canonicalStoreDestination(init.io, incident.directory.slice(), &canonical);
     if (!std.mem.eql(u8, directory, incident.directory.slice())) return error.StoreIdentityMismatch;
+    const buffer = try init.gpa.alloc(u8, checkpoint.max_bytes + 1);
+    defer secret_value.wipeAndFree(init.gpa, buffer, .of(u8), @returnAddress());
+    var applied: ?checkpoint.Read = null;
+    // An unreadable recovery record cannot establish placement or be
+    // compared before publication. The candidate can still be shown for an
+    // explicit placement choice.
+    var pending = checkpoint.Pending.observe(init.io, init.gpa, directory, buffer, &applied) catch |err| unavailable: {
+        if (err == error.OutOfMemory) return err;
+        break :unavailable null;
+    };
+    defer if (pending) |*capture| capture.deinit(init.gpa);
+    const source = if (pending) |*capture| &capture.document else null;
     var current: InvalidSavedSettings = .{ .directory = incident.directory, .failure = undefined, .revision = null };
-    var source: ?[]u8 = null;
-    defer if (source) |bytes| secret_value.wipeAndFree(init.gpa, bytes, .of(u8), @returnAddress());
-    const intent = readStartAt(init, directory, .{ .dir = directory }, settings, &current.failure, .{ .source = &source, .revision = &current.revision }) catch |err| {
+    const intent = readStartAt(init, directory, .{ .dir = directory }, settings, &current.failure, .{ .source = source, .revision = &current.revision }) catch |err| {
         if (err != error.SettingsInvalid) return err;
         return .{ .invalid = current };
     };
@@ -3159,21 +3171,15 @@ pub fn checkRecoveryRetry(init: std.process.Init, incident: *const InvalidSavedS
     try paths.host_directory.set(directory);
     var frame = try settings_handoff.freeze(init.gpa, directory, settings, intent, &current.failure);
     errdefer frame.deinit(init.gpa);
-    const buffer = try init.gpa.alloc(u8, checkpoint.max_bytes + 1);
-    defer secret_value.wipeAndFree(init.gpa, buffer, .of(u8), @returnAddress());
-    // A missing or unreadable recovery record cannot establish placement. The
-    // checked candidate can still be shown for an explicit placement choice.
-    const applied = checkpoint.read(init.io, init.gpa, directory, buffer) catch |err| unavailable: {
-        if (err == error.OutOfMemory) return err;
-        break :unavailable null;
-    };
     const matched = if (applied) |record|
         sameCheckpointPlacement(&paths, record.snapshot) and
-            (paths.kind == .sqlite or try sameMysqlRecoverySource(init.gpa, source, record.snapshot.document))
+            (paths.kind == .sqlite or try sameMysqlRecoverySource(init.gpa, pending.?.document, record.snapshot.document))
     else
         false;
     if (matched and paths.kind == .mysql) try paths.store_identity.set(applied.?.snapshot.store);
-    return .{ .checked = .{ .frame = frame, .paths = paths, .previously_applied = matched } };
+    const candidate: RecoveryCandidate = .{ .frame = frame, .paths = paths, .previously_applied = matched, .pending = pending };
+    pending = null;
+    return .{ .checked = candidate };
 }
 
 fn sameMysqlRecoverySource(gpa: std.mem.Allocator, document: ?[]const u8, checkpoint_document: ?[]const u8) !bool {
@@ -3197,7 +3203,6 @@ fn sameMysqlRecoverySource(gpa: std.mem.Allocator, document: ?[]const u8, checkp
 pub fn startRecovery(init: std.process.Init, candidate: *const RecoveryCandidate, result: *HostLaunchResult) void {
     spawn(init, .{
         .dir = candidate.paths.selector(),
-        .frozen = candidate.frame.bytes,
         .recovery = candidate,
     }, .{}, null, result);
 }
@@ -3528,6 +3533,7 @@ fn readStartAt(init: std.process.Init, directory: []const u8, request: Spawn, se
 }
 
 pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: ?Progress, result: *HostLaunchResult) void {
+    const supplied_frame = if (typed.recovery) |candidate| candidate.frame.bytes else typed.frozen;
     const selected = typed.dir;
     const io = init.io;
     const settings = init.gpa.create(hs.Settings) catch |err| return launchFailure(result, .setup, err, null);
@@ -3535,7 +3541,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     settings.* = .{};
     defer settings.deinit();
     var reach_failure: start_report.Failure = .init(.settings_invalid, "settings: could not be read");
-    if (typed.frozen) |bytes| {
+    if (supplied_frame) |bytes| {
         _ = decodeStart(init, bytes, selected, settings, &reach_failure) catch |err| {
             launchFailure(result, .child_refused, err, null);
             result.outcome.failed.detail = .{ .refusal = reach_failure };
@@ -3544,14 +3550,14 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         };
     }
     const selection = platform.resolveClientSelection(selected);
-    var resolved: ?platform.Paths = (if (typed.frozen != null) platform.placementPaths(io, settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, selected)) catch |err| switch (err) {
+    var resolved: ?platform.Paths = (if (supplied_frame != null) platform.placementPaths(io, settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, selected)) catch |err| switch (err) {
         error.FileNotFound, error.SettingsInvalid => null,
         else => return launchFailure(result, .store_access, error.StoreAccessFailed, null),
     };
-    if (typed.frozen) |bytes| if (resolved) |*paths| paths.host_directory.set((settings_handoff.inspect(bytes) catch unreachable).directory) catch unreachable;
+    if (supplied_frame) |bytes| if (resolved) |*paths| paths.host_directory.set((settings_handoff.inspect(bytes) catch unreachable).directory) catch unreachable;
     if (typed.recovery) |recovery| {
         const expected = &recovery.paths;
-        if (typed.frozen == null or resolved == null or !sameRecoveryPlacement(&resolved.?, expected))
+        if (resolved == null or !sameRecoveryPlacement(&resolved.?, expected))
             return launchFailure(result, .store_identity, error.StoreIdentityMismatch, expected.selector());
         const target = recovery.target orelse return launchFailure(result, .store_access, error.HostReadinessUnconfirmed, expected.selector());
         switch (recoveryOccupancy(io, expected)) {
@@ -3578,7 +3584,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     defer if (pending) |*candidate| candidate.deinit(init.gpa);
     const admitted: anyerror!Spawn = admit: {
         const anchored = anchorTyped(anchoring.allocator(), &cwd, typed, &reach_failure) catch |err| break :admit err;
-        if (typed.frozen == null) frozen = freezeStartWithCheckpoint(init, anchored, settings, &reach_failure, &pending) catch |err| break :admit err;
+        if (supplied_frame == null) frozen = freezeStartWithCheckpoint(init, anchored, settings, &reach_failure, &pending) catch |err| break :admit err;
         break :admit anchored;
     };
     const request = admitted catch |err| {
@@ -3588,7 +3594,10 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         result.outcome.failed.cause.refusal_code = reach_failure.code;
         return;
     };
-    const frame_bytes = typed.frozen orelse frozen.?.bytes;
+    const captured: ?*const checkpoint.Pending = if (request.recovery) |recovery|
+        if (recovery.pending) |*candidate| candidate else null
+    else if (pending) |*candidate| candidate else null;
+    const frame_bytes = supplied_frame orelse frozen.?.bytes;
     const admitted_directory = (settings_handoff.inspect(frame_bytes) catch unreachable).directory;
     var paths = platform.placementPaths(io, settings) catch |err| return launchFailure(result, .store_access, err, null);
     paths.host_directory.set(admitted_directory) catch unreachable;
@@ -3709,26 +3718,26 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
                 if (lost) result.startup_len = 0;
                 var facts = ready;
                 const exact = !lost and ops.verify(ops.context, io, &paths, launched_pid, launched_started, executable, until, &facts);
-                if (request.recovery != null) {
-                    if (!exact) return launchFailure(result, .store_access, error.HostReadinessUnconfirmed, paths.selector());
-                    if (facts.settings_digest == null or !std.mem.eql(u8, &facts.settings_digest.?, &settings_handoff.digest(frame_bytes)))
+                if (request.recovery != null and !exact)
+                    return launchFailure(result, .store_access, error.HostReadinessUnconfirmed, paths.selector());
+                const publish = if (refusal == null) captured else null;
+                if (exact and (request.recovery != null or publish != null)) {
+                    const proof: CheckpointProof = .{
+                        .ops = ops,
+                        .io = io,
+                        .paths = &paths,
+                        .pid = launched_pid,
+                        .generation = launched_started,
+                        .executable = executable,
+                        .until = until,
+                        .instance = facts.instance,
+                        .store = facts.store.slice(),
+                        .digest = settings_handoff.digest(frame_bytes),
+                    };
+                    if (proof.matches(facts)) {
+                        if (publish) |candidate| saveCheckpoint(init, candidate, proof);
+                    } else if (request.recovery != null) {
                         return launchFailure(result, .store_access, error.HostReadinessUnconfirmed, paths.selector());
-                }
-                if (exact and refusal == null) {
-                    if (pending) |*candidate| {
-                        const proof: CheckpointProof = .{
-                            .ops = ops,
-                            .io = io,
-                            .paths = &paths,
-                            .pid = launched_pid,
-                            .generation = launched_started,
-                            .executable = executable,
-                            .until = until,
-                            .instance = facts.instance,
-                            .store = facts.store.slice(),
-                            .digest = settings_handoff.digest(frame_bytes),
-                        };
-                        saveCheckpoint(init, candidate, proof, facts);
                     }
                 }
                 return launchReady(result, facts, &paths, !exact);
@@ -3775,8 +3784,7 @@ const CheckpointProof = struct {
     }
 };
 
-fn saveCheckpoint(init: std.process.Init, candidate: *const checkpoint.Pending, proof: CheckpointProof, facts: @import("protocol_reply.zig").HostInfoFacts) void {
-    if (!proof.matches(facts)) return;
+fn saveCheckpoint(init: std.process.Init, candidate: *const checkpoint.Pending, proof: CheckpointProof) void {
     publishCheckpoint(candidate, init.gpa, .{
         .host_directory = proof.paths.selector(),
         .kind = proof.paths.kind,
@@ -3816,7 +3824,7 @@ fn reportCheckpointFailure(err: anyerror) void {
     stderr.diagnostic("rui: could not confirm the Host settings checkpoint ({s}).\n", .{@errorName(err)});
 }
 
-test "applied Host checkpoint advances only with current revision and renewed proof" {
+test "Host recovery and ordinary checkpoint advance only with current revision and renewed proof" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3832,8 +3840,12 @@ test "applied Host checkpoint advances only with current revision and renewed pr
     }.observe;
     var first = try checkpoint.Pending.begin(io, gpa, directory);
     defer first.deinit(gpa);
-    var delayed = try checkpoint.Pending.begin(io, gpa, directory);
+    const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
+    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
+    var applied: ?checkpoint.Read = null;
+    var delayed = try checkpoint.Pending.observe(io, gpa, directory, buffer, &applied);
     defer delayed.deinit(gpa);
+    try std.testing.expect(applied == null);
     var snapshot: checkpoint.Snapshot = .{
         .host_directory = directory,
         .kind = .sqlite,
@@ -3850,13 +3862,12 @@ test "applied Host checkpoint advances only with current revision and renewed pr
     snapshot.store = "/history/later";
     snapshot.socket = "/later/rui.sock";
     try publishCheckpoint(&delayed, gpa, snapshot, true, proof);
-    const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
-    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
-    const unchanged = try checkpoint.inspect((try @import("private_file.zig").read(io, first.path, buffer)).?, directory);
-    try std.testing.expectEqualStrings("/history/first", unchanged.store);
-    try std.testing.expectEqual(@as(protocol.InstanceId, @splat(1)), unchanged.instance);
-    var later = try checkpoint.Pending.begin(io, gpa, directory);
+    var later = try checkpoint.Pending.observe(io, gpa, directory, buffer, &applied);
     defer later.deinit(gpa);
+    try std.testing.expectEqualStrings("/history/first", applied.?.snapshot.store);
+    try std.testing.expectEqual(@as(protocol.InstanceId, @splat(1)), applied.?.snapshot.instance);
+    try publishCheckpoint(&later, gpa, snapshot, false, proof);
+    try std.testing.expectEqual(@as(protocol.InstanceId, @splat(1)), (try checkpoint.read(io, gpa, directory, buffer)).?.snapshot.instance);
     try publishCheckpoint(&later, gpa, snapshot, true, proof);
     try std.testing.expectEqualDeep(snapshot, try checkpoint.inspect((try @import("private_file.zig").read(io, later.path, buffer)).?, directory));
 }
@@ -3873,18 +3884,32 @@ test "Host recovery observes the exact invalid saved revision without opening a 
     var name: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = try testHostDir(&tmp, &name);
     const document = try std.fs.path.join(arena.allocator(), &.{ dir, "host.json" });
+    const invalid_documents = [_][]const u8{
+        "{",
+        "",
+        "{\"interface\":{\"lifetime\":\"stdin\"}}",
+        "{\"tools\":{\"bash\":{\"path\":\"bin/bash\"}}}",
+    };
     try std.testing.expectEqual(null, try invalidSavedSettings(init, dir));
-    try credentials.publishPrivate(document, "{");
-    const broken = (try invalidSavedSettings(init, dir)).?;
-    try std.testing.expectEqualStrings(dir, broken.directory.slice());
-    try std.testing.expectEqual(start_report.StartError.settings_invalid, broken.failure.code);
-    try std.testing.expectEqualDeep(SavedDocumentRevision.fromBytes("{"), broken.revision.?);
-    try credentials.publishPrivate(document, "");
-    const empty = (try invalidSavedSettings(init, dir)).?;
-    try std.testing.expectEqualDeep(SavedDocumentRevision.fromBytes(""), empty.revision.?);
-    try std.testing.expect(!std.meta.eql(empty.revision.?, .absent));
+    var synthetic: InvalidSavedSettings = .{ .directory = .{}, .failure = undefined, .revision = .absent };
+    try synthetic.directory.set(dir);
+    var missing = (try checkRecoveryRetry(init, &synthetic)).checked;
+    missing.deinit(gpa);
+    for (invalid_documents) |bytes| {
+        try credentials.publishPrivate(document, bytes);
+        const broken = (try invalidSavedSettings(init, dir)).?;
+        const retried = (try checkRecoveryRetry(init, &broken)).invalid;
+        try std.testing.expectEqualStrings(dir, broken.directory.slice());
+        try std.testing.expectEqual(start_report.StartError.settings_invalid, broken.failure.code);
+        try std.testing.expectEqualDeep(broken.revision, retried.revision);
+        try std.testing.expectEqual(broken.failure.code, retried.failure.code);
+        try std.testing.expectEqualStrings(broken.failure.message.slice(), retried.failure.message.slice());
+        try std.testing.expectEqualDeep(SavedDocumentRevision.fromBytes(bytes), broken.revision.?);
+    }
     try credentials.publishPrivate(document, "{}");
     try std.testing.expectEqual(null, try invalidSavedSettings(init, dir));
+    var healthy = (try checkRecoveryRetry(init, &synthetic)).checked;
+    healthy.deinit(gpa);
     const database = try std.fs.path.join(arena.allocator(), &.{ dir, "rui.sqlite3" });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(init.io, database, .{}));
 }
@@ -4091,25 +4116,35 @@ test "Host recovery admits the repaired placement before launching or creating a
             @panic("a recovery with changed placement launched a child");
         }
     };
-    spawn(init, .{ .dir = directory, .frozen = candidate.frame.bytes, .recovery = &candidate }, .{ .launch = NoLaunch.launch }, null, result);
+    spawn(init, .{ .dir = directory, .recovery = &candidate }, .{ .launch = NoLaunch.launch }, null, result);
     try std.testing.expectEqual(error.StoreIdentityMismatch, result.outcome.failed.cause.err);
 
     // Losing a confirmed Host should return to recovery even if the target
     // has become vacant and could otherwise start.
     try candidate.paths.store_identity.set(moved);
     candidate.target = .{ .attach = @splat(7) };
-    spawn(init, .{ .dir = directory, .frozen = candidate.frame.bytes, .recovery = &candidate }, .{ .launch = NoLaunch.launch }, null, result);
+    spawn(init, .{ .dir = directory, .recovery = &candidate }, .{ .launch = NoLaunch.launch }, null, result);
     try std.testing.expectEqual(error.HostReadinessUnconfirmed, result.outcome.failed.cause.err);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(init.io, moved, .{}));
 
     candidate.target = (try recoveryTarget(init.io, &candidate.paths)).?;
     try std.testing.expect(candidate.target.? == .create_store);
+    const FailedLaunch = struct {
+        fn launch(_: ?*anyopaque, _: [*:0]const u8, _: [*:null]const ?[*:0]const u8, _: usize, _: c_int, _: *c_int, _: *c_int, _: *c_int, _: *c_ulonglong) c_int {
+            return @backingInt(std.posix.E.ACCES);
+        }
+    };
+    spawn(init, .{ .dir = directory, .recovery = &candidate }, .{ .launch = FailedLaunch.launch }, null, result);
+    try std.testing.expectEqual(error.HostLaunchFailed, result.outcome.failed.cause.err);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(init.io, candidate.pending.?.path, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(init.io, moved, .{}));
+
     var unexpected = try std.Io.Dir.cwd().createDirPathOpen(init.io, moved, .{ .permissions = .fromMode(0o700) });
     defer unexpected.close(init.io);
     const db = try std.Io.Dir.cwd().createFile(init.io, candidate.paths.database.slice(), .{});
     defer db.close(init.io);
     try db.writeStreamingAll(init.io, "unrelated database appeared before dispatch");
-    spawn(init, .{ .dir = directory, .frozen = candidate.frame.bytes, .recovery = &candidate }, .{ .launch = NoLaunch.launch }, null, result);
+    spawn(init, .{ .dir = directory, .recovery = &candidate }, .{ .launch = NoLaunch.launch }, null, result);
     try std.testing.expectEqual(error.HostReadinessUnconfirmed, result.outcome.failed.cause.err);
 }
 
