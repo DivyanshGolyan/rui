@@ -81,15 +81,18 @@ test "a child's exit sets the attached wake and leaves the child waitable" {
 test "a child's exit moves the exit count only while the handler is installed" {
     try std.testing.expectEqual(@as(?u64, null), exitCount());
     install();
+    var event: std.Io.Event = .unset;
+    const target: Wake = .{ .event = &event, .io = std.testing.io };
+    attach(&target);
     const before = exitCount().?;
     const pid = std.c.fork();
     try std.testing.expect(pid >= 0);
     if (pid == 0) std.c._exit(0);
+    event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |err| return err;
+    try std.testing.expect(exitCount().? > before);
+    detach(&target);
     var status: c_int = 0;
     try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
-    var waited: usize = 0;
-    while (exitCount().? == before and waited < 10_000) : (waited += 1) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    try std.testing.expect(exitCount().? > before);
     restore();
     try std.testing.expectEqual(@as(?u64, null), exitCount());
 }
