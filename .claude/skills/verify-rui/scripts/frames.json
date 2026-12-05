@@ -6477,7 +6477,7 @@
     },
     {
       "name": "host-settings-invalid",
-      "note": "A start refused for invalid host.json says so on the Host line and offers retry",
+      "note": "A start refused for invalid host.json gives the Host's reason on the Host line (short words when narrow) and offers retry",
       "open": "overview",
       "steps": [
         {"wait": "Chats  Archived"},
@@ -6488,9 +6488,9 @@
         {"wait": "Host stopped"},
         {"host": "invalid_settings"},
         {"mouse": {"at": "start", "do": "click"}},
-        {"wait": "settings invalid"}
+        {"wait": "settings"}
       ],
-      "expect": ["Host stopped", "settings invalid", "retry"],
+      "expect": ["Host stopped", "settings", "retry"],
       "absent": ["What shall we work on?"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
