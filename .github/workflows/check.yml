@@ -65,6 +65,30 @@ jobs:
           evidence="$RUNNER_TEMP/namespace-proof"
           export PATH="$RUNNER_TEMP/namespace-python/bin:$PATH"
           mkdir -p "$evidence"
+          cat > "$RUNNER_TEMP/rui-lane-init.py" <<'INIT'
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          assert os.getpid() == 1
+          workload = subprocess.Popen(sys.argv[1:], start_new_session=True)
+
+          def forward(signum, _frame):
+              try:
+                  os.killpg(workload.pid, signum)
+              except ProcessLookupError:
+                  pass
+
+          for signum in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(signum, forward)
+
+          while True:
+              pid, status = os.waitpid(-1, 0)
+              if pid == workload.pid:
+                  code = os.waitstatus_to_exitcode(status)
+                  sys.exit(code if code >= 0 else 128 - code)
+          INIT
           cat > "$RUNNER_TEMP/rui-lane-user" <<'LANE'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -73,6 +97,7 @@ jobs:
           from pathlib import Path
           import subprocess
           import sys
+          import time
           sys.path.insert(0, str(Path("tests/integration").resolve()))
           import os_semantics
 
@@ -83,7 +108,18 @@ jobs:
           finally:
               child.terminate()
               child.wait(timeout=5)
-          print("Isolated non-root runner sees its own same-image process only.", flush=True)
+          orphan = int(subprocess.check_output([sys.executable, "-c", """
+          import os
+          child = os.fork()
+          if child:
+              print(child, flush=True)
+          os._exit(0)
+          """]))
+          deadline = time.monotonic() + 3
+          while Path(f"/proc/{orphan}").exists():
+              assert time.monotonic() < deadline, "namespace init did not reap orphan"
+              time.sleep(0.01)
+          print("Isolated non-root runner sees its own same-image process only and reaps orphaned children.", flush=True)
           PY
           exec python3 -B tests/ci/run_selected.py '["check-full"]' --check-part "$1" \
             --ci-artifacts .zig-cache/o/ci-compiled \
@@ -108,7 +144,7 @@ jobs:
             env -i PATH="$tools" HOME="$lane/home" LC_ALL=C.UTF-8 CI=true GITHUB_ACTIONS=true \
             TMPDIR="$tmpdir" RUNNER_TEMP="$lane" GITHUB_STEP_SUMMARY="$lane/summary.md" \
             RUI_FAILURE_ARTIFACTS="$lane/failures" RUI_UPGRADE_OWNS_STARTUP=true \
-            bash "$runner_script" "$phase"
+            python3 -B "${runner_script%/*}/rui-lane-init.py" bash "$runner_script" "$phase"
           ISOLATE
           /usr/bin/sleep 1200 &
           decoy=$!
