@@ -1194,3 +1194,109 @@ test "a tool whose description and schema a database team deleted is offered wit
         }
     }.run);
 }
+
+test "a Turn runs without a tool call's name, id, arguments and result a database team deleted" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "gone-call-config", "bypass");
+            try submitTestMessage(&storage, &tmp, "gone-call-input", "gone-call-input", session.slice(), "run");
+            const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+            defer std.testing.allocator.free(encoded);
+            try settleCallsForTesting(&storage, &tmp, source, "gone-call", &.{.{
+                .item_id = "gone-call-item",
+                .name = "bash",
+                .encoded_call_id = "gone-call-id",
+                .decoded_call_id = "gone-call-id",
+                .encoded_arguments = encoded[1 .. encoded.len - 1],
+                .decoded_arguments = arguments,
+            }});
+            const effect = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
+            _ = try storage.settleActionAttempt(effect, .succeeded, "the tool's output", .{});
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const name = try store_testing.queryU64(&storage, "SELECT name_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
+            const call_id = try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
+            const call_arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
+            const output = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE parent_operation_id=?1", .{source.operation_id});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (?1,?2,?3,?4)", .{ name, call_id, call_arguments, output });
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            try std.testing.expect(try view.validateOutputsStep());
+            _ = try view.coverage();
+            var cursor: TestingHistoryCursor = .{};
+            var rendered: [128]u8 = undefined;
+            try std.testing.expectEqualStrings("run", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            try std.testing.expectEqualStrings("function_call{\"id\":\"gone-call-item\"}|||{}", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            const results = (try cursor.next(&view)).?;
+            try std.testing.expectEqual(.tool_results, results.kind);
+            const result = (try view.nextToolResult()).?;
+            var out = std.Io.Writer.fixed(&rendered);
+            try readTestingContent(&view, result.call_id, &out);
+            try readTestingContent(&view, result.output.?, &out);
+            try std.testing.expectEqualStrings("", out.buffered());
+            try std.testing.expect((try view.nextToolResult()) == null);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a Turn runs without the output text and bags a database team deleted, and a private row still fences" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |private| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "gone-output");
+                try submitTestMessage(&storage, &tmp, "gone-output-one", "gone-output-one", session.slice(), "question");
+                const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const items = [_][]const u8{
+                    "{\"type\":\"reasoning\",\"id\":\"r0\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thought\"}],\"encrypted_content\":\"opaque\"}",
+                    "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}",
+                };
+                try settleItemsForTesting(&storage, &tmp, first, &items, "answer");
+                try submitTestMessage(&storage, &tmp, "gone-output-two", "gone-output-two", session.slice(), "follow-up");
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                if (private) {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT message_content_id FROM model_output_item WHERE message_content_id IS NOT NULL)", .{});
+                } else {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT message_content_id FROM model_output_item WHERE message_content_id IS NOT NULL) " ++
+                        "OR content_id IN (SELECT extras_content_id FROM model_output_item WHERE message_content_id IS NOT NULL) " ++
+                        "OR content_id IN (SELECT text_content_id FROM model_output_part WHERE text_content_id IS NOT NULL) " ++
+                        "OR content_id IN (SELECT extras_content_id FROM model_output_part)", .{});
+                }
+                var view: TestingPage = undefined;
+                view.open(&storage, next);
+                defer view.close();
+                var cursor: TestingHistoryCursor = .{};
+                var rendered: [256]u8 = undefined;
+                try std.testing.expectEqualStrings("question", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+                if (private) {
+                    try std.testing.expectError(error.CorruptStore, renderEach(&view, &cursor, &rendered));
+                    try std.testing.expect(storage.isFenced());
+                    continue;
+                }
+                try std.testing.expectEqualStrings("reasoning{\"id\":\"r0\",\"encrypted_content\":\"opaque\"}|summary.summary_text=", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+                try std.testing.expectEqualStrings("message{}|content.output_text=", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+                try std.testing.expectEqualStrings("follow-up", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+                try std.testing.expect((try cursor.next(&view)) == null);
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+
+        fn renderEach(view: *TestingPage, cursor: *TestingHistoryCursor, rendered: []u8) !void {
+            while (try cursor.next(view)) |entry| _ = try renderTestingEntry(view, entry, rendered);
+        }
+    }.run);
+}
