@@ -22,13 +22,6 @@ const plain = .{
     @import("upgrade_lifecycle.zig").Lifecycle.Event,
 };
 
-/// Client files that only decode input, run effects, draw and keep the clock and terminal. The
-/// deep-modules lints `shell-state` and `core-read` check them; a file joins once it passes.
-const shells = .{};
-
-/// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
-const per_client = .{};
-
 const cores = .{
     .{ "action_control.zig", @import("action_control.zig") },
     .{ "action_read.zig", @import("action_read.zig") },

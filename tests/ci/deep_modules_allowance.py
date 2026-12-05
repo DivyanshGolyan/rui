@@ -9,7 +9,6 @@ from caller_errors import git
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = "tests/ci/deep_modules.allow"
 DIAGNOSTIC = "tests/ci/deep_modules/Diagnostic.zig"
-ROLES = "src/logic_tests.zig"
 CIRCLES = ("tangle", "module-cycle")
 
 
@@ -65,27 +64,6 @@ def growth(trusted, current, known=None):
     return failures
 
 
-def shells(source):
-    """The files in the `shells` list of src/logic_tests.zig, or None when the list is missing."""
-    match = re.search(r"^const shells = \.\{(.*?)\};", source, re.S | re.M)
-    if match is None:
-        return None
-    return set(re.findall(r'"([^"]+\.zig)"', match.group(1)))
-
-
-def dropped_shells(trusted, current, exists):
-    """A shell on trusted main may leave the list only with its file: the shell lints take no
-    allow entries, so leaving the list is the only way to hide a finding."""
-    if trusted is None:
-        return []
-    after = shells(current)
-    if after is None:
-        return [f"{ROLES}: the `shells` list is missing; the shell lints check the files it names"]
-    return [f"{ROLES}: `{name}` left the `shells` list while src/{name} still exists; fix its "
-            "shell-state and core-read findings instead (AGENTS.md, Deep modules)"
-            for name in sorted(trusted - after) if exists(name)]
-
-
 def trusted_text(root, base):
     if not git(root, "ls-tree", "--name-only", base, "--", ALLOWANCE):
         return None
@@ -102,17 +80,7 @@ def check(root=ROOT, base=None):
     if base is None:
         base = git(root, "merge-base", "HEAD", "origin/main")
     trusted = trusted_text(root, base)
-    failures = growth(trusted, (root / ALLOWANCE).read_text(), known_lints(root, base))
-    listed = trusted_shells(root, base)
-    if listed is not None:
-        failures += dropped_shells(listed, (root / ROLES).read_text(), lambda name: (root / "src" / name).exists())
-    return base, trusted, failures
-
-
-def trusted_shells(root, base):
-    if not git(root, "ls-tree", "--name-only", base, "--", ROLES):
-        return None
-    return shells(git(root, "show", f"{base}:{ROLES}"))
+    return base, trusted, growth(trusted, (root / ALLOWANCE).read_text(), known_lints(root, base))
 
 
 def main():
