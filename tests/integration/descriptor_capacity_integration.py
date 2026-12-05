@@ -525,7 +525,7 @@ def prove_accept_pressure(state):
     prove_accept_inheritance(state, library)
     for label, injected in (("mfile", errno.EMFILE), ("nfile", errno.ENFILE),
                             ("nobufs", errno.ENOBUFS), ("nomem", errno.ENOMEM),
-                            ("shutdown-mfile", errno.EMFILE)):
+                            ("real-mfile", None), ("shutdown-mfile", errno.EMFILE)):
         root = state / label
         root.mkdir(mode=0o700)
         store, arm, log = root / "store", root / "arm", root / "accept.log"
@@ -570,35 +570,57 @@ def prove_accept_pressure(state):
                 stopping = connect(ready["socket"])
                 stopping.sendall(b"POST /v1/control/host-stop HTTP/1.1\r\n")
                 wait_for(lambda: sum(code == 0 for code, _ in accept_records(log)) > baseline, "preexisting stop peer", timeout=10)
-            arm.touch()
-            pending = connect(ready["socket"])
-            expected = injected
+            if injected is not None:
+                arm.touch()
+                pending = connect(ready["socket"])
+            else:
+                backlog_hold.touch()
+                pending = connect(ready["socket"])
+                wait_for(backlog_ready.exists, "held accept before backlog fill", timeout=10)
+                attempts, deadline = 0, time.monotonic() + 10
+                while attempts < pressure_limit + 100 and time.monotonic() < deadline:
+                    try:
+                        pending = connect(ready["socket"])
+                        attempts += 1
+                    except (TimeoutError, BlockingIOError, ConnectionRefusedError):
+                        connections.pop().close()
+                        backlog_release.touch()
+                        time.sleep(0.01)
+                    if any(code == errno.EMFILE for code, _ in accept_records(log)):
+                        break
+                assert backlog_release.exists(), "real listener backlog was not exercised"
+            expected = injected or errno.EMFILE
             wait_for(lambda: any(code == expected for code, _ in accept_records(log)), "accept resource exhaustion", timeout=10)
             body = json.dumps({"version": host_process.WIRE_VERSION, "kind": "host_info", "store": str(store)}).encode()
             held.sendall(f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
             head, response = control.read_http_response(held)
             assert head.startswith(b"HTTP/1.1 200 "), (label, head, diagnostics.tail())
             identity = json.loads(response)["instance"]
-            wait_for(lambda: len([at for code, at in accept_records(log) if code == expected]) >= 4, "bounded retry samples", timeout=10)
-            attempts = [at for code, at in accept_records(log) if code == expected]
-            assert all(b - a >= 50_000_000 for a, b in zip(attempts, attempts[1:])), (label, attempts)
-            if label == "shutdown-mfile":
-                stop_body = json.dumps({"version": host_process.WIRE_VERSION, "kind": "host_stop", "store": str(store)}).encode()
-                stopping.sendall(f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nX-Rui-Host-Instance: {identity}\r\nContent-Length: {len(stop_body)}\r\n\r\n".encode() + stop_body)
-                head, response = control.read_http_response(stopping)
-                assert head.startswith(b"HTTP/1.1 200 "), head
-                assert json.loads(response) == {"version": host_process.WIRE_VERSION, "type": "host_stop_reply", "status": "acknowledged"}, response
+            if injected is not None:
+                wait_for(lambda: len([at for code, at in accept_records(log) if code == expected]) >= 4, "bounded retry samples", timeout=10)
+                attempts = [at for code, at in accept_records(log) if code == expected]
+                assert all(b - a >= 50_000_000 for a, b in zip(attempts, attempts[1:])), (label, attempts)
+                if label == "shutdown-mfile":
+                    stop_body = json.dumps({"version": host_process.WIRE_VERSION, "kind": "host_stop", "store": str(store)}).encode()
+                    stopping.sendall(f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nX-Rui-Host-Instance: {identity}\r\nContent-Length: {len(stop_body)}\r\n\r\n".encode() + stop_body)
+                    head, response = control.read_http_response(stopping)
+                    assert head.startswith(b"HTTP/1.1 200 "), head
+                    assert json.loads(response) == {"version": host_process.WIRE_VERSION, "type": "host_stop_reply", "status": "acknowledged"}, response
+                    for peer in connections:
+                        peer.close()
+                    host.wait(timeout=8)
+                    assert not pathlib.Path(ready["socket"]).exists(), diagnostics.tail()
+                    print("accept pressure: guarded shutdown during cooldown passed", flush=True)
+                    continue
+                arm.unlink()
+            else:
                 for peer in connections:
                     peer.close()
-                host.wait(timeout=8)
-                assert not pathlib.Path(ready["socket"]).exists(), diagnostics.tail()
-                print("accept pressure: guarded shutdown during cooldown passed", flush=True)
-                continue
-            arm.unlink()
-            pending.sendall(b"POST /v1/host-info HTTP/1.1\r\n" +
-                f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
-            head, response = control.read_http_response(pending)
-            assert head.startswith(b"HTTP/1.1 200 ") and json.loads(response)["instance"] == identity
+            if injected is not None:
+                pending.sendall(b"POST /v1/host-info HTTP/1.1\r\n" +
+                    f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                head, response = control.read_http_response(pending)
+                assert head.startswith(b"HTTP/1.1 200 ") and json.loads(response)["instance"] == identity
             endpoint.release.set()
             endpoint.wait_for("completed", 1)
             wait_for(lambda: failed_result(root, store, 0), "original admitted work without interruption", timeout=10)
