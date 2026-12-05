@@ -200,7 +200,7 @@ test "a read freezes its viewport width method for live and historical answers" 
         screen.setWidth(method);
         for ([_]ReadPhase{ .activity, .message }) |phase| {
             const job = self.freeze(phase);
-            try std.testing.expectEqual(method, job.width_method);
+            try std.testing.expectEqual(method, job.request.width_method);
         }
     }
 }
@@ -208,30 +208,33 @@ test "a read freezes its viewport width method for live and historical answers" 
 fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
-    self.job = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owed, .queued_line = if (self.live.queued_line) |shown| shown.admission else 0, .inspection_kind = self.inspection.kind, .interrupted = self.interrupted, .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened };
+    self.job = .{
+        .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted },
+        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owed, .queued_line = if (self.live.queued_line) |shown| shown.admission else 0, .inspection_kind = self.inspection.kind, .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened },
+    };
 
     const job = &self.job;
-    job.local_message_key = self.submission.messageKey() orelse self.submission.lastMessageKey();
-    if (phase == .activity and self.reading.opening.owed) job.accepted = self.submission.acceptedProbe();
+    job.request.local_message_key = self.submission.messageKey() orelse self.submission.lastMessageKey();
+    if (phase == .activity and self.reading.opening.owed) job.request.accepted = self.submission.acceptedProbe();
     if (phase == .inspection and self.inspection.kind == .requests) if (self.lender.configure_keys) |keys| {
-        job.configure_count = keys(self.lender.context, &job.configure_keys);
+        job.request.configure_count = keys(self.lender.context, &job.request.configure_keys);
     };
     if (phase == .activity or phase == .permission) {
-        job.open_status = self.panel.status.owed;
-        job.watch_status = self.statusShown();
-        job.read_tools = self.tools.open;
+        job.request.open_status = self.panel.status.owed;
+        job.request.watch_status = self.statusShown();
+        job.request.read_tools = self.tools.open;
         const taken = self.panel.status.taking();
-        job.status_shown = self.panel.status.page();
-        job.status_taken = taken.page;
-        job.status_actions = self.files.actions[taken.index];
+        job.env.status_shown = self.panel.status.page();
+        job.env.status_taken = taken.page;
+        job.env.status_actions = self.files.actions[taken.index];
     }
     if (phase == .activity or phase == .permission) {
-        job.feed_read = if (self.reading.opening.owed and phase == .activity) .opening else .scan;
-        job.feed_page = FeedPolicy.request(job.feed_read, self.feedState());
+        job.request.feed_read = if (self.reading.opening.owed and phase == .activity) .opening else .scan;
+        job.request.feed_page = FeedPolicy.request(job.request.feed_read, self.feedState());
     }
     // A catch-up page reads only up to the end frozen when its sweep began, so it cannot answer
     // news that came after; the owed read waits for the sweep to finish and starts a fresh one.
-    if (phase == .activity and job.feed_read == .scan and self.live.scan.catchup == null) {
+    if (phase == .activity and job.request.feed_read == .scan and self.live.scan.catchup == null) {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
@@ -256,8 +259,8 @@ test "reader freezes borrowed HOME independently of process initialization" {
             self.submission = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = &self.input, .environment = .empty };
             const job = self.freeze(phase);
             self.home = "/changed-after-freeze";
-            try std.testing.expectEqualStrings(home, job.home);
-            try std.testing.expectEqual(home.ptr, job.home.ptr);
+            try std.testing.expectEqualStrings(home, job.env.home);
+            try std.testing.expectEqual(home.ptr, job.env.home.ptr);
         }
     }
 }
@@ -662,7 +665,7 @@ fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Com
 }
 
 fn configureJob(self: *const Self) bool {
-    return self.job.info_edit != null or self.job.info_slash;
+    return self.job.request.info_edit != null or self.job.request.info_slash;
 }
 
 fn configuresLine(text: []const u8) bool {
@@ -866,7 +869,7 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owed or !self.firstReady(),
-        .preparing = self.reading.prepared_action != null or (self.reader.thread != null and self.job.phase == .permission),
+        .preparing = self.reading.prepared_action != null or (self.reader.thread != null and self.job.request.phase == .permission),
         .submitting = self.submission.intent != null or self.submission.messageHeld(),
     };
 }
@@ -2159,7 +2162,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
     // would step the Overview, and start its jobs, while the chat is going away.
     self.answering_read = null;
     if (self.panel.save == .configure) {
-        if (reader != .absent and self.job.phase == .inspection and self.configureJob()) {
+        if (reader != .absent and self.job.request.phase == .inspection and self.configureJob()) {
             self.settleConfigure() catch |err| {
                 if (skills_error == null) skills_error = err;
             };
@@ -2661,12 +2664,12 @@ test "a Session's /reload-skills drops the skills it listed, and the next read l
     defer reply.close(io);
     try reply.writePositionalAll(io, "Skills reloaded.\n", 0);
     held.self.files.inspection = reply;
-    held.self.job.phase = .inspection;
+    held.self.job.request.phase = .inspection;
     held.self.inspection.kind = .command;
     held.self.inspection.command_running = true;
     const line = "/reload-skills";
-    @memcpy(held.self.job.command_text[0..line.len], line);
-    held.self.job.command_text_length = line.len;
+    @memcpy(held.self.job.request.command_text[0..line.len], line);
+    held.self.job.request.command_text_length = line.len;
     try held.self.reader.start(io, &held.self, Fake.command);
     while (!held.self.reader.completed()) std.Thread.yield() catch {};
     try held.self.settleReader();
@@ -2833,7 +2836,7 @@ fn startQueuedCommand(self: *Self) !void {
     if (self.reader.thread == null) if (self.info_edit) |edit| {
         self.inspection.kind = .command;
         const job = self.freeze(.inspection);
-        try job.setInfoEdit(edit);
+        try job.request.setInfoEdit(edit);
         self.info_edit = null;
         try self.launch(job, reads.runInfoConfigure);
         self.inspection.command_running = true;
@@ -2844,10 +2847,10 @@ fn startQueuedCommand(self: *Self) !void {
         try self.leaveFor(kind);
         self.inspection.kind = kind;
         const job = self.freeze(.inspection);
-        @memcpy(job.command_text[0..text.len], text);
-        job.command_text_length = text.len;
-        job.inspection_submission = self.submission.view();
-        job.info_slash = self.panel.save == .configure and configuresLine(text);
+        @memcpy(job.request.command_text[0..text.len], text);
+        job.request.command_text_length = text.len;
+        job.request.inspection_submission = self.submission.view();
+        job.request.info_slash = self.panel.save == .configure and configuresLine(text);
 
         self.toPanel(.command_started);
 
@@ -2921,20 +2924,20 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
         switch (try self.readerIdle()) {
             .reveal => |key| {
                 const job = self.freeze(.fill);
-                job.feed_read = .fill_below;
-                job.reveal = key;
+                job.request.feed_read = .fill_below;
+                job.request.reveal = key;
                 try self.launch(job, reads.reveal);
             },
             .launch => |request| {
                 const job = self.freeze(if (request.target == .tool) .tool else .message);
-                job.target = request.target;
+                job.request.target = request.target;
                 try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
             },
             else => {},
         }
         if (self.reader.thread == null and !self.reading.opening.owed) if (self.input.nextStep()) |recall| {
             const job = self.freeze(.recall);
-            job.recall = recall;
+            job.request.recall = recall;
             try self.launch(job, reads.recall);
         };
         if (self.reader.thread == null) {
@@ -2943,7 +2946,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 .permission => try self.launch(self.freeze(.permission), reads.permission),
                 .hint => {
                     const job = self.freeze(.hint);
-                    job.hint_first = self.line.first.?;
+                    job.request.hint_first = self.line.first.?;
                     // A worker that cannot start has no result to retry.
                     self.launch(job, reads.readTitleHint) catch {
                         self.hint = .absent;
@@ -2951,8 +2954,8 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 },
                 else => {
                     const job = self.freeze(if (read == .fill_above or read == .fill_below) .fill else .activity);
-                    job.feed_read = read;
-                    job.feed_page = FeedPolicy.request(read, state);
+                    job.request.feed_read = read;
+                    job.request.feed_page = FeedPolicy.request(read, state);
                     try self.launch(job, reads.scan);
                 },
             };
@@ -3383,7 +3386,7 @@ fn scroll(self: *Self, down: bool, rows: usize) !void {
 
 fn showRecalled(self: *Self) !void {
     const passed = self.job.result.recall_passed;
-    switch (self.input.land(self.job.recall.?, self.job.result.recalled)) {
+    switch (self.input.land(self.job.request.recall.?, self.job.result.recalled)) {
         .stale => {},
         .oldest => self.notice.update(.{ .post = Say.quiet(if (passed) "No earlier message the draft can hold." else "No earlier message.") }),
         .emptied => if (passed) {
@@ -3753,8 +3756,8 @@ fn settleReader(self: *Self) !void {
     else
         false;
     const lost = (fenced or (end == .failed and self.reader.result.failure_origin == .host_transport)) and self.hostFailure();
-    if (self.job.phase == .recall and end != .complete) self.input.abandonStep();
-    const phase = self.job.phase;
+    if (self.job.request.phase == .recall and end != .complete) self.input.abandonStep();
+    const phase = self.job.request.phase;
     const panel_copy = phase == .inspection and self.panel.save == .copy;
     if (phase == .inspection and self.panel.save == .configure and self.configureJob()) {
         try self.settleConfigure();
@@ -3766,7 +3769,7 @@ fn settleReader(self: *Self) !void {
         .show => |request| request,
         else => null,
     } else null;
-    if (end == .failed and (phase == .activity or phase == .permission) and (self.job.opening or self.job.open_status or self.job.watch_status))
+    if (end == .failed and (phase == .activity or phase == .permission) and (self.job.request.opening or self.job.request.open_status or self.job.request.watch_status))
         self.app_info.capture(.failed);
     if (lost) {
         self.reading.pending_diagnostic = null;
@@ -3776,7 +3779,7 @@ fn settleReader(self: *Self) !void {
     }
     if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
     const inspection = self.readInspection();
-    if (self.job.reveal != null and phase == .fill) {
+    if (self.job.request.reveal != null and phase == .fill) {
         if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
             if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
         }
@@ -3794,7 +3797,7 @@ fn settleReader(self: *Self) !void {
         .page => try self.showInspection(),
     };
     if (reader_policy.commandSettled(end == .complete, phase)) self.inspection.command_running = false;
-    if (end == .complete and phase == .inspection and inspection == .command and self.job.info_edit == null) switch (slash_commands.parse(self.job.command_text[0..self.job.command_text_length])) {
+    if (end == .complete and phase == .inspection and inspection == .command and self.job.request.info_edit == null) switch (slash_commands.parse(self.job.request.command_text[0..self.job.request.command_text_length])) {
         .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
         else => {},
     };
@@ -3837,12 +3840,12 @@ const Attached = struct { key: [36]u8, row: feed_window.Key };
 /// Stages the read's rows into the feed and returns the row still waiting for adoption.
 fn showStaged(self: *Self) !?Attached {
     defer self.observeFeed();
-    const page = self.job.feed_page orelse return null;
-    const read = self.job.feed_read;
+    const page = self.job.request.feed_page orelse return null;
+    const read = self.job.request.feed_read;
     const window = &self.screen.feed;
     const provisional = window.firstProvisional();
     const edge = if (read == .fill_above) window.low else window.high;
-    if (self.job.reveal == null and !FeedPolicy.applies(read, page.started_from, page.replace_from, edge, provisional)) return null;
+    if (self.job.request.reveal == null and !FeedPolicy.applies(read, page.started_from, page.replace_from, edge, provisional)) return null;
     const result = &self.job.result;
     const rows = result.shownRows();
     var attached: ?Attached = null;
@@ -3852,7 +3855,7 @@ fn showStaged(self: *Self) !?Attached {
         if (!self.screen.anchor.following()) self.new_below += result.new_rows;
         if (scan.rows == .count_only) return null;
     }
-    if (self.job.reveal) |key| {
+    if (self.job.request.reveal) |key| {
         window.beginReveal();
         self.screen.anchor = .{};
         self.screen.anchor.apply(.{ .pin = .{ .key = key } });
@@ -3871,7 +3874,7 @@ fn showStaged(self: *Self) !?Attached {
     const backward = page.direction == .backward;
     var complete = true;
     var inserted: usize = 0;
-    const target_index: ?usize = if (self.job.reveal) |key| blk: {
+    const target_index: ?usize = if (self.job.request.reveal) |key| blk: {
         for (rows, 0..) |row, index| {
             if (row.key.order(key) == .eq) break :blk index;
         }
@@ -3896,7 +3899,7 @@ fn showStaged(self: *Self) !?Attached {
             complete = false;
             break;
         }
-        if (self.job.reveal orelse old_open_pin) |key| {
+        if (self.job.request.reveal orelse old_open_pin) |key| {
             window.openGroupContaining(key) catch {
                 self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
             };
@@ -3922,12 +3925,12 @@ fn showStaged(self: *Self) !?Attached {
     } else {
         window.settle(if (backward) .backward else .forward, read == .opening, settled);
     }
-    if (self.job.reveal orelse old_open_pin) |key| {
+    if (self.job.request.reveal orelse old_open_pin) |key| {
         window.openGroupContaining(key) catch {
             self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
         };
     }
-    if (self.job.reveal) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+    if (self.job.request.reveal) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
     if (backward) {
         self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
@@ -3997,8 +4000,8 @@ test "Activity reveal pins the exact row and preserves the draft" {
     self.input.editor().setCursor(4);
     try seedFeed(held.screen, "old");
     try page.writePositionalAll(std.testing.io, "before\ntarget\nafter\n", 0);
-    self.job = .{ .reveal = .{ .position = 20, .ordinal = 2 }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } };
-    self.job.feed_read = .fill_below;
+    self.job = .{ .request = .{ .reveal = .{ .position = 20, .ordinal = 2 }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.request.feed_read = .fill_below;
     self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = 7, .tight = false, .provisional = false };
     self.job.result.rows[1] = .{ .key = .{ .position = 20, .ordinal = 2 }, .offset = 7, .length = 7, .tight = false, .provisional = false };
     self.job.result.rows[2] = .{ .key = .{ .position = 30 }, .offset = 14, .length = 6, .tight = false, .provisional = false };
@@ -4026,8 +4029,8 @@ test "Activity reveal retains the exact folded row while surrounding rows exceed
     block[block.len - 1] = '\n';
     for (0..3) |i| try page.writePositionalAll(std.testing.io, &block, i * block.len);
     const key: feed_window.Key = .{ .position = 20 };
-    self.job = .{ .reveal = key, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } };
-    self.job.feed_read = .fill_below;
+    self.job = .{ .request = .{ .reveal = key, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.request.feed_read = .fill_below;
     for (0..3) |i| self.job.result.rows[i] = .{
         .key = .{ .position = 10 + @as(u64, @intCast(i)) * 10 },
         .offset = i * block.len,
@@ -4096,11 +4099,11 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
 fn joinReader(self: *Self) ReadEnd {
     if (self.reader.thread == null) return .absent;
     const joined = self.reader.joinRead();
-    const progress: ReadEnd.Progress = .{ .phase = self.job.phase, .rendering = self.job.result.rendering };
+    const progress: ReadEnd.Progress = .{ .phase = self.job.request.phase, .rendering = self.job.result.rendering };
     const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
     if (joined.read_failure) |failure| {
         std.debug.assert(self.reading.pending_diagnostic == null);
-        self.reading.pending_diagnostic = .{ .failure = failure, .phase = self.job.phase, .recoverable = end.preparationFailure() };
+        self.reading.pending_diagnostic = .{ .failure = failure, .phase = self.job.request.phase, .recoverable = end.preparationFailure() };
     }
     return end;
 }
@@ -4157,7 +4160,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
         }
         fn idle(_: *anyopaque, _: *Task) !void {}
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .job = .{ .phase = .message } };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .job = .{ .request = .{ .phase = .message } } };
     self.init.io = std.testing.io;
     self.input.init();
     try self.reader.start(std.testing.io, &self, Worker.fail);
@@ -4179,12 +4182,12 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
 
 fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
     if (end.preparationFailure()) {
-        if (self.job.phase == .fill) {
-            self.reading.fills = self.reading.fills.failed(self.job.feed_read, self.job.feed_page.?);
+        if (self.job.request.phase == .fill) {
+            self.reading.fills = self.reading.fills.failed(self.job.request.feed_read, self.job.request.feed_page.?);
             self.observeFeed();
         }
         if (self.reading.pending_diagnostic == null)
-            self.notice.update(.{ .post = switch (reader_policy.unavailable(self.job.phase, self.readInspection())) {
+            self.notice.update(.{ .post = switch (reader_policy.unavailable(self.job.request.phase, self.readInspection())) {
                 .say => |said| said,
                 .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
             } });
@@ -4192,11 +4195,11 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
     }
     if (end != .complete) return;
     var observed: ?struct { snapshot: session_list.Snapshot, opening: bool } = null;
-    const phase = self.job.phase;
+    const phase = self.job.request.phase;
     if (phase == .message or phase == .tool) {
         self.notice.update(.withdraw);
     } else if (phase == .activity or phase == .permission) {
-        const read = self.job.feed_read;
+        const read = self.job.request.feed_read;
         if (read == .opening or read == .scan or phase == .permission) {
             const result = &self.job.result;
             observed = .{ .snapshot = .{ .read_version = result.work.read_version, .work = result.work.work }, .opening = read == .opening };
@@ -4208,8 +4211,8 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
                 _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
             };
-            if (self.job.accepted) |probe| if (result.accepted) |verdict| self.settleAccepted(probe.key, verdict);
-            if (result.status or self.job.open_status or self.job.watch_status) try self.applyStatus();
+            if (self.job.request.accepted) |probe| if (result.accepted) |verdict| self.settleAccepted(probe.key, verdict);
+            if (result.status or self.job.request.open_status or self.job.request.watch_status) try self.applyStatus();
             if (result.line) |*line| self.line = line.*;
             if (result.tools) |*rows| {
                 self.tool_rows = rows.*;
@@ -4217,7 +4220,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             }
             self.live.view = result.live;
             const cursor = result.cursor;
-            self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
+            self.live.scan = self.live.scan.landed(self.job.request.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
             self.reading.opening.on(.{ .landed = read });
             self.after_upgrade.update(.read_landed);
             self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
@@ -4227,7 +4230,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         }
     }
     if (phase == .hint and self.hint == .unread and self.line.label == null) {
-        if (self.line.first) |first| if (std.meta.eql(first, self.job.hint_first.?)) {
+        if (self.line.first) |first| if (std.meta.eql(first, self.job.request.hint_first.?)) {
             if (self.job.result.hint) |hint| self.hint = hint;
         };
     }
@@ -4235,7 +4238,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
 }
 
 fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
-    if (end == .absent or self.job.phase != .inspection or self.job.inspection_kind != .requests) return;
+    if (end == .absent or self.job.request.phase != .inspection or self.job.request.inspection_kind != .requests) return;
     const resolved = self.job.result.resolvedConfigures();
     if (resolved.len == 0) return;
     self.toPanel(.{ .save = .receipt_observed });
@@ -4272,7 +4275,7 @@ test "deferred hint settles only for the first message still shown" {
     for ([_]enum { same, absence, cancelled, position, content, missing, label, replaced }{ .same, .absence, .cancelled, .position, .content, .missing, .label, .replaced }) |case| {
         self.line = .{ .read = .{ .revision = 1, .end = 3 }, .first = first };
         self.hint = .unread;
-        self.job = .{ .phase = .hint, .hint_first = first };
+        self.job = .{ .request = .{ .phase = .hint, .hint_first = first } };
         var text: @import("bounded.zig").Bounded(@import("session_line.zig").max_line_bytes) = .{};
         try text.set("First message");
         self.job.result.hint = .{ .line = text };
@@ -4303,7 +4306,7 @@ test "archive badges follow only completed server snapshots and stay distinct fr
     self.line = .{ .read = .{ .revision = 1, .end = 1 } };
     self.live.work.state = .{ .working = .{ .since = 1 } };
     self.live.work.actions.stop = true;
-    self.job.phase = .activity;
+    self.job.request.phase = .activity;
     var buffer: [status_capacity]u8 = undefined;
     for ([_]struct { archive: protocol.SessionArchiveState, work: protocol.WorkState, status: []const u8 }{
         .{ .archive = .archiving, .work = .{ .stopping = .{ .since = 1 } }, .status = "Command accepted\nStopping and archiving" },
@@ -4314,7 +4317,7 @@ test "archive badges follow only completed server snapshots and stay distinct fr
         self.job.result = .{ .line = .{ .read = .{ .revision = 1, .end = 2 }, .archive_state = case.archive }, .work = .{ .work = .{ .state = case.work } } };
         try self.applyReader(.{ .cancelled = .{ .phase = .activity, .rendering = false } }, null);
         try std.testing.expectEqual(previous, self.line.archive_state);
-        self.job.feed_page = FeedPolicy.request(.scan, self.feedState());
+        self.job.request.feed_page = FeedPolicy.request(.scan, self.feedState());
         try self.applyReader(.complete, null);
         try std.testing.expectEqual(case.archive, self.line.archive_state);
         try std.testing.expectEqualDeep(case.work, self.live.work.state);
@@ -4363,7 +4366,7 @@ fn queuedProjection() !void {
 
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
-    if (self.job.phase == .inspection and self.inspection.kind == .command) {
+    if (self.job.request.phase == .inspection and self.inspection.kind == .command) {
         if (size == 0 and self.job.result.configure.outcome == .accepted) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
@@ -4413,7 +4416,7 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
 fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.panel.status.page() == null) return;
     if (self.job.result.status) self.toPanel(.stored);
-    if (self.job.open_status) self.toPanel(.served);
+    if (self.job.request.open_status) self.toPanel(.served);
     self.app_info.capture(if (self.panel.open or self.footer.pending != null) .shown else .retained);
 }
 
@@ -5259,11 +5262,11 @@ const RowWorkers = struct {
     }
 };
 
-/// Sets the activity read a settled scan needs: `job.feed_page` is the page the scan lands on.
+/// Sets the activity read a settled scan needs: `job.request.feed_page` is the page the scan lands on.
 fn armActivityRead(held: *HeldFrontend) void {
-    held.self.job.phase = .activity;
-    held.self.job.feed_read = .scan;
-    held.self.job.feed_page = FeedPolicy.request(.scan, held.self.feedState());
+    held.self.job.request.phase = .activity;
+    held.self.job.request.feed_read = .scan;
+    held.self.job.request.feed_page = FeedPolicy.request(.scan, held.self.feedState());
 }
 
 fn startReader(held: *HeldFrontend, worker: Task.Run) !void {
@@ -5366,7 +5369,7 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
             .reader_failed => {
                 // A preparation failure is recoverable: the tick presents the read diagnostic.
                 armActivityRead(held);
-                held.self.job.phase = .fill;
+                held.self.job.request.phase = .fill;
                 try finishReader(held, &ctx, RowWorkers.fail);
             },
             .reader_cancelled => {
@@ -6452,7 +6455,7 @@ fn captureInfo(held: *HeldFrontend, label: []const u8) !void {
     session.tools = try @import("command_input.zig").ToolsField.of(&.{"bash"});
     try session.model.set("gpt-5.5");
     try session.label.set(label);
-    self.job.status_taken = session;
+    self.job.env.status_taken = session;
     self.job.result.status = true;
     try self.applyStatus();
     try std.testing.expectEqual(session, &self.panel.status.pages[self.panel.status.shown.?]);
@@ -6794,9 +6797,9 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
 
         checkpoint = "freeze activity";
         const job = self.freeze(.activity);
-        try std.testing.expect(job.open_status and job.watch_status);
-        status_page.sample(job.status_taken.?);
-        try job.status_taken.?.label.set("Late inspection");
+        try std.testing.expect(job.request.open_status and job.request.watch_status);
+        status_page.sample(job.env.status_taken.?);
+        try job.env.status_taken.?.label.set("Late inspection");
         job.result.status = true;
         try self.launch(job, struct {
             fn complete(_: *anyopaque, _: *Task) !void {}
@@ -7911,7 +7914,7 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
         for ([_]anyerror{ error.FileNotFound, error.ConnectionRefused, error.UnixConnectFailed, error.ConnectionResetByPeer, error.BrokenPipe, error.TruncatedResponse, error.ResponseInactive, error.HostNotServing, error.HostStopping }) |failure| {
             var fault: Fault = .{ .failure = failure, .origin = .host_transport };
             self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-            self.job.phase = phase;
+            self.job.request.phase = phase;
             self.reading.opening.owed = true;
             self.inspection.command_running = phase == .inspection;
             try self.reader.start(std.testing.io, &fault, Fault.run);
@@ -7931,7 +7934,7 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
         self.reading.opening.owed = false;
         for (0..2) |round| {
             self.asks.reading = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = self.pageAsked() };
-            self.job.phase = .tool;
+            self.job.request.phase = .tool;
             try self.reader.start(std.testing.io, &fault, Fault.run);
             try self.settleReader();
             try std.testing.expectEqual(round + 1, fault.lost);
@@ -7941,21 +7944,21 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     }
     var fenced: Fault = .{ .failure = error.HostInvocationFailed, .fenced = true };
     self.app_hooks.host = .{ .context = &fenced, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-    self.job.phase = .activity;
+    self.job.request.phase = .activity;
     try self.reader.start(std.testing.io, &fenced, Fault.run);
     try self.settleReader();
     try std.testing.expectEqual(@as(usize, 1), fenced.lost);
     try std.testing.expect(self.reading.pending_diagnostic == null);
     var cancelled: Fault = .{ .failure = error.Cancelled, .origin = .host_transport };
     self.app_hooks.host = .{ .context = &cancelled, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-    self.job.phase = .activity;
+    self.job.request.phase = .activity;
     try self.reader.start(std.testing.io, &cancelled, Fault.run);
     try std.testing.expectError(error.Cancelled, self.settleReader());
     try std.testing.expectEqual(@as(usize, 0), cancelled.lost);
     for ([_]anyerror{ error.CanonicalStoreFailure, error.AccessDenied }) |failure| {
         var fault: Fault = .{ .failure = failure };
         self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-        self.job.phase = .activity;
+        self.job.request.phase = .activity;
         try self.reader.start(std.testing.io, &fault, Fault.run);
         try std.testing.expectError(failure, self.settleReader());
         try std.testing.expectEqual(@as(usize, 0), fault.lost);
@@ -8357,7 +8360,7 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         try std.testing.expect(self.freeze(.activity).accepted == null);
         self.reading.opening.owed = true;
         try std.testing.expectEqual(key, self.freeze(.activity).accepted.?.key);
-        try std.testing.expectEqualStrings("/canonical-store", self.job.accepted.?.store.slice());
+        try std.testing.expectEqualStrings("/canonical-store", self.job.request.accepted.?.store.slice());
         self.notice.update(.withdraw);
         self.settleAccepted(key, verdict);
         const released = verdict == .taken or verdict == .stopped;
@@ -8824,7 +8827,7 @@ test "App Session shows a command's two-line result as a page, both lines whole"
     defer held.self.files.inspection.close(std.testing.io);
     try held.self.files.inspection.writePositionalAll(std.testing.io, "Rui: Saved defaults.\nrui: Host unavailable; the Session keeps its settings\n", 0);
     held.self.inspection.kind = .command;
-    held.self.job.phase = .inspection;
+    held.self.job.request.phase = .inspection;
     try held.self.showInspection();
     try held.settle();
     try std.testing.expect((try rowWith(held, "Saved defaults.")) != null);
@@ -9034,14 +9037,14 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
         const text = try std.testing.allocator.dupe(u8, held.screen.feed.document.text());
         defer std.testing.allocator.free(text);
         const job = self.freeze(.fill);
-        self.job.feed_read = read;
-        job.feed_page = FeedPolicy.request(read, self.feedState());
+        self.job.request.feed_read = read;
+        job.request.feed_page = FeedPolicy.request(read, self.feedState());
         try self.launch(job, Worker.fail);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), self, Worker.complete);
         var ctx = held.context();
         try self.readerWake(&ctx);
         try std.testing.expect(ctx.redraw);
-        try std.testing.expectEqual(ReadPhase.fill, self.job.phase);
+        try std.testing.expectEqual(ReadPhase.fill, self.job.request.phase);
         try std.testing.expectEqualDeep(cycle, self.live.scan);
         try std.testing.expectEqualStrings(text, held.screen.feed.document.text());
         try say_text.expect("! Messages unavailable; scroll to retry. HTTP 503; type: busy; code: feed_busy", self.notice.current(self.nowMs()).?);
@@ -9193,8 +9196,8 @@ const FeedFixture = struct {
         testEnsureQueue(frontend);
         if (read == .opening) frontend.reading.opening.owed = true;
         const job = frontend.freeze(if (read == .fill_above or read == .fill_below) .fill else .activity);
-        frontend.job.feed_read = read;
-        job.feed_page = FeedPolicy.request(read, frontend.feedState());
+        frontend.job.request.feed_read = read;
+        job.request.feed_page = FeedPolicy.request(read, frontend.feedState());
         frontend.job.result.row_count = rows.len;
         if (snapshot) |value| {
             frontend.job.result.queued = value.queued;
@@ -9214,7 +9217,7 @@ const FeedFixture = struct {
                 frontend.job.result.rows[i].collapsed_targets[0] = target;
                 frontend.job.result.rows[i].collapsed_count = 1;
             }
-            if (row.text.len != 0 and FeedPolicy.isNew(frontend.job.feed_page.?, .{ .position = row.key })) frontend.job.result.new_rows += 1;
+            if (row.text.len != 0 and FeedPolicy.isNew(frontend.job.request.feed_page.?, .{ .position = row.key })) frontend.job.result.new_rows += 1;
             offset += row.text.len;
         }
         try frontend.launch(job, struct {
@@ -9252,9 +9255,9 @@ test "SUI-166 attached terminal rows fence older queue aggregates without losing
     try fixture.page(.fill_below, &.{.{ .key = 45, .text = "queued-19\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expect(std.mem.indexOf(u8, try fixture.held.shown(), "queued-19") != null);
-    self.job.phase = .activity;
-    self.job.feed_read = .scan;
-    self.job.feed_page = FeedPolicy.request(.scan, self.feedState());
+    self.job.request.phase = .activity;
+    self.job.request.feed_read = .scan;
+    self.job.request.feed_page = FeedPolicy.request(.scan, self.feedState());
     self.job.result.queue_cutoff = 24;
     self.job.result.queued = .{ .count = 20, .oldest_position = 5, .newest_admission = 21, .newest_position = 24 };
     self.job.result.queued_line = .{ .admission = 21, .line = .{} };
@@ -9282,9 +9285,9 @@ test "SUI-166 a newer aggregate reuses its unchanged queued preview after anothe
     try fixture.page(.fill_below, &.{.{ .key = 45, .text = "taken earlier\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expectEqual(@as(u64, 22), self.live.queued_line.?.admission);
-    self.job.phase = .activity;
-    self.job.feed_read = .scan;
-    self.job.feed_page = FeedPolicy.request(.scan, self.feedState());
+    self.job.request.phase = .activity;
+    self.job.request.feed_read = .scan;
+    self.job.request.feed_page = FeedPolicy.request(.scan, self.feedState());
     self.job.result.queue_cutoff = 50;
     self.job.result.queued = .{ .count = 1, .oldest_position = 24, .newest_admission = 22, .newest_position = 24 };
     self.job.result.queued_line = null;
@@ -10184,7 +10187,7 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     try std.testing.expect(self.asks.queued == .ready);
     try std.testing.expectEqualDeep(content_value.Value{ .text = reference }, self.asks.queued.ready.target.message.content);
     _ = try self.update(.allow_margin);
-    try std.testing.expectEqual(ReadPhase.message, self.job.phase);
+    try std.testing.expectEqual(ReadPhase.message, self.job.request.phase);
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", extra, source);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
     try self.settleReader();
@@ -10281,7 +10284,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
         }
         fn toggle(frontend: *Self, server: *std.Io.net.Server, page: []const u8, body: ?struct { extra: []const u8, bytes: []const u8 }) !void {
             _ = try frontend.update(.allow_margin);
-            try std.testing.expectEqual(ReadPhase.tool, frontend.job.phase);
+            try std.testing.expectEqual(ReadPhase.tool, frontend.job.request.phase);
             try FakeHost.respond(server, "/v1/activity-page", "application/json", "", page);
             if (body) |reply| try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", reply.extra, reply.bytes);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), frontend, FakeHost.completed);
@@ -10624,11 +10627,11 @@ fn paginatedReplayCount() !void {
                 item.* = .{ .position = position, .ordinal = 0, .at = 1, .value = if (position == 1) .{ .admission = .{ .admission = 1, .key = .{}, .turn = null, .state = .queued, .content = .{ .value = content }, .admitted_at = 1 } } else .{ .received = .{ .admission = position, .key = .{}, .turn = null, .state = .queued, .content = .{ .value = content }, .admitted_at = 1, .origin = .{ .peer = peer } } } };
             }
             const job = frontend.freeze(.activity);
-            frontend.job.feed_read = read;
-            job.feed_page = FeedPolicy.request(read, frontend.feedState());
-            job.line_read = .{ .revision = 1, .end = end };
-            job.queued_line = 1;
-            if (job.feed_page.?.kinds == .all) facts.aggregates = .{ .as_of = activity_facts.Aggregates.position(end, facts.direction == .forward, facts.more, last), .queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 1, .newest_position = 1, .newest_content = .{ .value = content } } };
+            frontend.job.request.feed_read = read;
+            job.request.feed_page = FeedPolicy.request(read, frontend.feedState());
+            job.request.line_read = .{ .revision = 1, .end = end };
+            job.request.queued_line = 1;
+            if (job.request.feed_page.?.kinds == .all) facts.aggregates = .{ .as_of = activity_facts.Aggregates.position(end, facts.direction == .forward, facts.more, last), .queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 1, .newest_position = 1, .newest_content = .{ .value = content } } };
             try frontend.launch(job, reads.scan);
             var buffer: [16384]u8 = undefined;
             var out = std.Io.Writer.fixed(&buffer);
@@ -10683,7 +10686,7 @@ fn paginatedReplayCount() !void {
             while (first <= frozen_end) : (first += 16) {
                 const last = @min(first + 15, frozen_end);
                 try Host.page(self, &listener, .scan, first, last, frozen_end);
-                try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = watermark, .ordinal = std.math.maxInt(u64) }), self.job.feed_page.?.novelty_after);
+                try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = watermark, .ordinal = std.math.maxInt(u64) }), self.job.request.feed_page.?.novelty_after);
                 expected_new += @intCast(last - @min(last, @max(first - 1, watermark)));
                 try std.testing.expectEqual(expected_new, self.new_below);
                 if (last < frozen_end) {
@@ -10820,8 +10823,8 @@ test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen
             const read: feed_reads.Read = if (key == 1) .opening else .scan;
             if (read == .opening) frontend.reading.opening.owed = true;
             const job = frontend.freeze(.activity);
-            frontend.job.feed_read = read;
-            job.feed_page = FeedPolicy.request(read, frontend.feedState());
+            frontend.job.request.feed_read = read;
+            job.request.feed_page = FeedPolicy.request(read, frontend.feedState());
             var bytes: [2048]u8 = undefined;
             var out = std.Io.Writer.fixed(&bytes);
             for (0..16) |index| try out.print(View.Mark.summary ++ "┄ item {d:0>2}" ++ View.Mark.reset ++ "\n", .{index});
@@ -11153,8 +11156,8 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try std.testing.expect(info_save.awaitingCurrent(self.panel.save) and self.panel.status.owed);
     try std.testing.expectEqual(ChatInfo.SaveState.unconfirmed, self.infoBackend().state(self.infoBackend().context));
     self.job.result.status = true;
-    self.job.open_status = true;
-    self.job.status_taken = &self.panel.status.pages[1];
+    self.job.request.open_status = true;
+    self.job.env.status_taken = &self.panel.status.pages[1];
     try self.line.model.set("gpt-5.5");
     self.line.effort = .medium;
     try self.applyStatus();
@@ -11201,7 +11204,7 @@ test "chat info typed configure completion never parses a slash line and retains
         held.self.panel.save = .configure;
         Configure.accepted = accepted;
         const job = held.self.freeze(.inspection);
-        try job.setInfoEdit(.{ .permission = .ask });
+        try job.request.setInfoEdit(.{ .permission = .ask });
         try held.self.launch(job, reads.runInfoConfigure);
         held.self.inspection.command_running = true;
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), &held.self, struct {
@@ -11212,7 +11215,7 @@ test "chat info typed configure completion never parses a slash line and retains
         try held.self.settleReader();
         try std.testing.expect(!held.self.inspection.command_running);
         try std.testing.expectEqual(@as(@TypeOf(held.self.panel.save), if (accepted) .refreshing else .failed), held.self.panel.save);
-        try std.testing.expectEqual(@as(usize, 0), held.self.job.command_text_length);
+        try std.testing.expectEqual(@as(usize, 0), held.self.job.request.command_text_length);
         if (!accepted) {
             var bytes: [256]u8 = undefined;
             const count = try held.self.files.inspection.readPositionalAll(std.testing.io, &bytes, 0);
@@ -11581,7 +11584,7 @@ test "chat info repair details never overwrite the active reader staging file" {
         const bytes = "staged feed and exact Configure diagnostics must survive";
         fn run(raw: *anyopaque, task: *Task) !void {
             const job: *Job = @ptrCast(@alignCast(raw));
-            try job.files.inspection.writePositionalAll(task.io, bytes, 0);
+            try job.env.files.inspection.writePositionalAll(task.io, bytes, 0);
             ready.store(true, .release);
             try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), &task.cancellation.stopped, test_poll.isSet);
             return error.Cancelled;
