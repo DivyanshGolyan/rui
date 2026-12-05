@@ -1362,7 +1362,7 @@ test "SUI-125 tool headings show each outcome without exit fields" {
             try expected.feed(case[1][glyph_end..]);
             try expected.feed("\n");
             try std.testing.expectEqualStrings(expected.bytes[0..expected.length], row_text.visible(sink.bytes[0..sink.length]));
-            try std.testing.expectEqual(case[0] == .succeeded, tight(.{ .tool_result = .{ .content = .{ .text = .{ .length = 0, .digest = @splat(0) } }, .presentation = presentation } }));
+            try std.testing.expectEqual(case[0] == .succeeded, tight(.{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = 0, .digest = @splat(0) } } }, .presentation = presentation } }));
             try std.testing.expectEqual(case[0] == .succeeded, tight(.{ .hosted_call = .{ .presentation = presentation, .action = .{ .kind = .search } } }));
         }
     }
@@ -1594,7 +1594,7 @@ const FeedActivity = struct {
         tool: *const protocol.ToolPresentation,
         received: *const protocol.ActivityItem.Message,
     },
-    content: ?*const content_value.Value = null,
+    content: ?*const content_value.Available = null,
 
     fn from(value: *const protocol.ActivityItem.Value) ?FeedActivity {
         return switch (value.*) {
@@ -1679,14 +1679,21 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             .closed => {},
             .open => |output| {
                 output.* = .{};
-                try content(reads, scratch, item, body.*, output);
+                switch (body.*) {
+                    .value => |value| try content(reads, scratch, item, value, output),
+                    // A tool result a database team deleted opens to say so (#2371).
+                    .unavailable => try output.feed(unavailable_words),
+                }
             },
-            .none => {
-                const Discard = struct {
-                    pub fn feed(_: *@This(), _: []const u8) !void {}
-                };
-                var discard: Discard = .{};
-                try content(reads, scratch, item, body.*, &discard);
+            .none => switch (body.*) {
+                .value => |value| {
+                    const Discard = struct {
+                        pub fn feed(_: *@This(), _: []const u8) !void {}
+                    };
+                    var discard: Discard = .{};
+                    try content(reads, scratch, item, value, &discard);
+                },
+                .unavailable => {},
             },
         };
         switch (projected.presentation) {
@@ -1712,12 +1719,15 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             if (value.origin != .person) return row;
             try messageWith(reads, scratch, item, value, .none, sink, colour);
         },
-        .assistant => |assistant| {
-            var answer: Answer(@TypeOf(sink)) = undefined;
-            answer.init(sink, home, colour, destination);
-            try content(reads, scratch, item, .{ .text = assistant.content }, &answer);
-            try answer.finish();
-            if (assistant.content.length != 0) try Text.writeBody(sink, "\n");
+        .assistant => |assistant| switch (assistant.content) {
+            .value => |value| {
+                var answer: Answer(@TypeOf(sink)) = undefined;
+                answer.init(sink, home, colour, destination);
+                try content(reads, scratch, item, value, &answer);
+                try answer.finish();
+                if (value.identity().length != 0) try Text.writeBody(sink, "\n");
+            },
+            .unavailable => try sink.feed(unavailable_body),
         },
         .tool_result, .hosted_call => unreachable,
         .turn_ended => |ended| {

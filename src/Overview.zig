@@ -137,6 +137,7 @@ pub const Operations = struct {
     window: *const fn (*Self, client.Requests, session_list.ArchivedWindow, *protocol_reply.ArchivedWindowPage) anyerror!?protocol_reply.ReadFailure,
     first_line: *const fn (*Self, client.Requests, []const u8, u64, content_value.Value, []u8) anyerror!protocol_reply.ActivityPrefixReply,
     stop: *const fn (*Self, client.Requests, client.SessionStopInput, *Reply) anyerror!void,
+    stop_action: *const fn (*Self, client.Requests, client.ActionStopInput, *Reply) anyerror!void,
     archive: *const fn (*Self, client.Requests, client.SessionArchiveInput, *Reply) anyerror!void,
     pin: *const fn (*Self, client.Requests, client.SessionPinInput, *Reply) anyerror!void,
     models: *const fn (*Self, client.Requests, std.mem.Allocator, ModelWork) anyerror!ModelBody,
@@ -162,7 +163,7 @@ fn unavailableRestart(_: *Self, _: client.Requests) anyerror!Restarted {
 
 pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };
 
-pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore, .restore_settings = restoreSettings };
+pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .stop_action = stopAction, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore, .restore_settings = restoreSettings };
 
 pub const Left = struct {
     session: view.Reference,
@@ -286,6 +287,7 @@ const Job = union(enum) {
     archived: view.ArchivedRead,
     lines: view.Reads,
     stop: view.Reference,
+    stop_action: view.ActionStop,
     archive: view.ArchiveRequest,
     pin: view.PinRequest,
     models: ModelWork,
@@ -351,6 +353,7 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
     .archived = .{ .class = .read },
     .lines = .{ .class = .read },
     .stop = .{ .class = .mutation, .urgent = true },
+    .stop_action = .{ .class = .mutation, .urgent = true },
     .archive = .{ .class = .mutation },
     .pin = .{ .class = .mutation },
     .models = .{ .class = .read },
@@ -1910,6 +1913,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
         .read_archived => |read| self.queue(.{ .archived = read }),
         .stop => |reference| self.queue(.{ .stop = reference }),
+        .stop_action => |request| self.queue(.{ .stop_action = request }),
         .cancel_upgrade => {
             self.upgrade_job.cancel();
         },
@@ -2007,6 +2011,10 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         .stop => |*reference| {
             self.answer = .{ .reply = .refused("stop_request_failed") };
             try self.ops.stop(self, requests, .{ .store = self.options.store, .session = reference }, &self.answer.reply);
+        },
+        .stop_action => |*request| {
+            self.answer = .{ .reply = .refused("stop_request_failed") };
+            try self.ops.stop_action(self, requests, .{ .store = self.options.store, .session = &request.reference, .action_id = request.action }, &self.answer.reply);
         },
         .pin => |*request| {
             self.answer = .{ .reply = .refused("pin_request_failed") };
@@ -2118,6 +2126,9 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             if (try self.event(.{ .first_line = result })) |next| return next;
         },
         .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
+        .stop_action => |request| {
+            return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.stop() } });
+        },
         .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = switch (answer.reply.outcome) {
             .accepted => .accepted,
             .failed => .{ .failed = answer.reply.text.slice() },
@@ -2372,7 +2383,7 @@ fn upgradeValue(raw: *anyopaque) session_upgrade.Upgrade {
 fn conversationLine(raw: *anyopaque, can_stop: bool) SessionFrontend.Lender.Said {
     const self: *Self = @ptrCast(@alignCast(raw));
     const said = view.conversation(&self.state, self.opened, can_stop);
-    return .{ .notice = said.notice, .stoppable = said.stoppable };
+    return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
 }
 
 fn departureText(self: *const Self, out: *std.Io.Writer) void {
@@ -2782,6 +2793,17 @@ fn stopSession(self: *Self, requests: client.Requests, input: client.SessionStop
     return reply.record(requests.sendCaptured(&captured, .{ .map = self.init.environ_map }, &buffer), captured.identity().key.slice());
 }
 
+fn stopAction(self: *Self, requests: client.Requests, input: client.ActionStopInput, reply: *Reply) !void {
+    const io = self.init.io;
+    var captured = client.captureActionStop(io, input, .{ .generated = self.options.directory }) catch |err| {
+        reply.* = .refused(@errorName(err));
+        return;
+    };
+    defer captured.close(io);
+    var buffer: client.ReplyBuffer = .{};
+    return reply.record(requests.sendCaptured(&captured, .{ .map = self.init.environ_map }, &buffer), captured.identity().key.slice());
+}
+
 fn archiveSession(self: *Self, requests: client.Requests, input: client.SessionArchiveInput, reply: *Reply) !void {
     const io = self.init.io;
     var captured = client.captureSessionArchive(io, input, .{ .generated = self.options.directory }) catch |err| {
@@ -2825,6 +2847,8 @@ const Seen = struct {
     pin_requested: bool = true,
     archive_filter: protocol.SessionArchiveFilter = .active,
     stopped: view.Reference = @splat(0),
+    action_stops: usize = 0,
+    stopped_action: u64 = 0,
     conversations: usize = 0,
     conversed: view.Reference = @splat(0),
     model_lists: usize = 0,
@@ -2902,6 +2926,14 @@ const fake_operations: Operations = .{
         fn stop(_: *Self, _: client.Requests, input: client.SessionStopInput, reply: *Reply) !void {
             Seen.now.stops += 1;
             Seen.now.stopped = input.session[0..6].*;
+            reply.* = .{ .outcome = .accepted };
+        }
+    }.stop,
+    .stop_action = struct {
+        fn stop(_: *Self, _: client.Requests, input: client.ActionStopInput, reply: *Reply) !void {
+            Seen.now.action_stops += 1;
+            Seen.now.stopped = input.session[0..6].*;
+            Seen.now.stopped_action = input.action_id;
             reply.* = .{ .outcome = .accepted };
         }
     }.stop,
@@ -7055,7 +7087,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                 .allowed => {},
                                 .pending => {
                                     held.submission.intent = .{ .message = held.input.submitText("pending message") };
-                                    held.submission.state = .submitting;
+                                    held.submission.progress.state = .submitting;
                                 },
                                 .action => held.reading.prepared_action = 42,
                                 .command => held.inspection.command_running = true,
@@ -7114,7 +7146,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                             switch (guard) {
                                 .allowed => {},
                                 .pending => {
-                                    try std.testing.expectEqual(.submitting, held.submission.state);
+                                    try std.testing.expectEqual(.submitting, held.submission.progress.state);
                                     try std.testing.expectEqualStrings("pending message", try held.input.message(held.submission.intent.?.message));
                                 },
                                 .action => try std.testing.expectEqual(@as(?u64, 42), held.reading.prepared_action),
@@ -7793,7 +7825,7 @@ fn sidebarLateListing() !void {
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
             frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
-            frontend.submission.state = if (mode == .rejected) .rejected else .unconfirmed;
+            frontend.submission.progress.state = if (mode == .rejected) .rejected else .unconfirmed;
             frontend.submission.key = @splat('K');
         }
         var shown = try rig.shown(width, 30);
@@ -7818,7 +7850,7 @@ fn sidebarLateListing() !void {
     frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
         frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .decision = .allow_once } } else null;
-        frontend.submission.state = .unconfirmed;
+        frontend.submission.progress.state = .unconfirmed;
         frontend.submission.key = @splat('K');
         const height: u16 = @intCast(h);
         var shown = try rig.shown(140, height);
@@ -9420,7 +9452,7 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
         if (held == .unsafe_draft) frontend.app_hooks.drafts = null;
         if (held == .submitting or held == .not_started) {
             frontend.submission.intent = .{ .message = frontend.input.submitText("pending message") };
-            frontend.submission.state = if (held == .submitting) .submitting else .not_started;
+            frontend.submission.progress.state = if (held == .submitting) .submitting else .not_started;
         }
         {
             var shown = try fixture.rig.shown(width, 30);

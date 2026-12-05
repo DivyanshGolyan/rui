@@ -39,17 +39,17 @@ pub const ItemJson = struct {
         pub const admission = message;
         pub const user = message;
         pub const received = message;
-        pub const assistant = .{ "{\"content\":", H{ .json = ContentValueJson }, ",\"final\":", H.boolean, "}" };
+        pub const assistant = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"final\":", H.boolean, "}" };
         pub const call = .{ "{\"operation\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"action\":", H.optional_id, ",\"rejection\":", H{ .optional_tag = protocol.ProposalRejection }, ",\"fields\":[", H{ .json = ContentValueJson }, ",", H{ .json = ContentValueJson }, ",", H{ .json = ContentValueJson }, "]" } ++ call_details ++ .{"}"};
-        pub const tool_result = .{ "{\"content\":", H{ .json = ContentValueJson }, ",\"presentation\":", H{ .json = ToolPresentationJson }, "}" };
+        pub const tool_result = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = ToolPresentationJson }, "}" };
         pub const hosted_call = .{ "{\"presentation\":", H{ .json = ToolPresentationJson }, ",\"action\":", H{ .json = protocol.HostedActionJson }, "}" };
-        pub const turn_ended = .{ "{\"session\":", H{ .string = protocol.session_id_bytes }, ",\"turn\":\"", H.decimal, "\",\"operation\":\"", H.decimal, "\",\"ending\":\"", H{ .tag = protocol.TurnEnding }, "\",\"code\":", H{ .string = protocol.max_code_bytes }, ",\"content\":", H{ .optional_json = protocol.ContentTextJson }, ",\"report\":", H{ .optional_json = protocol.FailureReportJson }, "}" };
+        pub const turn_ended = .{ "{\"session\":", H{ .string = protocol.session_id_bytes }, ",\"turn\":\"", H.decimal, "\",\"operation\":\"", H.decimal, "\",\"ending\":\"", H{ .tag = protocol.TurnEnding }, "\",\"code\":", H{ .string = protocol.max_code_bytes }, ",\"content\":", H{ .optional_json = protocol.AvailableContentJson }, ",\"report\":", H{ .optional_json = protocol.FailureReportJson }, "}" };
         pub const stop = .{ "{\"key\":", H{ .string = protocol.max_key_bytes }, ",\"turn\":", H.optional_id, ",\"cutoff\":\"", H.decimal, "\",\"completion\":\"", H{ .tag = protocol.SessionStopCompletion }, "\"}" };
         pub const approval_requested = .{ "{\"session\":", H{ .string = protocol.session_id_bytes }, ",\"action\":\"", H.decimal, "\",\"operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\"" } ++ call_details ++ .{"}"};
         pub const session_changed = .{ "{\"revision\":\"", H.decimal, "\",\"field\":\"", H{ .tag = protocol.SessionField }, "\",\"report\":", H{ .optional_json = protocol.FailureReportJson }, ",\"provider\":", H{ .optional_string = @import("connection.zig").max_name_bytes }, "}" };
-        pub const instruction = .{ "{\"turn\":", H.optional_id, ",\"revision\":", H.optional_id, ",\"content\":", H{ .json = ContentValueJson }, "}" };
-        pub const agents_md = .{ "{\"turn\":\"", H.decimal, "\",\"content\":", H{ .json = ContentValueJson }, "}" };
-        pub const skill = .{ "{\"admission\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"ordinal\":\"", H.decimal, "\",\"name\":", H{ .string = skill_reference.max_name_bytes }, ",\"content\":", H{ .json = ContentValueJson }, "}" };
+        pub const instruction = .{ "{\"turn\":", H.optional_id, ",\"revision\":", H.optional_id, ",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
+        pub const agents_md = .{ "{\"turn\":\"", H.decimal, "\",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
+        pub const skill = .{ "{\"admission\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"ordinal\":\"", H.decimal, "\",\"name\":", H{ .string = skill_reference.max_name_bytes }, ",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
         pub const compacted = .{ "{\"operation\":\"", H.decimal, "\",\"dropped\":\"", H.decimal, "\"}" };
         pub const model_call = .{ "{\"model\":", H{ .string = protocol.max_model_bytes }, ",\"served_model\":", H{ .optional_string = protocol.max_model_bytes }, ",\"input_tokens\":", H.optional_id, ",\"output_tokens\":", H.optional_id, ",\"cached_tokens\":", H.optional_id, ",\"latency_ms\":", H.optional_id, ",\"first_event_ms\":", H.optional_id, ",\"status\":", H{ .string = protocol.max_code_bytes }, ",\"attempts\":\"", H.decimal, "\"}" };
     };
@@ -78,13 +78,13 @@ pub const ItemJson = struct {
             },
             .approval_requested => |request| try writeShape(out, value_shapes.approval_requested, .{ request.session.slice(), request.action, request.operation, request.call_ordinal, optionalText(&request.description), optionalText(&request.tool), optionalText(&request.server) }),
             .session_changed => |change| try writeShape(out, value_shapes.session_changed, .{ change.revision, change.field, protocol.FailureReportJson.optional(change.report), if (change.provider) |name| name.slice() else null }),
-            .instruction => |instruction| try writeShape(out, value_shapes.instruction, .{ instruction.turn, instruction.revision, ContentValueJson.text(instruction.content) }),
-            .agents_md => |agents_md| try writeShape(out, value_shapes.agents_md, .{ agents_md.turn, ContentValueJson.text(agents_md.content) }),
-            .skill => |skill| try writeShape(out, value_shapes.skill, .{ skill.admission, skill.turn, skill.ordinal, skill.name.slice(), ContentValueJson.text(skill.content) }),
+            .instruction => |instruction| try writeShape(out, value_shapes.instruction, .{ instruction.turn, instruction.revision, protocol.AvailableContentJson{ .value = instruction.content } }),
+            .agents_md => |agents_md| try writeShape(out, value_shapes.agents_md, .{ agents_md.turn, protocol.AvailableContentJson{ .value = agents_md.content } }),
+            .skill => |skill| try writeShape(out, value_shapes.skill, .{ skill.admission, skill.turn, skill.ordinal, skill.name.slice(), protocol.AvailableContentJson{ .value = skill.content } }),
             .compacted => |compacted| try writeShape(out, value_shapes.compacted, .{ compacted.operation, compacted.dropped }),
             .model_call => |call| try writeShape(out, value_shapes.model_call, .{ call.model.slice(), if (call.served_model) |model| model.slice() else null, call.input_tokens, call.output_tokens, call.cached_tokens, call.latency_ms, call.first_event_ms, call.status.slice(), call.attempts }),
-            .assistant => |assistant| try writeShape(out, value_shapes.assistant, .{ ContentValueJson.text(assistant.content), assistant.final }),
-            .tool_result => |result| try writeShape(out, value_shapes.tool_result, .{ ContentValueJson{ .value = result.content }, ToolPresentationJson{ .value = result.presentation } }),
+            .assistant => |assistant| try writeShape(out, value_shapes.assistant, .{ protocol.AvailableContentJson{ .value = assistant.content }, assistant.final }),
+            .tool_result => |result| try writeShape(out, value_shapes.tool_result, .{ protocol.AvailableContentJson{ .value = result.content }, ToolPresentationJson{ .value = result.presentation } }),
             .hosted_call => |hosted| try writeShape(out, value_shapes.hosted_call, .{ ToolPresentationJson{ .value = hosted.presentation }, protocol.HostedActionJson{ .value = hosted.action } }),
             .call => |call| {
                 comptime std.debug.assert(call.fields.len == 3);
@@ -92,7 +92,7 @@ pub const ItemJson = struct {
                 for (call.fields, &fields) |field, *content| content.* = .text(.{ .length = field.length, .digest = field.digest });
                 try writeShape(out, value_shapes.call, .{ call.operation, call.turn, call.call_ordinal, call.action, call.rejection, fields[0], fields[1], fields[2], optionalText(&call.description), optionalText(&call.tool), optionalText(&call.server) });
             },
-            .turn_ended => |ended| try writeShape(out, value_shapes.turn_ended, .{ ended.session.slice(), ended.turn, ended.operation, ended.ending, ended.code.slice(), if (ended.content) |reference| protocol.ContentTextJson{ .reference = reference } else null, protocol.FailureReportJson.optional(ended.report) }),
+            .turn_ended => |ended| try writeShape(out, value_shapes.turn_ended, .{ ended.session.slice(), ended.turn, ended.operation, ended.ending, ended.code.slice(), if (ended.content) |content| protocol.AvailableContentJson{ .value = content } else null, protocol.FailureReportJson.optional(ended.report) }),
             .stop => |stop| try writeShape(out, value_shapes.stop, .{ stop.key.slice(), stop.turn, stop.cutoff, stop.completion }),
         }
         try writeShape(out, tail, .{});

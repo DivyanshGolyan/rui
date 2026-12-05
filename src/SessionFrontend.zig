@@ -64,6 +64,7 @@ const empty_app_text: vxfw.Text = .{ .text = "" };
 const reads = @import("session_reads.zig");
 const session_line = @import("session_line.zig");
 const slash_commands_shared = @import("slash_commands.zig");
+const slash_route = @import("slash_route.zig");
 const skill_completion = @import("skill_completion.zig");
 const slash_menu = @import("slash_menu.zig");
 const skill_suggestions = @import("skill_suggestions.zig");
@@ -74,6 +75,7 @@ const queued_line = @import("queued_line.zig");
 const QueueHorizon = @import("queue_horizon.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
 const status_page = @import("status_page.zig");
+const chat_compose = @import("chat_compose.zig");
 const chat_panel = @import("chat_panel.zig");
 const ChatInfo = @import("chat_info.zig");
 const info_save = @import("chat_info_save.zig");
@@ -115,6 +117,8 @@ app_palette: Palette = .{ .menu = undefined },
 tools: background_list.State = .{},
 tool_rows: background_list.Rows = .{},
 app_tools: BackgroundTools = undefined,
+/// The overview's tool stops still out, copied each frame for the list to draw.
+tools_stopping: overview_view.ToolsStopping = .{},
 app_info: ChatInfo = undefined,
 info_edit: ?ChatInfo.Edit = null,
 info_bytes: [@max(status_page.max_label_bytes, status_page.max_model_bytes)]u8 = undefined,
@@ -133,7 +137,7 @@ menu: slash_menu.Menu = .{},
 skill_task: Task = .{},
 skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
-upgrade_activity_stale: bool = false,
+after_upgrade: session_upgrade.Chat = .{},
 job: Job = .{},
 poll_at: i96 = 0,
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
@@ -285,30 +289,32 @@ fn serviceSkills(self: *Self) !bool {
         if (!self.skill_task.completed()) return false;
         const outcome = self.skill_task.join();
         const job = &self.skill_job;
-        if (outcome) |_| {
-            const draft = self.input.composition();
-            const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
-            if (self.skills.answer(job.read, job.page.?, if (word) |at| at.name(draft.bytes) else null)) |unheld| {
+        const ended: skill_completion.Reads.Ended = if (outcome) |_| .{ .answered = job.page.? } else |err| .{ .failed = .{
+            .cancelled = err == error.Cancelled,
+            .transport = self.skill_task.result.failure_origin == .host_transport,
+            .host_linked = self.app_hooks.host != null,
+        } };
+        job.page = null;
+        const draft = self.input.composition();
+        const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
+        switch (self.skills.end(job.read, ended, if (word) |at| at.name(draft.bytes) else null)) {
+            .none => {},
+            .free => |unheld| {
                 var freed = unheld;
                 freed.deinit(self.init.gpa);
-            }
-            job.page = null;
-        } else |err| {
-            if (err != error.Cancelled and self.skill_task.result.failure_origin == .host_transport and self.hostFailure()) {
-                self.skills.retry(job.read);
-            } else self.skills.fail(job.read);
-            if (err == error.CanonicalStoreFailure) return err;
+            },
+            .host_lost => _ = self.hostFailure(),
         }
+        outcome catch |err| if (err == error.CanonicalStoreFailure) return err;
         changed = true;
     }
-    if (self.upgradeHeld() or self.hostHeld()) return changed;
     const draft = self.input.composition();
-    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor) orelse return changed;
-    const ask = self.skills.ask(word.name(draft.bytes)) orelse return changed;
+    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
+    const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
     self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .read = ask.read };
     self.skill_job.prefix.set(ask.prefix) catch unreachable;
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
-        self.skills.fail(ask.read);
+        _ = self.skills.end(ask.read, .{ .failed = .{} }, null);
         return err;
     };
     return changed;
@@ -354,6 +360,7 @@ pub const Lender = struct {
     pub const Said = struct {
         notice: ?Say = null,
         stoppable: bool = false,
+        stopping: overview_view.ToolsStopping = .{},
     };
 };
 
@@ -497,7 +504,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
-    self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows };
+    self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .tools = chromeClick(.tools), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
 }
@@ -823,7 +830,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                     try self.app_info.standaloneWidget().handleEvent(ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
                 },
                 .tools => {
-                    self.toolsEvent(.open);
+                    try self.toolsEvent(.open);
                     try self.app_hooks.root.focusInput(ctx);
                 },
                 .details => {
@@ -1009,15 +1016,14 @@ fn leaveFacts(self: *const Self) departure.Presence.Facts {
 
 /// Asks to leave and returns whether the Session is now leaving. `peer` is the followed Session for `.follow`.
 fn requestLeave(self: *Self, ctx: ?*vxfw.EventContext, ask: departure.Presence.Ask, peer: ?[]const u8) !bool {
-    switch (self.presence.decide(ask, self.leaveFacts())) {
+    switch (self.presence.update(ask, self.leaveFacts())) {
         .ignored => return false,
         .stay => |why| {
             self.notice.update(.{ .post = Say.quiet(why) });
             return false;
         },
-        .leave => |outcome| {
+        .leave => {
             if (ask == .follow) try self.app_hooks.on_open(self.app_hooks.context, ctx.?, peer.?[0..session_id.bytes]);
-            self.presence = .{ .leaving = outcome };
             return true;
         },
     }
@@ -1131,42 +1137,12 @@ pub fn keyOwner(self: *Self) Root.Keys {
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
-    if (self.app_content.cancelQuote()) {
-        ctx.redraw = true;
-        if (event == .key_press and event.key_press.matches(vaxis.Key.escape, .{})) {
-            ctx.consumeEvent();
-            return;
-        }
-    }
-    self.notice.update(.dismiss);
-    // While the list is open the draft is hidden, so nothing reaches it: the list takes the keys but Tab, and a paste goes nowhere.
-    if (self.tools.open) switch (event) {
-        .key_press => |key| if (background_list.press(&self.tools, self.tool_rows.listed(), toolsKey(key))) |effect| {
-            self.runToolsEffect(effect);
-            ctx.consumeAndRedraw();
-            return;
-        },
-        else => {
-            ctx.consumeEvent();
-            return;
-        },
-    };
+    const quote_held = self.app_content.cancelQuote();
+    if (quote_held) ctx.redraw = true;
     const input: session_keys.Input = .{
         .key = sessionKey(event),
         .pasted = delivery.pasted,
         .finishes_paste = event == .paste_end and self.input.isPasting(),
-    };
-    if (self.firstPending() and input.key != .details) switch (input.action() orelse {
-        self.sayBusy(null, false);
-        ctx.consumeAndRedraw();
-        try self.afterInput(ctx);
-        return;
-    }) {
-        .recover, .close, .detach => {},
-        else => {
-            ctx.consumeEvent();
-            return;
-        },
     };
     const tab = input.key == .named and input.key.named == .tab;
     const how: ?slash_menu.How = if (input.pasted)
@@ -1182,6 +1158,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const previous = self.app_consent.row;
     const consent: ?*ActionConsent = if (self.app_consent.request != null) &self.app_consent else null;
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
+        .quote_held = quote_held,
+        .tools_open = self.tools.open,
         .info_open = self.panel.open,
         .info_choice = self.app_info.hasChoice(),
         .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
@@ -1191,9 +1169,33 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .draft_empty = self.input.draftEmpty(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
+        .first_pending = self.firstPending(),
+        .image_attached = self.input.image() != null,
+        .caret_at_start = self.input.composition().cursor == 0,
+        .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
     }, input);
+    if (take != .quote_ended) self.notice.update(.dismiss);
     switch (take) {
+        .quote_ended => {
+            ctx.consumeEvent();
+            return;
+        },
+        .list => |key| {
+            try self.runToolsEffect(background_list.press(&self.tools, self.tool_rows.listed(), key) orelse .none);
+            ctx.consumeAndRedraw();
+            return;
+        },
+        .busy => {
+            self.sayBusy(null, false);
+            ctx.consumeAndRedraw();
+            try self.afterInput(ctx);
+            return;
+        },
+        .ignored => {
+            ctx.consumeEvent();
+            return;
+        },
         .taken => {},
         .close_choice => try self.closeStandaloneChoice(ctx),
         .panel => try self.app_info.widget().handleEvent(ctx, event),
@@ -1240,11 +1242,13 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             self.notice.update(.withdraw);
             try self.takeRow(self.menu.accept(source, accepted.?));
         },
+        .drop_image => {
+            self.notice.update(.withdraw);
+            self.input.setImage(null);
+        },
         .edit => |edit| {
             self.notice.update(.withdraw);
-            if (!delivery.pasted and event == .key_press and event.key_press.matchExact(vaxis.Key.backspace, .{}) and self.input.composition().cursor == 0 and self.input.image() != null and self.input.insertionTarget() != null) {
-                self.input.setImage(null);
-            } else switch (self.input.appEvent(conversation_keys, event, delivery.pasted, edit.send)) {
+            switch (self.input.appEvent(conversation_keys, event, delivery.pasted, edit.send)) {
                 .message => |ticket| try self.beginMessage(.{ .message = ticket }),
                 .command => try self.runLine(),
                 .busy => self.sayBusy(null, false),
@@ -1344,28 +1348,24 @@ fn attachImage(self: *Self, bytes: []u8) void {
     self.input.setImage(attachment);
 }
 
-fn toolsKey(key: vaxis.Key) background_list.Key {
-    // Stopping a tool from the list arrives with the Host request that carries it; until then Enter does nothing here.
-    return switch (keypress.named(key) orelse return .other) {
-        .up => .up,
-        .down => .down,
-        .escape => .escape,
-        .tab => .tab,
-        else => .other,
-    };
+fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    try self.toolsEvent(.{ .stop_row = action });
+    ctx.consumeAndRedraw();
 }
 
-fn toolsEvent(self: *Self, event: background_list.Event) void {
-    self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), event));
+fn toolsEvent(self: *Self, event: background_list.Event) !void {
+    try self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), event));
 }
 
 /// The draft swap needs nothing more: the composer draws the list while it is open and the draft again after.
-fn runToolsEffect(self: *Self, effect: background_list.Effect) void {
+fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
     switch (effect) {
         // Opening reads the rows again at once, so the list starts from the Host's newest values.
         .take_keys => self.poll_at = 0,
         .none, .restore_draft => {},
-        .stop => |action| _ = action,
+        // The overview owns the request: its row says stopping while it is out, and a second ask sends nothing.
+        .stop => |action| _ = try self.converseAdmission(.{ .stop_action = action }),
     }
 }
 
@@ -1373,7 +1373,7 @@ fn sessionKey(event: vxfw.Event) session_keys.Key {
     return switch (event) {
         .paste_start => .paste_start,
         .paste_end => .paste_end,
-        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else switch (keypress.selectKey(conversation_keys, key)) {
+        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else switch (keypress.selectKey(conversation_keys, key)) {
             .text => .text,
             else => .other,
         },
@@ -1603,9 +1603,10 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .{ .full = self.app_info.bodyWidget() }
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
-        else if (self.tools.open)
-            .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s) }
-        else if (palette) |widget_|
+        else if (self.tools.open) blk: {
+            self.tools_stopping = said.stopping;
+            break :blk .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, self.tools_stopping.slice()) };
+        } else if (palette) |widget_|
             .{ .inline_panel = widget_ }
         else
             null,
@@ -2072,7 +2073,7 @@ pub const Back = union(enum) {
 
 pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and (self.presence.leaving == .returned or self.presence.leaving == .new_session));
-    const plan = departure.exit(self.settle({}), null, false);
+    const plan = departure.exit(self.settle({}), null, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.pending_diagnostic != null) return .{ .ended = .detached };
     if (self.submission.view()) |held| if (held.state == .rejected) self.submission.discardRejected() catch unreachable;
@@ -2103,21 +2104,28 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     self.submission.close();
     self.submission.disposeMessage();
     const cause: ?anyerror = if (ended) |_| null else |err| err;
-    const plan = departure.exit(settled, cause, self.submission.view() != null);
     const action_view = self.screen.action_view != null;
+    const plan = departure.exit(settled, cause, self.leaving());
     return .{
         .end = if (plan.failure) |err| err else ended,
         .action = if (action_view) self.live.work.first_action else null,
-        .failure_notice = action_view and !std.meta.isError(restored),
+        .failure_notice = plan.failure_notice,
         .recovery_shown = plan.recovery_before_notice,
-        .has_guidance = self.hasDepartureGuidance() or plan.recovery_before_notice or plan.failure != null,
+        .has_guidance = plan.has_guidance,
         .failure = plan.failure,
     };
 }
 
 pub fn hasDepartureGuidance(self: *const Self) bool {
-    return self.reading.pending_diagnostic != null or self.submission.view() != null or
-        self.inspection.command_running or self.screen.action_view != null;
+    return self.leaving().guides();
+}
+
+fn leaving(self: *const Self) departure.Leaving {
+    return .{
+        .unresolved = self.submission.view() != null,
+        .action_view = self.screen.action_view != null,
+        .guidance = self.reading.pending_diagnostic != null or self.inspection.command_running,
+    };
 }
 
 pub fn writeDeparture(self: *Self, result: Departure) void {
@@ -2320,80 +2328,30 @@ test "frontend exit guidance preserves accepted identity and never substitutes i
     }
 }
 
-const Slash = union(enum) {
-    new_session,
-    model,
-    archive,
-    unarchive,
-    pin: bool,
-    inspection: Inspection,
-    discard,
-    recover: []const u8,
-    misused: slash_commands.Name,
-    unknown,
-};
-
-fn parse(text: []const u8) Slash {
-    const command = switch (slash_commands.parse(text)) {
-        .unknown => return .unknown,
-        .misused => |name| return .{ .misused = name },
-        .command => |command| command,
-    };
-    return switch (command.name) {
-        .new, .clear => .new_session,
-        .model => .model,
-        .archive => .archive,
-        .unarchive => .unarchive,
-        .pin => .{ .pin = true },
-        .unpin => .{ .pin = false },
-        .requests => .{ .inspection = .requests },
-        .copy => .{ .inspection = .{ .copy = if (command.argument.len == 0) .answer else std.meta.stringToEnum(reads.Copy, command.argument).? } },
-        .setup, .result, .rename, .effort, .@"reload-skills", .@"reload-tools" => .{ .inspection = .command },
-        .recover => .{ .recover = command.argument },
-        .discard => .discard,
-    };
-}
-
 fn slashCommand(self: *Self, text: []const u8) !void {
-    const parsed = parse(text);
-    const admitted_elsewhere = switch (parsed) {
-        .archive, .unarchive, .pin => true,
-        else => false,
-    };
-    if (self.upgradeHeld() and !admitted_elsewhere) {
-        self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
-        return;
-    }
-    if (self.prospective != null) switch (parsed) {
-        .inspection => {
-            self.notice.update(.{ .post = Say.quiet("Available after the first message is sent.") });
-            return;
-        },
-        else => {},
-    };
-    switch (parsed) {
+    switch (slash_route.route(text, .{
+        .upgrade = self.upgradePhase(),
+        .first_pending = self.prospective != null,
+        .archive_state = self.commandArchiveState(),
+        .held_submission = self.submission.view() != null,
+    })) {
+        .say => |said| self.notice.update(.{ .post = said }),
         .new_session => try self.newChat(),
         .model => self.requestFooterChoice(.model),
-        .archive => if (!slash_commands_shared.conversationArchiveEligible(.archive, self.commandArchiveState())) {
-            self.notice.update(.{ .post = archiveCommandRefusal(self.commandArchiveState(), true) });
-        } else try self.perform(.archive),
-        .unarchive => if (!slash_commands_shared.conversationArchiveEligible(.unarchive, self.commandArchiveState())) {
-            self.notice.update(.{ .post = archiveCommandRefusal(self.commandArchiveState(), false) });
-        } else try self.converse(.unarchive),
+        .archive => try self.perform(.archive),
+        .unarchive => try self.converse(.unarchive),
         .pin => |pinned| try self.converse(.{ .pin = pinned }),
-        .inspection => self.input.queueCommand(text),
+        .queue => self.input.queueCommand(text),
         .discard => {
             self.submission.discardRejected() catch {
                 self.notice.update(.{ .post = Say.attention("Unresolved submission retained.") });
             };
             if (self.submission.view() == null) self.poll_at = 0;
         },
-        .recover => |key| if (self.submission.view() != null) {
-            self.recover(key) catch {
-                self.notice.update(.{ .post = Say.attention("Recovery key does not match this original submission; nothing sent.") });
-            };
-        } else self.unknownCommand(text),
-        .misused => |name| {
+        .recover => |key| self.recover(key) catch {
+            self.notice.update(.{ .post = Say.attention("Recovery key does not match this original submission; nothing sent.") });
+        },
+        .usage => |name| {
             var writer = self.notice.compose();
             writer.print("Usage: {s}", .{slash_commands.usage.get(name)}) catch unreachable;
             self.notice.update(.{ .post = Say.attention(writer.buffered()) });
@@ -2419,35 +2377,11 @@ test "frontend answers local and unknown commands in place and keeps Host comman
     var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
     self.input.init();
     self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
+    // What each command does is slash_route's table; this checks the shell says it or queues it.
     const cases = .{
         .{ "/foo bar", "! Unknown command /foo" },
-        .{ "/\x1b[2J", "! Unknown command" },
         .{ "/result", "! Usage: /result KEY" },
-        .{ "/rename", "! Usage: /rename NAME" },
         .{ "/rename lane four", "" },
-        .{ "/effort", "! Usage: /effort LEVEL" },
-        .{ "/effort high", "" },
-
-        .{ "/recover 01234567-89ab-4cde-8012-0123456789ab", "! Unknown command /recover" },
-        .{ "/wait", "! Unknown command /wait" },
-        .{ "/model gpt-5.5", "! Usage: /model" },
-        .{ "/new unexpected", "! Usage: /new" },
-        .{ "/clear unexpected", "! Usage: /clear" },
-        .{ "/model unexpected", "! Usage: /model" },
-        .{ "/archive unexpected", "! Usage: /archive" },
-        .{ "/unarchive unexpected", "! Usage: /unarchive" },
-        .{ "/requests unexpected", "! Usage: /requests" },
-        .{ "/configure --permission-mode ask", "! Unknown command /configure" },
-
-        .{ "/result 01234567-89ab-4cde-8012-0123456789ab", "" },
-        .{ "/inspect-action", "! Unknown command /inspect-action" },
-        .{ "/archive other", "! Usage: /archive" },
-        .{ "/unarchive other", "! Usage: /unarchive" },
-        .{ "/status", "! Unknown command /status" },
-        .{ "/copy", "" },
-        .{ "/copy code", "" },
-        .{ "/copy file", "" },
-        .{ "/copy all", "! Usage: /copy [code|file]" },
     };
     inline for (cases) |case| {
         self.notice.update(.withdraw);
@@ -2550,15 +2484,15 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         errdefer std.debug.print("slash preview width={d} stage={s}\n", .{ size.width.?, stage });
         defer _ = self.skills.reset();
         _ = self.input.append("use /ar");
-        const initial = self.skills.ask("ar").?;
-        try std.testing.expect(self.skills.answer(initial.read, .{ .entries = &first, .total = first.len + 1 }, "ar") == null);
+        const initial = self.skills.next("ar", false).?;
+        try std.testing.expect(self.skills.end(initial.read, .{ .answered = .{ .entries = &first, .total = first.len + 1 } }, "ar") == .none);
         stage = "ranked frame";
         const before = try held.draw();
         const origin = surfaceOrigin(before, self.app_input.widget(), 0, 0).?;
         const stale = self.menu.drawnPick().?;
         stage = "edited draft";
         _ = self.input.append("c");
-        const read = self.skills.ask("arc").?;
+        const read = self.skills.next("arc", false).?;
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
         stage = "waiting frame";
@@ -2571,7 +2505,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
         try std.testing.expect(self.menu.drawnPick() == null);
         stage = "settled reply";
-        try std.testing.expect(self.skills.answer(read.read, .{ .entries = &answer, .total = answer.len }, "arc") != null);
+        try std.testing.expect(self.skills.end(read.read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         stage = "settled frame";
         const settled = try held.shown();
@@ -2622,7 +2556,7 @@ test "Enter, Esc and Ctrl-G read every draft as the grammar does, with and witho
                 const self = &held.self;
                 errdefer std.debug.print("draft domain: key={any} drawn={} draft={s}\n", .{ key, drawn, case.text });
                 defer _ = self.skills.reset();
-                try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+                try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
                 _ = self.input.append(case.text);
                 self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
                 if (drawn) _ = try held.draw();
@@ -2664,18 +2598,18 @@ test "Message routing ignores absent pending failed complete truncated and repla
             defer _ = self.skills.reset();
             switch (preview) {
                 .absent => {},
-                .pending => _ = self.skills.ask(""),
-                .failed => self.skills.fail(self.skills.ask("").?.read),
+                .pending => _ = self.skills.next("", false),
+                .failed => _ = self.skills.end(self.skills.next("", false).?.read, .{ .failed = .{} }, null),
                 .complete, .truncated, .replaced => {
-                    const first = self.skills.ask("").?;
+                    const first = self.skills.next("", false).?;
                     const page: skill_suggestions.Page = if (preview == .truncated)
                         .{ .entries = @constCast(&other), .total = skill_suggestions.capacity + 1 }
                     else
                         .{ .entries = @constCast(&review), .total = if (preview == .complete) review.len else skill_suggestions.capacity + 1 };
-                    try std.testing.expect(self.skills.answer(first.read, page, "") == null);
+                    try std.testing.expect(self.skills.end(first.read, .{ .answered = page }, "") == .none);
                     if (preview == .replaced) {
-                        const next = self.skills.ask("unrelated").?;
-                        try std.testing.expect(self.skills.answer(next.read, .{ .entries = @constCast(&other), .total = other.len }, "unrelated") != null);
+                        const next = self.skills.next("unrelated", false).?;
+                        try std.testing.expect(self.skills.end(next.read, .{ .answered = .{ .entries = @constCast(&other), .total = other.len } }, "unrelated") != .none);
                     }
                 },
             }
@@ -2753,7 +2687,7 @@ test "typing /reload-tools queues the conversation command that asks the Host fo
     try sendKeys(self, "/reload-tools\r");
     try std.testing.expectEqualStrings("/reload-tools", self.input.queuedCommand().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expectEqualDeep(Slash{ .inspection = .command }, parse("/reload-tools"));
+    try std.testing.expectEqualDeep(slash_route.Command{ .inspection = .command }, slash_route.parse("/reload-tools"));
 }
 
 test "frontend consumed canonical reader and admission failures survive external interruption" {
@@ -2840,7 +2774,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .state = case.state, .publication = .published, .key = key };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .key = key, .progress = .{ .state = case.state, .publication = .published } };
         const went = self.back(case.room);
         if (case.state == .rejected) {
             try std.testing.expectEqual(original_state.Recovery.none, went.overview);
@@ -2854,7 +2788,12 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
 }
 
 fn upgradePhase(self: *const Self) session_upgrade.Phase {
-    return self.lender.upgrade(self.lender.context).phase(self.upgrade_activity_stale);
+    return self.after_upgrade.phase(self.lender.upgrade(self.lender.context));
+}
+
+fn reread(self: *Self) session_upgrade.Chat.Reread {
+    const reader: session_upgrade.Chat.Reader = if (self.reader.thread == null) .idle else if (self.reader.completed()) .done else .running;
+    return self.after_upgrade.reread(self.lender.upgrade(self.lender.context), reader);
 }
 
 fn upgradeHeld(self: *const Self) bool {
@@ -2875,7 +2814,7 @@ fn quiesceUpgrade(self: *Self) !void {
     // an Activity read as well. Set that debt after settling old work: a
     // completed first-send receipt can attach the chat here, and an old read
     // cannot attest to the post-upgrade Activity.
-    defer self.upgrade_activity_stale = self.session.len != 0;
+    defer self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
     self.submission.quiesce();
     if (self.submission.finished()) {
         const end = self.submission.join();
@@ -2901,7 +2840,7 @@ fn startQueuedCommand(self: *Self) !void {
         return;
     };
     if (self.reader.thread == null) if (self.input.takeCommand()) |text| {
-        const kind = parse(text).inspection;
+        const kind = slash_route.parse(text).inspection;
         try self.leaveFor(kind);
         self.inspection.kind = kind;
         const job = self.freeze(.inspection);
@@ -2944,7 +2883,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
         },
         .blocked => self.notice.update(.{ .offer = session_upgrade.refusal(self.upgradePhase()) }),
         .reobserving => {
-            if (self.reader.thread != null and self.reader.completed()) {
+            if (self.reread() == .settle) {
                 changed = true;
                 self.settleReader() catch |err| {
                     if (err == error.CanonicalStoreFailure) return err;
@@ -2955,7 +2894,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 };
                 self.withdrawDecided();
             }
-            if (self.upgrade_activity_stale and self.upgradePhase() == .reobserving and self.reader.thread == null) try self.launch(self.freeze(.activity), reads.scan);
+            if (self.reread() == .read) try self.launch(self.freeze(.activity), reads.scan);
         },
         .active => {},
     }
@@ -3025,12 +2964,6 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
 fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
     if (self.reading.opening.owed or self.line.read == null) return null;
     return self.line.archive_state;
-}
-
-fn archiveCommandRefusal(state: ?protocol.SessionArchiveState, archiving: bool) Say {
-    if (state == null) return .quiet("Archive actions are available once the chat opens.");
-    if (state.? == .archiving) return .quiet("This chat is still archiving.");
-    return .quiet(if (archiving) "This chat is already archived." else "Unarchive requires an archived chat.");
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
@@ -3421,7 +3354,7 @@ fn converse(self: *Self, input: overview_view.ConversationInput) !void {
 fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
     const host_intent = switch (input) {
         .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
-        .stop, .archive, .unarchive, .pin => true,
+        .stop, .stop_action, .archive, .unarchive, .pin => true,
     };
     if (host_intent and self.prospective != null) return .refused;
     if (host_intent and self.hostHeld()) return .refused;
@@ -3699,53 +3632,62 @@ fn joinAdmission(self: *Self) AdmissionEnd {
 }
 
 fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
-    if (end == .absent) return;
+    const show = chat_compose.ended(switch (end) {
+        .absent => .absent,
+        .accepted => |accepted| .{ .accepted = .{ .kind = accepted.kind, .confirmed = accepted.confirmed, .created = accepted.created != null } },
+        .rejected => |rejected| .{ .rejected = .{
+            .kind = rejected.kind,
+            .first = rejected.first_key != null,
+            .retry_gone = std.mem.eql(u8, rejected.code.slice(), "retry_unavailable"),
+            .unserved = std.mem.eql(u8, rejected.code.slice(), @tagName(protocol.MessageRejection.model_capability_unavailable)),
+        } },
+        .failed => |failed| .{ .failed = .{ .first_not_sent = failed.first_not_sent, .too_large = failed.err == error.EnvironmentTooLarge } },
+    });
+    if (show == .nothing) return;
     self.failures.release();
-    switch (end) {
+    switch (show) {
+        .nothing, .cleared => {},
         .accepted => |accepted| {
-            if (accepted.created) |created| try self.attachCreated(created);
+            if (accepted.attach) try self.attachCreated(end.accepted.created.?);
             self.poll_at = 0;
-            if (accepted.confirmed and accepted.kind == .decision) self.notice.update(.{ .post = Say.quiet("  • Decision confirmed.") });
+            if (accepted.confirmed) self.notice.update(.{ .post = Say.quiet("  • Decision confirmed.") });
         },
-        .rejected => |rejected| {
-            if (rejected.first_key) |key| {
-                var writer = self.notice.compose();
-                try writer.print("Input rejected: {s} · request {s}", .{ rejected.code.slice(), &key });
-                self.notice.update(.{ .post = Say.attention(writer.buffered()) });
-                return;
-            }
-            if (rejected.kind == .session_retry and std.mem.eql(u8, rejected.code.slice(), "retry_unavailable")) {
-                try self.submission.discardRejected();
-                self.poll_at = 0;
-                self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") });
-                return;
-            }
+        .first_rejected => {
+            var writer = self.notice.compose();
+            try writer.print("Input rejected: {s} · request {s}", .{ end.rejected.code.slice(), &end.rejected.first_key.? });
+            self.notice.update(.{ .post = Say.attention(writer.buffered()) });
+        },
+        .retry_gone => {
+            try self.submission.discardRejected();
+            self.poll_at = 0;
+            self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") });
+        },
+        .rejection => |why| {
             var writer = self.failures.compose();
-            if (rejected.kind == .message and std.mem.eql(u8, rejected.code.slice(), @tagName(protocol.MessageRejection.model_capability_unavailable))) {
-                try session_notice.writeUnserved(&writer, self.line.provider);
-            } else {
-                var text: TerminalText = .{ .mode = .line };
-                try writer.writeAll(switch (rejected.kind) {
-                    .decision => "Decision rejected: ",
-                    .message => "Input rejected: ",
-                    .session_retry => "Retry rejected: ",
-                });
-                try text.feed(&writer, rejected.code.slice());
-                try text.finish(&writer);
+            switch (why) {
+                .unserved => try session_notice.writeUnserved(&writer, self.line.provider),
+                .code => {
+                    var text: TerminalText = .{ .mode = .line };
+                    try writer.writeAll(switch (end.rejected.kind) {
+                        .decision => "Decision rejected: ",
+                        .message => "Input rejected: ",
+                        .session_retry => "Retry rejected: ",
+                    });
+                    try text.feed(&writer, end.rejected.code.slice());
+                    try text.finish(&writer);
+                },
             }
             try writer.writeAll(rejection_suffix);
             self.holdFailure(.{ .say = .attention(writer.buffered()), .key = .discard }, null);
         },
-        .failed => |failed| if (failed.first_not_sent) {
-            self.sayFirstFailure(failed.err);
-        } else if (failed.err == error.EnvironmentTooLarge) {
+        .first_failure => self.sayFirstFailure(end.failed.err),
+        .too_large => {
             var writer = self.failures.compose();
             try writer.writeAll("! ");
             try self.submission.environment.describeTooLarge(&writer);
             try writer.writeAll(too_large_advice);
             self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, writer.buffered());
         },
-        .absent => {},
     }
 }
 
@@ -4271,13 +4213,13 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             if (result.line) |*line| self.line = line.*;
             if (result.tools) |*rows| {
                 self.tool_rows = rows.*;
-                self.toolsEvent(.rows);
+                try self.toolsEvent(.rows);
             }
             self.live.view = result.live;
             const cursor = result.cursor;
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
             self.reading.opening.on(.{ .landed = read });
-            self.upgrade_activity_stale = false;
+            self.after_upgrade.update(.read_landed);
             self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
         }
         if (phase == .permission) {
@@ -4540,8 +4482,8 @@ const HeldFrontend = struct {
     fn withEmptySkills() !*HeldFrontend {
         const held = try create();
         errdefer held.destroy();
-        const ask = held.self.skills.ask("").?;
-        try std.testing.expect(held.self.skills.answer(ask.read, .{}, "") == null);
+        const ask = held.self.skills.next("", false).?;
+        try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, "") == .none);
         return held;
     }
 
@@ -5536,7 +5478,7 @@ test "App Session draft storage still guards pending originals Actions and comma
         switch (pending) {
             .original => {
                 a.self.submission.intent = .{ .decision = .{ .action = 1, .decision = .deny } };
-                a.self.submission.state = .submitting;
+                a.self.submission.progress.state = .submitting;
             },
             .action => a.self.live.work.first_action = 1,
             .command => a.self.inspection.command_running = true,
@@ -5798,8 +5740,8 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
         .{ .not_started, .not_sent, "Esc returns to the overview once Ctrl-R retries the original." },
         .{ .rejected, .published, null },
     }) |case| {
-        self.submission.state = case[0];
-        self.submission.publication = case[1];
+        self.submission.progress.state = case[0];
+        self.submission.progress.publication = case[1];
         self.notice.update(.withdraw);
         self.notice.update(.dismiss);
         self.presence = .here;
@@ -5813,8 +5755,8 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     }
     self.presence = .here;
     self.submission.intent = null;
-    self.submission.state = .not_started;
-    self.submission.publication = .not_sent;
+    self.submission.progress.state = .not_started;
+    self.submission.progress.publication = .not_sent;
     self.inspection.command_running = true;
     try sendKeys(self, "\x07");
     try std.testing.expect(self.presence == .here);
@@ -5949,7 +5891,7 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         const self = &held.self;
         errdefer std.debug.print("skill row acceptance: text={s} key={any}\n", .{ case.text, key });
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
         _ = try held.draw();
@@ -5975,7 +5917,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("please /rev");
         _ = try held.draw();
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) != null);
@@ -6011,7 +5953,7 @@ test "Tab takes the highlighted skill actually drawn while Enter retains pending
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("Use /re");
         _ = try held.draw();
         try held.keys("\x1b[B");
@@ -6153,7 +6095,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     const older = "22222222-89ab-4cde-8012-0123456789ab";
     const newer = "33333333-89ab-4cde-8012-0123456789ab";
     self.submission.intent = .{ .message = self.input.submitText("unconfirmed original") };
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.key = original.*;
     self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", older);
     self.saved_requests.offer(.{ .nanoseconds = 2 }, "09:05", newer);
@@ -6233,7 +6175,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
             1 => .{ .message_then_deny = .{ .ticket = self.input.submitText("reason"), .action = 0xa } },
             else => .{ .message = self.input.submitText("in flight") },
         };
-        self.submission.state = if (case == 2) .submitting else .unconfirmed;
+        self.submission.progress.state = if (case == 2) .submitting else .unconfirmed;
         self.submission.key = original.*;
         self.saved_requests.offer(.{ .nanoseconds = 2 }, null, newer);
         const page = try held.tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
@@ -6411,7 +6353,7 @@ test "Ctrl-R recovers only as Ctrl-R, never with Shift hidden by its reported te
         self.live.work.actions.retry_offer = 31;
         self.live.work.turn = 7;
         self.submission.intent = .{ .message = self.input.submitText("unconfirmed original") };
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         self.submission.key = "01234567-89ab-4cde-8012-0123456789ab".*;
         try held.keys(case.bytes);
         try std.testing.expectEqual(case.recovery, self.submission.retry != null);
@@ -6915,7 +6857,7 @@ test "app settings starts the overview's run and keeps the original submission; 
     const self = &held.self;
     const original = self.input.submitText("original indeterminate model input");
     self.submission.intent = .{ .message = original };
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.key = @splat('K');
     self.submission.retry = @splat('K');
     for ([_]session_upgrade.After{ .open, .blocked }) |after| {
@@ -7085,6 +7027,8 @@ const ArchiveOverview = struct {
     pins: usize = 0,
     pin_requested: ?bool = null,
     stops: usize = 0,
+    action_stops: usize = 0,
+    stopped_action: u64 = 0,
     host_inputs: usize = 0,
     cancels: usize = 0,
     archived: ?overview_view.Reference = null,
@@ -7102,7 +7046,7 @@ const ArchiveOverview = struct {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         switch (input) {
             .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => {},
-            .stop, .archive, .unarchive, .pin => self.host_inputs += 1,
+            .stop, .stop_action, .archive, .unarchive, .pin => self.host_inputs += 1,
         }
         const effects = try overview_view.step(&self.state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
         for (effects.slice()) |effect| switch (effect) {
@@ -7117,6 +7061,10 @@ const ArchiveOverview = struct {
                 self.pin_requested = request.pinned;
             },
             .stop => self.stops += 1,
+            .stop_action => |request| {
+                self.action_stops += 1;
+                self.stopped_action = request.action;
+            },
             .cancel_upgrade => self.cancels += 1,
             else => return error.TestUnexpectedEffect,
         };
@@ -7126,7 +7074,7 @@ const ArchiveOverview = struct {
     fn line(raw: *anyopaque, can_stop: bool) Lender.Said {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         const said = overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
-        return .{ .notice = said.notice, .stoppable = said.stoppable };
+        return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
     }
 
     fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
@@ -7468,7 +7416,7 @@ test "upgrade holds refuse archive shortcuts and slash commands without consumin
         if (path == .slash_unarchive) held.self.line.archive_state = .archived;
         const original = held.self.input.submitText("original request");
         held.self.submission.intent = .{ .message = original };
-        held.self.submission.state = .unconfirmed;
+        held.self.submission.progress.state = .unconfirmed;
         held.self.submission.key = @splat('H');
         try sendKeys(&held.self, switch (path) {
             .slash_archive => "/archive",
@@ -7687,7 +7635,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
                 if (self.mode == .read_disconnect or self.mode == .command_disconnect) return;
                 var facts: protocol.ActivityFacts = .{ .end = 1, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
                 try facts.work.workspace.set("/");
-                facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .length = answer.len, .digest = protocol.contentDigest(answer) }, .final = true } } };
+                facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
                 facts.count = 1;
                 var bytes: [4096]u8 = undefined;
                 var body = std.Io.Writer.fixed(&bytes);
@@ -7881,8 +7829,8 @@ test "skills transport recovery retains the held page and retries the same prefi
     self.store = root;
     var discovery: Discovery = .{};
     self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.never, .start = Discovery.start, .notice = Discovery.notice };
-    const old = self.skills.ask("old").?;
-    try std.testing.expect(self.skills.answer(old.read, .{}, "old") == null);
+    const old = self.skills.next("old", false).?;
+    try std.testing.expect(self.skills.end(old.read, .{ .answered = .{} }, "old") == .none);
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "please /re" });
     _ = try self.serviceSkills();
     const first = self.skill_job.read;
@@ -8329,7 +8277,7 @@ fn optimisticInputRows() !void {
         const self = fixture.self;
         const idle = try fixture.rowsAtWidth(width);
         const original = self.input.submitText("original model input");
-        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .submitting, .key = @splat('K') };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .submitting } };
         defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
         const pending = try fixture.rowsAtWidth(width);
         try std.testing.expect(ChromeFixture.find(&pending, "(faded) original model input") != null);
@@ -8342,7 +8290,7 @@ fn optimisticInputRows() !void {
         try std.testing.expect(std.mem.startsWith(u8, idle[21], "╭") and std.mem.endsWith(u8, idle[21], "╮"));
         // From the box's top edge down nothing moves; the feed above it ends one row lower now that no row is reserved for the way back.
         for (idle[21..24], pending[21..24]) |before, during| try std.testing.expectEqualStrings(before, during);
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
         errdefer for (unconfirmed, 0..) |line, row| std.debug.print("optimistic width={d} row={d}: {s}\n", .{ width, row, line });
         const message_row = ChromeFixture.find(&unconfirmed, "(faded) original model input");
@@ -8352,7 +8300,7 @@ fn optimisticInputRows() !void {
         try std.testing.expect(note_row.? > message_row.?);
         for (idle[21..23], unconfirmed[21..23]) |before, after| try std.testing.expectEqualStrings(before, after);
         try std.testing.expectEqualStrings("original model input", try self.input.message(original));
-        self.submission.state = .rejected;
+        self.submission.progress.state = .rejected;
         const rejected = try fixture.rowsAtWidth(width);
         try std.testing.expect(ChromeFixture.find(&rejected, "(faded) original model input") != null);
         const rejected_note = ChromeFixture.find(&rejected, "Rejected · /discard");
@@ -8588,10 +8536,10 @@ test "App Session retains Permission Decision state past a key and five seconds"
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .state = .submitting, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() - 6_000 } });
     try fixture.press(.{ .codepoint = 'a', .text = "a" });
     const unconfirmed = try fixture.rows();
@@ -8606,7 +8554,7 @@ test "SessionFrontend names the unserved provider when the Host refuses a chat M
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     self.line.provider = @import("connection.zig").Name.parse("openai");
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
@@ -8624,7 +8572,7 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("message_too_long");
@@ -8643,7 +8591,7 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     try std.testing.expect(ChromeFixture.find(&changed_key, "Rejected") != null);
     for (changed_key) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     const changed_state = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&changed_state, "Not confirmed") != null);
     for (changed_state) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
@@ -8670,7 +8618,7 @@ test "SessionFrontend submission presentation domain keeps Message notes separat
             .{ .message = ticket }
         else
             .{ .decision = .{ .action = 19, .decision = .allow_once } };
-        self.submission.state = case.state;
+        self.submission.progress.state = case.state;
         self.submission.key = @splat('K');
         if (case.rejection) {
             var code: protocol.Bounded(protocol.max_code_bytes) = .{};
@@ -8781,7 +8729,7 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
         else
             .{ .decision = .{ .action = 19, .decision = .allow_once } };
         self.submission.key = @splat('K');
-        self.submission.state = .not_started;
+        self.submission.progress.state = .not_started;
         try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
         try held.keys("kept draft\x1b[D");
         const cursor = self.input.composition().cursor;
@@ -8851,7 +8799,7 @@ test "SessionFrontend keeps refused environment diagnosis attached and repair de
     defer held.self.submission.environment = .empty;
     const original = held.self.input.submitText("original model input");
     held.self.submission.intent = .{ .message = original };
-    held.self.submission.state = .not_started;
+    held.self.submission.progress.state = .not_started;
     held.self.submission.key = @splat('K');
     try held.self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
     const attached = try rowWith(held, "Environment too large");
@@ -8899,13 +8847,13 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqualStrings("/effort low", self.input.composition().bytes);
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "! Command still running. ─╯") != null);
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
     try std.testing.expectEqual(Submission.State.rejected, self.submission.view().?.state);
     _ = self.input.takeCommand();
-    self.submission.state = .not_started;
+    self.submission.progress.state = .not_started;
     self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, null);
     self.files.details = try fixture.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
@@ -9500,7 +9448,7 @@ fn localQueueHandoff() !void {
         const ticket = self.input.submitText("queued original");
         self.submission.intent = .{ .message = ticket };
         self.submission.key = @splat('K');
-        self.submission.state = .submitting;
+        self.submission.progress.state = .submitting;
         defer {
             self.submission.intent = null;
             self.input.release(ticket) catch unreachable;
@@ -9570,7 +9518,7 @@ fn constrainedQueueRecovery() !void {
         const ticket = self.input.submitText("original");
         self.submission.intent = .{ .message = ticket };
         self.submission.key = @splat('K');
-        self.submission.state = state;
+        self.submission.progress.state = state;
         defer {
             self.submission.intent = null;
             self.input.release(ticket) catch unreachable;
@@ -9612,7 +9560,7 @@ fn scrollbackQueueRecovery() !void {
     const ticket = self.input.submitText("original");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     defer {
         self.submission.intent = null;
         self.input.release(ticket) catch unreachable;
@@ -9622,7 +9570,7 @@ fn scrollbackQueueRecovery() !void {
     try std.testing.expect(ChromeFixture.findEnding(&shown, "ctrl+r retries ─╯") != null);
     self.screen.feed.at_end = false;
     for ([_]Submission.State{ .unconfirmed, .rejected }) |state| {
-        self.submission.state = state;
+        self.submission.progress.state = state;
         const historical = try fixture.rows();
         const action = if (state == .rejected) "/discard ─╯" else "ctrl+r retries ─╯";
         try std.testing.expect(ChromeFixture.findEnding(&historical, action) != null);
@@ -9638,7 +9586,7 @@ fn localQueueImage() !void {
     const ticket = self.input.submitText("caption");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
-    self.submission.state = .submitting;
+    self.submission.progress.state = .submitting;
     defer {
         self.submission.intent = null;
         self.input.release(ticket) catch unreachable;
@@ -9707,7 +9655,7 @@ fn queuedAdmissionRecovery() !void {
     const ticket = self.input.submitText("uncertain queued input");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.markPublished();
     defer {
         self.submission.intent = null;
@@ -9751,7 +9699,7 @@ fn uncertainAppliedHandoff() !void {
     const original = self.input.submitText("keyed original");
     self.submission.intent = .{ .message = original };
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.markPublished();
     defer {
         self.submission.intent = null;
@@ -10144,7 +10092,7 @@ test "Session reader wake requests the next history page while draw is gated" {
         var facts: protocol.ActivityFacts = .{ .end = 115, .direction = .backward, .more = more, .count = if (more) page_items else 1, .work = .{ .revision = 1 } };
         facts.work.work.state = .{ .idle = .{ .since = 1 } };
         try facts.work.workspace.set("/");
-        facts.items[0] = .{ .position = position, .at = 1, .value = .{ .assistant = .{ .content = .{ .length = text.len, .digest = protocol.contentDigest(text) }, .final = true } } };
+        facts.items[0] = .{ .position = position, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } }, .final = true } } };
         // More requires a full wire page. Label changes advance the cursor without adding rows.
         for (facts.items[1..facts.count], 1..) |*item, index| {
             item.* = .{ .position = position - index, .at = 1, .value = .{ .session_changed = .{ .revision = position - index, .field = .label } } };
@@ -10215,7 +10163,7 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     const reference: content_value.Reference = .{ .length = source.len, .digest = hash.finalResult() };
     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     try facts.work.workspace.set("/");
-    facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = reference, .final = true } } };
+    facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = reference } }, .final = true } } };
     facts.count = 1;
     var page_buffer: [4096]u8 = undefined;
     var page = std.Io.Writer.fixed(&page_buffer);
@@ -10302,8 +10250,8 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     const description = try protocol.ToolLine.plain("List project files");
     var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     try facts.work.workspace.set("/");
-    const tool: protocol.ActivityItem = .{ .position = 1, .ordinal = 1, .at = 1, .value = .{ .tool_result = .{ .content = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } }, .presentation = .{ .line = description, .code = .failed, .sign = .failed, .publication_position = 1 } } } };
-    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .length = answer.len, .digest = protocol.contentDigest(answer) }, .final = true } } };
+    const tool: protocol.ActivityItem = .{ .position = 1, .ordinal = 1, .at = 1, .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } } }, .presentation = .{ .line = description, .code = .failed, .sign = .failed, .publication_position = 1 } } } };
+    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
     facts.items[1] = tool;
     facts.count = 2;
     var opening_buffer: [4096]u8 = undefined;
@@ -10604,7 +10552,7 @@ test "Ctrl-R after the retry hint leaves the Session or root frame only recovers
         try std.testing.expectEqual(@as(?u64, 91), self.app_content.drawnRetryOffer());
         self.submission.intent = .{ .session_retry = 47 };
         self.submission.key = @splat('K');
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         try held.keys("\x12");
         try std.testing.expectEqualDeep(Submission.Intent{ .session_retry = 47 }, self.submission.intent.?);
         try std.testing.expectEqual(@as([36]u8, @splat('K')), self.submission.retry);
@@ -10617,7 +10565,7 @@ test "a stale Session retry refreshes the chat and releases the draft for sendin
     const self = &held.self;
     try held.keys("keep editing");
     self.submission.intent = .{ .session_retry = 91 };
-    self.submission.state = .rejected;
+    self.submission.progress.state = .rejected;
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("retry_unavailable");
     try self.presentAdmission(.{ .rejected = .{ .kind = .session_retry, .code = code } });
@@ -10818,7 +10766,7 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     const answer_reference: content_value.Reference = .{ .length = answer.len, .digest = protocol.contentDigest(answer) };
     var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .direction = .backward, .count = 2, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     try facts.work.workspace.set("/");
-    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = answer_reference, .final = true } } };
+    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = answer_reference } }, .final = true } } };
     facts.items[1] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .user = .{ .admission = 1, .key = .{}, .turn = 1, .state = .applied, .content = .{ .value = person_reference }, .admitted_at = 1 } } };
     var buffer: [4096]u8 = undefined;
     var page = std.Io.Writer.fixed(&buffer);
@@ -11492,7 +11440,7 @@ test "repair details rewrite from byte zero on first repeated and changed held f
         const cursor = self.input.composition().cursor;
         for (cases) |case| {
             self.submission.key = @splat(case.key);
-            self.submission.state = case.state;
+            self.submission.progress.state = case.state;
             self.submission.last_error = case.last_error;
             if (case.replace_failure) self.holdFailure(.{ .say = .attention("Original needs repair · details"), .key = .status }, case.page);
             const expected = try std.fmt.allocPrint(std.testing.allocator, "Original reserved request: {s}\n{s}\n{s}", .{ self.submission.key, case.body, case.error_line });
@@ -11545,7 +11493,7 @@ test "repair details own their page identity and one Escape returns without inhe
             else
                 .{ .message = message };
             self.submission.key = original_key.*;
-            self.submission.state = switch (original) {
+            self.submission.progress.state = switch (original) {
                 .unconfirmed_message, .decision => .unconfirmed,
                 .rejected_message => .rejected,
                 .unsaved_message => .not_started,
@@ -11604,7 +11552,7 @@ test "repair details keep explicit command cancellation and return to the adopte
         const action_file = if (action) try held.adopt(2) else null;
         defer if (action_file) |file| file.close(std.testing.io);
         self.submission.intent = .{ .message = self.input.submitText("exact original") };
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         self.submission.key = "01234567-89ab-4cde-8012-0123456789ab".*;
         try self.showSubmissionFailure();
         if (!action) {
@@ -11647,7 +11595,7 @@ test "chat info repair details never overwrite the active reader staging file" {
     self.files.details = try held.tmp.dir.createFile(std.testing.io, "original-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
     self.submission.intent = .{ .message = self.input.submitText("original message") };
-    self.submission.state = .not_started;
+    self.submission.progress.state = .not_started;
     self.submission.key = @splat('K');
     Staging.ready.store(false, .release);
     try self.launch(self.freeze(.activity), Staging.run);
@@ -11800,8 +11748,8 @@ test "App Session Escape closes drawn command list before leaving chat" {
             try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
             if (new_skills) {
                 _ = held.self.dropSkills();
-                const ask = held.self.skills.ask(draft[1..]).?;
-                try std.testing.expect(held.self.skills.answer(ask.read, .{}, draft[1..]) == null);
+                const ask = held.self.skills.next(draft[1..], false).?;
+                try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, draft[1..]) == .none);
                 try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
             }
             try held.keys("\x1b");
@@ -12933,7 +12881,7 @@ test "App Session Tab encodings preserve drafts except when accepting a drawn ro
         defer _ = self.skills.reset();
         errdefer std.debug.print("Tab domain: width={d} drawn={} key={any} draft={s}\n", .{ width, drawn, tab.bytes, case.text });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         const caret = case.caret orelse case.text.len;
         self.input.editors[self.input.active].setCursor(caret);
@@ -12956,7 +12904,7 @@ test "App Session bracketed paste keeps Tab literal with drawn command and skill
         defer _ = self.skills.reset();
         errdefer std.debug.print("paste domain: width={d} drawn={} caret={d} draft={s} paste={any}\n", .{ width, drawn, caret, draft, paste });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(draft);
         self.input.editors[self.input.active].setCursor(caret);
         if (drawn) try held.frame();
@@ -13045,21 +12993,6 @@ test "new and clear navigate without sending or changing the old chat and reject
         try std.testing.expectEqual(line, held.self.line);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "OLD ANSWER") != null);
     }
-}
-
-test "every listed chat command dispatches to its existing owner" {
-    const cases = .{
-        .{ "/archive", Slash.archive },                               .{ "/unarchive", Slash.unarchive },
-        .{ "/rename a name", Slash{ .inspection = .command } },       .{ "/copy", Slash{ .inspection = .{ .copy = .answer } } },
-        .{ "/copy code", Slash{ .inspection = .{ .copy = .code } } }, .{ "/copy file", Slash{ .inspection = .{ .copy = .file } } },
-        .{ "/effort high", Slash{ .inspection = .command } },         .{ "/setup", Slash{ .inspection = .command } },
-        .{ "/requests", Slash{ .inspection = .requests } },           .{ "/result key", Slash{ .inspection = .command } },
-        .{ "/reload-skills", Slash{ .inspection = .command } },       .{ "/reload-tools", Slash{ .inspection = .command } },
-        .{ "/new", Slash.new_session },                               .{ "/clear", Slash.new_session },
-        .{ "/model", Slash.model },                                   .{ "/pin", Slash{ .pin = true } },
-        .{ "/unpin", Slash{ .pin = false } },                         .{ "/configurex", Slash.unknown },
-    };
-    inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
 }
 
 test "conversation slash pin and unpin share organization admission without model or command dispatch" {
@@ -13365,6 +13298,70 @@ test "SUI-19 message and composer layout" {
         uncertainAppliedHandoff,
     };
     for (cases) |case| try case();
+}
+
+test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; every chat over it shows the stop until the Host answers" {
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    const Chat = struct {
+        fn open(lender: Lender) !*HeldFrontend {
+            const held = try HeldFrontend.create();
+            errdefer held.destroy();
+            held.size = .{ .width = 100, .height = 24 };
+            held.self.lender = lender;
+            held.self.line = .{ .read = .{ .revision = 1, .end = 1 }, .model = try .from("model"), .background = 2 };
+            held.self.tool_rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = .{}, .since = 1 });
+            held.self.tool_rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1 });
+            var ctx = held.context();
+            try @import("Chip.zig").activate(&held.self.chrome.tools, &ctx);
+            return held;
+        }
+
+        /// The row actions that still offer a click on their stop.
+        fn offered(held: *HeldFrontend) ![]const u64 {
+            _ = try held.shown();
+            const tools = &held.self.app_tools;
+            var actions: [background_list.max_rows]u64 = undefined;
+            for (tools.stops[0..tools.stop_count], 0..) |offer, at| actions[at] = offer.action;
+            return std.testing.allocator.dupe(u64, actions[0..tools.stop_count]);
+        }
+    };
+    const held = try Chat.open(overview.lender());
+    defer held.destroy();
+    // Enter stops the highlighted tool; a second Enter while that stop is out sends nothing.
+    try held.keys("\r\r");
+    try std.testing.expectEqual(@as(usize, 1), overview.action_stops);
+    try std.testing.expectEqual(@as(u64, 7), overview.stopped_action);
+    var offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{9}, offered);
+    std.testing.allocator.free(offered);
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "stopping") != null);
+    // A click on the other row's stop stops that tool.
+    var ctx = held.context();
+    const click = held.self.app_tools.stops[0];
+    try held.self.app_tools.widget().handleEvent(&ctx, .{ .mouse = .{ .col = @intCast(click.rect.col), .row = @intCast(click.rect.row), .button = .left, .type = .press, .mods = .{} } });
+    try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
+    try std.testing.expectEqual(@as(u64, 9), overview.stopped_action);
+    // A chat opened again over the same overview still shows both stops out, and sends nothing for them.
+    const again = try Chat.open(overview.lender());
+    defer again.destroy();
+    offered = try Chat.offered(again);
+    try std.testing.expectEqualSlices(u64, &.{}, offered);
+    std.testing.allocator.free(offered);
+    try again.keys("\r");
+    try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
+    // The Host refuses tool 9's stop and is unsure of tool 7's: both rows offer their stop again.
+    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 9 }, .outcome = .{ .failed = "action_finished" } } });
+    offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{9}, offered);
+    std.testing.allocator.free(offered);
+    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 7 }, .outcome = .{ .unconfirmed = "stop-handle" } } });
+    offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 9 }, offered);
+    std.testing.allocator.free(offered);
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 3), overview.action_stops);
 }
 
 test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows move it and Esc gives the draft back" {

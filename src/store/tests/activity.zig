@@ -1,6 +1,7 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
+const content_value = @import("../../content_value.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const content_domain = @import("../domain/content.zig");
@@ -158,6 +159,239 @@ test "the newest queued Message whose content a database team deleted reads as u
                 try std.testing.expectEqualDeep(was, now);
             }
             try std.testing.expectEqual(@as(usize, 1), unavailable);
+        }
+    }.run);
+}
+
+test "a Turn answer a database team deleted reads as unavailable on its assistant and turn_ended rows, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { deleted, private };
+        const Kinds = enum { full, assistant, turn_ended };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]Damage{ .deleted, .private }) |damage| for (std.enums.values(Kinds)) |kinds| damaged(case, damage, kinds) catch |err| {
+                std.debug.print("{s} answer on the {s} activity page\n", .{ @tagName(damage), @tagName(kinds) });
+                return err;
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, damage: Damage, kinds: Kinds) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "damaged-outcome");
+            try submitTestMessage(&storage, &tmp, "damaged-outcome-message", "damaged-outcome-message", session.slice(), "question");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}"};
+            try settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
+            var request: protocol.ActivityPage = .{ .kinds = switch (kinds) {
+                .full => .full,
+                .assistant => .initOne(.assistant),
+                .turn_ended => .initOne(.turn_ended),
+            } };
+            try request.session.set(session.slice());
+            const before = try store_core.activityPageForTesting(&storage, request);
+            const answer: content_value.Available = .{ .value = .{ .text = .{ .length = 6, .digest = protocol.contentDigest("answer") } } };
+            var answers: usize = 0;
+            for (before.items[0..before.count]) |item| switch (item.value) {
+                .assistant => |assistant| {
+                    try std.testing.expectEqualDeep(answer, assistant.content);
+                    answers += 1;
+                },
+                .turn_ended => |ended| {
+                    try std.testing.expectEqualDeep(@as(?content_value.Available, answer), ended.content);
+                    answers += 1;
+                },
+                else => {},
+            };
+            try std.testing.expectEqual(@as(usize, if (kinds == .full) 2 else 1), answers);
+            // The answer's one content row is the Turn's outcome and its assistant entry's content.
+            const content_id = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{});
+            switch (damage) {
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
+                    try std.testing.expect(storage.isFenced());
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    const after = try store_core.activityPageForTesting(&storage, request);
+                    try std.testing.expect(!storage.isFenced());
+                    try std.testing.expectEqual(before.count, after.count);
+                    for (before.items[0..before.count], after.items[0..after.count]) |was, *now| {
+                        var expected = was;
+                        switch (expected.value) {
+                            .assistant => |*assistant| assistant.content = .unavailable,
+                            .turn_ended => |*ended| ended.content = .unavailable,
+                            else => {
+                                try std.testing.expectEqualDeep(was, now.*);
+                                continue;
+                            },
+                        }
+                        try std.testing.expectEqualDeep(expected, now.*);
+                        try std.testing.expect(now.body() == .unavailable);
+                        try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = request.session, .position = now.position, .ordinal = now.ordinal }));
+                        try std.testing.expect(!storage.isFenced());
+                    }
+                },
+            }
+        }
+    }.run);
+}
+
+test "content a database team deleted reads as unavailable on its tool_result, instruction, skill and AGENTS.md rows, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { deleted, private };
+        /// `result` is a resolved Action's output on a tool_result row. A refused call's rejection still fences when
+        /// deleted, since the call row and model history share its consistency check; the page keeps one beside it.
+        const Target = enum { result, instruction, skill, agents_md };
+        const Kinds = enum { full, own };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]Damage{ .deleted, .private }) |damage| for (std.enums.values(Target)) |target| for (std.enums.values(Kinds)) |kinds| damaged(case, damage, target, kinds) catch |err| {
+                std.debug.print("{s} {s} content on the {s} activity page\n", .{ @tagName(damage), @tagName(target), @tagName(kinds) });
+                return err;
+            };
+        }
+
+        fn kindOf(target: Target) protocol.ActivityItem.Kind {
+            return switch (target) {
+                .result => .tool_result,
+                .instruction => .instruction,
+                .skill => .skill,
+                .agents_md => .agents_md,
+            };
+        }
+
+        fn isTarget(target: Target, item: *const protocol.ActivityItem) bool {
+            if (std.meta.activeTag(item.value) != kindOf(target)) return false;
+            return switch (target) {
+                .result => item.value.tool_result.presentation.code != .unknown_tool,
+                .instruction, .skill, .agents_md => true,
+            };
+        }
+
+        fn readAll(storage: *Store, request: protocol.ActivityPage, out: *std.ArrayList(protocol.ActivityItem)) !void {
+            var cursor = request;
+            out.clearRetainingCapacity();
+            while (true) {
+                const page = try store_core.activityPageForTesting(storage, cursor);
+                try out.appendSlice(std.testing.allocator, page.items[0..page.count]);
+                if (!page.more) break;
+                cursor.end = page.end;
+                cursor.position = page.items[page.count - 1].position;
+                cursor.ordinal = page.items[page.count - 1].ordinal;
+            }
+        }
+
+        fn damaged(case: *store_testing.Case, damage: Damage, target: Target, kinds: Kinds) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            const create = try completeConfiguration("damaged-kinds-create", "", workspace, "model-a");
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            // An instruction row records instructions changed after the Session's first Turn.
+            try answerTestTurn(&storage, &tmp, session.slice(), "damaged-kinds-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
+            var update = try completeConfiguration("damaged-kinds-update", session.slice(), workspace, "model-a");
+            update.configuration.instructions = try testingBytesContent(&tmp, "damaged-kinds-instructions", "Damaged instruction text.");
+            try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+            try store_testing.submitTestMessageBound(&storage, &tmp, "damaged-kinds-input", "damaged-kinds-input", session.slice(), "propose", .{
+                .skills = &.{.{ .name = "damaged-skill", .bytes = "damaged skill text" }},
+                .agents_md = &.{.{ .directory = "/damaged", .text = "# AGENTS.md instructions for /damaged\n\n<INSTRUCTIONS>\ndamaged agents text\n</INSTRUCTIONS>" }},
+            });
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, binding, "damaged-kinds-calls", &.{
+                .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-A", .decoded_call_id = "call-A", .encoded_arguments = "{\\\"description\\\":\\\"Run a command\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run a command\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+                .{ .item_id = "item-2", .name = "unknown_tool", .encoded_call_id = "call-B", .decoded_call_id = "call-B", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            });
+            var stop = try completeSessionStop("damaged-kinds-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+
+            var request: protocol.ActivityPage = .{ .kinds = switch (kinds) {
+                .full => .full,
+                .own => .initOne(kindOf(target)),
+            } };
+            try request.session.set(session.slice());
+            var before: std.ArrayList(protocol.ActivityItem) = .empty;
+            defer before.deinit(std.testing.allocator);
+            var after: std.ArrayList(protocol.ActivityItem) = .empty;
+            defer after.deinit(std.testing.allocator);
+            try readAll(&storage, request, &before);
+            var found: ?protocol.ActivityItem = null;
+            for (before.items) |*item| if (isTarget(target, item)) {
+                try std.testing.expect(found == null);
+                try std.testing.expect(item.body() == .value);
+                found = item.*;
+            };
+            const item = found orelse return error.TestExpectedTargetRow;
+            const content_id = (try storage.openActivityContent(&.{ .session = request.session, .position = item.position, .ordinal = item.ordinal })).content_id;
+            switch (damage) {
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    try std.testing.expectError(error.CorruptStore, readAll(&storage, request, &after));
+                    try std.testing.expect(storage.isFenced());
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    try readAll(&storage, request, &after);
+                    try std.testing.expect(!storage.isFenced());
+                    try std.testing.expectEqual(before.items.len, after.items.len);
+                    for (before.items, after.items) |was, *now| {
+                        if (!isTarget(target, &was)) {
+                            try expectSameRow(&was, now);
+                            continue;
+                        }
+                        var expected = was;
+                        switch (expected.value) {
+                            .tool_result => |*result| result.content = .unavailable,
+                            .instruction => |*instruction| instruction.content = .unavailable,
+                            .skill => |*skill| skill.content = .unavailable,
+                            .agents_md => |*agents_md| agents_md.content = .unavailable,
+                            else => unreachable,
+                        }
+                        try expectSameRow(&expected, now);
+                        try std.testing.expect(now.body() == .unavailable);
+                        try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = request.session, .position = now.position, .ordinal = now.ordinal }));
+                        try std.testing.expect(!storage.isFenced());
+                    }
+                },
+            }
+        }
+
+        fn expectSameRow(expected: *const protocol.ActivityItem, actual: *const protocol.ActivityItem) !void {
+            var want = expected.*;
+            var got = actual.*;
+            clearUnused(&want);
+            clearUnused(&got);
+            try std.testing.expectEqualDeep(want, got);
+        }
+
+        /// Bounded text keeps no bytes past its length, so rows compare once those bytes are cleared.
+        fn clearUnused(value: anytype) void {
+            const T = @TypeOf(value.*);
+            switch (@typeInfo(T)) {
+                .@"struct" => |info| {
+                    if (comptime @hasField(T, "bytes") and @hasField(T, "len")) {
+                        if (comptime @typeInfo(@FieldType(T, "bytes")) == .array) {
+                            @memset(value.bytes[value.len..], 0);
+                            return;
+                        }
+                    }
+                    inline for (info.field_names) |name| clearUnused(&@field(value, name));
+                },
+                .@"union" => |info| if (info.tag_type != null) switch (value.*) {
+                    inline else => |*payload| clearUnused(payload),
+                },
+                .optional => if (value.*) |*payload| clearUnused(payload),
+                .array => for (value) |*element| clearUnused(element),
+                else => {},
+            }
         }
     }.run);
 }
@@ -1418,7 +1652,7 @@ test "instruction rows serve each entry that gave the model its instructions, at
                     const turn = try store_testing.queryU64(&storage, "SELECT coalesce(turn_id,0) FROM conversation_entry WHERE session_ref=?1 AND session_position=?2", .{ session.slice(), position });
                     try std.testing.expectEqual(if (expected.revision == null) null else @as(?u64, turn), item.value.instruction.turn);
                     try std.testing.expectEqual(expected.revision, item.value.instruction.revision);
-                    try std.testing.expectEqual(@as(u64, expected.text.len), item.value.instruction.content.length);
+                    try std.testing.expectEqual(@as(u64, expected.text.len), item.value.instruction.content.value.text.length);
                     var buffer: [128]u8 = undefined;
                     try std.testing.expectEqualStrings(expected.text, try readText(&storage, session, position, &buffer));
                     seen += 1;
@@ -1555,7 +1789,7 @@ test "skill rows serve each skill a Message bound, at its own position" {
                         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected_name, "skill-{d}-{d}", .{ turn, ordinal }), skill.name.slice());
                         var expected_text: [64]u8 = undefined;
                         const expected = if (turn == 0 and ordinal == 2) &big else try std.fmt.bufPrint(&expected_text, "Skill file: \"/skills/{d}/SKILL.md\"\n\nbody {d}.{d}", .{ turn, turn, ordinal });
-                        try std.testing.expectEqual(@as(u64, expected.len), skill.content.length);
+                        try std.testing.expectEqual(@as(u64, expected.len), skill.content.value.text.length);
                         var actual: std.ArrayList(u8) = .empty;
                         defer actual.deinit(std.testing.allocator);
                         try readWindows(&storage, session, position, &actual);

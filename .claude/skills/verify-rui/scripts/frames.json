@@ -76,6 +76,92 @@
       ]
     },
     {
+      "name": "deleted-answer-content",
+      "note": "A Turn answer whose content row a database team deleted from the Store draws a content unavailable line under its Message, below a readable answer",
+      "open": "Deleted answer witness",
+      "cast": [
+        {
+          "label": "Deleted answer witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Seed the release checklist.",
+            "Explain the retry fix."
+          ],
+          "delete_answers": [
+            2
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Explain the retry fix."
+        }
+      ],
+      "expect": [
+        "Seed the release checklist.",
+        "Ready. The project has a README",
+        "Explain the retry fix.",
+        "content unavailable"
+      ],
+      "absent": [
+        "The deadline check now runs before the backoff sleep"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "deleted-tool-result",
+      "note": "A tool result whose content row a database team deleted from the Store keeps its row; Ctrl-O opens it to a content unavailable line where the output would be",
+      "open": "Deleted tool result witness",
+      "cast": [
+        {
+          "label": "Deleted tool result witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Show long tool output."
+          ],
+          "delete_results": [
+            1
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Printed thirty-two numbered lines."
+        },
+        {
+          "keys": [
+            "C-o"
+          ]
+        },
+        {
+          "wait": "content unavailable"
+        },
+        {
+          "gone": "Opening tool output\u2026"
+        },
+        {
+          "gone": "\u25b8"
+        }
+      ],
+      "expect": [
+        "Show long tool output.",
+        "\u2713 Print thirty-two lines",
+        "    content unavailable",
+        "Printed thirty-two numbered lines."
+      ],
+      "absent": [
+        "Bash succeeded. Exit code: 0.",
+        "output line 01"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "fold-mixed-activity",
       "note": "The hosted web action and the local Bash call share the grouped row gutter",
       "open": "Mixed activity witness",
