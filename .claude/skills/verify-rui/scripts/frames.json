@@ -6,6 +6,42 @@
   ],
   "states": [
     {
+      "name": "deleted-message-content",
+      "note": "A middle Message whose content row a database team deleted from the Store draws a content unavailable line between readable Messages (the Session report still needs the first Message)",
+      "open": "Deleted content witness",
+      "cast": [
+        {
+          "label": "Deleted content witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Draft the release notes.",
+            "Quote the deleted words back to me.",
+            "Summarise the open issues."
+          ],
+          "delete_content": [
+            2
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Summarise the open issues."
+        }
+      ],
+      "expect": [
+        "Draft the release notes.",
+        "content unavailable",
+        "Summarise the open issues."
+      ],
+      "absent": [
+        "Quote the deleted words back to me."
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "fold-mixed-activity",
       "note": "The hosted web action and the local Bash call share the grouped row gutter",
       "open": "Mixed activity witness",
