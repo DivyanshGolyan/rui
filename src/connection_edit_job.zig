@@ -1,0 +1,138 @@
+//! Keep one submitted Settings edit in the worker, with one locked readback for an uncertain publication.
+const std = @import("std");
+const connection = @import("connection.zig");
+const host = @import("host_start.zig");
+const Failure = @import("start_report.zig").Failure;
+const WipingAllocator = @import("secret_value.zig").WipingAllocator;
+
+pub const Request = struct {
+    name: connection.Name,
+    change: ?host.ConnectionChange = null,
+    wiping: WipingAllocator,
+    memory: std.heap.ArenaAllocator,
+
+    pub fn capture(gpa: std.mem.Allocator, name: connection.Name, change: host.ConnectionChange) !*Request {
+        const request = try gpa.create(Request);
+        request.name = name;
+        request.wiping = .{ .backing = gpa };
+        request.memory = .init(request.wiping.allocator());
+        errdefer request.destroy(gpa);
+        const a = request.memory.allocator();
+        request.change = switch (change) {
+            .add => |add| .{ .add = .{
+                .label = try a.dupe(u8, add.label),
+                .base_url = try a.dupe(u8, add.base_url),
+                .credential = try cloneCredential(a, add.credential),
+            } },
+            .edit => |edit| .{ .edit = .{ .expected = edit.expected, .patch = .{
+                .label = if (edit.patch.label) |label| try a.dupe(u8, label) else null,
+                .base_url = if (edit.patch.base_url) |base_url| try a.dupe(u8, base_url) else null,
+                .credential = if (edit.patch.credential) |credential| try cloneCredential(a, credential) else null,
+            } } },
+            .remove => change,
+        };
+        return request;
+    }
+
+    pub fn destroy(self: *Request, gpa: std.mem.Allocator) void {
+        self.memory.deinit();
+        gpa.destroy(self);
+    }
+
+    pub fn execute(self: *Request, init: std.process.Init, dir: []const u8) Result {
+        return self.executeUsing(init, dir, host);
+    }
+
+    fn executeUsing(self: *Request, init: std.process.Init, dir: []const u8, service: anytype) Result {
+        const change = self.change.?;
+        defer {
+            self.memory.deinit();
+            self.memory = .init(self.wiping.allocator());
+            self.change = null;
+        }
+        var failure: Failure = .init(.settings_invalid, "Host settings could not be read.");
+        const result = service.editSavedConnection(init, dir, self.name, change, &failure) catch |err| {
+            return .{ .failed = EditError.of(err, failure) };
+        };
+        if (result != .unconfirmed) return .{ .answered = result };
+        const uncertain = result.unconfirmed;
+        const observed = service.confirmSavedConnection(init, dir, uncertain.check, &failure) catch |err| {
+            return .{ .unconfirmed = .{ .original = uncertain.cause, .readback = .{ .failed = EditError.of(err, failure) } } };
+        };
+        if (observed == .committed) return .{ .answered = observed };
+        return .{ .unconfirmed = .{ .original = uncertain.cause, .readback = .{ .answered = observed } } };
+    }
+};
+
+pub const EditError = struct {
+    cause: anyerror,
+    refusal: ?Failure = null,
+
+    pub fn of(cause: anyerror, failure: Failure) EditError {
+        return .{ .cause = cause, .refusal = if (cause == error.SettingsInvalid) failure else null };
+    }
+};
+
+pub const Result = union(enum) {
+    answered: host.ConnectionPublication,
+    failed: EditError,
+    unconfirmed: struct { original: anyerror, readback: union(enum) { answered: host.ConnectionPublication, failed: EditError } },
+};
+
+fn cloneCredential(a: std.mem.Allocator, credential: host.CredentialEdit) !host.CredentialEdit {
+    return switch (credential) {
+        .keyless => .keyless,
+        inline else => |text, tag| @unionInit(host.CredentialEdit, @tagName(tag), try a.dupe(u8, text)),
+    };
+}
+
+test "Connection edit job keeps captured text and confirms uncertainty once without replaying the write" {
+    const Fake = struct {
+        edit_count: usize = 0,
+        read_count: usize = 0,
+        behavior: enum { matching, changed, io_error },
+
+        const check: host.PublicationCheck = .{ .name = connection.Name.parse("gateway").?, .expected = .{ .entry = @splat(1) } };
+
+        fn editSavedConnection(self: *@This(), _: std.process.Init, dir: []const u8, name: connection.Name, change: host.ConnectionChange, _: *Failure) !host.ConnectionPublication {
+            try std.testing.expectEqualStrings("/chosen", dir);
+            try std.testing.expect(name.eql(check.name));
+            try std.testing.expectEqualStrings("Gateway", change.add.label);
+            try std.testing.expectEqualStrings("example-secret", change.add.credential.pasted_key);
+            self.edit_count += 1;
+            return .{ .unconfirmed = .{ .cause = error.InputOutput, .check = check } };
+        }
+
+        fn confirmSavedConnection(self: *@This(), _: std.process.Init, dir: []const u8, observed: host.PublicationCheck, _: *Failure) !host.ConnectionPublication {
+            try std.testing.expectEqualStrings("/chosen", dir);
+            try std.testing.expectEqualDeep(check, observed);
+            self.read_count += 1;
+            return switch (self.behavior) {
+                .matching => .{ .committed = check },
+                .changed => .{ .conflict = @splat(42) },
+                .io_error => error.AccessDenied,
+            };
+        }
+    };
+    for (std.enums.values(@FieldType(Fake, "behavior"))) |behavior| {
+        var label = "Gateway".*;
+        var key = "example-secret".*;
+        const request = try Request.capture(std.testing.allocator, Fake.check.name, .{ .add = .{
+            .label = &label,
+            .base_url = "https://gateway.example/v1",
+            .credential = .{ .pasted_key = &key },
+        } });
+        defer request.destroy(std.testing.allocator);
+        @memset(&label, 0);
+        @memset(&key, 0);
+        var fake: Fake = .{ .behavior = behavior };
+        const result = request.executeUsing(undefined, "/chosen", &fake);
+        try std.testing.expectEqual(@as(usize, 1), fake.edit_count);
+        try std.testing.expectEqual(@as(usize, 1), fake.read_count);
+        switch (behavior) {
+            .matching => try std.testing.expectEqualDeep(Fake.check, result.answered.committed),
+            .changed => try std.testing.expectEqualDeep(@as(?host.SavedRevision, @splat(42)), result.unconfirmed.readback.answered.conflict),
+            .io_error => try std.testing.expectEqual(error.AccessDenied, result.unconfirmed.readback.failed.cause),
+        }
+    }
+}

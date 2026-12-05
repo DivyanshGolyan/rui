@@ -410,10 +410,14 @@ pub fn addHttp1Root(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.
 pub fn addSettingsReader(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget) *std.Build.Module {
     const module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = .ReleaseSafe });
     configurePosix(b, module);
+    configureSettingsImports(b, module);
+    return module;
+}
+
+pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("url", addUrl(b));
     module.addImport("mysql_limits", addMysqlLimits(b));
     module.addImport("http1", addHttp1(b));
-    return module;
 }
 
 /// The MySQL credential bounds. A named module because the `mysql_connection` module roots at
