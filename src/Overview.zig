@@ -686,6 +686,11 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
                 ctx.consumeAndRedraw();
                 return;
             }
+            // Search replaces the roster, so its unhandled keys cannot act on a hidden selection.
+            if (delivery.pasted or !key.matchExact('c', .{ .ctrl = true })) {
+                ctx.consumeEvent();
+                return;
+            }
         }
     }
     const semantic = listKey(input, delivery);
@@ -10726,6 +10731,42 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(overview.search.presentation() == null);
     try std.testing.expect(overview.root.session != null);
+}
+
+test "overview search never acts on the hidden roster selection" {
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |archived| for ([_]enum { idle, loading, empty, populated }{ .idle, .loading, .empty, .populated }) |phase| for ([_][]const u8{ "\x1ba", "\x18", "\x1b?", "\x0e", "\x0f", "\x1bb" }) |chord| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        const selected = overview.state.cursor.selected.session;
+        for (overview.state.rows.items) |*row| if (std.mem.eql(u8, &row.reference, &selected)) {
+            row.archive_state = if (archived) .archived else .active;
+            break;
+        };
+        {
+            var frame = try rig.shown(width, 30);
+            defer frame.deinit();
+        }
+        try std.testing.expect(try rig.press("\x1bs") == null);
+        if (phase != .idle) try std.testing.expect(try rig.press("needle") == null);
+        if (phase == .empty or phase == .populated) {
+            const request = overview.takeSearchWork().?;
+            const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+            const rows: []const overview_search.Row = if (phase == .empty) &.{} else &.{row};
+            try std.testing.expect(overview.acceptSearchPage(request.generation, .{ .rows = rows, .next = null, .catching_up = false }));
+        }
+        const before = overview.state.cursor.selected;
+        const notice = overview.state.notice;
+        const requests = overview.state.request_count;
+        try std.testing.expect(try rig.press(chord) == null);
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
+        try std.testing.expectEqual(requests, overview.state.request_count);
+        try std.testing.expectEqualDeep(before, overview.state.cursor.selected);
+        try std.testing.expectEqualDeep(notice, overview.state.notice);
+        try std.testing.expectEqualStrings(if (phase == .idle) "" else "needle", overview.search.presentation().?.query);
+    };
 }
 
 test "overview search leaves focus traversal and Ctrl-C to the app" {
