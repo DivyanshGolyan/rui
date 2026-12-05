@@ -1535,9 +1535,10 @@ fn optionalText(id: ?rsql.Positive, length: ?u64, digest: ?[32]u8) error{Corrupt
     return .{ .id = content_id.get(), .length = length orelse return error.CorruptStore, .digest = digest orelse return error.CorruptStore };
 }
 
-fn optionalReference(id: ?rsql.Positive, length: ?u64, digest: ?[32]u8) error{CorruptStore}!?session_report.Content {
-    const value = try optionalText(id, length, digest) orelse return null;
-    return .{ .length = value.length, .digest = value.digest };
+/// A Turn's answer, which a database team may have deleted (#2371).
+fn outcomeContent(row: anytype) error{CorruptStore}!?content_value.Available {
+    const field = try content_domain.Field.maybe(row, "outcome") orelse return null;
+    return try content_parts.publicAvailable(field, null);
 }
 
 fn readEarlier(a: *ReadAccess, earlier: []const session_report.Text) !void {
@@ -1576,12 +1577,16 @@ const RevisionRow = struct {
     loaded_tools: ?Bounded(tool_set.max_names_bytes),
     app_tools: ?Bounded(app_tools.max_names_bytes),
     permission_mode: u8,
-    instructions_id: rsql.Positive,
-    instructions_length: u64,
-    instructions_digest: [32]u8,
-    output_schema_id: ?rsql.Positive,
+    instructions_ref: rsql.Positive,
+    instructions_length: ?u64,
+    instructions_digest: ?[32]u8,
+    instructions_private: ?bool,
+    instructions_form: ?u8,
+    output_schema_ref: ?rsql.Positive,
     output_schema_length: ?u64,
     output_schema_digest: ?[32]u8,
+    output_schema_private: ?bool,
+    output_schema_form: ?u8,
     instructions_owner: u64,
     output_schema_owner: ?u64,
 };
@@ -1593,11 +1598,9 @@ pub const full_revisions = rsql.Page(.{
         .columns = "(SELECT max(revision) FROM session_revision WHERE session_ref=?1) AS newest,r.command_key,r.workspace,r.provider,r.model," ++
             "r.compaction_trigger,r.output_reservation,r.reasoning_effort,r.label," ++ tool_set.namesSql("r.tool_set_id") ++ " AS tools," ++ tool_set.namesSql(tool_set.offeredSetSql("r")) ++ " AS loaded_tools," ++
             tool_set.namesSql("r.app_tool_set_id") ++ " AS app_tools,r.permission_mode," ++
-            "r.instructions_content_id AS instructions_id,instructions.byte_length AS instructions_length,instructions.digest AS instructions_digest," ++
-            "r.output_schema_content_id AS output_schema_id,output_schema.byte_length AS output_schema_length,output_schema.digest AS output_schema_digest," ++
+            content_domain.Field.columns("instructions", "r.instructions_content_id") ++ "," ++ content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
             owner_column("instructions") ++ " AS instructions_owner," ++ owner_column("output_schema") ++ " AS output_schema_owner",
-        .joins = "LEFT JOIN content instructions ON instructions.content_id=r.instructions_content_id " ++
-            "LEFT JOIN content output_schema ON output_schema.content_id=r.output_schema_content_id",
+        .joins = content_domain.Field.join("instructions", "r.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id"),
     }},
     .Row = RevisionRow,
     .take = 2,
@@ -1611,35 +1614,39 @@ fn owner_column(comptime field: []const u8) []const u8 {
     return "min(" ++ own ++ ",coalesce(" ++ other ++ "," ++ own ++ "))";
 }
 
-const RevisionContent = struct {
-    value: session_report.Text,
-    owner: ContentOwner,
-    owned: bool,
+/// Public text, or unavailable once deleted.
+fn availableText(field: content_domain.Field) error{CorruptStore}!session_report.AvailableText {
+    return switch (try stored(field, null)) {
+        .text => |text| .{ .text = text },
+        .parts => error.CorruptStore,
+        .unavailable => .unavailable,
+    };
+}
 
-    fn of(value: session_report.Text, owner: ContentOwner, here: ContentOwner) RevisionContent {
-        return .{ .value = value, .owner = owner, .owned = owner.slot() == here.slot() };
-    }
-
-    fn values(content: *const RevisionContent) session_report.RevisionContent {
-        return .{ .text = content.value, .owner = if (content.owned) null else .{ .revision = content.owner.revision, .field = content.owner.field } };
-    }
-};
+/// The revision's content: inline where `here` owns it, a reference to the earlier revision that does, or unavailable once deleted.
+fn revisionContent(field: content_domain.Field, owner: ContentOwner, here: ContentOwner) error{CorruptStore}!session_report.RevisionContent {
+    const text = switch (try availableText(field)) {
+        .text => |text| text,
+        .unavailable => return .unavailable,
+    };
+    if (owner.slot() == here.slot()) return .{ .text = text };
+    return .{ .owned_by = .{ .text = text, .owner = .{ .revision = owner.revision, .field = owner.field } } };
+}
 
 const RevisionTail = struct {
-    instructions: RevisionContent,
-    output_schema: ?RevisionContent,
+    contents: session_report.RevisionContents,
 
     fn visit(tail: *const RevisionTail, a: *ReadAccess, watched: anytype) !void {
-        try visitRow(a, watched, &.{ .revision_contents = .{
-            .instructions = tail.instructions.values(),
-            .output_schema = if (tail.output_schema) |*content| content.values() else null,
-        } });
+        try visitRow(a, watched, &.{ .revision_contents = tail.contents });
     }
 
     fn streams(tail: *const RevisionTail) bool {
-        const instructions = tail.instructions.owned and tail.instructions.value.length != 0;
-        const output_schema = if (tail.output_schema) |content| content.owned and content.value.length != 0 else false;
-        return instructions or output_schema;
+        const output_schema = if (tail.contents.output_schema) |content| streamsText(content) else false;
+        return streamsText(tail.contents.instructions) or output_schema;
+    }
+
+    fn streamsText(content: session_report.RevisionContent) bool {
+        return content == .text and content.text.length != 0;
     }
 };
 
@@ -1691,15 +1698,13 @@ fn RevisionChunk(comptime Watcher: type) type {
             const revision = row.revision.get();
             const instructions_here: ContentOwner = .{ .revision = revision, .field = .instructions };
             const output_schema_here: ContentOwner = .{ .revision = revision, .field = .output_schema };
-            const instructions: session_report.Text = .{ .id = row.instructions_id.get(), .length = row.instructions_length, .digest = row.instructions_digest };
-            const output_schema = try optionalText(row.output_schema_id, row.output_schema_length, row.output_schema_digest);
-            const instructions_owner = try ownerOf(row.instructions_owner, instructions_here);
-            const output_schema_content: ?RevisionContent = if (output_schema) |value|
-                .of(value, try ownerOf(row.output_schema_owner orelse return error.CorruptStore, output_schema_here), output_schema_here)
+            const instructions = try revisionContent(try content_domain.Field.of(row, "instructions"), try ownerOf(row.instructions_owner, instructions_here), instructions_here);
+            const output_schema: ?session_report.RevisionContent = if (try content_domain.Field.maybe(row, "output_schema")) |field|
+                try revisionContent(field, try ownerOf(row.output_schema_owner orelse return error.CorruptStore, output_schema_here), output_schema_here)
             else
                 null;
             try visitRow(chunk.a, chunk.watched, &.{ .revision = try chunk.settings(row) });
-            return .{ .instructions = .of(instructions, instructions_owner, instructions_here), .output_schema = output_schema_content };
+            return .{ .contents = .{ .instructions = instructions, .output_schema = output_schema } };
         }
 
         fn ownerOf(slot: u64, here: ContentOwner) error{CorruptStore}!ContentOwner {
@@ -1748,13 +1753,13 @@ pub const full_messages = rsql.Page(.{
         .on = .{ .index = "message_admission_position" },
         .alias = "m",
         .columns = "m.admission_id,admitted.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
-            "admitted.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id,outcome.byte_length AS outcome_length,outcome.digest AS outcome_digest," ++
+            "admitted.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id," ++ content_domain.Field.columns("outcome", "t.outcome_content_id") ++ "," ++
             "CASE WHEN admitted.turn_id IS NULL THEN (SELECT stopped.command_key FROM session_stop stopped " ++
             "WHERE stopped.session_ref=m.session_ref AND stopped.admission_cutoff>=m.admission_id " ++
             "ORDER BY stopped.admission_cutoff,stopped.position LIMIT 1) END AS excluding_stop",
         .joins = "LEFT JOIN session_admission admitted ON admitted.admission_id=m.admission_id " ++ content_domain.Field.join("input", "m.content_id") ++
             "LEFT JOIN turn t ON t.turn_id=admitted.turn_id LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
-            "LEFT JOIN content outcome ON outcome.content_id=t.outcome_content_id",
+            content_domain.Field.join("outcome", "t.outcome_content_id"),
     }},
     .Row = struct {
         admission_position: rsql.Positive,
@@ -1771,8 +1776,11 @@ pub const full_messages = rsql.Page(.{
         attempt_ordinal: ?rsql.Positive,
         outcome_code: ?Bounded(outcome_code.max_bytes),
         outcome_content_id: ?rsql.Positive,
+        outcome_ref: ?rsql.Positive,
         outcome_length: ?u64,
         outcome_digest: ?[32]u8,
+        outcome_private: ?bool,
+        outcome_form: ?u8,
         excluding_stop: ?Bounded(128),
     },
     .take = takes(Messages.kept_rows),
@@ -1819,7 +1827,7 @@ pub const Messages = struct {
                     .turn = applied.binding.turn_id,
                     .outcome = if (row.outcome_code) |*code| .{
                         .code = code.slice(),
-                        .content = optionalReference(row.outcome_content_id, row.outcome_length, row.outcome_digest) catch |err| {
+                        .content = outcomeContent(row) catch |err| {
                             if (content == .text) try readEarlier(a, &.{content.text});
                             return err;
                         },
@@ -1912,9 +1920,8 @@ const full_turns = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .index = "turn_session_latest" },
         .alias = "t",
-        .columns = "t.first_admission_id,t.input_cutoff,t.operation_id,t.outcome_code,t.outcome_content_id," ++
-            "outcome.byte_length AS outcome_length,outcome.digest AS outcome_digest",
-        .joins = "LEFT JOIN content outcome ON outcome.content_id=t.outcome_content_id",
+        .columns = "t.first_admission_id,t.input_cutoff,t.operation_id,t.outcome_code," ++ content_domain.Field.columns("outcome", "t.outcome_content_id"),
+        .joins = content_domain.Field.join("outcome", "t.outcome_content_id"),
     }},
     .Row = struct {
         turn_id: rsql.Positive,
@@ -1922,9 +1929,11 @@ const full_turns = rsql.Page(.{
         input_cutoff: u64,
         operation_id: rsql.Positive,
         outcome_code: ?Bounded(outcome_code.max_bytes),
-        outcome_content_id: ?rsql.Positive,
+        outcome_ref: ?rsql.Positive,
         outcome_length: ?u64,
         outcome_digest: ?[32]u8,
+        outcome_private: ?bool,
+        outcome_form: ?u8,
     },
     .take = takes(Turns.kept_rows),
 });
@@ -1937,7 +1946,7 @@ const Turns = struct {
 
     pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         if (row.input_cutoff < row.first_admission_id.get()) return error.CorruptStore;
-        try checkOutcome(&row.outcome_code, row.outcome_content_id);
+        try checkOutcome(&row.outcome_code, row.outcome_ref);
         return .{ .turn = .{
             .turn = row.turn_id.get(),
             .first_admission = row.first_admission_id.get(),
@@ -1945,7 +1954,7 @@ const Turns = struct {
             .operation = row.operation_id.get(),
             .outcome = if (row.outcome_code) |*code| .{
                 .code = code.slice(),
-                .content = try optionalReference(row.outcome_content_id, row.outcome_length, row.outcome_digest),
+                .content = try outcomeContent(row),
             } else null,
         } };
     }
@@ -1955,18 +1964,19 @@ const full_operations = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .index = "model_operation_session_history" },
         .alias = "o",
-        .columns = "o.turn_id,o.resolution_code,o.resolution_content_id,resolution.byte_length AS resolution_length," ++
-            "resolution.digest AS resolution_digest,o.interrupted_by_command_key,o.settings_revision,o.request_id,o.reasoning_effort," ++
+        .columns = "o.turn_id,o.resolution_code," ++ content_domain.Field.columns("resolution", "o.resolution_content_id") ++ ",o.interrupted_by_command_key,o.settings_revision,o.request_id,o.reasoning_effort," ++
             tool_set.namesSql("o.tool_set_id") ++ " AS offered_tools",
-        .joins = "LEFT JOIN content resolution ON resolution.content_id=o.resolution_content_id",
+        .joins = content_domain.Field.join("resolution", "o.resolution_content_id"),
     }},
     .Row = struct {
         operation_id: rsql.Positive,
         turn_id: rsql.Positive,
         resolution_code: ?Bounded(outcome_code.max_bytes),
-        resolution_content_id: ?rsql.Positive,
+        resolution_ref: ?rsql.Positive,
         resolution_length: ?u64,
         resolution_digest: ?[32]u8,
+        resolution_private: ?bool,
+        resolution_form: ?u8,
         interrupted_by_command_key: ?Bounded(128),
         settings_revision: rsql.Positive,
         request_id: ?Bounded(256),
@@ -1984,7 +1994,7 @@ const Operations = struct {
     pub const State = struct { names: [tool_name.max_offered_tools][]const u8 = undefined };
 
     pub fn check(_: *State, row: *const S.Row) error{CorruptStore}!void {
-        try checkOutcome(&row.resolution_code, row.resolution_content_id);
+        try checkOutcome(&row.resolution_code, row.resolution_ref);
     }
 
     pub fn values(_: *ReadAccess, row: *const S.Row, state: *State) error{CorruptStore}!session_report.FullRow {
@@ -1993,7 +2003,7 @@ const Operations = struct {
             .turn = row.turn_id.get(),
             .resolution = if (row.resolution_code) |*code| .{
                 .code = code.slice(),
-                .content = try optionalText(row.resolution_content_id, row.resolution_length, row.resolution_digest),
+                .content = if (try content_domain.Field.maybe(row, "resolution")) |field| try availableText(field) else null,
             } else null,
             .interrupted_by = optionalSlice(&row.interrupted_by_command_key),
             .settings_revision = row.settings_revision.get(),

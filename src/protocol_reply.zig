@@ -966,8 +966,8 @@ pub const Current = struct {
         loaded_tools: ReportTools,
         app_tools: ReportTools,
         permission_mode: JsonEnum(enum { ask, bypass }),
-        instructions: Reference,
-        output_schema: ?Reference,
+        instructions: JsonAvailableContent,
+        output_schema: ?JsonAvailableContent,
         compaction_trigger: ?Id,
         context_estimate: OmittableJson(?Count) = .{},
         output_reservation: Count,
@@ -988,7 +988,7 @@ pub const Current = struct {
         operation: ?Id,
         first_action: ?Id,
         actions: JsonWorkActions,
-        latest_outcome: ?struct { code: JsonString(protocol.max_code_bytes), content: ?Reference },
+        latest_outcome: ?struct { code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent },
 
         pub fn jsonStringify(self: Work, jw: anytype) !void {
             try writeObject(self, jw);
@@ -1242,7 +1242,7 @@ pub const Current = struct {
             (if (settings.parent) |parent| !protocol.validSessionId(parent.slice()) or parent.eql(session) else false) or
             (if (settings.label) |label| !protocol.validLabel(label.slice()) else false) or
             (if (settings.context_estimate.value) |estimate| estimate != null and settings.compaction_trigger == null else false) or
-            settings.instructions.value != .text or (if (settings.output_schema) |schema| schema.value != .text else false) or
+            !settings.instructions.isText() or (if (settings.output_schema) |schema| !schema.isText() else false) or
             execution.status.value != .partial or execution.reason.value != null or execution.dispatch_fenced.value == null or
             execution.custody_occupied.value == null or execution.scratch_used_bytes.value == null or execution.unavailable.value == null) return error.InvalidObservation;
         const work = wire.work.value orelse return error.InvalidObservation;
@@ -1250,7 +1250,7 @@ pub const Current = struct {
         const peers = wire.peers.value orelse return error.InvalidObservation;
         if ((work.turn == null) != (work.operation == null) or (work.latest_outcome != null and work.turn == null)) return error.InvalidObservation;
         if (work.latest_outcome) |outcome| {
-            if (outcome.code.slice().len == 0 or (if (outcome.content) |content| content.value != .text else false)) return error.InvalidObservation;
+            if (outcome.code.slice().len == 0 or (if (outcome.content) |content| !content.isText() else false)) return error.InvalidObservation;
         }
         const recent = wire.recent_messages.value orelse return error.InvalidObservation;
         const actions = wire.actions.value orelse return error.InvalidObservation;
@@ -2153,6 +2153,21 @@ pub const JsonAvailableContent = struct {
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const wire = try mutation_answer.AvailableWire.jsonParse(allocator, source, options);
         return .{ .value = try wire.available(protocol.max_sqlite_content_bytes) };
+    }
+
+    /// Text content, or content that was deleted and so has no form.
+    pub fn isText(self: JsonAvailableContent) bool {
+        return switch (self.value) {
+            .value => |value| value == .text,
+            .unavailable => true,
+        };
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        var buffer: [protocol.AvailableContentJson.max_json_bytes]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        (protocol.AvailableContentJson{ .value = self.value }).writeJson(&out) catch unreachable;
+        try jw.print("{s}", .{out.buffered()});
     }
 };
 

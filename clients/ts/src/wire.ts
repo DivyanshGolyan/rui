@@ -3748,7 +3748,7 @@ export interface components {
         };
         domainreportCurrentJsonOutcome: {
             code: string;
-            content: components["schemas"]["ContentValue"] | null;
+            content: components["schemas"]["AvailableContent"] | null;
         };
         domainreportCurrentJsonRecent: {
             turn: components["schemas"]["Decimal"];
@@ -3803,8 +3803,8 @@ export interface components {
             app_tools: string[];
             /** @enum {string} */
             permission_mode: "ask" | "bypass";
-            instructions: components["schemas"]["ContentValue"];
-            output_schema: components["schemas"]["ContentValue"] | null;
+            instructions: components["schemas"]["AvailableContent"];
+            output_schema: components["schemas"]["AvailableContent"] | null;
             label: string | null;
             created_at: components["schemas"]["Decimal"];
         };
@@ -3953,7 +3953,7 @@ export interface components {
         };
         domainreport_full_shapeFullOutcome: {
             code: string;
-            content: components["schemas"]["ContentValue"] | null;
+            content: components["schemas"]["AvailableContent"] | null;
         };
         domainreport_full_shapeFullResolution: {
             code: string;
@@ -4004,6 +4004,9 @@ export interface components {
                 /** @enum {string} */
                 field: "instructions" | "output_schema";
             };
+        } | {
+            /** @constant */
+            type: "unavailable";
         };
         domainreport_full_shapeFullStop: {
             command_key: string;

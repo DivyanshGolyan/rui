@@ -15915,7 +15915,7 @@
           "content": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ContentValue"
+                "$ref": "#/components/schemas/AvailableContent"
               },
               {
                 "type": "null"
@@ -16199,12 +16199,12 @@
             ]
           },
           "instructions": {
-            "$ref": "#/components/schemas/ContentValue"
+            "$ref": "#/components/schemas/AvailableContent"
           },
           "output_schema": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ContentValue"
+                "$ref": "#/components/schemas/AvailableContent"
               },
               {
                 "type": "null"
@@ -17070,7 +17070,7 @@
           "content": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ContentValue"
+                "$ref": "#/components/schemas/AvailableContent"
               },
               {
                 "type": "null"
@@ -17347,6 +17347,18 @@
               "bytes",
               "sha256",
               "owner"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "type"
             ],
             "additionalProperties": false
           }
