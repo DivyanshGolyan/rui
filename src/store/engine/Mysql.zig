@@ -36,6 +36,7 @@ pub const State = struct {
     changes: i64 = 0,
     failure: ?Failure = null,
     pass_failure: ?Failure = null,
+    last_error: ServerErrorText = .{},
     kinds: []row_decoder.Kind = &.{},
     column_count: usize = 0,
     statement_done: bool = false,
@@ -268,11 +269,38 @@ fn ownerOf(epoch: u64, commit_seq: u64) mysql_commit.Owner {
     return .{ .epoch = epoch, .commit_seq = commit_seq };
 }
 
+/// The server's own words for its last refusal since the transaction began, so a failure log can say what MySQL refused and not only that a statement failed.
+pub const ServerErrorText = struct {
+    code: u16 = 0,
+    sql_state: [5]u8 = @splat('0'),
+    bytes: [240]u8 = undefined,
+    len: u8 = 0,
+
+    fn keep(self: *ServerErrorText, err: wire.mysql.ServerError) void {
+        const kept = err.message[0..@min(err.message.len, self.bytes.len)];
+        @memcpy(self.bytes[0..kept.len], kept);
+        self.code = err.code;
+        self.sql_state = err.sql_state;
+        self.len = @intCast(kept.len);
+    }
+
+    pub fn format(self: ServerErrorText, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.code == 0) return;
+        try w.print(" (last MySQL error {d} {s}: {s})", .{ self.code, &self.sql_state, self.bytes[0..self.len] });
+    }
+};
+
+pub fn lastError(self: *const Mysql) ServerErrorText {
+    return self.state.last_error;
+}
+
 pub fn next(self: *Mysql) Failure!wire.mysql.Event {
     return self.state.connection.next() catch return self.lost();
 }
 
-fn serverError(self: *Mysql, code: u16) Failure {
+fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
+    self.state.last_error.keep(err);
+    const code = err.code;
     if (self.state.inline_commit != .none) {
         self.state.inline_commit = .none;
         self.state.committing = false;
@@ -288,9 +316,9 @@ pub fn contentObserver(self: *Mysql) content.Observer {
     return .{ .context = self.state, .server_error = observeServerError, .content_query = observeContentQuery };
 }
 
-fn observeServerError(context: *anyopaque, code: u16) void {
+fn observeServerError(context: *anyopaque, err: wire.mysql.ServerError) void {
     var mysql: Mysql = .{ .state = @ptrCast(@alignCast(context)) };
-    const mapped = mysql.serverError(code);
+    const mapped = mysql.serverError(err);
     _ = @errorName(mapped);
 }
 
@@ -429,7 +457,7 @@ pub fn drain(self: *Mysql) Failure!void {
     while (!self.state.connection.isReady()) {
         switch (try self.next()) {
             .ok => |ok| self.state.changes +|= @intCast(@min(ok.affected_rows, std.math.maxInt(i64))),
-            .err => |err| return self.serverError(err.code),
+            .err => |err| return self.serverError(err),
             else => {},
         }
     }
@@ -493,7 +521,7 @@ pub fn nextRow(self: *Mysql) Failure!bool {
             self.state.statement_done = true;
             return false;
         },
-        .err => |err| return self.serverError(err.code),
+        .err => |err| return self.serverError(err),
         else => return error.CorruptStore,
     };
 }
@@ -513,7 +541,7 @@ pub fn stepWrite(self: *Mysql) Failure!u64 {
             self.state.changes +|= @intCast(@min(ok.affected_rows, std.math.maxInt(i64)));
             return ok.affected_rows;
         },
-        .err => |err| return self.serverError(err.code),
+        .err => |err| return self.serverError(err),
         else => return error.CorruptStore,
     }
 }
@@ -531,7 +559,7 @@ pub fn endStatement(self: *Mysql) void {
                     break;
                 },
                 .err => |err| {
-                    if (self.state.pass_failure == null) self.state.pass_failure = self.serverError(err.code);
+                    if (self.state.pass_failure == null) self.state.pass_failure = self.serverError(err);
                     break;
                 },
                 else => {},
@@ -553,6 +581,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
     switch (which) {
         .begin => {
             self.state.begin = .pending;
+            self.state.last_error = .{};
             return;
         },
         .savepoint => {
@@ -798,24 +827,45 @@ pub fn diagnostic(self: *const Mysql) Diagnostic {
     return .{ .doublewrite = self.state.doublewrite, .queries = self.state.connection.queries, .state_bytes = @sizeOf(State) };
 }
 
+fn refused(code: u16) wire.mysql.ServerError {
+    return .{ .code = code, .sql_state = "HY000".*, .message = "refused" };
+}
+
+test "a MySQL refusal keeps the server's code and words for the failure log" {
+    const state = try std.testing.allocator.create(State);
+    defer std.testing.allocator.destroy(state);
+    state.* = .{ .connection = undefined };
+    var mysql: Mysql = .{ .state = state };
+    var text: [400]u8 = undefined;
+    try std.testing.expectEqualStrings("", try std.fmt.bufPrint(&text, "{f}", .{mysql.lastError()}));
+    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(.{ .code = 1213, .sql_state = "40001".*, .message = "Deadlock found when trying to get lock" }));
+    try std.testing.expectEqualStrings(" (last MySQL error 1213 40001: Deadlock found when trying to get lock)", try std.fmt.bufPrint(&text, "{f}", .{mysql.lastError()}));
+    const long: [300]u8 = @splat('x');
+    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(.{ .code = 1064, .sql_state = "42000".*, .message = &long }));
+    try std.testing.expectEqualStrings(" (last MySQL error 1064 42000: " ++ long[0..240] ++ ")", try std.fmt.bufPrint(&text, "{f}", .{mysql.lastError()}));
+    state.connection.writer.end = 0;
+    try mysql.control(.begin);
+    try std.testing.expectEqualStrings("", try std.fmt.bufPrint(&text, "{f}", .{mysql.lastError()}));
+}
+
 test "MySQL error mapping clears only lost transactions" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .begin = .{ .sent = .{ .savepoint = true } } };
     state.connection.writer.end = 0;
     var mysql: Mysql = .{ .state = state };
-    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(1062));
+    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(refused(1062)));
     try std.testing.expect(mysql.inTransaction());
-    try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(1114));
-    try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(1021));
-    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(1213));
+    try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(refused(1114)));
+    try std.testing.expectEqual(error.CanonicalStorageFull, mysql.serverError(refused(1021)));
+    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(refused(1213)));
     try std.testing.expect(!mysql.inTransaction());
     try mysql.control(.begin);
     try mysql.control(.rollback);
     try std.testing.expect(!mysql.inTransaction());
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.controls);
     state.begin = .{ .sent = .{} };
-    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(1305));
+    try std.testing.expectEqual(error.StatementFailed, mysql.serverError(refused(1305)));
     try std.testing.expect(!mysql.inTransaction());
 }
 
@@ -899,9 +949,9 @@ test "MySQL content observer shares transaction error transitions" {
     state.* = .{ .connection = undefined, .begin = .{ .sent = .{} } };
     var mysql: Mysql = .{ .state = state };
     const observer = mysql.contentObserver();
-    observer.server_error(observer.context, 1062);
+    observer.server_error(observer.context, refused(1062));
     try std.testing.expect(mysql.inTransaction());
-    observer.server_error(observer.context, 1213);
+    observer.server_error(observer.context, refused(1213));
     try std.testing.expect(!mysql.inTransaction());
     try std.testing.expect(!mysql.inWriteTransaction());
 }
