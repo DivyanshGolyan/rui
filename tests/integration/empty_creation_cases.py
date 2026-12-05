@@ -7,6 +7,7 @@ import host_process
 from human_cli_fixture import overview_frame, overview_title, terminal_exit
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 import settings_fixture
+from settings_first_send_fixture import first_chat_message
 from typescript_configure_fixture import typescript_configure_witness
 from terminal_process import close_pty, open_pty, spawn
 
@@ -103,7 +104,7 @@ def empty_creation(binary, root, store_settings, env):
                                 "--model", binding["model"]], cwd=workspace, env=clean,
                                stdin=slave, stdout=slave, stderr=subprocess.PIPE)
                 overview_frame(master, overview_title)
-                configuration, session = settings_fixture.first_chat_message(
+                configuration, session = first_chat_message(
                     master, invoke, store, config / "requests")
                 assert configuration == binding, configuration
                 report = inspect(session)
