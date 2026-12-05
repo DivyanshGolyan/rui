@@ -22,6 +22,8 @@ pub const Item = struct {
     plain: Plain,
     type_expr: ?Ast.Node.Index,
     alias_of: ?Ast.Node.Index,
+    /// A field's own struct type, which has no name of its own: it is part of the field's owner.
+    unnamed: bool = false,
 
     pub fn takesSelf(self: Item) bool {
         return self.receiver != .none;
@@ -169,7 +171,8 @@ const Walker = struct {
         var container_buffer: [2]Ast.Node.Index = undefined;
         const found = syntax.containerIn(ctx.ast, &container_buffer, shape) orelse return;
         if (!found.is_struct or !syntax.hasFields(ctx.ast, found.members)) return;
-        _ = try self.container(ctx, item.name, owner, node, shape, found.members, true);
+        const unnamed = try self.container(ctx, item.name, owner, node, shape, found.members, true);
+        self.items.items[@backingInt(unnamed)].unnamed = true;
     }
 };
 

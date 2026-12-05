@@ -43,7 +43,7 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
 
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
     for (fields, working, 0..) |list, works, thing_index| {
-        if (!works) continue;
+        if (!works or items.get(graph.things[thing_index].item).unnamed) continue;
         const thing: ThingId = @fromBackingInt(@intCast(thing_index));
         const home = graph.things[thing_index].home;
         for (list) |field| {
