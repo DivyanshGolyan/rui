@@ -84,6 +84,11 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
             return self.items[0..self.len];
         }
 
+        /// Removes the Command at `index` in `queued()`, for a shell that cancels it before it runs.
+        pub fn withdraw(self: *Self, index: usize) Command {
+            return self.take(index);
+        }
+
         fn find(self: *const Self, kind: Kind) ?usize {
             for (self.items[0..self.len], 0..) |command, index| {
                 if (std.meta.activeTag(command) == kind) return index;
@@ -157,6 +162,17 @@ test "a Command queue refuses past its capacity, and keeps saves for leaving" {
     try std.testing.expectEqual(@as(usize, 3), queue.queued().len);
     try std.testing.expectEqual(@as(u8, 1), queue.next(false).?.read);
     try std.testing.expectEqual(@as(?u8, 5), queue.next(false).?.host);
+    try std.testing.expectEqual(@as(u8, 3), queue.next(false).?.stop);
+    try std.testing.expect(queue.empty());
+}
+
+test "a withdrawn Command leaves the rest in order" {
+    var queue: TestQueue = .{};
+    try queue.add(.{ .read = 1 });
+    try queue.add(.{ .read = 2 });
+    try queue.add(.{ .stop = 3 });
+    try std.testing.expectEqual(@as(u8, 2), queue.withdraw(1).read);
+    try std.testing.expectEqual(@as(u8, 1), queue.next(false).?.read);
     try std.testing.expectEqual(@as(u8, 3), queue.next(false).?.stop);
     try std.testing.expect(queue.empty());
 }

@@ -181,10 +181,32 @@ pub const Options = struct {
     wake: ?child_exit_wake.Wake = null,
 };
 
+/// The one place a failed listing's error becomes what the person is told.
+pub fn listingFailure(err: anyerror) protocol.ModelRefreshCause {
+    return switch (err) {
+        error.ListingTransportFailed, error.ListingUnavailable => .no_answer,
+        error.ListingUnauthorized => .unauthorized,
+        error.ListingNotFound => .not_found,
+        error.ListingRefused => .refused,
+        else => .unreadable,
+    };
+}
+
 pub const ListingFetch = struct {
     stream: http.Stream,
     finished: bool,
     etag: ?protocol.Bounded(512) = null,
+
+    pub fn answer(self: *const ListingFetch, response: []const u8, not_modified: bool) ![]const u8 {
+        if (self.stream.end().?.cause != .complete) return error.ListingTransportFailed;
+        return switch (self.stream.status() orelse return error.ListingTransportFailed) {
+            200 => response[0..@intCast(self.stream.responseLength())],
+            304 => if (not_modified) response[0..@intCast(self.stream.responseLength())] else error.ListingRefused,
+            401, 403 => error.ListingUnauthorized,
+            404 => error.ListingNotFound,
+            else => error.ListingRefused,
+        };
+    }
 };
 
 pub const Faults = struct {
@@ -391,6 +413,20 @@ pub const Reactor = struct {
     pub fn finishedListing(self: *Reactor, kind: ListingSlot) ?*ListingFetch {
         const fetch = self.listings.get(kind) orelse return null;
         return if (fetch.finished) fetch else null;
+    }
+
+    /// Drive a listing in an isolated Reactor that has no background driver or model work.
+    pub fn waitForListing(self: *Reactor, kind: ListingSlot, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !*const ListingFetch {
+        while (true) {
+            if (cancel.load(.acquire)) return error.Cancelled;
+            const remaining = deadline.durationFromNow(self.io).raw.toMilliseconds();
+            if (remaining <= 0) return error.ListingTransportFailed;
+            self.client.drive(self) catch return error.ListingTransportFailed;
+            const completion = try self.nextCompletion(false);
+            std.debug.assert(completion == null);
+            if (self.finishedListing(kind)) |fetch| return fetch;
+            self.client.wait(@intCast(@min(remaining, 100))) catch return error.ListingTransportFailed;
+        }
     }
 
     pub fn listingPending(self: *const Reactor) bool {

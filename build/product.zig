@@ -366,7 +366,10 @@ fn configureTransportWithIdentity(
     compile.root_module.addImport("http1", http1);
     compile.root_module.addImport("mysql_limits", addMysqlLimits(b));
     const os = useOs(b, compile.root_module);
-    const tls_client = addTlsClient(b, target, optimize, maybe_pinned, url, os) orelse return;
+    const tls = addTlsClient(b, target, optimize, maybe_pinned, url, os);
+    const environment = if (tls) |module| module.import_table.get("transport_environment").? else addTransportEnvironment(b);
+    compile.root_module.addImport("transport_environment", environment);
+    const tls_client = tls orelse return;
     compile.root_module.addImport("tls_client", tls_client);
     compile.root_module.addImport("http", addHttp(b, target, optimize, maybe_pinned, test_poll, tls_client, http1));
 }
@@ -822,6 +825,4 @@ fn configureOpenApi(b: *std.Build, compile: *std.Build.Step.Compile) void {
     compile.root_module.addAnonymousImport("rejections.ts", .{ .root_source_file = b.path("clients/ts/src/rejections.ts") });
     compile.root_module.addAnonymousImport("host-environment.ts", .{ .root_source_file = b.path("clients/ts/src/host-environment.ts") });
     compile.root_module.addAnonymousImport("turn-endings.ts", .{ .root_source_file = b.path("clients/ts/src/turn-endings.ts") });
-    const linked = if (compile.root_module.import_table.get("tls_client")) |tls_client| tls_client.import_table.get("transport_environment") else null;
-    compile.root_module.addImport("transport_environment", linked orelse addTransportEnvironment(b));
 }

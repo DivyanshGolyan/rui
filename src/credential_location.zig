@@ -32,6 +32,10 @@ pub fn connectionKeyFile(environ: *const std.process.Environ.Map, name: []const 
     return connectionFile(environ, name, .key, buffer);
 }
 
+pub fn connectionKeyVariable(name: []const u8, buffer: *[max_variable_bytes]u8) ?[]const u8 {
+    return connectionVariable(name, .key, buffer);
+}
+
 pub fn connectionCredentialFile(environ: *const std.process.Environ.Map, name: []const u8, buffer: []u8) Error![]const u8 {
     return connectionFile(environ, name, .sign_in, buffer);
 }
@@ -82,7 +86,7 @@ fn connectionFile(environ: *const std.process.Environ.Map, name: []const u8, kin
 }
 
 const connection_name_bytes = @import("connection.zig").max_name_bytes;
-const max_variable_bytes = "RUI_".len + connection_name_bytes + "_CREDENTIAL_FILE".len;
+pub const max_variable_bytes = "RUI_".len + connection_name_bytes + "_CREDENTIAL_FILE".len;
 
 fn connectionVariable(name: []const u8, kind: FileKind, buffer: *[max_variable_bytes]u8) ?[]const u8 {
     if (name.len == 0 or name.len > connection_name_bytes) return null;

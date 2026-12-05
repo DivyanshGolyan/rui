@@ -63,6 +63,7 @@ pub const DetailRead = union(enum) { found: ?host_settings.SavedConnectionDetail
 pub const ConnectionUpdate = union(enum) {
     saved: ?host_settings.SavedConnections,
     detail: struct { request: DetailRequest, result: DetailRead },
+    checked: struct { ticket: u64, result: anyerror!DraftCheckOutcome },
     edited: struct { kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result },
 };
 
@@ -70,7 +71,13 @@ pub const ConnectionBackend = struct {
     allocator: std.mem.Allocator,
     detail: *const fn (*anyopaque, DetailRequest) anyerror!void,
     submit: *const fn (*anyopaque, connection.Name, host_settings.ConnectionChange) anyerror!void,
+    check: ?struct {
+        submit: *const fn (*anyopaque, u64, connection.Name, host_settings.ConnectionChange) anyerror!void,
+        cancel: *const fn (*anyopaque, u64) void,
+    } = null,
 };
+
+pub const DraftCheckOutcome = @import("HostLifecycle.zig").DraftCheckOutcome;
 
 pub const RestartView = union(enum) { idle, running, done: @import("host_activation.zig").Category };
 pub const Restart = struct { view: RestartView = .idle, words: []const u8 = "" };
@@ -97,6 +104,8 @@ connection_dirty: bool = false,
 connection_editor: ?*ConnectionEditor = null,
 connection_editor_cancelled: bool = false,
 connection_edit_pending: bool = false,
+connection_check_ticket: u64 = 0,
+connection_check_pending: ?u64 = null,
 connection_detail_ticket: u64 = 0,
 connection_detail_pending: ?u64 = null,
 connection_toolbar: Panel = .{},
@@ -571,6 +580,7 @@ pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
             self.connectionDetail(detail.request, detail.result);
             break :changed true;
         },
+        .checked => |check| self.connectionDraftChecked(check.ticket, check.result),
         .edited => |edit| changed: {
             self.connectionEdited(edit.kind, edit.result);
             break :changed true;
@@ -651,6 +661,7 @@ fn openConnectionEditor(self: *Self, screen: ConnectionEditor.Screen) void {
         .context = self,
         .submit = submitConnection,
         .cancel = cancelConnection,
+        .check = if (edit.check != null) .{ .submit = submitConnectionCheck, .cancel = cancelConnectionCheck } else null,
     }, .{ .style = keys_panel.panel(caps).style, .unicode = caps.unicode }) catch {
         self.connection_notice = "Could not open the connection editor.";
         return;
@@ -669,6 +680,59 @@ fn submitConnection(raw: *anyopaque, name: connection.Name, change: host_setting
     const backend = self.backend.?;
     try backend.edit_connections.?.submit(backend.context, name, change);
     self.connection_edit_pending = true;
+}
+
+fn submitConnectionCheck(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const backend = self.backend.?;
+    const ticket = self.connection_check_ticket +% 1;
+    try backend.edit_connections.?.check.?.submit(backend.context, ticket, name, change);
+    self.connection_check_ticket = ticket;
+    self.connection_check_pending = ticket;
+}
+
+fn cancelConnectionCheck(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const ticket = self.connection_check_pending orelse return;
+    self.connection_check_pending = null;
+    const backend = self.backend.?;
+    backend.edit_connections.?.check.?.cancel(backend.context, ticket);
+}
+
+fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckOutcome) bool {
+    if (self.connection_check_pending != ticket) return false;
+    self.connection_check_pending = null;
+    const form = self.connection_editor orelse return false;
+    form.checked(draftCheckWords(result));
+    return true;
+}
+
+fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
+    const answer = result catch |err| return switch (err) {
+        error.Cancelled => null,
+        error.UnsupportedConnectionCheckScope, error.UnsupportedHostConfiguration => "Test needs a local Host with matching launch settings.",
+        error.ConnectionSuperseded, error.ConnectionCheckScopeChanged => "Connection settings changed. Reopen the form to test again.",
+        error.InvalidApiKey => "Enter a valid API key.",
+        error.SettingsInvalid => "Review the connection settings and try again.",
+        error.Timeout => "Connection test timed out. Try again.",
+        else => "Could not test this connection. Try again.",
+    };
+    return switch (answer) {
+        .invalid => "Review the connection settings and try again.",
+        .credential_unavailable => "Could not obtain a key from the selected source.",
+        .observed => |observed| switch (observed) {
+            .available => "Model list available.",
+            .empty => "No usable model IDs. Enter a model ID manually.",
+            .unlisted => "No model list to check. Enter a model ID manually.",
+            .failed => |cause| switch (cause) {
+                .none, .unreadable => "Could not read the model list. Enter a model ID manually.",
+                .no_answer => "No answer from the model list address.",
+                .unauthorized => "Model list request rejected (401 or 403).",
+                .not_found => "Model list address returned 404. Enter a model ID manually.",
+                .refused => "Provider refused the model list request.",
+            },
+        },
+    };
 }
 
 fn cancelConnection(raw: *anyopaque) void {
@@ -2024,4 +2088,14 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqualDeep(saved.revision, fixture.removed.?.revision);
     try std.testing.expect(fixture.removed.?.name.eql(saved.name));
+}
+
+test "Connection draft Test settlement preserves the current form ticket" {
+    var page: Self = .{ .connection_check_pending = 2 };
+    page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .available } } });
+    try std.testing.expectEqual(@as(?u64, 2), page.connection_check_pending);
+    page.updateConnections(.{ .checked = .{ .ticket = 2, .result = error.Cancelled } });
+    try std.testing.expectEqual(@as(?u64, null), page.connection_check_pending);
+    try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .unlisted }).?);
+    try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .failed = .unauthorized } }).?);
 }

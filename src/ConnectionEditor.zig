@@ -44,6 +44,10 @@ pub const Backend = struct {
     /// A successful return transfers custody to the worker. The form clears its credential input then.
     submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
     cancel: *const fn (*anyopaque) void,
+    check: ?struct {
+        submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
+        cancel: *const fn (*anyopaque) void,
+    } = null,
 };
 
 pub const Look = struct { style: Panel.Style = .{}, unicode: bool = true };
@@ -79,6 +83,7 @@ backend: Backend,
 look: Look,
 panel: Panel = .{},
 fields: [std.enums.values(Field).len]Panel.Field = undefined,
+action_words: [3][]const u8 = undefined,
 id_bank: [connection.max_name_bytes]u8 = undefined,
 label_bank: [connection.max_label_bytes]u8 = undefined,
 url_bank: [endpoint_bytes]u8 = undefined,
@@ -92,6 +97,7 @@ authentication: Authentication,
 label_kept_outside_editor: bool = false,
 paste: union(enum) { idle, discard, field: Field } = .idle,
 submitted: bool = false,
+check: union(enum) { idle, pending, finished: []const u8 } = .idle,
 issue: ?[]const u8 = null,
 failure: ?Failure = null,
 
@@ -118,6 +124,7 @@ pub fn create(gpa: std.mem.Allocator, screen: Screen, backend: Backend, look: Lo
 }
 
 pub fn destroy(self: *Self, gpa: std.mem.Allocator) void {
+    self.updateCheck(.invalidate);
     self.wipeSource();
     gpa.destroy(self);
 }
@@ -127,6 +134,24 @@ pub fn reject(self: *Self, failure: Failure) void {
     self.issue = null;
     self.failure = failure;
     self.submitted = false;
+}
+
+pub fn checked(self: *Self, words: ?[]const u8) void {
+    self.updateCheck(.{ .answered = words });
+}
+
+const CheckEvent = union(enum) { invalidate, submitted, failed_to_submit, answered: ?[]const u8 };
+
+fn updateCheck(self: *Self, change: CheckEvent) void {
+    self.check = switch (change) {
+        .invalidate => clear: {
+            if (self.check == .pending) self.backend.check.?.cancel(self.backend.context);
+            break :clear .idle;
+        },
+        .submitted => .pending,
+        .failed_to_submit => .{ .finished = "Could not start the connection test. Try again." },
+        .answered => |words| if (self.check == .pending) if (words) |message| .{ .finished = message } else .idle else self.check,
+    };
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -158,7 +183,10 @@ fn activeEditor(self: *Self) ?Field {
 }
 
 fn edit(self: *Self, field: Field, input: vxfw.Event, pasting: bool) Editor.KeyOutcome {
-    const change = panel_editor.event(self.editor(field).?, input, pasting, &self.issue);
+    const field_editor = self.editor(field).?;
+    const edits = field_editor.edits;
+    const change = panel_editor.event(field_editor, input, pasting, &self.issue);
+    if (field_editor.edits != edits) self.updateCheck(.invalidate);
     switch (change) {
         .redraw, .append => self.failure = null,
         else => {},
@@ -167,6 +195,7 @@ fn edit(self: *Self, field: Field, input: vxfw.Event, pasting: bool) Editor.KeyO
 }
 
 fn cancel(self: *Self) void {
+    self.updateCheck(.invalidate);
     self.wipeSource();
     self.backend.cancel(self.backend.context);
 }
@@ -237,8 +266,8 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
         self.panel.openChoice(Authentication.labels[first..], @backingInt(self.authentication) - first);
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
-        const cancel_index: usize = if (self.screen == .remove) 0 else 1;
-        if (at == cancel_index) self.cancel() else try self.submit();
+        const cancel_index: usize = if (self.screen == .remove) 0 else if (self.backend.check != null) 2 else 1;
+        if (at == cancel_index) self.cancel() else try self.perform(if (self.screen != .remove and at == 1) .check else .save);
     }
 }
 
@@ -246,6 +275,7 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, _: usize, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const mode: Authentication = @fromBackingInt(@intCast(index + @as(usize, if (self.screen == .add) 1 else 0)));
     if (mode != self.authentication) {
+        self.updateCheck(.invalidate);
         self.wipeSource();
         self.authentication = mode;
         // Tab can traverse the form before the selected source is painted.
@@ -255,12 +285,15 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, _: usize, index: usize) !void {
     }
 }
 
-fn submit(self: *Self) !void {
+const Action = enum { save, check };
+
+fn perform(self: *Self, action: Action) !void {
+    if (action == .check and self.check == .pending) return;
     if (self.screen != .remove) for ([_]Field{ .id, .label, .url, .source }) |field| {
         const input = self.editor(field) orelse continue;
         if (input.rejected != null) {
             self.panel.select(@backingInt(field));
-            self.issue = "Review the refused input before saving.";
+            self.issue = "Review the refused input.";
             return;
         }
     };
@@ -289,11 +322,24 @@ fn submit(self: *Self) !void {
         } } },
         .remove => |target| .{ .remove = target.revision },
     };
-    try self.backend.submit(self.backend.context, name, change);
-    self.submitted = true;
-    self.wipeSource();
+    self.updateCheck(.invalidate);
     self.issue = null;
     self.failure = null;
+    switch (action) {
+        .check => {
+            const start_check = self.backend.check orelse return;
+            start_check.submit(self.backend.context, name, change) catch {
+                self.updateCheck(.failed_to_submit);
+                return;
+            };
+            self.updateCheck(.submitted);
+        },
+        .save => {
+            try self.backend.submit(self.backend.context, name, change);
+            self.submitted = true;
+            self.wipeSource();
+        },
+    }
 }
 
 fn labelValue(self: *const Self) []const u8 {
@@ -370,7 +416,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     const subtitle: ?[]const u8 = if (self.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
-    else if (removing) @as(?[]const u8, "Chats stay readable. This route stops serving after the saved change is applied.") else try self.requestPreview(ctx);
+    else if (removing) @as(?[]const u8, "Chats stay readable. This route stops serving after the saved change is applied.") else switch (self.check) {
+        .idle => try self.requestPreview(ctx),
+        .pending => "Testing connection…",
+        .finished => |message| message,
+    };
+    const save_label = if (self.screen == .add) "Save connection" else "Save changes";
+    const offers_check = !removing and self.backend.check != null;
+    const test_label = if (self.check == .pending) "Testing…" else "Test connection";
+    self.action_words = if (removing) .{ "Cancel", "Remove connection", "" } else .{ save_label, if (offers_check) test_label else "Cancel", "Cancel" };
+    const actions = self.action_words[0..if (self.submitted) @as(usize, 0) else if (offers_check) 3 else 2];
+    // The action row starts at column 3 and leaves five cells between buttons.
+    var action_width: usize = 3 + 5 * (actions.len -| 1);
+    for (actions) |action| action_width += ctx.stringWidth(action);
     self.panel.present(.{
         .title = switch (self.screen) {
             .add => "Add custom endpoint",
@@ -382,11 +440,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .unicode = self.look.unicode,
         .style = self.look.style,
         .fields = &self.fields,
-        .actions = if (self.submitted) &.{} else switch (self.screen) {
-            .add => &.{ "Save connection", "Cancel" },
-            .edit => &.{ "Save changes", "Cancel" },
-            .remove => &.{ "Cancel", "Remove connection" },
-        },
+        .actions = actions,
+        .stacked_actions = actions.len == 3 and action_width > ctx.max.size().width,
         .userdata = self,
         .on_activate = activate,
         .on_pick = pick,
@@ -475,6 +530,20 @@ const TestBackend = struct {
     want: host.ConnectionChange,
     submitted: usize = 0,
     cancelled: usize = 0,
+    checks: usize = 0,
+    cancelled_checks: usize = 0,
+
+    fn checkDraft(raw: *anyopaque, name: connection.Name, change: host.ConnectionChange) !void {
+        const self: *TestBackend = @ptrCast(@alignCast(raw));
+        try std.testing.expectEqualStrings(self.want_name, name.slice());
+        try std.testing.expectEqualDeep(self.want, change);
+        self.checks += 1;
+    }
+
+    fn cancelCheck(raw: *anyopaque) void {
+        const self: *TestBackend = @ptrCast(@alignCast(raw));
+        self.cancelled_checks += 1;
+    }
 
     fn submit(raw: *anyopaque, name: connection.Name, change: host.ConnectionChange) !void {
         const self: *TestBackend = @ptrCast(@alignCast(raw));
@@ -656,6 +725,37 @@ test "Connection editor preserves a CLI label outside the terminal editor’s te
     _ = try drive.frame(46, 30);
     try drive.key(vaxis.Key.tab);
     try drive.paste("2");
+    try drive.row("Save changes");
+    try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Connection draft Test uses the Save candidate and cancels when the draft changes" {
+    const target = try testTarget();
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{
+        .label = "Gateway revised",
+    } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+    defer drive.deinit();
+    drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    _ = try drive.frame(46, 30);
+    try drive.paste(" revised");
+    try drive.row("Test connection");
+    try std.testing.expectEqual(@as(usize, 1), fixture.checks);
+    try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+    try drive.row("Testing");
+    try std.testing.expectEqual(@as(usize, 1), fixture.checks);
+    try drive.row("Name");
+    try drive.key(vaxis.Key.left);
+    try std.testing.expect(drive.editor.check == .pending);
+    try drive.paste(" ");
+    try std.testing.expectEqual(@as(usize, 1), fixture.cancelled_checks);
+    drive.editor.checked("Model list available.");
+    try std.testing.expect(drive.editor.check == .idle);
+    try drive.key(vaxis.Key.backspace);
+    try drive.row("Test connection");
+    try std.testing.expectEqual(@as(usize, 2), fixture.checks);
+    drive.editor.checked("Model list available.");
+    try std.testing.expectEqualStrings("Model list available.", drive.editor.check.finished);
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }

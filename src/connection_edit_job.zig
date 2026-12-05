@@ -4,6 +4,8 @@ const connection = @import("connection.zig");
 const host = @import("host_start.zig");
 const Failure = @import("start_report.zig").Failure;
 const WipingAllocator = @import("secret_value.zig").WipingAllocator;
+const HostLifecycle = @import("HostLifecycle.zig");
+const Cancellation = @import("client.zig").Cancellation;
 
 pub const Request = struct {
     name: connection.Name,
@@ -43,13 +45,21 @@ pub const Request = struct {
         return self.executeUsing(init, dir, host);
     }
 
+    pub fn clear(self: *Request) void {
+        self.memory.deinit();
+        self.memory = .init(self.wiping.allocator());
+        self.change = null;
+    }
+
+    pub fn check(self: *Request, init: std.process.Init, dir: []const u8, cancel: *const Cancellation) !HostLifecycle.DraftCheckOutcome {
+        defer self.clear();
+        var failure: Failure = undefined;
+        return HostLifecycle.checkDraftConnection(init, dir, self.name, self.change.?, cancel, &failure);
+    }
+
     fn executeUsing(self: *Request, init: std.process.Init, dir: []const u8, service: anytype) Result {
         const change = self.change.?;
-        defer {
-            self.memory.deinit();
-            self.memory = .init(self.wiping.allocator());
-            self.change = null;
-        }
+        defer self.clear();
         var failure: Failure = .init(.settings_invalid, "Host settings could not be read.");
         const result = service.editSavedConnection(init, dir, self.name, change, &failure) catch |err| {
             return .{ .failed = EditError.of(err, failure) };
