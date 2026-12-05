@@ -8703,8 +8703,8 @@ const EmptySessionOwner = struct {
                 .at_end = true,
             },
         };
-        chat.reading.phase = .activity;
-        chat.reading.feed_read = .scan;
+        chat.job.phase = .activity;
+        chat.job.feed_read = .scan;
         chat.reading.opening = false;
         chat.screen.feed.at_start = true;
         chat.screen.feed.at_end = true;
@@ -8970,7 +8970,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     _ = current.input.append("Retained draft");
     current.input.editors[current.input.active].setCursor(4);
     current.poll_at = std.math.maxInt(i96);
-    current.reading.phase = .permission;
+    current.job.phase = .permission;
     current.job.result.work.work.first_action = 17;
     current.job.result.action = 17;
     try current.files.action.writePositionalAll(std.testing.io, "$ echo safe\n", 0);
