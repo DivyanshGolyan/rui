@@ -11371,7 +11371,7 @@ const LinesDomainBase = struct {
         archive_seq: u64,
         stopped_at: u64,
         label: ?WireText,
-        first: ?struct { position: u64, admission: u64, sender: ?struct { session: WireText }, content: @FieldType(First, "content") },
+        first: ?struct { position: u64, admission: u64, sender: ?struct { session: WireText }, content: content_value.Available },
         first_prefix: ?WireText,
     };
 
@@ -11381,7 +11381,7 @@ const LinesDomainBase = struct {
             .archive_seq = seq,
             .stopped_at = test_now_s - seq,
             .label = if (listed.label) |label| WireText{ .text = label } else null,
-            .first = .{ .position = 0, .admission = seq, .sender = null, .content = null },
+            .first = .{ .position = 0, .admission = seq, .sender = null, .content = .unavailable },
             .first_prefix = .{ .text = "archived line" },
         };
         return Listed.archived(wire);
