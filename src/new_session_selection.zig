@@ -41,6 +41,17 @@ pub const Snapshot = struct {
         return .{ .path = try preferences.defaultStore(home, fallback), .saved = false };
     }
 
+    /// Explicit selectors take precedence. A missing remembered connection remains
+    /// visible in the composer so the person can choose its replacement.
+    pub fn rememberedBinding(self: *const Snapshot, store: []const u8) ?Binding {
+        const choice = self.defaults.lastChat(store) orelse return null;
+        if (self.intent.provider) |name| if (!choice.connection.eql(@import("connection.zig").Name.parse(name) orelse return null)) return null;
+        return .{
+            .provider = protocol.Bounded(16).from(choice.connection.slice()) catch unreachable,
+            .model = if (self.intent.model) |model| protocol.Bounded(protocol.max_model_bytes).from(model) catch return null else choice.model,
+        };
+    }
+
     pub fn resolve(self: *const Snapshot, readiness: *const provider_selection.Readinesses) !?Binding {
         return self.resolveWith(self.intent.provider, readiness);
     }

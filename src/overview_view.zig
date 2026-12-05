@@ -1,4 +1,5 @@
 const std = @import("std");
+const configure_outcome = @import("configure_outcome.zig");
 const session_archive = @import("session_archive.zig");
 const session_class = @import("session_class.zig");
 const Bounded = @import("bounded.zig").Bounded;
@@ -65,7 +66,8 @@ pub const max_configure_intent_bytes = 1024;
 const configure_departure_prefix = "rui: Configure for {s} in Store ";
 const configure_departure_suffix = " is not confirmed: {s}. Original: ~/.config/rui/requests/{s}.json. Recovery with rui request recover {s} may apply this older setting.\n";
 pub const max_departure_entry_bytes = @max(512, configure_departure_prefix.len + configure_departure_suffix.len + @sizeOf(Reference) + TerminalText.max_bytes_per_byte * @import("store_path.zig").max_bytes + max_configure_intent_bytes + 2 * @max(max_handle_bytes, session_work.max_code_bytes));
-pub const max_departure_bytes = @as(usize, max_requests) * max_departure_entry_bytes;
+const remember_chat_departure = "rui: Chat settings confirmed; could not {s}.\n";
+pub const max_departure_bytes = @as(usize, max_requests) * max_departure_entry_bytes + remember_chat_departure.len + @max(RememberChatFailure.read.text().len, RememberChatFailure.publish.text().len);
 
 pub const Selection = union(enum) { none, new_session, sessions, archived, session: Reference, settings };
 pub const Mark = state_marks.Mark;
@@ -375,14 +377,6 @@ pub const StopResult = struct {
     outcome: StopOutcome,
 };
 
-pub const CreateResult = union(enum) {
-    created: struct { reference: Reference, handle: []const u8, binding: ?Default = null },
-
-    failed: []const u8,
-
-    unconfirmed: []const u8,
-};
-
 pub const Viewport = struct { first: usize, end: usize };
 const ViewRows = struct { first: Reference, last: Reference };
 const Focus = struct { first: usize, end: usize };
@@ -420,7 +414,6 @@ pub const Event = union(enum) {
     stop: StopResult,
     archive: ArchiveResult,
     pin: PinResult,
-    created: CreateResult,
 
     leave,
 
@@ -442,7 +435,9 @@ pub const Event = union(enum) {
     model_refresh: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer },
 
     defaults_saved: ?Default,
+    remember_chat_failed: RememberChatFailure,
     startup_model_picked: Default,
+    composer_admitted: Reference,
     signed_in: SignedIn,
 
     start_upgrade,
@@ -598,11 +593,11 @@ fn unknownConfigure(request: *const Request, reference: Reference) bool {
         std.mem.eql(u8, &request.session.?, &reference) and request.text.len == 36;
 }
 
-fn originalOf(request: *const Request) @import("configure_outcome.zig").Original {
+fn originalOf(request: *const Request) configure_outcome.Original {
     return .{ .key = request.text.slice()[0..36].*, .store = request.configure_store };
 }
 
-pub fn unknownConfigureKeys(state: *const State, reference: Reference, out_keys: *[max_requests]@import("configure_outcome.zig").Original) usize {
+pub fn unknownConfigureKeys(state: *const State, reference: Reference, out_keys: *[max_requests]configure_outcome.Original) usize {
     var count: usize = 0;
     for (state.requests[0..state.request_count]) |*request| {
         if (!unknownConfigure(request, reference)) continue;
@@ -650,7 +645,7 @@ pub fn models(state: *const State) ModelsView {
     };
 }
 
-pub fn latestUnknownConfigure(state: *const State, reference: Reference) ?@import("configure_outcome.zig").Original {
+pub fn latestUnknownConfigure(state: *const State, reference: Reference) ?configure_outcome.Original {
     var at = state.request_count;
     while (at > 0) {
         at -= 1;
@@ -891,8 +886,7 @@ const Models = struct {
 const StartupEvent = union(enum) {
     start: LaunchIntent,
     sized: struct { width: u16, wide: bool },
-    /// What `chooseLaunch` found once a trusted listing was read; `create` says whether the create request is now pending.
-    polled: union(enum) { wait, reopen, create: bool },
+    polled: enum { wait, reopen, compose },
     presentation_start: u64,
     presentation_tick: struct { now_ms: u64, list_visible: ?bool, host_unavailable: bool },
     presented,
@@ -903,13 +897,12 @@ const StartupEvent = union(enum) {
     attended,
     /// A key or click: the launch has nothing left to decide.
     engaged,
-    created,
 };
 
 /// Startup: the launch decision (size, listing, reopen or create) and the first-frame hold, and the one answer to whether the Overview is hidden.
 /// Every change goes through `apply`.
 const Startup = struct {
-    const Launch = enum { sizing, waiting, creating, done };
+    const Launch = enum { sizing, waiting, done };
 
     launch: Launch = .done,
     intent: LaunchIntent = .defaults,
@@ -930,12 +923,8 @@ const Startup = struct {
             },
             .polled => |choice| if (self.launch == .waiting) switch (choice) {
                 .wait => {},
-                .reopen => {
+                .reopen, .compose => {
                     self.launch = .done;
-                    return true;
-                },
-                .create => |pending| {
-                    self.launch = if (pending) .creating else .done;
                     return true;
                 },
             },
@@ -961,9 +950,6 @@ const Startup = struct {
                 self.launch = .done;
             },
             .engaged => self.launch = .done,
-            .created => if (self.launch == .creating) {
-                self.launch = .done;
-            },
         }
         if (release and self.presentation == .holding) {
             self.presentation = .released;
@@ -977,7 +963,7 @@ const Startup = struct {
     }
 
     fn hides(self: *const Startup) bool {
-        return !self.fell_back and (self.launch == .waiting or self.launch == .creating);
+        return !self.fell_back and self.launch == .waiting;
     }
 
     const Initial = enum { held, released, done };
@@ -1131,9 +1117,9 @@ pub const ConversationInput = union(enum) {
     unarchive,
     pin: bool,
     configure: union(enum) {
-        reserve: []const u8,
-        completed: struct { outcome: @import("configure_outcome.zig").Outcome, connection: ?@import("connection.zig").Name = null },
-        observed: @import("configure_outcome.zig").Resolved,
+        reserve: configure_outcome.Intent,
+        completed: struct { outcome: configure_outcome.Outcome, default_effort: configure_outcome.EffortEdit = .keep, connection: ?@import("connection.zig").Name = null },
+        observed: configure_outcome.Resolved,
     },
     /// The chat's scan that carried host_link's ticket ended: `read` when it landed.
     chat_read: struct { ticket: host_link.Ticket, read: bool },
@@ -1225,7 +1211,7 @@ pub const Effect = union(enum) {
     read_first_lines: Reads,
     read_archived: ArchivedRead,
 
-    create: ?Default,
+    compose: ?Default,
     open: Reference,
     focus_chat,
     new_session,
@@ -1304,6 +1290,7 @@ pub const IntentAdmission = enum { admitted, refused };
 pub const Effects = struct {
     browse_open: bool = false,
     intent_admission: IntentAdmission = .refused,
+    remember_chat: ?configure_outcome.Confirmed = null,
     items: [8]Effect = undefined,
     len: usize = 0,
 
@@ -1340,7 +1327,7 @@ const StopBaseline = struct {
     work: session_work.Work,
 };
 
-pub const RequestKind = enum { create, stop, archive, unarchive, pin, unpin, send, configure };
+pub const RequestKind = enum { stop, archive, unarchive, pin, unpin, send, configure };
 pub const RequestStatus = enum { pending, done, failed, unknown };
 
 pub const Request = struct {
@@ -1358,6 +1345,20 @@ pub const Request = struct {
     configure_store: Bounded(@import("store_path.zig").max_bytes) = .{},
     configure_connection: ?@import("connection.zig").Name = null,
     configure_superseded: bool = false,
+    configure_remember: ?configure_outcome.Remember = null,
+    configure_default_effort: configure_outcome.EffortEdit = .keep,
+};
+
+pub const RememberChatFailure = enum {
+    read,
+    publish,
+
+    fn text(self: RememberChatFailure) []const u8 {
+        return switch (self) {
+            .read => "read New chat preferences",
+            .publish => "remember them for New chat",
+        };
+    }
 };
 
 pub const Notice = struct {
@@ -1496,6 +1497,7 @@ pub const State = struct {
     chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
+    remember_chat_departure_failure: ?RememberChatFailure = null,
 
     requests: [max_requests]Request = undefined,
     request_count: usize = 0,
@@ -1785,15 +1787,6 @@ pub const State = struct {
 
     pub fn launchPhase(self: *const State) Startup.Launch {
         return self.startup.launch;
-    }
-
-    pub fn creating(self: *const State) bool {
-        return blk: {
-            for (self.requests[0..self.request_count]) |held| {
-                if (held.kind == .create and (held.status == .pending or held.status == .unknown)) break :blk true;
-            }
-            break :blk false;
-        };
     }
 
     fn openStop(self: *const State, ref: Reference) ?*const Request {
@@ -2257,13 +2250,13 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.cursor.cancelBrowse();
             state.started(.engaged);
             endCarry(state);
-            const candidate = if (!state.creating() and input.target == .open) input.target.open else null;
+            const candidate = if (input.target == .open) input.target.open else null;
             const parent = if (candidate) |reference|
                 if (position(state, reference) != null and foldable(state, reference)) reference else null
             else
                 null;
             const gesture = state.parentPress(parent, input.at_ms);
-            if (!state.creating()) switch (input.target) {
+            switch (input.target) {
                 .open => |reference| {
                     state.carry.pressed = reference;
                     switch (gesture) {
@@ -2286,7 +2279,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .archived => try selectView(state, .archived, &effects),
                 .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.upgrade.available, .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
                 .settings => effects.add(.open_settings),
-            };
+            }
         },
         .unconfirmed => |left| {
             std.debug.assert(canHoldSend(state));
@@ -2304,21 +2297,27 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .pin => |pinned| pinIntent(state, .{ .reference = input.reference, .pinned = pinned }, &effects),
                 .configure => |configure_event| switch (configure_event) {
                     .reserve => |intent| {
-                        if (intent.len <= max_configure_intent_bytes and std.unicode.utf8ValidateSlice(intent) and state.pendingAt(.configure, input.reference) == null and state.request(.configure, input.reference)) {
-                            state.requests[state.request_count - 1].configure_intent.set(intent) catch unreachable;
+                        if (intent.text.len <= max_configure_intent_bytes and std.unicode.utf8ValidateSlice(intent.text) and state.pendingAt(.configure, input.reference) == null and state.request(.configure, input.reference)) {
+                            const request = &state.requests[state.request_count - 1];
+                            request.configure_intent.set(intent.text) catch unreachable;
+                            request.configure_remember = intent.remember;
                             effects.intent_admission = .admitted;
                         }
                     },
                     .completed => |completion| {
                         if (state.pendingAt(.configure, input.reference)) |at| {
                             switch (completion.outcome) {
-                                .accepted => {
+                                .accepted => |accepted| {
+                                    if (accepted) |receipt| if (state.requests[at].configure_remember) |remember| {
+                                        effects.remember_chat = remember.confirmed(receipt, completion.default_effort);
+                                    };
                                     if (completion.connection != null) supersedeOlderConfigure(state, input.reference, at);
                                     settleConfigureModels(state, &effects, completion.connection);
                                     state.answer(at, .done, "");
                                 },
                                 .rejected, .not_sent => state.answer(at, .done, ""),
                                 .unconfirmed => |original| {
+                                    state.requests[at].configure_default_effort = completion.default_effort;
                                     state.requests[at].configure_store = original.store;
                                     state.requests[at].configure_connection = completion.connection;
                                     state.answer(at, .unknown, &original.key);
@@ -2332,6 +2331,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                             if (request.kind != .configure or request.status != .unknown or request.session == null or
                                 !std.mem.eql(u8, &request.session.?, &input.reference) or !request.text.eql(&original.key) or
                                 !request.configure_store.eql(original.store.slice())) continue;
+                            if (resolved.accepted) if (resolved.choice) |choice| if (request.configure_remember) |remember| {
+                                effects.remember_chat = remember.confirmed(.{ .store = original.store, .choice = choice }, request.configure_default_effort);
+                            };
                             if (resolved.accepted and request.configure_connection != null and !request.configure_superseded) {
                                 supersedeOlderConfigure(state, input.reference, at);
                                 settleConfigureModels(state, &effects, request.configure_connection);
@@ -2397,39 +2399,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             }
             state.listSoon(&effects);
         },
-        .created => |result| {
-            state.started(.created);
-            const at = state.pendingAt(.create, null).?;
-            switch (result) {
-                .created => |created| {
-                    state.requests[at].session = created.reference;
-                    state.answer(at, .done, created.handle);
-                    if (state.left) return effects;
-                    if (state.default) |pending| if (created.binding) |binding| {
-                        if (pending.needsModel() and pending.provider.eql(binding.provider)) state.default = binding;
-                    };
-                    selectCursor(state, .{ .row = created.reference });
-                    effects.add(.{ .open = created.reference });
-                    state.listSoon(&effects);
-                },
-                .failed => |code| {
-                    state.answer(at, .failed, code);
-                    const next = state.nextBinding().provider;
-                    const missing = if (std.mem.eql(u8, code, "model_capability_unavailable")) connection.Name.parse(next orelse "") else null;
-                    if (missing) |provider| {
-                        if (loginOf(provider)) |command|
-                            state.say(.attention, "{s} sign-in missing · {s}", .{ shownOf(provider), command })
-                        else
-                            state.say(.attention, "{s} sign-in missing · this terminal cannot sign in to it yet", .{shownOf(provider)});
-                    } else state.say(.attention, "Not created: {s}", .{code});
-                },
-                .unconfirmed => |handle| {
-                    state.answer(at, .unknown, handle);
-                    state.listSoon(&effects);
-                    state.say(.attention, "Creation unsure; details on exit", .{});
-                },
-            }
-        },
         .leave => {
             state.left = true;
             _ = state.models.apply(state.gpa, .release);
@@ -2462,10 +2431,10 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                         effects.add(.{ .open = reference });
                         state.started(.{ .polled = .reopen });
                     },
-                    .create => {
+                    .compose => {
                         selectCursor(state, .new_session);
-                        try enterSelected(state, &effects);
-                        state.started(.{ .polled = .{ .create = state.pendingAt(.create, null) != null } });
+                        state.started(.{ .polled = .compose });
+                        if (admitHostRequest(state)) startNewSession(state, &effects);
                     },
                 }
             }
@@ -2475,7 +2444,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             try state.observe(read);
             if (!std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
         },
-        .conversation => |ref| {
+        .conversation, .composer_admitted => {
+            const ref: ?Reference = if (event == .conversation) event.conversation else event.composer_admitted;
+            if (event == .composer_admitted) state.listSoon(&effects);
             const selected_at = if (state.cursor.selected == .session) position(state, state.cursor.selected.session) else null;
             state.conversing = ref;
             // host_link follows the open chat at once: a chat reopened before the next tick is
@@ -2522,10 +2493,17 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             _ = state.models.apply(state.gpa, .{ .refreshed = .{ .work = result.work, .at_ns = result.at_ns, .reply = result.reply, .host = state.read_instance, .left = state.left } });
         },
         .startup_model_picked => |picked| {
-            if (state.default) |binding| if (!state.creating() and binding.needsModel() and binding.provider.eql(picked.provider) and !picked.needsModel()) {
+            if (state.default) |binding| if (binding.needsModel() and binding.provider.eql(picked.provider) and !picked.needsModel()) {
                 state.started(.engaged);
-                if (admitHostRequest(state)) requestCreation(state, &effects, picked);
+                if (admitHostRequest(state)) effects.add(.{ .compose = picked });
             };
+        },
+        .remember_chat_failed => |failure| {
+            if (state.left) {
+                state.remember_chat_departure_failure = failure;
+            } else {
+                state.say(.attention, "Chat settings confirmed · Could not {s}", .{failure.text()});
+            }
         },
         .defaults_saved => |saved| {
             if (saved) |binding| state.default = binding;
@@ -2552,15 +2530,10 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
 }
 
 pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (state.remember_chat_departure_failure) |failure| try writer.print(remember_chat_departure, .{failure.text()});
     for (state.requests[0..state.request_count]) |*request| {
         const text = request.text.slice();
         switch (request.kind) {
-            .create => switch (request.status) {
-                .pending => try writer.writeAll("rui: The new chat was not created.\n"),
-                .failed => try writer.print("rui: The new chat was not created ({s}); try again from the overview.\n", .{text}),
-                .unknown => try writer.print("rui: Not sure the new chat was created. Check with: rui request recover {s}\n", .{text}),
-                .done => try writer.print("rui: Created {s}.\n", .{&request.session.?}),
-            },
             .archive, .unarchive => switch (request.status) {
                 .pending => try writer.print("rui: {s} request for {s} did not run.\n", .{ if (request.kind == .archive) "Archive" else "Restore", &request.session.? }),
                 .failed => try writer.print("rui: Could not {s} {s}: {s}\n", .{ if (request.kind == .archive) "archive" else "restore", &request.session.?, text }),
@@ -3520,7 +3493,7 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         effects.add(.cancel_upgrade);
         return;
     }
-    if (delivery.under or state.creating()) return;
+    if (delivery.under) return;
     state.cancelParentClick();
     const before = state.cursor.selected;
     switch (input) {
@@ -3594,7 +3567,7 @@ fn enterSelected(state: *State, effects: *Effects) error{OutOfMemory}!void {
 
 const ListIntent = enum { enter, open_session, browse };
 fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutOfMemory}!void {
-    if (state.creating() or state.cursor.selected == .none) return;
+    if (state.cursor.selected == .none) return;
     if (intent != .enter and state.cursor.selected != .session) return;
     if (state.cursor.selected == .settings) {
         effects.add(.open_settings);
@@ -3624,7 +3597,9 @@ fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutO
 
 fn startNewSession(state: *State, effects: *Effects) void {
     const binding = state.nextStart();
-    if (!offerModelChoice(binding, effects)) requestCreation(state, effects, binding);
+    if (offerModelChoice(binding, effects)) return;
+    state.started(.engaged);
+    effects.add(.{ .compose = binding });
 }
 
 fn offerModelChoice(binding: ?Default, effects: *Effects) bool {
@@ -3632,10 +3607,6 @@ fn offerModelChoice(binding: ?Default, effects: *Effects) bool {
     if (!selected.needsModel()) return false;
     effects.add(.{ .choose_startup_model = selected.provider });
     return true;
-}
-
-fn requestCreation(state: *State, effects: *Effects, binding: ?Default) void {
-    if (state.request(.create, null)) effects.add(.{ .create = binding });
 }
 
 const ArchiveIntent = union(enum) {
@@ -4427,15 +4398,15 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) };
 }
 
-pub const LaunchChoice = union(enum) { reopen: Reference, create, wait };
+pub const LaunchChoice = union(enum) { reopen: Reference, compose, wait };
 
 pub fn chooseLaunch(intent: LaunchIntent, default: ?Default, rows: []const Row) LaunchChoice {
     const reference = switch (intent) {
         .defaults => newestEmpty(rows, null),
-        .named => if (default) |binding| newestEmpty(rows, binding) else return .wait,
+        .named => if (default != null) null else return .wait,
         .explicit_session, .restoring => unreachable,
     };
-    return if (reference) |found| .{ .reopen = found } else .create;
+    return if (reference) |found| .{ .reopen = found } else .compose;
 }
 
 pub fn newestEmpty(rows: []const Row, binding: ?Default) ?Reference {
@@ -4787,9 +4758,10 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
             .list_models, .cancel_upgrade, .open_settings, .focus_chat, .new_session, .exit, .link => {},
-            .create => |binding| {
-                try std.testing.expectEqual(binding == null, got.create == null);
-                if (binding) |expected_binding| try std.testing.expect(expected_binding.eql(&got.create.?));
+            .compose => |binding| {
+                const actual_binding = got.compose;
+                try std.testing.expectEqual(binding == null, actual_binding == null);
+                if (binding) |expected_binding| try std.testing.expect(expected_binding.eql(&actual_binding.?));
             },
         }
     }
@@ -5995,12 +5967,12 @@ test "SUI-135 Configure ledger retains each unknown through later edits and Sess
     for ([_]bool{ false, true }) |second_unknown| {
         var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
         defer state.deinit();
-        const first = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort medium" } } } });
+        const first = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort medium" } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, first.intent_admission);
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = a, .store = store } } } } } } });
-        const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort high" } } } });
+        const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort high" } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
-        const second: @import("configure_outcome.zig").Outcome = if (second_unknown) .{ .unconfirmed = .{ .key = b, .store = store } } else .accepted;
+        const second: configure_outcome.Outcome = if (second_unknown) .{ .unconfirmed = .{ .key = b, .store = store } } else .{ .accepted = null };
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = second } } } } });
         _ = try step(&state, .{ .conversation = null });
         _ = try step(&state, .{ .conversation = ref });
@@ -6034,37 +6006,49 @@ test "SUI-135 Configure ledger capacity is released only by the matching observe
         var key: [36]u8 = "01234567-89ab-4cde-8012-0123456789a0".*;
         key[35] = '0' + @as(u8, @intCast(at));
         if (at == 0) first = key;
-        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: high" } } } });
+        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: high" } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
         _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = key, .store = store } } } } } } });
     }
-    const refused = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: low" } } } });
+    const refused = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: low" } } } } });
     try std.testing.expectEqual(IntentAdmission.refused, refused.intent_admission);
     const unrelated: [36]u8 = "01234567-89ab-4cde-8012-0123456789af".*;
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = unrelated, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests), state.request_count);
     _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = first, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests - 1), state.request_count);
-    const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: low" } } } });
+    const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: low" } } } } });
     try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
 }
 
 test "SUI-135 identical Configure keys in different Stores retire independently" {
     const ref = "k7m2qx".*;
     const key: [36]u8 = "01234567-89ab-4cde-8012-0123456789ab".*;
-    const Original = @import("configure_outcome.zig").Original;
+    const Original = configure_outcome.Original;
     const a: Original = .{ .key = key, .store = try .from("/store-a") };
     const b: Original = .{ .key = key, .store = try .from("/store-b") };
     var state = try opened(&.{session(&ref, .{ .idle = ago(0) }, .{})});
     defer state.deinit();
-    for ([_]Original{ a, b }) |original| {
-        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: medium" } } } });
+    const provider = connection.Name.parse("codex").?;
+    for ([_]Original{ a, b }, [_]configure_outcome.EffortEdit{ .{ .set = .medium }, .clear }, 7..) |original, effort, revision| {
+        const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "effort: medium", .remember = .{ .connection = provider, .revision = revision } } } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original } } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original }, .default_effort = effort } } } } });
     }
     var snapshot: [max_requests]Original = undefined;
     try std.testing.expectEqual(@as(usize, 2), unknownConfigureKeys(&state, ref, &snapshot));
-    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = b, .accepted = true } } } } });
+    _ = try step(&state, .{ .conversation = null });
+    _ = try step(&state, .{ .conversation = ref });
+    const recovered: configure_outcome.Resolved = .{ .original = b, .accepted = true, .choice = .{ .connection = provider, .model = try .from("gpt-5.5"), .effort = .medium } };
+    const wrong_session = try step(&state, .{ .conversed = .{ .reference = "a1b2c3".*, .work = .idle, .input = .{ .configure = .{ .observed = recovered } } } });
+    try std.testing.expect(wrong_session.remember_chat == null);
+    const observed = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = recovered } } } });
+    const confirmed = observed.remember_chat orelse return error.MissingConfirmedChoice;
+    try std.testing.expectEqual(@as(?u64, 8), confirmed.revision);
+    try std.testing.expect(confirmed.accepted.store.eql("/store-b") and confirmed.accepted.choice.model.eql("gpt-5.5") and confirmed.accepted.choice.effort == .medium);
+    try std.testing.expect(confirmed.default_effort == .clear);
+    const replay = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = recovered } } } });
+    try std.testing.expect(replay.remember_chat == null);
     try std.testing.expectEqual(@as(usize, 1), state.request_count);
     try std.testing.expect(state.requests[0].text.eql(&key));
     try std.testing.expect(state.requests[0].configure_store.eql("/store-a"));
@@ -7408,18 +7392,6 @@ test "a chat already being archived takes no drop, as Alt-A refuses it" {
         _ = try step(&state, .{ .pointer = .{ .over = over, .phase = .held } });
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = over, .phase = .released } }));
     }
-}
-
-test "a press refused while a chat is being created carries nothing" {
-    const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
-    var state = try opened(&.{a});
-    defer state.deinit();
-    _ = try step(&state, .{ .clicked = .{ .target = .new_session } });
-    try std.testing.expect(state.creating());
-    _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
-    try std.testing.expect(state.carry.pressed == null);
-    _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
-    try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .archived, .phase = .released } }));
 }
 
 test "a carry ends without a request on a free move, a key, another click or a release before any drag" {
@@ -9017,25 +8989,20 @@ fn hasEffect(effects: Effects, tag: std.meta.Tag(Effect)) bool {
     return false;
 }
 
-test "New Session Enter and click create exactly once with a copied default" {
+test "New chat Enter and click open a composer with a copied default and no request" {
     for ([_]bool{ false, true }) |click| {
         var state = try opened(&.{});
         defer state.deinit();
         state.default = Default.of("openai", "gpt-6-sol");
         const input: Event = if (click) .{ .clicked = .{ .target = .new_session } } else .{ .input = .{ .key = .enter } };
         const effects = try step(&state, input);
-        try expectEffects(&.{.{ .create = state.default }}, effects);
-        state.default.?.model.set("changed-after-admission") catch unreachable;
+        try expectEffects(&.{.{ .compose = state.default }}, effects);
+        try state.default.?.model.set("changed-after-opening");
         state.default.?.provider = pn(.codex);
-        try std.testing.expect(pn(.openai).eql(effects.slice()[0].create.?.provider));
-        try std.testing.expectEqualStrings("gpt-6-sol", effects.slice()[0].create.?.model.slice());
-        state.default = null;
-        try std.testing.expect(state.creating());
-        try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .enter } }));
-        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .new_session } }));
-        try std.testing.expectEqual(@as(usize, 1), state.request_count);
-        try std.testing.expectEqual(.create, state.requests[0].kind);
-        try expectEffects(&.{.exit}, try press(&state, .exit));
+        try std.testing.expect(pn(.openai).eql(effects.slice()[0].compose.?.provider));
+        try std.testing.expectEqualStrings("gpt-6-sol", effects.slice()[0].compose.?.model.slice());
+        try std.testing.expectEqual(@as(usize, 0), state.request_count);
+        try std.testing.expectEqual(@as(?Reference, null), state.conversing);
     }
 }
 
@@ -9054,11 +9021,11 @@ test "startup offers its pending Model choice only before a default or named lau
         try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
         try expectEffects(&.{}, try step(&state, .launch_poll));
         try std.testing.expect(!state.hidesOverview());
-        try std.testing.expect(!state.creating());
+        try std.testing.expectEqual(@as(usize, 0), state.request_count);
     };
 }
 
-test "startup model applies only to its pending connection and creates once after choice" {
+test "startup model applies only to its pending connection and opens the composer" {
     for ([_]LaunchIntent{ .defaults, .named }) |intent| {
         var state = try opened(&.{});
         defer state.deinit();
@@ -9068,61 +9035,26 @@ test "startup model applies only to its pending connection and creates once afte
         const model = try Bounded(model_capability.max_model_bytes).from("loopback-model");
         try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = pn(.openai), .model = model } }));
         try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = provider, .model = .{} } }));
-        try std.testing.expect(!state.creating());
-        try expectEffects(&.{.{ .create = .{ .provider = provider, .model = model } }}, try step(&state, .{ .startup_model_picked = .{ .provider = provider, .model = model } }));
-        try expectEffects(&.{}, try step(&state, .{ .startup_model_picked = .{ .provider = provider, .model = model } }));
-        try std.testing.expect(state.creating());
-        try expectEffects(&.{}, try step(&state, .{ .created = .{ .failed = "model_unsupported" } }));
-        try expectEffects(&.{.{ .choose_startup_model = provider }}, try submit(&state));
-        const chosen: Default = .{ .provider = provider, .model = model };
-        try expectEffects(&.{.{ .create = chosen }}, try step(&state, .{ .startup_model_picked = chosen }));
-        const accepted = try step(&state, .{ .created = .{ .created = .{ .reference = "n3w5es".*, .handle = "capture", .binding = chosen } } });
-        try std.testing.expect(hasEffect(accepted, .open));
-        try std.testing.expect(state.default.?.eql(&chosen));
+        const choice: Default = .{ .provider = provider, .model = model };
+        try expectEffects(&.{.{ .compose = choice }}, try step(&state, .{ .startup_model_picked = choice }));
+        try std.testing.expectEqual(@as(usize, 0), state.request_count);
+        try std.testing.expect(state.default.?.needsModel());
     }
 }
 
-test "creation accepted opens its known reference and rejected creation permits retry" {
+test "first Message receipt updates Overview interest without another open effect" {
     var state = try opened(&.{});
     defer state.deinit();
-    _ = try submit(&state);
-    try expectEffects(&.{}, try step(&state, .{ .created = .{ .failed = "rejected" } }));
-    try std.testing.expect(!state.creating());
-    try say_text.expect("! Not created: rejected", state.notice.?.said());
-    try expectEffects(&.{.{ .create = null }}, try submit(&state));
-    try expectEffects(&.{ .{ .open = "n3w5es".* }, .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try step(&state, .{ .created = .{ .created = .{ .reference = "n3w5es".*, .handle = "capture" } } }));
-    try std.testing.expectEqualStrings("n3w5es", &state.cursor.selected.session);
-    try std.testing.expect(!state.creating());
+    try expectEffects(&.{.{ .compose = null }}, try submit(&state));
+    const reference: Reference = "n3w5es".*;
+    const effects = try step(&state, .{ .composer_admitted = reference });
+    try std.testing.expectEqual(reference, state.conversing.?);
+    try std.testing.expect(!hasEffect(effects, .open));
+    try std.testing.expect(hasEffect(effects, .list));
+    try std.testing.expectEqual(@as(usize, 0), state.request_count);
 }
 
-test "uncertain creation retains recovery and refuses duplicate keys and clicks" {
-    var state = try opened(&.{});
-    defer state.deinit();
-    _ = try submit(&state);
-    _ = try step(&state, .{ .created = .{ .unconfirmed = "saved-capture" } });
-    try std.testing.expect(state.creating());
-    try std.testing.expectEqualStrings("saved-capture", state.requests[0].text.slice());
-    try std.testing.expectEqual(.unknown, state.requests[0].status);
-    try expectEffects(&.{}, try submit(&state));
-    try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .new_session } }));
-    var buffer: [512]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    try writeDeparture(&state, null, &writer);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "rui request recover saved-capture") != null);
-}
-
-test "creation settlement after departure retains accepted identity and recovery" {
-    var state = try opened(&.{});
-    defer state.deinit();
-    _ = try submit(&state);
-    _ = try step(&state, .leave);
-    try expectEffects(&.{}, try step(&state, .{ .created = .{ .created = .{ .reference = "n3w5es".*, .handle = "capture" } } }));
-    try std.testing.expectEqualStrings("n3w5es", &state.requests[0].session.?);
-    try std.testing.expectEqualStrings("capture", state.requests[0].text.slice());
-    try std.testing.expectEqual(.done, state.requests[0].status);
-}
-
-test "list creation obeys Host holds and ledger capacity while Settings stays local" {
+test "New chat obeys Host holds and does not reserve a request ledger slot" {
     for ([_]bool{ false, true }) |full| {
         var state = try opened(&.{});
         defer state.deinit();
@@ -9130,9 +9062,11 @@ test "list creation obeys Host holds and ledger capacity while Settings stays lo
             while (state.request_count < max_requests) {
                 try std.testing.expect(state.request(.stop, "aaaaaa".*));
             }
-        } else state.upgrade.after = .blocked;
-        try expectEffects(&.{}, try submit(&state));
-        try std.testing.expect(!state.creating());
+            try expectEffects(&.{.{ .compose = null }}, try submit(&state));
+        } else {
+            state.upgrade.after = .blocked;
+            try expectEffects(&.{}, try submit(&state));
+        }
         state.cursor.selected = .settings;
         const effects = try submit(&state);
         try std.testing.expect(effects.slice()[0] == .open_settings);
@@ -9454,23 +9388,6 @@ test "Upgrade is never refused as a Host request: the status bar shows its run a
     try expectStatus(&state, "Checking for updates…", .normal);
 }
 
-test "a creation the Host refuses for want of its sign-in names the sign-in and its login, if it has one" {
-    for ([_]provider_name.Provider{ .codex, .chatgpt }) |provider| {
-        var state = try opened(&.{});
-        state.default = Default.of(@tagName(provider), "gpt-6-luna");
-        defer state.deinit();
-        _ = try submit(&state);
-        try expectEffects(&.{}, try step(&state, .{ .created = .{ .failed = "model_capability_unavailable" } }));
-        const said = state.notice.?.text();
-        try std.testing.expect(std.mem.indexOf(u8, said, shownOf(pn(provider))) != null);
-        if (loginOf(pn(provider))) |command|
-            try std.testing.expect(std.mem.indexOf(u8, said, command) != null)
-        else
-            try std.testing.expect(std.mem.indexOf(u8, said, "cannot sign in to it yet") != null and std.mem.indexOf(u8, said, "rui auth login") == null);
-        try std.testing.expect(std.mem.indexOf(u8, said, "model_capability_unavailable") == null);
-    }
-}
-
 test "every line fits the screen as the terminal measures it" {
     const rockets = comptime repeated("🚀", 50);
     var state = try opened(&.{
@@ -9685,7 +9602,7 @@ test "empty chat name and selection agree across listing arrival orders and firs
     };
 }
 
-test "semantic list admission owns covered Settings paste creation and Upgrade precedence" {
+test "semantic list admission owns covered Settings paste and Upgrade precedence" {
     const phases = [_]struct { upgrade: session_upgrade.Upgrade, escape: bool = false, held: bool = false }{
         .{ .upgrade = .{} },
         .{ .upgrade = .{ .run = .checking }, .escape = true, .held = true },
@@ -9697,19 +9614,14 @@ test "semantic list admission owns covered Settings paste creation and Upgrade p
         .{ .upgrade = .{ .after = .reobserving }, .held = true },
         .{ .upgrade = .{ .after = .blocked }, .held = true },
     };
-    const creations = enum { none, pending, uncertain };
     var inputs: [std.enums.values(Action).len + 3]Input = undefined;
     for (std.enums.values(Action), 0..) |action, at| inputs[at] = .{ .action = action };
     inputs[inputs.len - 3] = .left;
     inputs[inputs.len - 2] = .enter;
     inputs[inputs.len - 1] = .ignored;
-    for ([_]bool{ false, true }) |sidebar| for ([_]bool{ false, true }) |under| for ([_]bool{ false, true }) |pasted| for (std.enums.values(creations)) |creation| for (phases) |phase| for (inputs) |key| {
+    for ([_]bool{ false, true }) |sidebar| for ([_]bool{ false, true }) |under| for ([_]bool{ false, true }) |pasted| for (phases) |phase| for (inputs) |key| {
         var state = try opened(&.{});
         defer state.deinit();
-        if (creation != .none) {
-            _ = try submit(&state);
-            if (creation == .uncertain) _ = try step(&state, .{ .created = .{ .unconfirmed = "saved-create" } });
-        }
         state.conversing = if (sidebar) "aaaaaa".* else null;
         state.upgrade = phase.upgrade;
         state.say(.quiet, "Kept notice", .{});
@@ -9730,7 +9642,7 @@ test "semantic list admission owns covered Settings paste creation and Upgrade p
             try expectEffects(&.{.cancel_upgrade}, effects);
             try std.testing.expect(std.meta.eql(before_notice, state.notice));
             try std.testing.expectEqual(before_requests, state.request_count);
-        } else if (under or creation != .none) {
+        } else if (under) {
             try expectEffects(&.{}, effects);
             try std.testing.expect(std.meta.eql(before_notice, state.notice));
             try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
@@ -9748,9 +9660,8 @@ test "semantic list admission owns covered Settings paste creation and Upgrade p
                     try expectNotice(&state, state_marks.attention_sign ++ upgrade_recovery);
                     try std.testing.expectEqual(before_requests, state.request_count);
                 } else {
-                    try expectEffects(if (sidebar) &.{.new_session} else &.{.{ .create = null }}, effects);
-                    try std.testing.expectEqual(before_requests + @intFromBool(!sidebar), state.request_count);
-                    try std.testing.expectEqual(!sidebar, state.creating());
+                    try expectEffects(if (sidebar) &.{.new_session} else &.{.{ .compose = null }}, effects);
+                    try std.testing.expectEqual(before_requests, state.request_count);
                 }
             },
             .action => |action| {
@@ -9797,7 +9708,7 @@ test "Overview list activation resumes same or opens other chat at wide and narr
                 try std.testing.expectEqualStrings("g7h8j9", &reference);
             },
             .focus_chat => resumes += 1,
-            .create => return error.UnexpectedCreate,
+            .compose => return error.UnexpectedCreate,
             else => {},
         };
         try std.testing.expectEqual(@as(usize, @intFromBool(!same)), opens);
@@ -9811,7 +9722,7 @@ test "Overview list Right does not create or open Settings and clicks share resu
     for ([_]Selection{ .new_session, .settings }) |selection| {
         state.cursor.selected = selection;
         const effects = try step(&state, .{ .input = .{ .key = .{ .action = .open_session } } });
-        for (effects.slice()) |effect| try std.testing.expect(effect != .create and effect != .open_settings);
+        for (effects.slice()) |effect| try std.testing.expect(effect != .compose and effect != .open_settings);
     }
     _ = try step(&state, .{ .conversation = "b2c3d4".* });
     const effects = try step(&state, .{ .clicked = .{ .target = .{ .open = "b2c3d4".* } } });
@@ -9842,7 +9753,7 @@ test "Overview browse settles only the last wide list move and never activates c
             const effects = try step(&state, .{ .input = .{ .wide = wide, .key = .{ .action = if (landing == .new_session) .previous else .next } } });
             for (effects.slice()) |effect| {
                 if (effect == .open) reads += 1;
-                try std.testing.expect(effect != .create and effect != .open_settings);
+                try std.testing.expect(effect != .compose and effect != .open_settings);
             }
         }
         try std.testing.expectEqual(@as(usize, 0), reads);
@@ -9852,7 +9763,7 @@ test "Overview browse settles only the last wide list move and never activates c
                 reads += 1;
                 try std.testing.expectEqualStrings(if (landing == .rapid) "dddddd" else "bbbbbb", &effect.open);
             }
-            try std.testing.expect(effect != .create and effect != .open_settings and effect != .focus_chat);
+            try std.testing.expect(effect != .compose and effect != .open_settings and effect != .focus_chat);
         }
         const expected = wide and (landing == .chat or landing == .rapid);
         try std.testing.expectEqual(@as(usize, @intFromBool(expected)), reads);
@@ -10072,7 +9983,7 @@ test "Option session navigation opens adjacent projected chats anchored to conve
                     try std.testing.expectEqual(reference, actual);
                     navigations += 1;
                 },
-                .create, .new_session, .open_settings => return error.UnexpectedNavigation,
+                .compose, .new_session, .open_settings => return error.UnexpectedNavigation,
                 else => {},
             };
             try std.testing.expectEqual(@as(usize, 1), navigations);
@@ -10084,23 +9995,18 @@ test "Option session navigation opens adjacent projected chats anchored to conve
     };
 }
 
-test "Option session navigation retains populated creation and Upgrade admission guards" {
-    for ([_]Action{ .previous_session, .next_session }) |action| for ([_]enum { pending, uncertain, upgrade }{ .pending, .uncertain, .upgrade }) |guard| {
+test "Option session navigation respects a Host upgrade" {
+    for ([_]Action{ .previous_session, .next_session }) |action| {
         var state = try opened(&mixed);
         defer state.deinit();
-        if (guard != .upgrade) {
-            state.cursor.selected = .new_session;
-            _ = try submit(&state);
-            if (guard == .uncertain) _ = try step(&state, .{ .created = .{ .unconfirmed = "saved-create" } });
-        } else state.upgrade = .{ .after = .blocked };
+        state.upgrade = .{ .after = .blocked };
         const open = state.rows.items[state.order.items[1]].reference;
         _ = try step(&state, .{ .conversation = open });
-        const before = state.cursor.selected;
         const effects = try step(&state, .{ .input = .{ .key = .{ .action = action } } });
-        for (effects.slice()) |effect| try std.testing.expect(effect != .open and effect != .create and effect != .open_settings);
+        for (effects.slice()) |effect| try std.testing.expect(effect != .open and effect != .compose and effect != .open_settings);
         try std.testing.expectEqual(@as(?Reference, open), state.conversing);
-        if (guard != .upgrade) try std.testing.expectEqual(before, state.cursor.selected) else try expectNotice(&state, state_marks.attention_sign ++ upgrade_recovery);
-    };
+        try expectNotice(&state, state_marks.attention_sign ++ upgrade_recovery);
+    }
 }
 
 test "Option session navigation skips paired New Session Archived and Settings controls" {
@@ -10120,7 +10026,7 @@ test "Option session navigation skips paired New Session Archived and Settings c
                 try std.testing.expectEqual(expected, reference);
                 opens += 1;
             },
-            .create, .new_session, .open_settings => return error.UnexpectedNavigation,
+            .compose, .new_session, .open_settings => return error.UnexpectedNavigation,
             else => {},
         };
         try std.testing.expectEqual(@as(usize, 1), opens);
@@ -10696,7 +10602,7 @@ test "launch core handles late list after presentation release" {
         if (width < 100) {
             try expectEffects(&.{}, effects);
         } else if (listing == .empty) {
-            try expectEffects(&.{.{ .create = null }}, effects);
+            try expectEffects(&.{.{ .compose = null }}, effects);
         } else {
             try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, effects);
         }
@@ -10704,44 +10610,17 @@ test "launch core handles late list after presentation release" {
     };
 }
 
-test "launch core creation outcomes reveal or open exactly once" {
-    const Outcome = enum { accepted, refused, unconfirmed };
-    for (std.enums.values(Outcome)) |outcome| {
-        var state = try opened(&.{});
-        defer state.deinit();
-        _ = try step(&state, .{ .launch_start = .defaults });
-        try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
-        try std.testing.expect(state.hidesOverview());
-        const held_admitted = state.presentation_revision;
-        const admitted = try step(&state, .launch_poll);
-        try expectEffects(&.{.{ .create = null }}, admitted);
-        try std.testing.expect(state.presentation_revision != held_admitted);
-        try std.testing.expect(state.hidesOverview());
-        const answered = try step(&state, .{ .created = switch (outcome) {
-            .accepted => .{ .created = .{ .reference = "abcdef".*, .handle = "created" } },
-            .refused => .{ .failed = "model_required" },
-            .unconfirmed => .{ .unconfirmed = "unknown-create" },
-        } });
-        // A created or unsure Session lists the roster again at once.
-        const listed: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
-        try expectEffects(switch (outcome) {
-            .accepted => &.{ .{ .open = "abcdef".* }, listed, .list_models },
-            .refused => &.{},
-            .unconfirmed => &.{listed},
-        }, answered);
-        try std.testing.expect(!state.hidesOverview());
-        try std.testing.expectEqual(.done, state.launchPhase());
-        switch (outcome) {
-            .accepted => try std.testing.expectEqual(@as(usize, 0), state.request_count),
-            .refused => try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "Not created") != null),
-            .unconfirmed => {
-                try std.testing.expectEqual(.unknown, state.requests[0].status);
-                try std.testing.expect(state.creating());
-                try say_text.expect("! Creation unsure; details on exit", state.notice.?.said());
-            },
-        }
-        try expectEffects(&.{}, try step(&state, .launch_poll));
-    }
+test "wide launch opens one prospective composer then reveals the overview" {
+    var state = try opened(&.{});
+    defer state.deinit();
+    _ = try step(&state, .{ .launch_start = .defaults });
+    try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
+    try std.testing.expect(state.hidesOverview());
+    try expectEffects(&.{.{ .compose = null }}, try step(&state, .launch_poll));
+    try std.testing.expect(!state.hidesOverview());
+    try std.testing.expectEqual(.done, state.launchPhase());
+    try std.testing.expectEqual(@as(usize, 0), state.request_count);
+    try expectEffects(&.{}, try step(&state, .launch_poll));
 }
 
 test "launch core reopens newest active empty Session" {
@@ -10802,27 +10681,15 @@ fn launchStoreRows(store: LaunchStore, buffer: *[2]Listed) []const Listed {
 
 const LaunchKind = enum { defaults, named };
 
-fn bindingIs(poll: ?Default, want: Default) bool {
-    return if (poll) |resolved| resolved.eql(&want) else false;
-}
-
-fn launchReopen(store: LaunchStore, intent: LaunchKind, binding: ?Default) ?[6]u8 {
-    const luna = Default.of("codex", "gpt-6-luna").?;
-    const sol = Default.of("codex", "gpt-6-sol").?;
-    const other_provider = Default.of("openai", "gpt-6-luna").?;
+fn launchReopen(store: LaunchStore, intent: LaunchKind) ?Reference {
+    if (intent == .named) return null;
     return switch (store) {
         .none, .archived_and_populated => null,
-        .same => if (intent == .defaults or bindingIs(binding, luna)) "bbbbbb".* else null,
-        .other_provider => if (intent == .defaults or bindingIs(binding, other_provider)) "bbbbbb".* else null,
-        .other_model => if (intent == .defaults or bindingIs(binding, sol)) "bbbbbb".* else null,
-        .behind_newer_other => switch (intent) {
-            .defaults => "bbbbbb".*,
-            .named => if (bindingIs(binding, luna)) "aaaaaa".* else null,
-        },
+        .same, .other_provider, .other_model, .behind_newer_other => "bbbbbb".*,
     };
 }
 
-test "launch core reopens the empty Session that the binding read at poll time resolves to" {
+test "bare launch reopens the newest empty Session and named launch composes with the binding at poll time" {
     const luna = Default.of("codex", "gpt-6-luna").?;
     const sol = Default.of("codex", "gpt-6-sol").?;
     const at_starts = [_]?Default{ null, sol };
@@ -10855,19 +10722,19 @@ test "launch core reopens the empty Session that the binding read at poll time r
         }
         const binding = state.default;
         const effects = try step(&state, .launch_poll);
-        if (launchReopen(store, intent, binding)) |reference| {
+        if (launchReopen(store, intent)) |reference| {
             try expectEffects(&.{ .{ .open = reference }, .list_models }, effects);
             try std.testing.expectEqual(@as(usize, 0), state.request_count);
         } else {
-            try expectEffects(&.{.{ .create = binding }}, effects);
-            try std.testing.expect(state.hidesOverview());
+            try expectEffects(&.{.{ .compose = binding }}, effects);
+            try std.testing.expect(!state.hidesOverview());
         }
         try expectEffects(&.{}, try step(&state, .launch_poll));
     };
 }
 
 const StartupSpec = struct {
-    const Launch = enum { sizing, waiting, creating, done };
+    const Launch = enum { sizing, waiting, done };
     const Held = enum { done, held, released };
 
     launch: Launch,
@@ -10877,7 +10744,7 @@ const StartupSpec = struct {
     const Fact = union(enum) {
         start: struct { bare: bool, free: bool },
         sized: struct { measured: bool, wide: bool },
-        polled: enum { reopen, create },
+        polled: enum { reopen, compose },
         presentation_start,
         tick: struct { now_ms: u64, list_visible: ?bool, host_unavailable: bool },
         presented,
@@ -10885,7 +10752,6 @@ const StartupSpec = struct {
         listed: struct { listed: bool, stale: bool },
         attended,
         engaged,
-        created,
     };
 
     /// The promise, written as a table over what a person can observe; returns whether the frame must be rebuilt beyond the per-event bump.
@@ -10899,11 +10765,8 @@ const StartupSpec = struct {
             .sized => |frame| if (self.launch == .sizing and frame.measured) {
                 self.launch = if (frame.wide) .waiting else .done;
             },
-            .polled => |choice| if (self.launch == .waiting) {
-                self.launch = switch (choice) {
-                    .reopen => .done,
-                    .create => .creating,
-                };
+            .polled => if (self.launch == .waiting) {
+                self.launch = .done;
                 rebuilt = true;
             },
             .presentation_start => self.held = .held,
@@ -10926,9 +10789,6 @@ const StartupSpec = struct {
                 self.launch = .done;
             },
             .engaged => self.launch = .done,
-            .created => if (self.launch == .creating) {
-                self.launch = .done;
-            },
         }
         if (release and self.held == .held) {
             self.held = .released;
@@ -10938,7 +10798,7 @@ const StartupSpec = struct {
     }
 
     fn hides(self: StartupSpec) bool {
-        return !self.fell_back and (self.launch == .waiting or self.launch == .creating);
+        return !self.fell_back and self.launch == .waiting;
     }
 };
 
@@ -10971,7 +10831,6 @@ const StartupStimulus = enum {
     input_key,
     open,
     leave,
-    created,
 };
 
 const StartupStart = struct { launch: StartupSpec.Launch, named: bool, held: StartupSpec.Held, fell_back: bool };
@@ -10979,18 +10838,14 @@ const StartupStart = struct { launch: StartupSpec.Launch, named: bool, held: Sta
 /// A state reached only by stepping events; null when no order of events produces it.
 fn startupReached(start: StartupStart) !?State {
     if (start.fell_back and start.held == .held) return null;
-    if (start.launch == .creating and (start.held == .held or start.named)) return null;
     var state = try testState();
     errdefer state.deinit();
     if (start.held != .done or start.fell_back) _ = try step(&state, .{ .presentation_start = 1000 });
     if (start.launch != .done) _ = try step(&state, .{ .launch_start = if (start.named) .named else .defaults });
-    if (start.launch == .waiting or start.launch == .creating) _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
+    if (start.launch == .waiting) _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
     if (start.fell_back) _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1150, .list_visible = true, .host_unavailable = false } });
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
-    if (start.launch == .creating) {
-        _ = try respond(&state, .full, testToken(1), &.{});
-        try expectEffects(&.{.{ .create = null }}, try step(&state, .launch_poll));
-    } else if (start.held == .released and !start.fell_back) {
+    if (start.held == .released and !start.fell_back) {
         _ = try respond(&state, .full, testToken(1), &.{});
     }
     if (start.held == .done and start.fell_back) _ = try step(&state, .presentation_presented);
@@ -10999,13 +10854,13 @@ fn startupReached(start: StartupStart) !?State {
 
 fn startupObserved(state: *const State, start: StartupStart) !void {
     try std.testing.expectEqualStrings(@tagName(start.launch), @tagName(state.launchPhase()));
-    try std.testing.expectEqual(!start.fell_back and (start.launch == .waiting or start.launch == .creating), state.hidesOverview());
+    try std.testing.expectEqual(!start.fell_back and (start.launch == .waiting), state.hidesOverview());
     try std.testing.expectEqualStrings(@tagName(start.held), @tagName(state.initialPresentation(true)));
 }
 
 /// Pages only arrive for a walk the Overview asked for, so a state whose walk was answered asks again first.
 fn startupAsksAgain(state: *State, start: StartupStart) !void {
-    if (start.launch != .creating and !(start.held == .released and !start.fell_back)) return;
+    if (start.held != .released or start.fell_back) return;
     try std.testing.expect(hasEffect(try step(state, .{ .tick = test_now_s * 1000 + 3_600_000 }), .list));
 }
 
@@ -11047,7 +10902,7 @@ fn startupDrive(state: *State, spec: *StartupSpec, start: StartupStart, stimulus
             var chose: ?@FieldType(StartupSpec.Fact, "polled") = null;
             for (effects.slice()) |effect| switch (effect) {
                 .open => chose = .reopen,
-                .create => chose = .create,
+                .compose => chose = .compose,
                 else => {},
             };
             if (chose) |choice| {
@@ -11101,11 +10956,6 @@ fn startupDrive(state: *State, spec: *StartupSpec, start: StartupStart, stimulus
         .input_key => {
             _ = try press(state, .select_next);
             several = .{ .attended, .engaged };
-        },
-        .created => {
-            if (!state.creating()) return;
-            _ = try step(state, .{ .created = .{ .unconfirmed = "unknown-create" } });
-            several[0] = .created;
         },
     }
     if (only) |event| {
@@ -12143,8 +11993,8 @@ test "an accepted account move waits for a scheduler opportunity" {
     defer state.deinit();
     _ = try step(&state, .{ .open = "models".* });
     _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-    _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "edit" } } } });
-    try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = connection.Name.parse("work").? } } } } }));
+    _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "edit" } } } } });
+    try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("work").? } } } } }));
     try std.testing.expect(state.modelRefreshOpportunity(0, true) == null);
     const work = state.modelRefreshOpportunity(1, false).?;
     try std.testing.expect(work.begin.attempt.name.eql(connection.Name.parse("work").?));
@@ -12153,17 +12003,17 @@ test "an accepted account move waits for a scheduler opportunity" {
 
 test "Configure settlement refreshes only the current accepted account move once" {
     const Name = @import("connection.zig").Name;
-    const original: @import("configure_outcome.zig").Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
+    const original: configure_outcome.Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
     for ([_]bool{ false, true }) |accepted| for ([_]bool{ false, true }) |superseded| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
         defer state.deinit();
         _ = try step(&state, .{ .open = "models".* });
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
         _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original }, .connection = Name.parse("work").? } } } } });
         if (superseded) {
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "newer account" } } } });
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = Name.parse("work").? } } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "newer account" } } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = Name.parse("work").? } } } } });
             _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "current\n" } } }}) } });
         }
         const observed: Event = .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = original, .accepted = accepted } } } } };
@@ -12175,7 +12025,7 @@ test "Configure settlement refreshes only the current accepted account move once
 
 test "recovered account moves supersede only older accepted moves of the same Session" {
     const Name = @import("connection.zig").Name;
-    const Original = @import("configure_outcome.zig").Original;
+    const Original = configure_outcome.Original;
     const a: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
     const b: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ac".*, .store = try .from("/store") };
     for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |second_accepted| for ([_]bool{ false, true }) |other_session| {
@@ -12185,7 +12035,7 @@ test "recovered account moves supersede only older accepted moves of the same Se
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
         const second: Reference = if (other_session) "second".* else "models".*;
         for ([_]struct { reference: Reference, original: Original, name: []const u8 }{ .{ .reference = "models".*, .original = a, .name = "alpha" }, .{ .reference = second, .original = b, .name = "beta" } }) |item| {
-            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
             _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = item.original }, .connection = Name.parse(item.name).? } } } } });
         }
         const first_event: Event = .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = a, .accepted = true } } } } };
@@ -12211,12 +12061,12 @@ test "refresh completion retains the last menu for stale host, move, and timeout
         state.read_instance = host;
         _ = try step(&state, .{ .open = "models".* });
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "edit" } } } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = connection.Name.parse("work").? } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "edit" } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("work").? } } } } });
         const work = state.modelRefreshOpportunity(0, false).?;
         if (scenario == .move) {
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "new edit" } } } });
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = connection.Name.parse("other").? } } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "new edit" } } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("other").? } } } } });
         }
         _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
         try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);

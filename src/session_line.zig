@@ -82,6 +82,10 @@ pub const Context = struct {
 };
 
 pub const Facts = struct {
+    connection: ?[]const u8 = null,
+    choose_connection: bool = false,
+    choose_settings: bool = true,
+    show_default_effort: bool = false,
     model: []const u8,
     folder: ?[]const u8 = null,
     home: []const u8 = "",

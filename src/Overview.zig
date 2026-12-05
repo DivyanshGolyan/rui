@@ -21,7 +21,6 @@ const host_link = @import("host_link.zig");
 const line_client = @import("line_client.zig");
 const OverviewLines = @import("OverviewLines.zig");
 const client = @import("client.zig");
-const configure_input = @import("configure_input.zig");
 const process_memory = @import("process_memory.zig");
 const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
@@ -33,6 +32,7 @@ const stderr = @import("stderr.zig");
 const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
+const configure_outcome = @import("configure_outcome.zig");
 const say_text = @import("testing/say_text.zig");
 const provider_selection = @import("provider_selection.zig");
 const connection_names = @import("connection_names.zig");
@@ -100,7 +100,6 @@ pub const Hooks = struct {
     requests: SessionFrontend.Requests,
     status: SessionFrontend.Status,
     confirm: *const fn (std.process.Init, client.ReadContext, []const u8, []const u8) anyerror!void,
-    captured: *const fn (std.Io) anyerror!void,
     activate: ?SignIn.Activate = null,
     ready: ?SignIn.Ready = null,
     start_host: *const fn (std.process.Init, []const u8) HostLaunch,
@@ -151,7 +150,6 @@ pub const Operations = struct {
     list: *const fn (*Self, client.Requests, protocol_reply.SessionListCursor, protocol.SessionArchiveFilter, *protocol_reply.SessionListPage) anyerror!?protocol_reply.ReadFailure,
     window: *const fn (*Self, client.Requests, session_list.ArchivedWindow, *protocol_reply.ArchivedWindowPage) anyerror!?protocol_reply.ReadFailure,
     first_line: *const fn (*Self, client.Requests, []const u8, u64, content_value.Value, []u8) anyerror!protocol_reply.ActivityPrefixReply,
-    create: *const fn (*Self, client.Requests, configure_input.ConfigureInput, *Reply) anyerror!void,
     stop: *const fn (*Self, client.Requests, client.SessionStopInput, *Reply) anyerror!void,
     archive: *const fn (*Self, client.Requests, client.SessionArchiveInput, *Reply) anyerror!void,
     pin: *const fn (*Self, client.Requests, client.SessionPinInput, *Reply) anyerror!void,
@@ -172,7 +170,7 @@ fn unavailableRestart(_: *Self, _: client.Requests) anyerror!Restarted {
 
 pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };
 
-pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .create = createSession, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore };
+pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore };
 
 pub const Left = struct {
     session: view.Reference,
@@ -191,15 +189,6 @@ pub const Reply = struct {
     fn refused(code: []const u8) Reply {
         var reply: Reply = .{};
         reply.text.set(code[0..@min(code.len, protocol.max_code_bytes)]) catch {};
-        return reply;
-    }
-
-    fn environmentTooLarge(environment: client.Environment) Reply {
-        var reply: Reply = .{};
-        var buffer: [client.Environment.too_large_bytes]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&buffer);
-        environment.describeTooLarge(&writer) catch unreachable;
-        reply.text.set(writer.buffered()) catch unreachable;
         return reply;
     }
 
@@ -239,14 +228,6 @@ pub const Reply = struct {
         reply.text.set(handle) catch {};
         reply.handle.set(handle) catch {};
         return reply;
-    }
-
-    fn created(self: *const Reply) view.CreateResult {
-        return switch (self.outcome) {
-            .accepted => .{ .created = .{ .reference = self.session, .handle = self.handle.slice() } },
-            .failed => .{ .failed = self.text.slice() },
-            .unconfirmed => .{ .unconfirmed = self.text.slice() },
-        };
     }
 
     fn archive(self: *const Reply, request: view.ArchiveRequest) view.ArchiveResult {
@@ -298,22 +279,10 @@ const DefaultsEdit = struct {
 
 const MoveRequest = struct { name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction };
 
-const CreationSettings = struct {
-    effort: ?model_capability.ReasoningEffort = null,
-    permission: ?protocol.PermissionMode = null,
-};
-
-const CreationSnapshot = struct {
-    binding: ?view.Default,
-    settings: anyerror!CreationSettings,
-
-    fn read(binding: ?view.Default, home: []const u8, load: *const fn ([]const u8) anyerror!preferences.Values) CreationSnapshot {
-        const saved: preferences.Values = if (home.len == 0) .{} else load(home) catch |err| return .{ .binding = binding, .settings = err };
-        return .{ .binding = binding, .settings = .{
-            .effort = saved.reasoning_effort,
-            .permission = saved.permission_mode,
-        } };
-    }
+const Prospect = struct {
+    restore_open: bool = false,
+    creation: SessionFrontend.FirstCreation,
+    input: @import("session_drafts.zig").Draft,
 };
 
 const Job = union(enum) {
@@ -324,7 +293,6 @@ const Job = union(enum) {
     list,
     archived: view.ArchivedRead,
     lines: view.Reads,
-    create: CreationSnapshot,
     stop: view.Reference,
     archive: view.ArchiveRequest,
     pin: view.PinRequest,
@@ -338,7 +306,7 @@ const Job = union(enum) {
     fn quiescence(self: Job) Quiescence {
         return switch (self) {
             .host, .dial, .list, .archived, .lines, .models => .cancel_read,
-            .start_host, .create, .stop, .archive, .pin, .defaults, .move, .restart => .settle_effect,
+            .start_host, .stop, .archive, .pin, .defaults, .move, .restart => .settle_effect,
         };
     }
 
@@ -405,6 +373,7 @@ app_screen: AppScreen.Overview = undefined,
 app_sessions: GroupedList = .{},
 app_new_session: OverviewLines.SessionControls = undefined,
 session_drafts: @import("session_drafts.zig").Drafts = .{},
+prospect: ?Prospect = null,
 app_settings_line: OverviewLines.Settings = undefined,
 app_header: OverviewLines.Header = undefined,
 app_redraw_at: ?u64 = null,
@@ -443,7 +412,7 @@ traversal: protocol_reply.SessionTraversal = .init(null),
 walk_since: bool = false,
 scratch: ?std.Io.File = null,
 
-opened: view.Reference = undefined,
+opened: view.Reference = @splat(0),
 opening_notice: ?@import("marks.zig").Say = null,
 lent_failed: bool = false,
 started: ?view.Reference = null,
@@ -582,6 +551,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
+            if (self.prospect) |retained| if (retained.restore_open) return self.openComposer(ctx, null);
             if (self.initial_next) |next| {
                 self.initial_next = null;
                 return self.appNext(ctx, next);
@@ -753,10 +723,22 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
         },
         .open_settings => try self.root.openSettings(ctx),
         .choose_startup_model => |provider| {
+            if (self.app_session) |attached| if (attached.frontend) |frontend| {
+                if (frontend.isDraft()) return self.root.focusChat(ctx);
+            };
+            if (self.prospect != null) return self.openComposer(ctx, null);
             try self.root.openStartupModel(ctx, provider);
             askModels(self);
         },
         .focus_chat => try self.root.focusChat(ctx),
+        .compose => |binding| {
+            try self.root.showMain(ctx);
+            if (self.root.session != null) {
+                try self.root.focusChat(ctx);
+            } else {
+                try self.openComposer(ctx, binding);
+            }
+        },
         .new_session => {
             try self.root.showMain(ctx);
             try self.app_session.?.frontend.?.newSession(ctx);
@@ -811,7 +793,88 @@ fn confirmSession(self: *Self) !void {
 
 fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.ops.confirm(self);
-    const reference = self.opened;
+    try self.attachSession(ctx, self.opened, null);
+}
+
+fn openComposer(self: *Self, ctx: *vxfw.EventContext, binding: ?view.Default) !void {
+    if (self.prospect) |retained| return self.attachSession(ctx, null, retained.creation);
+    const served = servedConnections(self);
+    const selected = binding orelse if (served.len != 0)
+        view.Default{ .provider = served.slice()[0], .model = .{} }
+    else
+        return error.HostModelUnavailable;
+    const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
+    const remembered: ?preferences.LastChat = if (client.resolveClientPaths(self.init.io, self.options.store)) |paths| matched: {
+        const last = saved.lastChat(paths.store_identity.slice()) orelse break :matched null;
+        break :matched if (last.connection.eql(selected.provider) and last.model.eql(selected.model.slice())) last else null;
+    } else |_| null;
+    const creation: SessionFrontend.FirstCreation = .{
+        .route = .{ .connection = selected.provider, .model = selected.model, .effort = if (remembered) |last| last.effort else null },
+        .workspace = try protocol.Bounded(protocol.max_workspace_bytes).from(self.options.workspace),
+        .preferences = .{ .reasoning_effort = if (remembered == null) saved.reasoning_effort else null, .permission_mode = saved.permission_mode },
+    };
+    try self.attachSession(ctx, null, creation);
+}
+
+fn servedConnections(raw: *anyopaque) connection_names.NameSet {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return if (self.state.host) |host| host.served else .{};
+}
+
+fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.started = created.reference;
+    self.opened = created.reference;
+    if (self.app_session) |*attached| attached.session = created.reference;
+    if (self.options.home.len != 0) try self.rememberConfirmed(.{
+        .revision = created.defaults_revision,
+        .accepted = .{ .store = created.store, .choice = created.route },
+    });
+    if (self.state.left) return;
+    const next = try self.event(.{ .composer_admitted = created.reference });
+    std.debug.assert(next == null);
+}
+
+fn defaultsRevision(raw: *anyopaque) !u64 {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return (try preferences.load(self.options.home)).defaults_revision;
+}
+
+fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
+    const failure: view.RememberChatFailure = settled: {
+        const revision = confirmed.revision orelse break :settled .read;
+        const choice = confirmed.accepted.choice;
+        const remembered = preferences.rememberChat(self.options.home, revision, .{
+            .store = confirmed.accepted.store,
+            .connection = choice.connection,
+            .model = choice.model,
+            .effort = choice.effort,
+        }, confirmed.default_effort) catch break :settled .publish;
+        if (remembered) {
+            const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
+            std.debug.assert(next == null);
+        }
+        return;
+    };
+    const next = try self.event(.{ .remember_chat_failed = failure });
+    std.debug.assert(next == null);
+}
+
+fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation, draft: @import("SessionInput.zig").Snapshot, image: ?@import("SessionInput.zig").Image) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const gpa = self.init.gpa;
+    const retained = try @import("session_drafts.zig").Draft.copy(gpa, draft, image);
+    if (self.prospect) |old| old.input.deinit(gpa);
+    self.prospect = .{ .creation = creation.*, .input = retained };
+}
+
+fn parkedImageBytes(raw: *anyopaque) usize {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const retained = self.prospect orelse return 0;
+    return if (retained.input.image) |image| image.bytes.len else 0;
+}
+
+fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
     const screen = self.session_screen;
     if (!self.screen_fresh) {
         screen.deinit();
@@ -829,19 +892,30 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
     const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
-    frontend.begin(self.init, self.options.store, &self.opened, self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
+    frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
-    self.app_session = .{ .session = reference, .frontend = frontend, .files = files, .ended = .detached };
+    if (creation) |draft| {
+        frontend.openDraft(draft, if (self.prospect) |retained| retained.input else null);
+        self.prospect = null;
+        askModels(self);
+    }
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
-    _ = try self.event(.{ .conversation = reference });
+    if (reference) |ref| _ = try self.event(.{ .conversation = ref });
     try self.root.openSession(ctx, child, frontend.keyOwner());
 }
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const left = &self.app_session.?;
-    const from = left.session;
+    const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
+    if (from == null) if (self.prospect) |retained| {
+        if (retained.input.snapshot.bytes.len == 0 and retained.input.image == null and retained.input.snapshot.rejected == null) {
+            retained.input.deinit(self.init.gpa);
+            self.prospect = null;
+        }
+    };
     left.ended = outcome;
     if (outcome == .returned or outcome == .new_session) switch (left.frontend.?.back(view.canHoldSend(&self.state))) {
         .ended => |ended| left.ended = ended,
@@ -866,7 +940,7 @@ fn appSessionFollow(raw: *anyopaque, _: *vxfw.EventContext, target: *const [sess
     self.follow.pending = target.*;
 }
 
-fn followNext(self: *Self, ctx: *vxfw.EventContext, from: view.Reference) !void {
+fn followNext(self: *Self, ctx: *vxfw.EventContext, from: ?view.Reference) !void {
     if (self.follow.next(from)) |target| try self.appNext(ctx, try self.event(.{ .open = target }));
 }
 
@@ -964,6 +1038,7 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     defer {
         for (self.retired.items) |retired| self.disposeSession(retired.left);
         self.retired.deinit(self.init.gpa);
+        self.retired = .empty;
     }
     self.upgrade_job.settle();
     self.release_watch.settle();
@@ -991,7 +1066,10 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
         sign_in_ended catch |err| {
             held.ended = err;
         };
-        if (held.frontend) |frontend| departure = frontend.settleDeparture(held.ended, {});
+        if (held.frontend) |frontend| {
+            departure = frontend.settleDeparture(held.ended, {});
+            if (held.session[0] == 0 and !frontend.isDraft()) held.session = self.opened;
+        }
     }
     return self.finishDeparture(ended, answered, saved, kept, sign_in_ended, left, departure);
 }
@@ -1050,36 +1128,68 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
         } else null;
         try entries.append(temporary, .{ .id = entry.id, .snapshot = entry.snapshot, .image_base64 = encoded });
     }
+    const draft_open = if (left) |held| held.session[0] == 0 else false;
+    const open: ?view.Reference = if (left) |held| if (draft_open) null else held.session else null;
+    const prospect: ?handoff.Prospect = if (self.prospect) |*retained| .{
+        .active = draft_open,
+        .connection = retained.creation.route.connection.slice(),
+        .model = retained.creation.route.model.slice(),
+        .effort = retained.creation.route.effort,
+        .workspace = retained.creation.workspace.slice(),
+        .preferred_effort = retained.creation.preferences.reasoning_effort,
+        .permission = retained.creation.preferences.permission_mode,
+        .snapshot = retained.input.snapshot,
+        .image_base64 = if (retained.input.image) |image| encoder.encode(try temporary.alloc(u8, encoder.calcSize(image.bytes.len)), image.bytes) else null,
+    } else null;
     const bytes = try handoff.encode(gpa, .{
-        .v = version,
+        .v = if (prospect != null) 3 else version,
         .store = self.options.store,
-        .open = if (left) |*held| &held.session else null,
+        .open = if (open) |*ref| ref else null,
         .overview = .{ .bytes = "", .cursor = 0 },
         .drafts = entries.items,
         .line = self.relaunch_line[0..self.relaunch_line_len],
+        .prospect = prospect,
     });
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.relaunch_build.?});
     errdefer gpa.free(executable);
     const receipt = try gpa.dupe(u8, if (self.upgrade_report) |*report| report.written() else "");
-    return .{ .executable = executable, .handoff = bytes, .receipt = receipt, .open = if (left) |held| held.session else null };
+    return .{ .executable = executable, .handoff = bytes, .receipt = receipt, .open = open };
 }
 
 fn restoreRelaunch(self: *Self) !void {
     const value = self.options.restoration orelse return;
     self.options.restoration = null;
     for (value.drafts) |entry| {
-        const image = if (entry.image_base64) |encoded| image: {
-            const decoder = std.base64.standard.Decoder;
-            const bytes = try std.heap.page_allocator.alloc(u8, try decoder.calcSizeForSlice(encoded));
-            errdefer std.heap.page_allocator.free(bytes);
-            try decoder.decode(bytes, encoded);
-            break :image try @import("SessionInput.zig").Image.validate(bytes);
-        } else null;
+        const image = try restoreImage(entry.image_base64);
         defer if (image) |attachment| attachment.deinit();
         try self.session_drafts.putDraft(self.init.gpa, entry.id, entry.snapshot, image);
     }
+    if (value.prospect) |saved| {
+        const image = try restoreImage(saved.image_base64);
+        defer if (image) |value_image| value_image.deinit();
+        const creation: SessionFrontend.FirstCreation = .{
+            .route = .{
+                .connection = view.Provider.parse(saved.connection) orelse return error.InvalidHandoffDraft,
+                .model = try .from(saved.model),
+                .effort = saved.effort,
+            },
+            .workspace = try .from(saved.workspace),
+            .preferences = .{ .reasoning_effort = saved.preferred_effort, .permission_mode = saved.permission },
+        };
+        try keepProspect(self, &creation, saved.snapshot, image);
+        self.prospect.?.restore_open = saved.active;
+    }
     if (value.open) |id| self.options.open = id[0..session_id.bytes].*;
+}
+
+fn restoreImage(encoded: ?[]const u8) !?@import("SessionInput.zig").Image {
+    const text = encoded orelse return null;
+    const decoder = std.base64.standard.Decoder;
+    const bytes = try std.heap.page_allocator.alloc(u8, try decoder.calcSizeForSlice(text));
+    errdefer std.heap.page_allocator.free(bytes);
+    try decoder.decode(bytes, text);
+    return try @import("SessionInput.zig").Image.validate(bytes);
 }
 
 const SessionRows = struct {
@@ -1477,6 +1587,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 fn destroy(self: *Self) void {
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
+    if (self.prospect) |retained| retained.input.deinit(self.init.gpa);
     std.debug.assert(self.worker.thread == null);
     self.upgrade_job.deinit();
     self.release_watch.deinit();
@@ -1493,7 +1604,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, choose_startup_model: view.Provider, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -1513,10 +1624,12 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
 
 /// Runs what the view asked for: queues the reads and writes, and runs host_link's line effects.
 fn runEffects(self: *Self, effects: view.Effects) !EventResult {
+    if (effects.remember_chat) |remember| try self.rememberConfirmed(remember);
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
         .choose_startup_model => |provider| next = .{ .choose_startup_model = provider },
+        .compose => |binding| next = .{ .compose = binding },
         .focus_chat => next = .focus_chat,
         .new_session => next = .new_session,
         .list => |request| {
@@ -1529,7 +1642,6 @@ fn runEffects(self: *Self, effects: view.Effects) !EventResult {
         .link => |link| self.runLink(link),
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
         .read_archived => |read| self.queue(.{ .archived = read }),
-        .create => |binding| self.queue(.{ .create = self.creationSnapshot(binding) }),
         .stop => |reference| self.queue(.{ .stop = reference }),
         .cancel_upgrade => {
             self.upgrade_job.cancel();
@@ -1578,9 +1690,7 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
         .all => if (queued.len == 0) null else 0,
         .lent => for (queued, 0..) |job, index| {
             if (job == .stop) break index;
-        } else for (queued, 0..) |job, index| {
-            if (job != .create) break index;
-        } else null,
+        } else if (queued.len == 0) null else 0,
     };
     const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
     const refresh = self.state.modelRefreshOpportunity(now, at != null or self.worker.thread != null);
@@ -1632,14 +1742,6 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
                     error.CanonicalStoreFailure => |err| return err,
                 },
             };
-        },
-        .create => |*snapshot| {
-            const input = self.creationInput(snapshot) catch |err| {
-                self.answer = .{ .reply = .refused(@errorName(err)) };
-                return;
-            };
-            self.answer = .{ .reply = .refused("create_request_failed") };
-            try self.ops.create(self, requests, input, &self.answer.reply);
         },
         .stop => |*reference| {
             self.answer = .{ .reply = .refused("stop_request_failed") };
@@ -1743,14 +1845,6 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const result: view.FirstLine = .{ .reference = read.reference, .admission = read.admission, .line = if (line.result == .line) line.bytes[0..line.len] else null, .unanswered = line.result == .unanswered };
             if (try self.event(.{ .first_line = result })) |next| return next;
         },
-        .create => |snapshot| {
-            var created = answer.reply.created();
-            if (created == .created) {
-                self.started = created.created.reference;
-                created.created.binding = snapshot.binding;
-            }
-            return self.event(.{ .created = created });
-        },
         .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
         .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = switch (answer.reply.outcome) {
             .accepted => .accepted,
@@ -1852,25 +1946,6 @@ fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
     return view.Default.of(binding.provider.slice(), binding.model.slice());
 }
 
-fn creationSnapshot(self: *const Self, binding: ?view.Default) CreationSnapshot {
-    return .read(binding, self.options.home, preferences.load);
-}
-
-fn creationInput(self: *const Self, snapshot: *const CreationSnapshot) !configure_input.ConfigureInput {
-    const saved = try snapshot.settings;
-    const binding = &snapshot.binding;
-    var configuration: configure_input.ConfigureInput = .{
-        .store = self.options.store,
-        .session = .create,
-        .require_model = true,
-        .workspace = .{ .present = true, .value = self.options.workspace },
-        .provider = if (binding.*) |*value| .{ .present = true, .value = value.provider.slice() } else .{},
-        .model = if (binding.*) |*value| .{ .present = true, .value = value.model.slice() } else .{},
-    };
-    configuration.applySavedCreation(saved.effort, saved.permission);
-    return configuration;
-}
-
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
     const attempt, const ticket, const deadline = switch (model_job) {
         .list => {
@@ -1934,7 +2009,7 @@ fn quiesceUpgrade(self: *Self) !bool {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
                 .open => |opening| self.started = opening.reference,
-                .open_settings, .choose_startup_model, .focus_chat, .new_session => unreachable,
+                .open_settings, .choose_startup_model, .compose, .focus_chat, .new_session => unreachable,
             };
         }
     }
@@ -2002,7 +2077,7 @@ fn departureText(self: *const Self, out: *std.Io.Writer) void {
 }
 
 fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !void {
-    const session = &left.session;
+    const session: ?[]const u8 = if (left.session[0] != 0) &left.session else null;
     const store = self.options.store;
     const outcome: anyerror!void = run: {
         const frontend = left.frontend orelse {
@@ -2022,7 +2097,7 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !
     };
     return outcome catch |err| {
         if (self.lent_failed) return err;
-        return self.failed(err, left.session);
+        return self.failed(err, if (session != null) left.session else null);
     };
 }
 
@@ -2355,21 +2430,6 @@ fn firstLine(self: *Self, requests: client.Requests, session: []const u8, positi
     return value_reads.firstLine(requests, self.options.store, session, position, value, self.scratch.?, buffer);
 }
 
-fn createSession(self: *Self, requests: client.Requests, input: configure_input.ConfigureInput, reply: *Reply) !void {
-    const io = self.init.io;
-    var captured = client.captureConfigure(io, input, .{ .generated = self.options.directory }).get() catch |err| {
-        reply.* = .refused(@errorName(err));
-        return;
-    };
-    defer captured.close(io);
-    self.hooks.captured(io) catch |err| {
-        reply.* = .refused(@errorName(err));
-        return;
-    };
-    var buffer: client.ReplyBuffer = .{};
-    return reply.record(requests.sendCaptured(&captured, .empty, &buffer), captured.identity().key.slice());
-}
-
 fn stopSession(self: *Self, requests: client.Requests, input: client.SessionStopInput, reply: *Reply) !void {
     const io = self.init.io;
     var captured = client.captureSessionStop(io, input, .{ .generated = self.options.directory }) catch |err| {
@@ -2415,20 +2475,6 @@ const Seen = struct {
     full_answers: bool = false,
     since: ?protocol.SinceToken = null,
     line: struct { session: view.Reference = @splat(0), position: u64 = 0 } = .{},
-    creates: usize = 0,
-    creation: struct {
-        require_model: bool = false,
-        workspace: protocol.Bounded(64) = .{},
-        provider: ?protocol.Bounded(64) = null,
-        model: ?protocol.Bounded(64) = null,
-        permission_mode: ?protocol.Bounded(64) = null,
-        tools: ?protocol.Bounded(protocol.max_tool_names_bytes) = null,
-        loaded_tools: ?protocol.Bounded(protocol.max_tool_names_bytes) = null,
-        label: ?protocol.Bounded(64) = null,
-        reasoning_effort: ?protocol.Bounded(64) = null,
-        saved_effort: ?model_capability.ReasoningEffort = null,
-        saved_permission: ?protocol.PermissionMode = null,
-    } = .{},
     stops: usize = 0,
     archives: usize = 0,
     archive_session: view.Reference = @splat(0),
@@ -2446,10 +2492,6 @@ const Seen = struct {
     pinned: usize = 0,
 
     var now: Seen = .{};
-
-    fn bounded(bytes: []const u8) protocol.Bounded(64) {
-        return protocol.Bounded(64).from(bytes) catch unreachable;
-    }
 };
 
 fn fixtureWork(value: protocol.session_work.Work) protocol.session_work.Work {
@@ -2515,26 +2557,6 @@ const fake_operations: Operations = .{
             return .{ .line = buffer[0..text.len] };
         }
     }.firstLine,
-    .create = struct {
-        fn create(_: *Self, _: client.Requests, settings: configure_input.ConfigureInput, reply: *Reply) !void {
-            Seen.now.creates += 1;
-            Seen.now.creation = .{
-                .require_model = settings.require_model and settings.session == .create,
-                .workspace = Seen.bounded(settings.workspace.value),
-                .provider = if (settings.provider.present) Seen.bounded(settings.provider.value) else null,
-                .model = if (settings.model.present) Seen.bounded(settings.model.value) else null,
-                .permission_mode = if (settings.permission_mode.present) Seen.bounded(settings.permission_mode.value) else null,
-                .tools = if (settings.tools) |tools| protocol.Bounded(protocol.max_tool_names_bytes).from(tools.cli) catch unreachable else null,
-                .loaded_tools = if (settings.loaded_tools) |loaded| protocol.Bounded(protocol.max_tool_names_bytes).from(loaded.cli) catch unreachable else null,
-                .label = if (settings.label.value) |label| Seen.bounded(label) else null,
-                .reasoning_effort = if (settings.reasoning_effort.present) Seen.bounded(settings.reasoning_effort.value orelse "") else null,
-                .saved_effort = settings.preferences.reasoning_effort,
-                .saved_permission = settings.preferences.permission_mode,
-            };
-            reply.* = .{ .outcome = .accepted, .session = "n3w5es".* };
-            reply.handle.set("create-handle") catch unreachable;
-        }
-    }.create,
     .stop = struct {
         fn stop(_: *Self, _: client.Requests, input: client.SessionStopInput, reply: *Reply) !void {
             Seen.now.stops += 1;
@@ -2651,7 +2673,7 @@ const Rig = struct {
         errdefer std.testing.allocator.destroy(rig.screen);
         try rig.screen.init(std.testing.io, &rig.environ, true);
         errdefer rig.screen.deinit();
-        rig.overview = try create(rig.init, options, undefined, ops, interrupted);
+        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = undefined, .start_host = undefined }, ops, interrupted);
         rig.overview.caps = .{ .depth = .none };
         rig.overview.session_screen = rig.screen;
         rig.out = .init(std.testing.allocator);
@@ -2662,9 +2684,29 @@ const Rig = struct {
         return rig;
     }
 
+    fn scratch(_: std.process.Init) !std.Io.File {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const file = try tmp.dir.createFile(std.testing.io, "composer", .{ .read = true });
+        errdefer file.close(std.testing.io);
+        try tmp.dir.deleteFile(std.testing.io, "composer");
+        return file;
+    }
+
     fn close(rig: *Rig) void {
         rig.overview.worker.cancel();
         if (rig.overview.worker.thread != null) rig.overview.worker.join() catch {};
+        if (rig.overview.hooks.scratch == scratch) {
+            if (rig.overview.app_session) |left| {
+                if (left.frontend) |frontend| {
+                    frontend.stop();
+                    _ = frontend.settleDeparture(.detached, {});
+                }
+                rig.overview.disposeSession(left);
+            }
+            for (rig.overview.retired.items) |retired| rig.overview.disposeSession(retired.left);
+            rig.overview.retired.deinit(std.testing.allocator);
+        }
         rig.overview.destroy();
         rig.out.deinit();
         rig.screen.deinit();
@@ -2677,6 +2719,7 @@ const Rig = struct {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try app_events.send(&ctx, bytes, rig.overview.root.widget(), rig.overview.widget());
+        rig.noteFocus(&ctx);
         return if (ctx.quit) .overview else null;
     }
 
@@ -2687,6 +2730,7 @@ const Rig = struct {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try app_events.mouse(&ctx, frame, .{ .col = @intCast(column), .row = @intCast(row), .button = .left, .type = .press, .mods = .{} });
+        rig.noteFocus(&ctx);
         return if (ctx.quit) .overview else null;
     }
 
@@ -2729,10 +2773,14 @@ const Rig = struct {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try rig.overview.appNext(&ctx, value);
+        rig.noteFocus(&ctx);
+        return if (ctx.quit) .overview else null;
+    }
+
+    fn noteFocus(rig: *Rig, ctx: *const vxfw.EventContext) void {
         for (ctx.cmds.items) |command| if (command == .request_focus) {
             rig.last_focus = command.request_focus;
         };
-        return if (ctx.quit) .overview else null;
     }
 
     fn settle(rig: *Rig) !?Ending {
@@ -2772,9 +2820,7 @@ const Rig = struct {
         const overview = rig.overview;
         for (0..100) |_| {
             _ = try service(overview);
-            const queued = for (overview.jobs[0..overview.job_count]) |job| {
-                if (job != .create) break true;
-            } else false;
+            const queued = overview.job_count != 0;
             if (overview.worker.thread == null and !queued) return;
             if (overview.worker.thread != null) try rig.answered();
         }
@@ -2807,11 +2853,10 @@ test "startup model picker owns focus on its first frame and accepts a typed ID"
         var screen: vaxis.Screen = try .init(allocator, .{ .rows = 30, .cols = width, .x_pixel = 0, .y_pixel = 0 });
         try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 30, .screen = &screen }, page);
         try std.testing.expect(screen.cursor_vis);
-        try std.testing.expect(!rig.overview.state.creating());
 
         try app_events.send(&ctx, "loopback-model\r", root.widget(), page);
         try std.testing.expect(!root.input.layer.settingsOpen());
-        try std.testing.expect(rig.overview.state.creating());
+        try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
     }
 }
 
@@ -3002,16 +3047,9 @@ test "each effect runs its client operation and each result reaches the core" {
 
     try std.testing.expect(try rig.press("\x1b[H\r") == null);
     try std.testing.expect(try rig.settle() == null);
-    const start = &Seen.now.creation;
-    try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-    try std.testing.expect(start.require_model);
-    try std.testing.expectEqualStrings("/work", start.workspace.slice());
-    try std.testing.expectEqualStrings("codex", start.provider.?.slice());
-    try std.testing.expectEqualStrings("gpt-5.5", start.model.?.slice());
-    try std.testing.expect(start.permission_mode == null);
-    try std.testing.expect(start.label == null);
-    try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
-    try std.testing.expectEqualStrings("n3w5es", &Seen.now.conversed);
+    try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
+    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
+    try std.testing.expect(try rig.press("\x1b") == null);
 
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18") == null);
     try std.testing.expect(try rig.settle() == null);
@@ -3019,7 +3057,7 @@ test "each effect runs its client operation and each result reaches the core" {
     try std.testing.expectEqualStrings("k7m2qx", &Seen.now.stopped);
 
     try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expectEqual(@as(usize, 2), Seen.now.conversations);
+    try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
     try std.testing.expectEqualStrings("k7m2qx", &Seen.now.conversed);
     const ending = (try rig.press("\x04")).?;
     try std.testing.expect(ending == .overview);
@@ -3057,8 +3095,6 @@ test "returning from a Session refreshes saved effort in facts and app settings"
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try appSessionLeft(rig.overview, &ctx, .returned);
-    const next_creation = rig.overview.creationSnapshot(rig.overview.state.default);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), (try next_creation.settings).effort);
     const values = try rig.overview.root.settings_page.backend.?.read(rig.overview);
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), values.reasoning_effort);
 }
@@ -3079,15 +3115,13 @@ test "facts omit an unsupported saved effort that the next start will not use" {
     }
     try std.testing.expect(try rig.press("\r") == null);
     try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .max), Seen.now.creation.saved_effort);
+    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .max), rig.overview.app_session.?.frontend.?.draftCreation().?.preferences.reasoning_effort);
 }
 
 fn pin(home: []const u8, provider: []const u8, model: []const u8) !void {
     const readiness: preferences.Readinesses = .initFill(.configured);
     _ = try preferences.update(home, .{ .provider = .{ .set = provider }, .model = .{ .set = model } }, &readiness);
 }
-
-const explicit_selectors: new_session_selection.Intent = .{ .store = "/store", .provider = "codex", .model = "gpt-6-luna" };
 
 test "an overview left without a pick writes no default, pinned or not" {
     for ([_]bool{ false, true }) |pinned| {
@@ -3124,64 +3158,6 @@ test "a default saved elsewhere while the overview is open outlasts its exit wit
     const values = try preferences.load(home);
     try std.testing.expectEqualStrings("openai", values.provider.slice());
     try std.testing.expectEqualStrings("gpt-6-luna", values.model.slice());
-}
-
-fn checkEmptyCreationBinding() !void {
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
-    defer rig.close();
-    try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expect(Seen.now.creation.require_model);
-    try std.testing.expect(Seen.now.creation.provider == null and Seen.now.creation.model == null);
-    try std.testing.expect(Seen.now.creation.permission_mode == null);
-    try std.testing.expect(Seen.now.creation.label == null);
-}
-
-fn checkCreationPermissionPreferences() !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
-    for ([_]?protocol.PermissionMode{ null, .ask, .bypass }) |saved| {
-        if (saved) |mode| _ = try preferences.update(home, .{ .permission_mode = .{ .set = mode } }, &.initFill(.configured));
-        for ([_]bool{ false, true }) |explicit| {
-            var cancellation: client.Cancellation = .{};
-            const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna", .selectors = if (explicit) explicit_selectors else .{} }, fake_operations, &cancellation);
-            defer rig.close();
-            try std.testing.expect(try rig.press("\r") == null);
-            try std.testing.expect(try rig.settle() == null);
-            try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-            try std.testing.expectEqual(saved, Seen.now.creation.saved_permission);
-            try std.testing.expect(Seen.now.creation.permission_mode == null);
-        }
-    }
-}
-
-fn checkCreationToolOmission() !void {
-    const rig = try openOverview();
-    defer rig.close();
-    try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expect(Seen.now.creation.tools == null);
-    try std.testing.expect(Seen.now.creation.loaded_tools == null);
-}
-
-fn checkCreationEffortPreferences() !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = home_buffer[0..try tmp.dir.realPath(std.testing.io, &home_buffer)];
-    _ = try preferences.update(home, .{ .provider = .{ .set = "codex" }, .model = .{ .set = "gpt-6-luna" }, .reasoning_effort = .{ .set = .high } }, &.initFill(.configured));
-    inline for (.{ false, true }) |explicit| {
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna", .selectors = if (explicit) explicit_selectors else .{} }, fake_operations, &cancellation);
-        defer rig.close();
-        try std.testing.expect(try rig.press("\r") == null);
-        try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), Seen.now.creation.saved_effort);
-        try std.testing.expect(Seen.now.creation.reasoning_effort == null);
-    }
 }
 
 test "the overview opens the resumed Session first, lists on its tick and leaves on Ctrl-D" {
@@ -3339,49 +3315,21 @@ test "a captured request is unconfirmed until the Host answers it" {
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     code.set("model_unsupported") catch unreachable;
     const rejected: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = .{ .result = .{ .rejected = code }, .replayed = false } } };
-    try std.testing.expectEqualStrings("model_unsupported", recorded(rejected, "h1").created().failed);
+    try std.testing.expectEqualStrings("model_unsupported", recorded(rejected, "h1").text.slice());
     const unread: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = error.InvalidResponse } };
     var lost: Reply = .{};
     try lost.record(unread, "h1");
-    try std.testing.expectEqualStrings("h1", lost.created().unconfirmed);
+    try std.testing.expectEqualStrings("h1", lost.text.slice());
     const unsent: Sent = .{ .failed = .{ .step = .connect, .err = error.FileNotFound } };
-    try std.testing.expectEqualStrings("h1", recorded(unsent, "h1").created().unconfirmed);
-    var environ = std.process.Environ.Map.init(std.testing.allocator);
-    defer environ.deinit();
-    const large = try std.testing.allocator.alloc(u8, 70000);
-    defer std.testing.allocator.free(large);
-    @memset(large, 'x');
-    try environ.put("LARGE_VARIABLE", large);
-    const too_large = Reply.environmentTooLarge(.{ .map = &environ }).created().failed;
-    try std.testing.expect(std.mem.indexOf(u8, too_large, "nothing was sent") != null);
-    try std.testing.expect(std.mem.endsWith(u8, too_large, "Largest variables: LARGE_VARIABLE."));
+    try std.testing.expectEqualStrings("h1", recorded(unsent, "h1").text.slice());
     const uploaded: Sent = .{ .failed = .{ .step = .upload, .err = error.Cancelled } };
-    try std.testing.expectEqualStrings("h1", recorded(uploaded, "h1").created().unconfirmed);
+    try std.testing.expectEqualStrings("h1", recorded(uploaded, "h1").text.slice());
     try std.testing.expectEqualStrings("h1", recorded(uploaded, "h1").stop().unconfirmed);
     try std.testing.expect(recorded(accepted, "h1").stop() == .stopped);
     const fenced: Sent = .{ .done = .{ .status = 500, .context = context, .target = target, .answer = error.CanonicalStoreFailure } };
     var unknown: Reply = .{};
     try std.testing.expectError(error.CanonicalStoreFailure, unknown.record(fenced, "h1"));
-    try std.testing.expectEqualStrings("h1", unknown.created().unconfirmed);
-}
-
-test "a canonical Store failure ends the overview and names creation recovery" {
-    var ops = fake_operations;
-    ops.create = struct {
-        fn create(_: *Self, _: client.Requests, _: configure_input.ConfigureInput, reply: *Reply) !void {
-            reply.* = .unconfirmed("fenced-handle");
-            return error.CanonicalStoreFailure;
-        }
-    }.create;
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "codex", .model = "gpt-5.5" }, ops, &cancellation);
-    defer rig.close();
-    try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expectError(error.CanonicalStoreFailure, rig.settle());
-    var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer departure.deinit();
-    try view.writeDeparture(&rig.overview.state, null, &departure.writer);
-    try std.testing.expect(std.mem.indexOf(u8, departure.written(), "rui request recover fenced-handle") != null);
+    try std.testing.expectEqualStrings("h1", unknown.text.slice());
 }
 
 fn readFailure(code: []const u8) protocol_reply.ReadFailure {
@@ -3853,22 +3801,6 @@ test "a stop answered under a conversation says so there, and goes before a list
     try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
     try std.testing.expectEqual(@as(usize, 3), Seen.now.lists);
     try say_text.expect(unsure, conversationLine(queued.overview, true).notice.?);
-}
-
-test "a failed terminal restore still prints the departure guidance" {
-    var ops = fake_operations;
-    ops.create = struct {
-        fn create(_: *Self, _: client.Requests, _: configure_input.ConfigureInput, reply: *Reply) !void {
-            reply.* = .unconfirmed("lost-handle");
-        }
-    }.create;
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
-    defer rig.close();
-    try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expect(try rig.settle() == null);
-    var buffer: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("rui: Not sure the new chat was created. Check with: rui request recover lost-handle\n", try finishedGuidance(rig, &buffer));
 }
 
 const HostRecovery = struct {
@@ -4702,35 +4634,6 @@ test "before the first Host read the screen says nothing about the Host and hold
     try std.testing.expectEqual(HostState.paused, overview.hostState());
 }
 
-test "a conversation that fails to open still names unconfirmed creation on departure" {
-    var ops = fake_operations;
-    ops.create = struct {
-        fn create(_: *Self, _: client.Requests, _: configure_input.ConfigureInput, reply: *Reply) !void {
-            reply.* = .unconfirmed("lost-handle");
-        }
-    }.create;
-    ops.open = openSession;
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
-    defer rig.close();
-    rig.overview.hooks.scratch = struct {
-        fn scratch(_: std.process.Init) !std.Io.File {
-            return error.AccessDenied;
-        }
-    }.scratch;
-    try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expect(try rig.press("\x1b[H\r") == null);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqual(@as(?Ending, .overview), try rig.next(try rig.overview.event(.{ .open = "k7m2qx".* })));
-    try std.testing.expect(rig.overview.app_session.?.frontend == null);
-    rig.overview.stopApp();
-    var buffer: [1024]u8 = undefined;
-    const written = try finishedWith(rig, {}, error.AccessDenied, &buffer);
-    try std.testing.expectEqualStrings("rui: Not sure the new chat was created. Check with: rui request recover lost-handle\n" ++
-        "\nResume: rui session resume --store $'/store' k7m2qx\n", written);
-}
-
 test "a listing failure under a conversation ends the overview once the terminal is restored" {
     var ops = fake_operations;
     ops.list = struct {
@@ -4790,26 +4693,6 @@ test "App sets the terminal title once per change, with how many Sessions need t
     try std.testing.expectEqual(@as(usize, 2), titles.items.len);
     try std.testing.expectEqualStrings("rui", titles.items[0]);
     try std.testing.expectEqualStrings("rui · 2 needs you", titles.items[1]);
-}
-
-test "leaving while creation is queued or running says what became of it" {
-    var cancellation: client.Cancellation = .{};
-    var buffer: [1024]u8 = undefined;
-    {
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
-        defer rig.close();
-        try std.testing.expect((try rig.press("\r\x03")).? == .overview);
-        try std.testing.expectEqualStrings("rui: The new chat was not created.\n", try finishedGuidance(rig, &buffer));
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
-    }
-    {
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
-        defer rig.close();
-        try std.testing.expect(try rig.press("\r") == null);
-        try rig.overview.dispatch(.all);
-        try std.testing.expectEqualStrings("rui: Created n3w5es.\n", try finishedGuidance(rig, &buffer));
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-    }
 }
 
 test "a stop captured and then not sent keeps its handle, here and on departure" {
@@ -5174,7 +5057,6 @@ test "overview archive effects preserve server filter, pending visibility, and r
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 2), Seen.now.archives);
     try std.testing.expect(!Seen.now.archive_requested);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
     try std.testing.expectEqual(@as(usize, 1), overview.state.rows.items.len);
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + 3 * view.list_interval_ms }) == null);
     try std.testing.expect(try rig.settle() == null);
@@ -5194,7 +5076,6 @@ test "Alt-A overview archives the selected row in every encoding" {
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
         try std.testing.expectEqualStrings(&target, &Seen.now.archive_session);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
     }
 }
 
@@ -5236,7 +5117,6 @@ test "conversation archive and restore use the exact unlisted opened reference t
     try std.testing.expect(!Seen.now.archive_requested);
     try std.testing.expectEqualStrings("x9y8z7", &Seen.now.archive_session);
     try std.testing.expectEqualStrings(&selected, &rig.overview.state.cursor.selected.session);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
 }
 
 test "upgrade quiescence settles accepted queued and running archive mutations before releasing the panel" {
@@ -5406,6 +5286,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     defer {
         for (overview.retired.items) |retired| overview.disposeSession(retired.left);
         overview.retired.deinit(std.testing.allocator);
+        overview.retired = .empty;
     }
     try std.testing.expect(try rig.settle() == null);
     const frontend = overview.app_session.?.frontend.?;
@@ -5465,8 +5346,8 @@ test "pending model discovery yields to queued Session work and list reads" {
     Stub.requests = 0;
     Stub.overtook = false;
     const overview = rig.overview;
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = @import("connection.zig").Name.parse("work").? } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -5499,23 +5380,23 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     Stub.requests = 0;
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
-    const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = @import("connection.zig").Name.parse("work").? } } } } };
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } };
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 1), Stub.requests);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 2), Stub.requests);
     try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
@@ -5541,8 +5422,8 @@ test "model refresh worker installs a successful reply" {
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = @import("connection.zig").Name.parse("work").? } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -5633,13 +5514,13 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
         for ([_]enum { new_session, settings }{ .new_session, .settings }) |control| {
             const rig = try openListed();
             defer rig.close();
+            rig.overview.state.default = view.Default.of("codex", "gpt-6-luna");
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
             // The top row is the list card's top edge; a click on its line, left of the tabs, does nothing.
             try std.testing.expect(std.mem.startsWith(u8, try shown.line(0), "╭───"));
             try std.testing.expect(try rig.click(3, 0, width, 30) == null);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
-            try std.testing.expect(!rig.overview.state.creating());
             try std.testing.expect(!rig.overview.root.input.layer.settingsOpen());
 
             var column: u16 = undefined;
@@ -5657,10 +5538,9 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
             try std.testing.expect(try rig.click(column, row, width, 30) == null);
             if (control == .new_session) {
                 try std.testing.expectEqual(view.Selection.new_session, rig.overview.state.cursor.selected);
-                try std.testing.expect(rig.overview.state.creating());
+                try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
                 try std.testing.expect(try rig.settle() == null);
-                try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-                try std.testing.expectEqualStrings("n3w5es", &Seen.now.conversed);
+                try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
             } else {
                 try std.testing.expect(rig.overview.root.input.layer.settingsOpen());
                 try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
@@ -6116,6 +5996,7 @@ test "App overview list press follows only after the open child settles and open
         }
         for (overview.retired.items) |retired| overview.disposeSession(retired.left);
         overview.retired.deinit(std.testing.allocator);
+        overview.retired = .empty;
     }
     overview.app_session.?.frontend.?.app_hooks.leave = Find.leave;
     overview.ops.open = Find.open;
@@ -6339,6 +6220,7 @@ test "App list clicks validate present and removed targets with open and closed 
                 }
                 for (overview.retired.items) |retired| overview.disposeSession(retired.left);
                 overview.retired.deinit(std.testing.allocator);
+                overview.retired = .empty;
             }
             if (open) {
                 overview.hooks.scratch = Click.scratch;
@@ -6449,6 +6331,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                             }
                             for (overview.retired.items) |retired_session| overview.disposeSession(retired_session.left);
                             overview.retired.deinit(std.testing.allocator);
+                            overview.retired = .empty;
                         }
                         if (retained) {
                             overview.hooks.scratch = Nav.scratch;
@@ -6581,6 +6464,7 @@ fn sui4SettingsEntry() !void {
                     overview.app_session = null;
                 }
                 overview.retired.deinit(std.testing.allocator);
+                overview.retired = .empty;
             }
             if (retained) {
                 overview.hooks.scratch = Settings.scratch;
@@ -6648,6 +6532,14 @@ test "App settings typed saves own their strings and settle through the Overview
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const confirmed: preferences.LastChat = .{
+        .store = try .from("/store"),
+        .connection = provider_route.nameOf(.codex),
+        .model = try .from("remembered-model"),
+        .effort = .high,
+    };
+    const original_revision = (try preferences.load(home)).defaults_revision;
+    try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed, .keep));
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
     defer rig.close();
@@ -6665,6 +6557,7 @@ test "App settings typed saves own their strings and settle through the Overview
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = true }));
     try std.testing.expect(try rig.settle() == null);
     const saved = try preferences.load(home);
+    try std.testing.expect(saved.last_chat == null and saved.defaults_revision > original_revision);
     try std.testing.expectEqualStrings("codex", saved.provider.slice());
     try std.testing.expectEqualStrings("gpt-5.5", saved.model.slice());
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), saved.reasoning_effort);
@@ -6677,6 +6570,7 @@ test "App settings typed saves own their strings and settle through the Overview
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
     const page = &overview.root.settings_page;
+    try std.testing.expect(try preferences.rememberChat(home, saved.defaults_revision, confirmed, .keep));
     page.select(.notifications);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
@@ -6685,6 +6579,7 @@ test "App settings typed saves own their strings and settle through the Overview
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
+    try std.testing.expect((try preferences.load(home)).lastChat("/store") != null);
 
     page.select(.permissions);
     for ([_]protocol.PermissionMode{ .bypass, .ask }) |mode| {
@@ -6718,17 +6613,17 @@ test "startup model survives unrelated Settings saves before and after choice" {
         const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "openai", .model = "", .selectors = .{ .provider = "openai" } }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
-        const expected = view.Default.of("openai", if (chosen) "local-model" else "").?;
-        if (chosen) {
-            _ = try overview.event(.{ .startup_model_picked = expected });
-            try std.testing.expect(try rig.settle() == null);
-            try std.testing.expectEqualStrings("local-model", Seen.now.creation.model.?.slice());
-        }
+        const pending = view.Default.of("openai", "").?;
+        if (chosen) try std.testing.expect(try rig.next(try overview.event(.{ .startup_model_picked = view.Default.of("openai", "local-model").? })) == null);
         for (unrelated) |edit| {
             try overview.saveDefaults(edit);
             try overview.flushSaves();
             try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaults_save);
-            try std.testing.expect(expected.eql(&overview.state.nextStart().?));
+            try std.testing.expect(pending.eql(&overview.state.nextStart().?));
+            if (chosen) {
+                const draft = overview.app_session.?.frontend.?.draftCreation().?;
+                try std.testing.expectEqualStrings("local-model", draft.route.model.slice());
+            }
         }
         try overview.saveDefaults(.{ .provider = .{ .set = "openai" }, .model = .{ .set = "replacement-model" } });
         try overview.flushSaves();
@@ -6981,6 +6876,7 @@ fn controlsAboveScroll() !void {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
+        rig.overview.state.default = view.Default.of("codex", "gpt-6-luna");
         _ = try rig.press("\x1b[F\x1b[A");
         const selected = rig.overview.state.cursor.selected.session;
         // Seven rows leave the card four list rows for five chats, so the list scrolls.
@@ -7001,10 +6897,9 @@ fn controlsAboveScroll() !void {
             try std.testing.expectEqual(@as(u16, 1), span.height);
         }
         try std.testing.expect(try rig.clickNewSession(width, 7) == null);
-        try std.testing.expect(rig.overview.state.creating());
+        try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-        try std.testing.expectEqualStrings("n3w5es", &Seen.now.conversed);
+        try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
     }
 }
 
@@ -7083,6 +6978,7 @@ fn sidebarLateListing() !void {
             overview.app_session = null;
         }
         overview.retired.deinit(std.testing.allocator);
+        overview.retired = .empty;
     }
     overview.app_session.?.frontend.?.reading.opening = false;
     for ([_]bool{ false, true }) |listed| {
@@ -7515,8 +7411,8 @@ fn sui4ModelFilter() !void {
         try std.testing.expect(!overview.root.input.layer.settingsOpen());
         try std.testing.expect(try rig.press("\r") == null);
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqualStrings(id, Seen.now.creation.model.?.slice());
-        try std.testing.expectEqualStrings(provider, Seen.now.creation.provider.?.slice());
+        try std.testing.expectEqualStrings(id, overview.app_session.?.frontend.?.draftCreation().?.route.model.slice());
+        try std.testing.expect(overview.app_session.?.frontend.?.draftCreation().?.route.connection.eql(@import("connection.zig").Name.parse(provider).?));
     };
 }
 
@@ -7941,9 +7837,8 @@ test "Sign-in completion applies the core default and restores only a visible fo
         }
         try std.testing.expectEqualStrings("openai", overview.state.default.?.provider.slice());
         try std.testing.expectEqualStrings(activation.binding.model.slice(), overview.state.default.?.model.slice());
-        const next_creation = overview.creationSnapshot(overview.state.default);
-        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), (try next_creation.settings).effort);
-        try std.testing.expect((try overview.creationInput(&next_creation)).model.present);
+        const next_creation = try preferences.load(overview.options.home);
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), next_creation.reasoning_effort);
         try std.testing.expect(overview.state.login_at != null);
         try std.testing.expect(!overview.root.input.layer.signInOpen() and !overview.root.input.layer.settingsOpen());
         const expected = if (session_open) session.widget() else (overview.root.session orelse overview.widget());
@@ -8053,6 +7948,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
             }
             for (overview.retired.items) |retired_session| overview.disposeSession(retired_session.left);
             overview.retired.deinit(std.testing.allocator);
+            overview.retired = .empty;
         }
         if (retained) {
             overview.hooks.scratch = Nav.scratch;
@@ -8114,8 +8010,6 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
             try std.testing.expectEqualDeep(selected, rig.overview.state.cursor.selected);
             try std.testing.expectEqual(count, rig.overview.state.order.items.len);
             try std.testing.expectEqual(jobs, rig.overview.job_count);
-            try std.testing.expect(!rig.overview.state.creating());
-            try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
@@ -8125,65 +8019,6 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
         try std.testing.expectEqualStrings(try before.text(), try after.text());
         try std.testing.expect(after.cursor() == null);
         try std.testing.expect(std.mem.indexOf(u8, try after.text(), "What shall we work on?") == null);
-    }
-}
-
-fn checkCreationDeduplication() !void {
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |click_first| {
-        const rig = try openListed();
-        defer rig.close();
-        if (click_first) {
-            try std.testing.expect(try rig.clickNewSession(width, 24) == null);
-        } else {
-            try std.testing.expect(try rig.press("\x1b[H\r") == null);
-        }
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
-        try std.testing.expect(try rig.press("\r\r") == null);
-        try std.testing.expect(try rig.clickNewSession(width, 24) == null);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
-        try rig.overview.dispatch(.all);
-        try rig.answered();
-        try std.testing.expect(try rig.press("\r") == null);
-        try std.testing.expect(try rig.clickNewSession(width, 24) == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-        try std.testing.expect(try rig.next(try rig.overview.complete()) == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
-        try std.testing.expectEqualStrings("n3w5es", &Seen.now.conversed);
-        try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-    };
-}
-
-fn checkCreationRecovery() !void {
-    const CreationAnswer = struct {
-        var uncertain: bool = false;
-        fn create(_: *Self, _: client.Requests, _: configure_input.ConfigureInput, reply: *Reply) !void {
-            Seen.now.creates += 1;
-            reply.* = if (uncertain) .unconfirmed("create-lost") else .refused("model_required");
-        }
-    };
-    for ([_]bool{ false, true }) |uncertain| {
-        CreationAnswer.uncertain = uncertain;
-        var ops = fake_operations;
-        ops.create = CreationAnswer.create;
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
-        defer rig.close();
-        try std.testing.expect(try rig.press("\r") == null);
-        if (!uncertain) _ = try rig.overview.event(.leave);
-        try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
-        if (uncertain) {
-            try std.testing.expect(try rig.press("\r\r") == null);
-            try std.testing.expect(try rig.clickNewSession(80, 24) == null);
-            try std.testing.expect(try rig.settle() == null);
-            try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-        }
-        var guidance: [1024]u8 = undefined;
-        const text = try finishedGuidance(rig, &guidance);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (uncertain) "rui request recover create-lost" else "model_required") != null);
     }
 }
 
@@ -8220,6 +8055,7 @@ fn checkAcceptedEmptyCreation() !void {
             }
             for (overview.retired.items) |retired| overview.disposeSession(retired.left);
             overview.retired.deinit(std.testing.allocator);
+            overview.retired = .empty;
         }
         Seen.now.listed = listed_references.len;
         try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
@@ -8227,21 +8063,16 @@ fn checkAcceptedEmptyCreation() !void {
         _ = try rig.press("\x1b[F\x1b[A");
         try std.testing.expect(try rig.clickNewSession(width, 11) == null);
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-        try std.testing.expectEqualStrings("n3w5es", &overview.opened);
-        try std.testing.expectEqualStrings("n3w5es", &overview.app_session.?.session);
+        try std.testing.expect(overview.state.conversing == null);
         const frontend = overview.app_session.?.frontend.?;
         try std.testing.expect(overview.root.session.?.eql(frontend.widget()));
         try std.testing.expectEqualStrings("", frontend.input.composition().bytes);
         try std.testing.expect(frontend.submission.intent == null);
-        try std.testing.expectEqualStrings("/work", Seen.now.creation.workspace.slice());
-        try std.testing.expectEqualStrings("codex", Seen.now.creation.provider.?.slice());
-        try std.testing.expectEqualStrings("gpt-6-luna", Seen.now.creation.model.?.slice());
-        try std.testing.expectEqual(@as(?protocol.PermissionMode, .ask), Seen.now.creation.saved_permission);
-        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), Seen.now.creation.saved_effort);
-        try std.testing.expect(Seen.now.creation.tools == null);
-        try std.testing.expect(Seen.now.creation.loaded_tools == null);
-        try std.testing.expect(Seen.now.creation.label == null);
+        try std.testing.expectEqualStrings("/work", frontend.draftCreation().?.workspace.slice());
+        try std.testing.expectEqualStrings("codex", frontend.draftCreation().?.route.connection.slice());
+        try std.testing.expectEqualStrings("gpt-6-luna", frontend.draftCreation().?.route.model.slice());
+        try std.testing.expectEqual(@as(?protocol.PermissionMode, .ask), frontend.draftCreation().?.preferences.permission_mode);
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), frontend.draftCreation().?.preferences.reasoning_effort);
         try std.testing.expect(frontend.reader.thread == null);
         const focused = rig.last_focus orelse return error.ExpectedChatFocus;
         try std.testing.expect(focused.eql(frontend.app_input.composer.widget()));
@@ -8297,24 +8128,22 @@ fn checkCreationSnapshotAtActivation() !void {
         defer rig.close();
         _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .high }, .permission_mode = .{ .set = .bypass } }, &.initFill(.configured));
         if (click) try std.testing.expect(try rig.clickNewSession(width, 24) == null) else try std.testing.expect(try rig.press("\r") == null);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
         _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .xhigh }, .permission_mode = .{ .set = .ask } }, &.initFill(.configured));
         try std.testing.expect(try rig.press("\r") == null);
-        try std.testing.expect(try rig.clickNewSession(width, 24) == null);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
+        if (width >= Root.split_at) try std.testing.expect(try rig.clickNewSession(width, 24) == null);
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-        try std.testing.expectEqualStrings("gpt-6-luna", Seen.now.creation.model.?.slice());
-        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), Seen.now.creation.saved_effort);
-        try std.testing.expectEqual(@as(?protocol.PermissionMode, .bypass), Seen.now.creation.saved_permission);
-        try std.testing.expectEqualStrings("n3w5es", &Seen.now.conversed);
+        const frontend = rig.overview.app_session.?.frontend.?;
+        try std.testing.expectEqualStrings("gpt-6-luna", frontend.draftCreation().?.route.model.slice());
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), frontend.draftCreation().?.preferences.reasoning_effort);
+        try std.testing.expectEqual(@as(?protocol.PermissionMode, .bypass), frontend.draftCreation().?.preferences.permission_mode);
+        try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
         const after = try preferences.load(home);
         try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .xhigh), after.reasoning_effort);
         try std.testing.expectEqual(@as(?protocol.PermissionMode, .ask), after.permission_mode);
     };
 }
 
-test "new and clear retire the old chat through the real lender and open empty Configure creations" {
+test "new and clear retire the old chat through the lender and open a prospective composer" {
     const Files = struct {
         var dir: std.Io.Dir = undefined;
         var count: u8 = 0;
@@ -8346,6 +8175,7 @@ test "new and clear retire the old chat through the real lender and open empty C
             }
             for (overview.retired.items) |retired| overview.disposeSession(retired.left);
             overview.retired.deinit(std.testing.allocator);
+            overview.retired = .empty;
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
@@ -8356,9 +8186,8 @@ test "new and clear retire the old chat through the real lender and open empty C
         try app_events.send(&ctx, keys, overview.root.widget(), frontend.widget());
         try std.testing.expect(!ctx.quit);
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqualStrings("n3w5es", &overview.opened);
-        try std.testing.expectEqualStrings("n3w5es", overview.app_session.?.frontend.?.session);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
+        try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
+        try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
         try std.testing.expect(overview.app_session.?.frontend.?.submission.intent == null);
     }
 }
@@ -8408,7 +8237,6 @@ const EmptySessionOwner = struct {
 
     fn mount(self: *EmptySessionOwner, restoration: ?*const handoff.Payload) !void {
         var ops = fake_operations;
-        ops.create = configureEmpty;
         ops.list = list;
         ops.first_line = firstMessageLine;
         ops.open = openSession;
@@ -8444,16 +8272,16 @@ const EmptySessionOwner = struct {
         return scratch_dir.createFile(init.io, try std.fmt.bufPrint(&buffer, "chat-scratch-{d}", .{scratch_count}), .{ .read = true });
     }
 
-    fn configureEmpty(overview: *Self, requests: client.Requests, settings: configure_input.ConfigureInput, reply: *Reply) !void {
-        try fake_operations.create(overview, requests, settings, reply);
+    fn seedHistoricalEmpty() !view.Reference {
         try std.testing.expect(count < rows.len);
         const row = &rows[count];
         row.* = .{ .created_at = test_now_s, .revision = 1, .work = .{ .state = .{ .idle = .{ .since = test_now_s } } } };
-        try row.reference.set(&references[count]);
-        try row.workspace.set(settings.workspace.value);
-        try row.model.set(settings.model.value);
-        reply.session = references[count];
+        const reference = references[count];
+        try row.reference.set(&reference);
+        try row.workspace.set("/work");
+        try row.model.set("gpt-6-luna");
         count += 1;
+        return reference;
     }
 
     fn list(_: *Self, _: client.Requests, _: protocol_reply.SessionListCursor, _: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
@@ -8479,7 +8307,7 @@ const EmptySessionOwner = struct {
         unreachable;
     }
 
-    fn configure(_: std.process.Init, _: client.ReadContext, _: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
+    fn configure(_: std.process.Init, _: client.ReadContext, _: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
         const edit = attempt.edit;
         const row = canonical(reference);
         switch (edit) {
@@ -8494,7 +8322,7 @@ const EmptySessionOwner = struct {
         }
         row.revision += 1;
         configurations += 1;
-        return .accepted;
+        return .{ .outcome = .{ .accepted = null } };
     }
 
     fn frontend(self: *EmptySessionOwner) *SessionFrontend {
@@ -8534,6 +8362,7 @@ const EmptySessionOwner = struct {
         try std.testing.expect(chat.reader.thread == null);
         const session = &chat.inspection.sessions[if (chat.inspection.status) |shown| ~shown else 0];
         @import("status_page.zig").sample(session);
+        session.revision = row.revision;
         try session.session.set(row.reference.slice());
         try session.label.set("");
         try session.workspace.set(row.workspace.slice());
@@ -8579,10 +8408,11 @@ const EmptySessionOwner = struct {
         try std.testing.expect(try self.rig.settle() == null);
     }
 
-    fn openNew(self: *EmptySessionOwner) !view.Reference {
-        try std.testing.expect(try self.rig.press("\x1b[H\r") == null);
+    fn resumeHistoricalEmpty(self: *EmptySessionOwner) !view.Reference {
+        const reference = try seedHistoricalEmpty();
+        const next = try self.rig.overview.event(.{ .open = reference });
+        try std.testing.expect(try self.rig.next(next) == null);
         try std.testing.expect(try self.rig.settle() == null);
-        const reference = self.rig.overview.app_session.?.session;
         try std.testing.expect(canonical(&reference).first_message == null);
         try self.readCurrent();
         try self.refresh();
@@ -8686,16 +8516,129 @@ const EmptySessionOwner = struct {
     }
 };
 
+test "accepted chat preference failures reach the terminal on completion and departure" {
+    const wire = @import("testing/fake_host.zig");
+    const replies = @import("command_reply.zig");
+    const Case = struct {
+        kind: enum { first_message, configure },
+        departing: bool,
+        read_failure: bool,
+
+        pub fn answer(_: *@This(), fd: std.posix.fd_t) !void {
+            var request_buffer: [8192]u8 = undefined;
+            const request = try wire.readRequest(fd, &request_buffer) orelse return;
+            if (!request.is("/v1/message")) return error.UnexpectedRequest;
+            const message = EmptySessionOwner.message;
+            const config: replies.CreationConfiguration = .{
+                .connection = view.pn(.codex),
+                .model = try .from("gpt-6-luna"),
+                .workspace = try .from("/work"),
+                .tools = .{},
+                .loaded_tools = .{},
+                .reasoning_effort = .low,
+                .permission_mode = .ask,
+                .compaction_trigger = null,
+            };
+            var body: protocol.ResponseBuffer = .{};
+            try body.render(@import("host_reply.zig").renderMessageReply, .{ "", replies.MessageReply{ .accepted = .{
+                .replayed = false,
+                .admission_id = 37,
+                .content = .{ .text = .{ .length = message.len, .digest = protocol.contentDigest(message) } },
+                .session = try .from("k7m2qx"),
+                .configuration = &config,
+            } } });
+            wire.respond(fd, "200 OK", "application/json", "", body.slice());
+        }
+
+        fn configured(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
+            _ = try EmptySessionOwner.configure(init, read, store, reference, attempt);
+            return .{ .outcome = .{ .accepted = .{ .store = try .from(store), .choice = .{
+                .connection = view.pn(.codex),
+                .model = try .from(attempt.edit.model),
+                .effort = .low,
+            } } } };
+        }
+
+        pub fn run(case: *@This(), _: *@This(), _: std.Io.Dir, store: []const u8) !void {
+            const fixture = try EmptySessionOwner.create();
+            defer fixture.destroy();
+            const rig = fixture.rig;
+            const overview = rig.overview;
+            overview.options.store = store;
+            try overview.state.host.?.served.insert(view.pn(.codex));
+            overview.hooks.configure = configured;
+            switch (case.kind) {
+                .first_message => try std.testing.expect(try rig.press("\r") == null),
+                .configure => {
+                    _ = try fixture.resumeHistoricalEmpty();
+                    try std.testing.expect(try rig.press("\t\r") == null);
+                    try std.testing.expect(try rig.press("gpt-5.5") == null);
+                },
+            }
+            const frontend = fixture.frontend();
+            const fault = if (case.read_failure) ".config/rui/preferences" else ".config/rui/.preferences.lock";
+            const file = try fixture.tmp.dir.openFile(std.testing.io, fault, .{});
+            defer file.close(std.testing.io);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.fchmod(file.handle, 0o644));
+            defer std.debug.assert(std.c.fchmod(file.handle, 0o600) == 0);
+            switch (case.kind) {
+                .first_message => {
+                    try std.testing.expect(try rig.press(EmptySessionOwner.message ++ "\r") == null);
+                    try std.testing.expect(frontend.submission.task.thread != null);
+                    try EmptySessionOwner.wait(&frontend.submission.task);
+                },
+                .configure => {
+                    try std.testing.expect(try rig.press("\r") == null);
+                    frontend.poll_at = std.math.maxInt(i96);
+                    try fixture.tick();
+                    try EmptySessionOwner.wait(&frontend.reader);
+                },
+            }
+            const expected = if (case.read_failure) "read New chat preferences" else "remember them for New chat";
+            if (case.departing) {
+                _ = try overview.event(.leave);
+                const result = frontend.settleDeparture(.detached, {});
+                try std.testing.expectEqual(SessionFrontend.Outcome.detached, try result.end);
+                try std.testing.expect(!frontend.isDraft());
+                var bytes: [1024]u8 = undefined;
+                var departure = std.Io.Writer.fixed(&bytes);
+                overview.departureText(&departure);
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, departure.buffered(), expected));
+            } else {
+                switch (case.kind) {
+                    .first_message => try fixture.tick(),
+                    .configure => {
+                        try fixture.joinRead();
+                        try std.testing.expect(std.mem.indexOf(u8, view.footerNotice(&overview.state).?.words, expected) != null);
+                        try fixture.readCurrent();
+                    },
+                }
+                var shown = try rig.shown(140, 40);
+                defer shown.deinit();
+                const frame = try shown.text();
+                errdefer std.debug.print("{s}\n", .{frame});
+                try std.testing.expect(std.mem.indexOf(u8, frame, expected) != null);
+            }
+            try std.testing.expect(!frontend.isDraft());
+        }
+    };
+    for (std.enums.values(@FieldType(Case, "kind"))) |kind| for ([_]bool{ true, false }) |departing| for ([_]bool{ false, true }) |read_failure| {
+        errdefer std.debug.print("confirmation {t}, departing={}, read_failure={}\n", .{ kind, departing, read_failure });
+        var case: Case = .{ .kind = kind, .departing = departing, .read_failure = read_failure };
+        try wire.withHost(&case, &case);
+    };
+}
+
 test "Overview reader wake settles only the open Session and preserves sidebar focus" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
-    _ = try fixture.openNew();
+    _ = try fixture.resumeHistoricalEmpty();
     const overview = fixture.rig.overview;
     const old = fixture.frontend();
     try old.reader.start(std.testing.io, &old.job, EmptySessionOwner.answer);
     try EmptySessionOwner.wait(&old.reader);
     try fixture.leave();
-    _ = try fixture.openNew();
+    _ = try fixture.resumeHistoricalEmpty();
 
     const current = fixture.frontend();
     var ctx = fixture.rig.context();
@@ -8735,7 +8678,7 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
     for ([_]u16{ 100, 140 }) |width| for ([_]bool{ false, true }) |pointer| for (std.enums.values(Held)) |held| {
         const fixture = try EmptySessionOwner.create();
         defer fixture.destroy();
-        const first = try fixture.openNew();
+        const first = try fixture.resumeHistoricalEmpty();
         const overview = fixture.rig.overview;
         const frontend = fixture.frontend();
         _ = frontend.input.append("Retained draft");
@@ -8757,11 +8700,10 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
             try std.testing.expect(try fixture.rig.press("\x1b[H\r") == null);
         }
         if (held == .safe) {
-            try std.testing.expect(overview.app_session == null);
+            try std.testing.expect(fixture.frontend().isDraft());
             try std.testing.expect(try fixture.rig.settle() == null);
             try std.testing.expect(!overview.root.input.listFocused());
-            try std.testing.expectEqual(@as(usize, 2), Seen.now.creates);
-            try std.testing.expect(!std.mem.eql(u8, &first, fixture.frontend().session));
+            try std.testing.expect(fixture.frontend().isDraft());
             try std.testing.expectEqualStrings("", fixture.frontend().input.composition().bytes);
             const draft = overview.session_drafts.take(std.testing.allocator, &first).?;
             defer draft.deinit(std.testing.allocator);
@@ -8769,8 +8711,6 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
         } else {
             try std.testing.expect(!overview.root.input.listFocused());
             try std.testing.expectEqualStrings(&first, fixture.frontend().session);
-            try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-            try std.testing.expect(!overview.state.creating());
             var shown = try fixture.rig.shown(width, 30);
             defer shown.deinit();
             try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Esc returns") != null);
@@ -8785,10 +8725,10 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
     };
 }
 
-test "empty New Session owner opens blank then hides on leave without deleting its canonical row" {
+test "historical empty Session opens blank then hides on leave without deleting its canonical row" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
-    const reference = try fixture.openNew();
+    const reference = try fixture.resumeHistoricalEmpty();
     try fixture.expectVisible(&.{reference});
     const empty = EmptySessionOwner.canonical(&reference);
     empty.label = .{};
@@ -8809,11 +8749,25 @@ test "empty New Session owner opens blank then hides on leave without deleting i
     }
 }
 
-test "empty New Session owner saves a real model choice then still hides on leave" {
+test "historical empty Session saves a real model choice then still hides on leave" {
+    const Host = struct {
+        fn configure(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
+            _ = try EmptySessionOwner.configure(init, read, store, reference, attempt);
+            return .{ .outcome = .{ .accepted = .{
+                .store = try .from(store),
+                .choice = .{ .connection = view.pn(.codex), .model = EmptySessionOwner.canonical(reference).model, .effort = .high },
+            } } };
+        }
+    };
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
-    const reference = try fixture.openNew();
+    fixture.rig.overview.hooks.configure = Host.configure;
+    const reference = try fixture.resumeHistoricalEmpty();
     try fixture.chooseModel();
+    const saved = try preferences.load(fixture.home());
+    const remembered = saved.lastChat(fixture.home()) orelse return error.ExpectedRememberedChoice;
+    try std.testing.expectEqualStrings("gpt-5.5", remembered.model.slice());
+    try std.testing.expectEqualStrings("codex", remembered.connection.slice());
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.configurations);
     try std.testing.expect(EmptySessionOwner.canonical(&reference).first_message == null);
     try fixture.leave();
@@ -8823,10 +8777,10 @@ test "empty New Session owner saves a real model choice then still hides on leav
     try std.testing.expectEqualStrings("gpt-5.5", EmptySessionOwner.canonical(&reference).model.slice());
 }
 
-test "empty New Session owner saves a real effort choice without renaming its selected sidebar entry" {
+test "historical empty Session saves a real effort choice without renaming its selected sidebar entry" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
-    const reference = try fixture.openNew();
+    const reference = try fixture.resumeHistoricalEmpty();
     try fixture.chooseEffort();
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.configurations);
     try std.testing.expect(EmptySessionOwner.canonical(&reference).first_message == null);
@@ -8836,10 +8790,10 @@ test "empty New Session owner saves a real effort choice without renaming its se
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.count);
 }
 
-test "empty New Session owner promotes the same row only after a canonical first Message admission" {
+test "historical empty Session promotes the same row only after a canonical first Message admission" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
-    const reference = try fixture.openNew();
+    const reference = try fixture.resumeHistoricalEmpty();
     try std.testing.expect(try fixture.rig.press(EmptySessionOwner.message ++ "\r") == null);
     const chat = fixture.frontend();
     try std.testing.expect(chat.submission.intent != null);
@@ -8884,13 +8838,13 @@ test "empty New Session owner promotes the same row only after a canonical first
     }
 }
 
-test "empty New Session owner keeps two distinct configured rows but neither abandoned row in overview" {
+test "historical empty Session keeps two distinct configured rows but neither abandoned row in overview" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
-    const first = try fixture.openNew();
+    const first = try fixture.resumeHistoricalEmpty();
     try fixture.leave();
     try fixture.expectVisible(&.{});
-    const second = try fixture.openNew();
+    const second = try fixture.resumeHistoricalEmpty();
     try std.testing.expect(!std.mem.eql(u8, &first, &second));
     try fixture.expectVisible(&.{second});
     try fixture.leave();
@@ -8898,15 +8852,14 @@ test "empty New Session owner keeps two distinct configured rows but neither aba
     try fixture.expectVisible(&.{});
     try std.testing.expectEqual(@as(usize, 2), EmptySessionOwner.count);
     try std.testing.expectEqual(@as(usize, 2), fixture.rig.overview.state.rows.items.len);
-    try std.testing.expectEqual(@as(usize, 2), Seen.now.creates);
     try std.testing.expect(EmptySessionOwner.canonical(&first).first_message == null);
     try std.testing.expect(EmptySessionOwner.canonical(&second).first_message == null);
 }
 
-test "empty New Session owner upgrade handoff preserves model draft and caret then hides on leave" {
+test "historical empty Session upgrade handoff preserves model draft and caret then hides on leave" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
-    const reference = try fixture.openNew();
+    const reference = try fixture.resumeHistoricalEmpty();
     try fixture.chooseModel();
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
@@ -8938,10 +8891,98 @@ test "empty New Session owner upgrade handoff preserves model draft and caret th
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.count);
 }
 
+test "a prospective composer resumes after its Overview rereads the listing on upgrade completion" {
+    const version: upgrade_status.Version = .{ .schema = 61, .patch = 1 };
+    const runs = [_]upgrade_status.Run{
+        .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } },
+        .{ .ended = .{ .how = .{ .up_to_date = version }, .outcome = .unchanged } },
+        .{ .ended = .{ .how = .{ .upgraded = .{ .version = version, .restarted = true } }, .outcome = .compatible } },
+    };
+    for (runs) |ended| {
+        var stage: []const u8 = "open and edit";
+        errdefer std.debug.print("upgrade ended: {t}; stage {s}\n", .{ ended.ended.how, stage });
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        try overview.state.host.?.served.insert(view.pn(.codex));
+        try std.testing.expect(try rig.press("\rUnsent café\x1b[D\x1b[D") == null);
+        const chat = fixture.frontend();
+        const backend = chat.app_info.backend;
+        const choose = backend.choose_draft.?;
+        try choose(backend.context, .{ .effort = .high });
+        const cursor = chat.input.composition().cursor;
+        const creation = chat.draftCreation().?;
+        stage = "quiesce";
+        try overview.startUpgrade();
+        try fixture.tick();
+        try std.testing.expect(chat.reader.thread == null);
+        stage = "end and check hold";
+        _ = try overview.event(.{ .upgrade = ended });
+        try std.testing.expect(overview.state.holdsHost());
+        try std.testing.expectError(error.Busy, choose(backend.context, .{ .effort = .medium }));
+        try std.testing.expect(try rig.press("\r") == null);
+        try std.testing.expect(chat.submission.intent == null);
+        try fixture.tick();
+        try std.testing.expect(chat.reader.thread == null);
+        stage = "refresh listing";
+        _ = try view.testWalk(&overview.state);
+        const delta: view.Delta = if (overview.state.walk.phase.walking.since) .changed else .full;
+        _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{
+            .delta = delta,
+            .since = .{ .instance = overview.state.read_instance.?, .generation = EmptySessionOwner.generation + 1 },
+        } } } });
+        try std.testing.expectEqual(session_upgrade.After.open, overview.state.upgrade.after);
+        stage = "check retained draft";
+        try std.testing.expectEqualStrings("Unsent café", chat.input.composition().bytes);
+        try std.testing.expectEqual(cursor, chat.input.composition().cursor);
+        const resumed = chat.draftCreation().?;
+        try std.testing.expectEqualStrings(creation.route.connection.slice(), resumed.route.connection.slice());
+        try std.testing.expectEqualStrings(creation.route.model.slice(), resumed.route.model.slice());
+        try std.testing.expectEqual(creation.route.effort, resumed.route.effort);
+        try std.testing.expectEqualStrings(creation.workspace.slice(), resumed.workspace.slice());
+        try std.testing.expectEqual(creation.preferences, resumed.preferences);
+        try std.testing.expectEqual(creation.defaults_revision, resumed.defaults_revision);
+        try overview.state.host.?.served.insert(view.pn(.codex));
+        stage = "edit again";
+        try choose(backend.context, .{ .effort = .medium });
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .medium), chat.draftCreation().?.route.effort);
+        try std.testing.expect(chat.reader.thread == null and chat.session.len == 0);
+    }
+}
+
+test "a prospective composer survives upgrade handoff without a Session ID" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    try std.testing.expect(try fixture.rig.press("\r") == null);
+    try std.testing.expect(fixture.frontend().isDraft());
+    try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
+    const cursor = fixture.frontend().input.composition().cursor;
+    const overview = fixture.rig.overview;
+    overview.relaunch_build = try std.testing.allocator.dupe(u8, "/published/build");
+    const request = try overview.makeRelaunch(overview.app_session);
+    defer request.deinit(std.testing.allocator);
+    var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.open == null and parsed.value.drafts.len == 0);
+    try std.testing.expect(parsed.value.prospect.?.active);
+    fixture.closeRig();
+    try fixture.mount(&parsed.value);
+    var ctx = fixture.rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try fixture.rig.overview.root.widget().handleEvent(&ctx, .init);
+    try std.testing.expect(fixture.frontend().isDraft());
+    try std.testing.expectEqualStrings("gpt-6-luna", fixture.frontend().draftCreation().?.route.model.slice());
+    try std.testing.expectEqualStrings("Unsent café", fixture.frontend().input.composition().bytes);
+    try std.testing.expectEqual(cursor, fixture.frontend().input.composition().cursor);
+    try std.testing.expectEqual(@as(usize, 0), EmptySessionOwner.count);
+}
+
 fn sui4CapturedPaste() !void {
     const rig = try openOverview();
     defer rig.close();
     const overview = rig.overview;
+    overview.state.default = view.Default.of("codex", "gpt-6-luna");
     const text = "Keep this notice";
     overview.state.notice = .{ .colour = .normal, .len = text.len };
     @memcpy(overview.state.notice.?.bytes[0..text.len], text);
@@ -8967,16 +9008,14 @@ fn sui4CapturedPaste() !void {
     overview.root.input.layer = .settings;
     overview.root.input.pasting = true;
     try appKey(overview, &ctx, enter, .{ .under = .main, .pasted = false });
-    try std.testing.expect(overview.state.creating());
+    try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
     try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expect(overview.root.input.layer.settingsOpen());
+    try std.testing.expect(!overview.root.input.layer.settingsOpen());
 
-    overview.root.input.layer = .main;
     try appKey(overview, &ctx, exit, .{ .under = .settings, .pasted = false });
     try std.testing.expect(ctx.quit);
-    try std.testing.expect(overview.state.creating());
+    try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
     try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
 }
 
 test "typed model and footer picker configure the same Session owner and show Current in the footer" {
@@ -8988,7 +9027,7 @@ test "typed model and footer picker configure the same Session owner and show Cu
     for ([_][]const u8{ "/model\r", "\t\r" }) |gesture| {
         const fixture = try EmptySessionOwner.create();
         defer fixture.destroy();
-        const reference = try fixture.openNew();
+        const reference = try fixture.resumeHistoricalEmpty();
         fixture.frontend().skill_read = Skills.read;
         try fixture.chooseModelFrom(gesture);
         try std.testing.expect(try fixture.rig.press("x\x7f") == null);
@@ -9008,21 +9047,19 @@ test "typed model and footer picker configure the same Session owner and show Cu
 // Upstream #1396 drops unknown terminal sequences rather than synthesizing an
 // invalid-key event. Overview has no draft to recover: those bytes authorize
 // nothing, and the next ordinary New Session still opens the real blank chat.
-test "unknown terminal sequences leave noinput overview available to create an empty Session" {
+test "unknown terminal sequences leave Overview available to open a prospective draft" {
     for ([_][]const u8{ "\x1b[1114112u", "\x1b[27;3;1114112~" }) |sequence| {
         const fixture = try EmptySessionOwner.create();
         defer fixture.destroy();
         var bytes: [64]u8 = undefined;
         try std.testing.expect(try fixture.rig.press(try std.fmt.bufPrint(&bytes, "one{s}two", .{sequence})) == null);
-        try std.testing.expect(!fixture.rig.overview.state.creating());
         try std.testing.expectEqual(@as(usize, 0), fixture.rig.overview.state.request_count);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
         try std.testing.expect(fixture.rig.overview.state.notice == null);
-        const reference = try fixture.openNew();
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
+        try std.testing.expect(try fixture.rig.press("\r") == null);
+        try std.testing.expect(fixture.frontend().isDraft());
         try std.testing.expectEqualStrings("", fixture.frontend().input.composition().bytes);
         try std.testing.expect(fixture.frontend().submission.intent == null);
-        try std.testing.expect(EmptySessionOwner.canonical(&reference).first_message == null);
+        try std.testing.expectEqual(@as(usize, 0), EmptySessionOwner.count);
         try fixture.leave();
         try fixture.expectVisible(&.{});
     }
@@ -9047,10 +9084,7 @@ test "App list selection consumes the core projection through arrivals covered S
     const overview = rig.overview;
     try Check.draw(rig);
 
-    try std.testing.expect(try rig.press("\x1b[H\r") == null);
-    try std.testing.expect(try rig.settle() == null);
-    const first = overview.app_session.?.session;
-    // The creation's answer asks for the roster at once, so the new Session has already arrived.
+    const first = try fixture.resumeHistoricalEmpty();
     try std.testing.expect(view.Lines.named(&overview.state) != null);
     try Check.draw(rig);
     try fixture.readCurrent();
@@ -9060,7 +9094,7 @@ test "App list selection consumes the core projection through arrivals covered S
     try fixture.leave();
     try Check.draw(rig);
 
-    const second = try fixture.openNew();
+    const second = try fixture.resumeHistoricalEmpty();
     for (EmptySessionOwner.rows[0..EmptySessionOwner.count]) |*row| {
         row.first_message = .{ .position = 1, .admission = 37, .admitted_at = test_now_s, .sender = null, .content = .{ .text = .{ .length = EmptySessionOwner.message.len, .digest = protocol.contentDigest(EmptySessionOwner.message) } } };
         row.end = 1;
@@ -9094,117 +9128,6 @@ test "App list selection consumes the core projection through arrivals covered S
     try fixture.leave();
     try std.testing.expect(overview.state.conversing == null);
     try Check.draw(rig);
-}
-
-fn checkCreationSnapshot() !void {
-    const Load = struct {
-        var calls: usize = 0;
-        var fail: bool = false;
-        var values: preferences.Values = .{ .reasoning_effort = .high, .permission_mode = .bypass };
-        fn read(home: []const u8) !preferences.Values {
-            calls += 1;
-            try std.testing.expectEqualStrings("/snapshot-home", home);
-            if (fail) return error.CreationPreferencesUnavailable;
-            return values;
-        }
-    };
-    Load.calls = 0;
-    Load.fail = false;
-    Load.values = .{ .reasoning_effort = .high, .permission_mode = .bypass };
-    const binding = view.Default.of("codex", "gpt-6-luna").?;
-    const captured = CreationSnapshot.read(binding, "/snapshot-home", Load.read);
-    try std.testing.expectEqual(@as(usize, 1), Load.calls);
-    Load.values = .{ .reasoning_effort = .low, .permission_mode = .ask };
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), (try captured.settings).effort);
-    try std.testing.expectEqual(@as(?protocol.PermissionMode, .bypass), (try captured.settings).permission);
-
-    const explicit = CreationSnapshot.read(binding, "/snapshot-home", Load.read);
-    try std.testing.expectEqual(@as(usize, 2), Load.calls);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), (try explicit.settings).effort);
-    try std.testing.expectEqual(@as(?protocol.PermissionMode, .ask), (try explicit.settings).permission);
-    const unbound = CreationSnapshot.read(null, "/snapshot-home", Load.read);
-    try std.testing.expectEqual(@as(usize, 3), Load.calls);
-    try std.testing.expect(unbound.binding == null);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), (try unbound.settings).effort);
-    try std.testing.expectEqual(@as(?protocol.PermissionMode, .ask), (try unbound.settings).permission);
-
-    const absent = CreationSnapshot.read(binding, "", Load.read);
-    try std.testing.expectEqual(@as(usize, 3), Load.calls);
-    try std.testing.expectEqual(CreationSettings{}, try absent.settings);
-    Load.fail = true;
-    const failed_snapshot = CreationSnapshot.read(binding, "/snapshot-home", Load.read);
-    try std.testing.expectEqual(@as(usize, 4), Load.calls);
-    try std.testing.expectError(error.CreationPreferencesUnavailable, failed_snapshot.settings);
-    const explicit_failed = CreationSnapshot.read(binding, "/snapshot-home", Load.read);
-    try std.testing.expectEqual(@as(usize, 5), Load.calls);
-    try std.testing.expectError(error.CreationPreferencesUnavailable, explicit_failed.settings);
-
-    const rig = try openOverview();
-    defer rig.close();
-    const input = try rig.overview.creationInput(&unbound);
-    try std.testing.expect(input.require_model);
-    try std.testing.expect(!input.provider.present and !input.model.present);
-    try std.testing.expectEqual(@as(?protocol.PermissionMode, .ask), input.preferences.permission_mode);
-    const defaults = try rig.overview.creationInput(&absent);
-    try std.testing.expect(!defaults.permission_mode.present);
-    try std.testing.expectError(error.CreationPreferencesUnavailable, rig.overview.creationInput(&failed_snapshot));
-    try std.testing.expectEqual(@as(usize, 5), Load.calls);
-}
-
-fn checkCreationPreferenceFailure() !void {
-    const File = struct {
-        fn write(dir: std.Io.Dir, bytes: []const u8) !void {
-            const file = try dir.createFile(std.testing.io, ".config/rui/preferences", .{ .permissions = .fromMode(0o600) });
-            defer file.close(std.testing.io);
-            try file.writePositionalAll(std.testing.io, bytes, 0);
-        }
-        const valid = "version=4\nstore=\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=high\npermission_mode=bypass\n";
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
-    try pin(home, "codex", "gpt-6-luna");
-    var cancellation: client.Cancellation = .{};
-    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
-    defer rig.close();
-    const overview = rig.overview;
-    try File.write(tmp.dir, "version=unreadable\n");
-    try std.testing.expect(try rig.next(try overview.event(.{ .open = "k7m2qx".* })) == null);
-    try std.testing.expect(try rig.press("unknown\x1b[1114112u") == null);
-    var ctx = rig.context();
-    defer ctx.cmds.deinit(std.testing.allocator);
-    const enter: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.enter } };
-    try appKey(overview, &ctx, enter, .{ .under = .settings, .pasted = false });
-    try appKey(overview, &ctx, enter, .{ .under = .main, .pasted = true });
-    for (overview.jobs[0..overview.job_count]) |job| try std.testing.expect(job != .create);
-    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-    try std.testing.expect(try rig.settle() == null);
-    const opened = Seen.now.conversations;
-
-    try std.testing.expect(try rig.press("\x1b[H\r") == null);
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expectError(error.UnsupportedPreferencesVersion, overview.jobs[0].create.settings);
-    try File.write(tmp.dir, File.valid);
-    try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expect(try rig.clickNewSession(140, 24) == null);
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expectError(error.UnsupportedPreferencesVersion, overview.jobs[0].create.settings);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
-    try std.testing.expectEqual(opened, Seen.now.conversations);
-    try std.testing.expect(!overview.state.creating());
-    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-    try std.testing.expect(std.mem.indexOf(u8, overview.state.notice.?.text(), "Not created") != null);
-    try std.testing.expect(std.mem.indexOf(u8, overview.state.notice.?.text(), "UnsupportedPreferencesVersion") != null);
-
-    try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), (try overview.jobs[0].create.settings).effort);
-    try std.testing.expectEqual(@as(?protocol.PermissionMode, .bypass), (try overview.jobs[0].create.settings).permission);
-    try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .high), Seen.now.creation.saved_effort);
-    try std.testing.expectEqual(@as(?protocol.PermissionMode, .bypass), Seen.now.creation.saved_permission);
 }
 
 fn sui4Pointer() !void {
@@ -9291,6 +9214,7 @@ test "App overview paste shapes after chat close cannot create or retain an edit
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |list_focused| for ([_][]const u8{ "", "\n", "text" }) |paste| {
         const rig = try openOverview();
         defer rig.close();
+        rig.overview.state.default = view.Default.of("codex", "gpt-6-luna");
         var events = rig.context();
         defer events.cmds.deinit(std.testing.allocator);
         try rig.overview.root.closeSession(&events);
@@ -9298,20 +9222,17 @@ test "App overview paste shapes after chat close cannot create or retain an edit
         rig.overview.root.input.area = if (list_focused) .list else .main;
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        const creates = Seen.now.creates;
         const opens = Seen.now.conversations;
         try std.testing.expect(try rig.press("\x1b[200~") == null);
         try std.testing.expect(try rig.press(paste) == null);
         try std.testing.expect(try rig.press("\x1b[201~") == null);
         try std.testing.expect(!rig.overview.root.input.pasting);
         try std.testing.expect(try rig.press("\x1b[DX") == null);
-        try std.testing.expectEqual(creates, Seen.now.creates);
         try std.testing.expectEqual(opens, Seen.now.conversations);
-        try std.testing.expect(!rig.overview.state.creating());
         try std.testing.expect(rig.overview.root.session == null);
         try std.testing.expect(try rig.press("\r") == null);
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(creates + 1, Seen.now.creates);
+        try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
     };
 }
 
@@ -9429,6 +9350,7 @@ test "Option session navigation switches immediately and restores each sessions 
             }
             for (overview.retired.items) |retired| overview.disposeSession(retired.left);
             overview.retired.deinit(std.testing.allocator);
+            overview.retired = .empty;
         }
         overview.root.size = .{ .width = width, .height = 30 };
         var ctx = rig.context();
@@ -9455,7 +9377,6 @@ test "Option session navigation switches immediately and restores each sessions 
             };
             try std.testing.expect(focused);
             try std.testing.expect(!ctx.quit);
-            try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
         }
     }
 }
@@ -9479,7 +9400,6 @@ test "Session pin worker retains captured target and settles organization withou
         try std.testing.expect(overview.state.find(request.reference).?.pin_order == null);
     }
     try std.testing.expectEqual(@as(usize, 2), Seen.now.pins);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
 }
 
@@ -9496,18 +9416,24 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
     for ([_]bool{ false, true }) |alt| {
         const fixture = try EmptySessionOwner.create();
         defer fixture.destroy();
-        const reference = try fixture.openNew();
+        const reference = try fixture.resumeHistoricalEmpty();
         try fixture.chooseModel();
         const rig = fixture.rig;
         const overview = rig.overview;
         const frontend = fixture.frontend();
+        if (rig.last_focus.?.eql(frontend.widget())) {
+            // The terminal delivers focus_in to the chat, which focuses its composer.
+            var ctx = rig.context();
+            defer ctx.cmds.deinit(ctx.alloc);
+            try frontend.widget().handleEvent(&ctx, .focus_in);
+            rig.noteFocus(&ctx);
+        }
         try std.testing.expect(try rig.press("Unsent café\x1b[D\x1b[D") == null);
         const cursor = frontend.input.composition().cursor;
         const composer = frontend.app_input.composer.widget();
         try std.testing.expect(rig.last_focus.?.eql(composer));
         const selection = overview.state.cursor.selected;
         const conversations = Seen.now.conversations;
-        const creations = Seen.now.creates;
         const Target = enum { settings, session };
         for ([_]Target{ .settings, .session }) |target| {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -9550,7 +9476,6 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
             try std.testing.expect(try rig.settle() == null);
             try std.testing.expect(rig.last_focus.?.eql(composer));
             try std.testing.expectEqual(conversations, Seen.now.conversations);
-            try std.testing.expectEqual(creations, Seen.now.creates);
             try std.testing.expectEqual(pins + @as(usize, @intFromBool(target == .session)), Seen.now.pins);
             if (target == .session) {
                 try std.testing.expectEqualStrings(&reference, &Seen.now.pin_session);
@@ -9587,7 +9512,6 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
         try std.testing.expect(overview.root.session == null);
         try std.testing.expect(!overview.root.input.layer.settingsOpen());
         try std.testing.expectEqual(@as(usize, 0), Seen.now.pins);
-        try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
         try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
         try std.testing.expect(!ctx.quit);
     }
@@ -9715,6 +9639,7 @@ test "wide launch draws late listing after presentation deadline without flashin
             }
             for (overview.retired.items) |retired| overview.disposeSession(retired.left);
             overview.retired.deinit(std.testing.allocator);
+            overview.retired = .empty;
         }
         _ = try overview.event(.{ .launch_start = .defaults });
         _ = try overview.event(.{ .presentation_start = 1000 });
@@ -9752,14 +9677,13 @@ test "wide launch draws late listing after presentation deadline without flashin
             try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") != null);
         }
         try std.testing.expect(try rig.next(try overview.event(.launch_poll)) == null);
-        try std.testing.expect(overview.state.launchPhase() == .creating);
+        try std.testing.expect(overview.state.launchPhase() == .done);
         {
             var pending = try rig.shown(140, 40);
             defer pending.deinit();
-            try std.testing.expectEqual(!fast, std.mem.indexOf(u8, try pending.text(), "Chats  Archived") != null);
+            try std.testing.expect(std.mem.indexOf(u8, try pending.text(), "Chats  Archived") != null);
         }
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
         const frontend = overview.app_session.?.frontend.?;
         try std.testing.expect(overview.root.session.?.eql(frontend.widget()));
         try std.testing.expect(overview.root.listVisible());
@@ -9811,7 +9735,6 @@ test "wide launch waits for listing and opens the newest empty Session without c
     try appEvent(rig.overview, &ctx, .tick);
     try std.testing.expectEqualStrings("b4n8wd", &Seen.now.conversed);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
     try rig.overview.appNext(&ctx, try rig.overview.event(.launch_poll));
     try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
 }
@@ -9848,7 +9771,6 @@ test "named launch waits for sign-in before choosing its binding" {
     _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
     _ = try rig.settle();
     try rig.overview.appNext(&ctx, try rig.overview.event(.launch_poll));
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
     try std.testing.expectEqual(.waiting, rig.overview.state.launchPhase());
     try std.testing.expect(rig.overview.state.hidesOverview());
     try std.testing.expectEqual(@as(?view.Default, null), rig.overview.state.default);
@@ -9859,9 +9781,9 @@ test "named launch waits for sign-in before choosing its binding" {
     try signedIn(rig.overview, &ctx, activation);
     try rig.overview.appNext(&ctx, try rig.overview.event(.launch_poll));
     _ = try rig.settle();
-    try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
-    try std.testing.expectEqualStrings("openai", Seen.now.creation.provider.?.slice());
-    try std.testing.expectEqualStrings("gpt-6-sol", Seen.now.creation.model.?.slice());
+    const frontend = rig.overview.app_session.?.frontend.?;
+    try std.testing.expectEqualStrings("openai", frontend.draftCreation().?.route.connection.slice());
+    try std.testing.expectEqualStrings("gpt-6-sol", frontend.draftCreation().?.route.model.slice());
 }
 
 test "narrow launch and later widening do not open a chat" {
@@ -9882,12 +9804,10 @@ test "narrow launch and later widening do not open a chat" {
     }
     try appEvent(rig.overview, &ctx, .tick);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
-    try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
-    try std.testing.expectEqual(false, rig.overview.state.creating());
     try std.testing.expectEqual(true, rig.overview.root.session == null);
 }
 
-test "wide launch creates a focused empty chat and Escape returns to overview" {
+test "wide launch opens a focused prospective composer and Escape returns to overview" {
     const Scratch = struct {
         var dir: std.Io.Dir = undefined;
         var files: u8 = 0;
@@ -9918,6 +9838,7 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
         }
         for (overview.retired.items) |retired| overview.disposeSession(retired.left);
         overview.retired.deinit(std.testing.allocator);
+        overview.retired = .empty;
     }
     var shown = try rig.shown(140, 40);
     defer shown.deinit();
@@ -9929,12 +9850,12 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
         ctx.cmds.deinit(std.testing.allocator);
     }
     try appEvent(overview, &ctx, .tick);
-    try std.testing.expect(overview.state.launchPhase() == .creating);
+    rig.noteFocus(&ctx);
+    try std.testing.expect(overview.state.launchPhase() == .done);
     var pending = try rig.shown(140, 40);
     defer pending.deinit();
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try pending.text(), "Chats  Archived"));
+    try std.testing.expect(std.mem.indexOf(u8, try pending.text(), "Chats  Archived") != null);
     _ = try rig.settle();
-    try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
     const frontend = overview.app_session.?.frontend.?;
     try std.testing.expect(overview.root.session.?.eql(frontend.widget()));
     try std.testing.expectEqual(true, rig.last_focus.?.eql(frontend.app_input.composer.widget()));
@@ -9967,40 +9888,6 @@ test "launch threshold follows split width and explicit resume never starts a ne
         defer shown.deinit();
         try std.testing.expectEqual(!is_resume and width >= Root.split_at, rig.overview.state.launchPhase() == .waiting);
     };
-}
-
-test "wide launch refused and unconfirmed creation restore the overview" {
-    const Creation = struct {
-        var uncertain = false;
-        fn create(_: *Self, _: client.Requests, _: configure_input.ConfigureInput, reply: *Reply) !void {
-            reply.* = if (uncertain) .unconfirmed("lost-create") else .refused("model_required");
-        }
-    };
-    for ([_]bool{ false, true }) |uncertain| {
-        Creation.uncertain = uncertain;
-        var ops = fake_operations;
-        ops.create = Creation.create;
-        var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
-        defer rig.close();
-        _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
-        var shown = try rig.shown(140, 40);
-        defer shown.deinit();
-        _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
-        _ = try rig.settle();
-        var ctx = rig.context();
-        defer ctx.cmds.deinit(std.testing.allocator);
-        try rig.overview.appNext(&ctx, try rig.overview.event(.launch_poll));
-        try std.testing.expect(rig.overview.state.creating());
-        _ = try rig.settle();
-        try std.testing.expectEqual(.done, rig.overview.state.launchPhase());
-        var refused = try rig.shown(140, 40);
-        defer refused.deinit();
-        const text = try refused.text();
-        try std.testing.expect(std.mem.indexOf(u8, text, "Chats  Archived") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (uncertain) "Creation unsure; details on exit" else "Not created") != null);
-        try std.testing.expectEqual(uncertain, rig.overview.state.creating());
-    }
 }
 
 test "wide launch shows stopped Host recovery and failed listing" {
@@ -10107,6 +9994,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
         }
         for (overview.retired.items) |retired| overview.disposeSession(retired.left);
         overview.retired.deinit(std.testing.allocator);
+        overview.retired = .empty;
     }
     Seen.now.listed = 4;
     _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -10166,36 +10054,9 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     }
 }
 
-fn checkCreationDisplayedBinding() !void {
-    const Load = struct {
-        fn read(_: []const u8) !preferences.Values {
-            return .{ .reasoning_effort = .max, .permission_mode = .ask };
-        }
-    };
-    const rig = try openOverview();
-    defer rig.close();
-    const binding = view.Default.of("codex", "gpt-5.5").?;
-    const snapshot = CreationSnapshot.read(binding, "/home", Load.read);
-    const input = try rig.overview.creationInput(&snapshot);
-    try std.testing.expectEqualStrings("codex", input.provider.value);
-    try std.testing.expectEqualStrings("gpt-5.5", input.model.value);
-    try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .max), input.preferences.reasoning_effort);
-    try std.testing.expectEqual(@as(?protocol.PermissionMode, .ask), input.preferences.permission_mode);
-    try std.testing.expect(!input.reasoning_effort.present and !input.permission_mode.present);
-}
-
-test "SUI-2 new_session_capture" {
-    try checkEmptyCreationBinding();
-    try checkCreationPermissionPreferences();
-    try checkCreationToolOmission();
-    try checkCreationEffortPreferences();
-    try checkCreationDeduplication();
-    try checkCreationRecovery();
+test "SUI-2 new_session_capture snapshots the selected model, workspace, permission and effort" {
     try checkAcceptedEmptyCreation();
     try checkCreationSnapshotAtActivation();
-    try checkCreationSnapshot();
-    try checkCreationPreferenceFailure();
-    try checkCreationDisplayedBinding();
 }
 
 test "SUI-4 Settings focus navigation and retained draft" {

@@ -6,6 +6,14 @@ pub const Draft = struct {
     snapshot: Input.Snapshot,
     image: ?Input.Image = null,
 
+    pub fn copy(gpa: std.mem.Allocator, snapshot: Input.Snapshot, image: ?Input.Image) !Draft {
+        const bytes = try gpa.dupe(u8, snapshot.bytes);
+        errdefer gpa.free(bytes);
+        var draft: Draft = .{ .snapshot = snapshot, .image = if (image) |value| try value.clone() else null };
+        draft.snapshot.bytes = bytes;
+        return draft;
+    }
+
     pub fn deinit(self: Draft, gpa: std.mem.Allocator) void {
         gpa.free(self.snapshot.bytes);
         if (self.image) |image| image.deinit();
@@ -55,12 +63,8 @@ pub const Drafts = struct {
             if (self.take(gpa, id)) |draft| draft.deinit(gpa);
             return;
         }
-        const copy = try gpa.dupe(u8, snapshot.bytes);
-        errdefer gpa.free(copy);
-        const image_copy = if (image) |value| try value.clone() else null;
-        errdefer if (image_copy) |value| value.deinit();
-        var draft: Draft = .{ .snapshot = snapshot, .image = image_copy };
-        draft.snapshot.bytes = copy;
+        const draft = try Draft.copy(gpa, snapshot, image);
+        errdefer draft.deinit(gpa);
         var next = &self.first;
         while (next.*) |node| : (next = &node.next) {
             if (std.mem.eql(u8, &node.id, id)) {

@@ -1432,12 +1432,9 @@ while True:
                 self.assertIsNotNone(self.helper["frame_row_failure"](state, "─" * 20 + "┼" + "─" * 20 + "\n" + " ○ 9xt4vy  now".ljust(20) + "│ chat"))
         for name in ("chat-empty", "start-model", "start-effort", "start-picked"):
             state = states[name]
-            steps = state["steps"]
-            typed_ready = steps.index({"wait": "What shall we work on?"})
-            self.assertEqual(steps[typed_ready + 1], {"wait": "○ New chat", "min_columns": 140})
+            self.assertIn({"wait": "What shall we work on?"}, state["steps"])
+            self.assertIn("○ New chat", state["absent"])
             self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
-            self.assertIsNone(self.helper["frame_row_failure"](
-                {"name": name, "absent_sidebar_regex": state["absent_sidebar_regex"]}, " ○ New chat  now │chat"))
         for name in ("empty-chat-left", "empty-chat-model-left", "empty-chat-two-left"):
             state = states[name]
             self.assertTrue(state["first_frame"])
@@ -1446,10 +1443,10 @@ while True:
             self.assertEqual(state["steps"][-1], {"gone": "What shall we work on?"})
         model = states["empty-chat-model-left"]["steps"]
         opened = model.index({"mouse": {"at": "gpt-6.1-sol", "do": "click"}})
-        typed = model.index({"text": "ter"})
+        typed = model.index({"text": "6.1-terra"})
         picked = model.index({"keys": ["Down", "Enter"]})
         self.assertEqual(model[opened + 1:typed], [{"wait": "Model"}])
-        self.assertEqual(model[typed + 1:picked], [{"wait": "ter\n"}, {"wait": "gpt-6.1-terra"}])
+        self.assertEqual(model[typed + 1:picked], [{"wait": "│ 6.1-terra "}, {"wait": "gpt-6.1-terra"}])
         self.assertNotIn({"wait": "Model           ter"}, model)
         self.assertNotIn({"mouse": {"at": "gpt-6.1-terra", "do": "click"}}, model)
         self.assertIn({"wait": "gpt-6.1-terra ·"}, model)

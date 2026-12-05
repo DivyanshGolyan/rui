@@ -1018,6 +1018,12 @@ export interface components {
                 presentation: components["schemas"]["ToolPresentation"];
             }[];
         };
+        ChatChoice: {
+            connection: string;
+            model: string;
+            /** @enum {unknown} */
+            effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+        };
         Configuration: {
             workspace?: string;
             connection?: string;
@@ -1138,6 +1144,27 @@ export interface components {
                 created: false;
                 /** @enum {string} */
                 skills: "reloaded" | "unchanged";
+            };
+            execution: {
+                /** @constant */
+                status: "unavailable";
+                /** @constant */
+                reason: "direct_reply_does_not_wait_for_model_processing";
+            };
+        } | {
+            /** @constant */
+            version: "44";
+            /** @constant */
+            type: "configuration_reply";
+            answer: {
+                /** @constant */
+                status: "accepted";
+                replayed: boolean;
+                session: string;
+                revision: components["schemas"]["Decimal"];
+                /** @constant */
+                created: false;
+                choice: components["schemas"]["ChatChoice"];
             };
             execution: {
                 /** @constant */
@@ -2887,6 +2914,26 @@ export interface components {
                 target: string;
                 code: string;
                 retry_offer: components["schemas"]["Decimal"];
+            };
+        } | {
+            /** @constant */
+            version: "44";
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "configure";
+                target: string;
+                revision: components["schemas"]["Decimal"];
+                /** @constant */
+                created: false;
+                choice: components["schemas"]["ChatChoice"];
             };
         } | {
             /** @constant */

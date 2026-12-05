@@ -181,77 +181,65 @@ def flat_list():
         print("overview clicks: all finished rows remain visible under their lead without headings or folds, and the last opens directly", flush=True)
 
 
-def empty_list():
+def first_send_from_overview():
     for columns in (46, 140):
         with world("clicks-empty", {"first task": answer("new", "first task answered")}) as w, w.overview(columns=columns, rows=30) as screen:
             frame = screen.wait(lambda frame: "Chats  Archived" in frame and "No chats yet." in frame,
                                 "listed empty view")
             assert "What shall we work on?" not in frame, frame
-            known = {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]}
-            assert len(known) == (1 if columns >= 100 else 0), known
-            abandoned = set(known)
-            for gesture in ("click", "Enter"):
-                before = set((w.home / ".config/rui/requests").glob("*.json"))
-                if gesture == "click":
-                    click_new_chat(screen, frame)
-                else:
-                    screen.keys(b"\x1b[H\r")
-                chat = screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), f"{gesture} opens an empty chat")
-                sessions = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
-                current = {row["reference"] for row in sessions}
-                created, = current - known
-                assert len(current) == len(known) + 1, sessions
-                known = current
-                report = w.inspect(created)
-                assert report["selected_message"] is None and report["recent_messages"] == [], report
-                assert report["session"]["model"] == MODEL, report
-                assert MODEL in chat and w.endpoint.requests == [], chat
-                assert all(reference not in chat for reference in abandoned), (abandoned, chat)
-                captured, = set((w.home / ".config/rui/requests").glob("*.json")) - before
-                assert json.loads(captured.read_bytes())["kind"] == "configure", captured.read_text()
-                if gesture == "Enter":
-                    screen.keys(b"first task")
-                    screen.wait(lambda _: screen.capture.draft("first task", 10), "typing reaches the new chat")
-                    screen.keys(b"\r")
-                    screen.contains("first task answered")
-                    wait_for_host(w, [created], finished, "the chat Message finishes")
-                    assert len(w.endpoint.requests) == 1, w.endpoint.requests
-                    report = w.inspect(created)
-                    sent, = report["recent_messages"]
-                    assert sent["outcome"] == "completed", report
-                else:
-                    abandoned.add(created)
-                frame = back_to_overview(screen)
-                frame = screen.wait(lambda frame: is_overview(frame)
-                                    and all(reference not in frame for reference in abandoned)
-                                    and (gesture != "Enter" or "first task" in frame),
-                                    "only the same Session with an admitted Message becomes a named list row")
-                for reference in abandoned:
-                    report = w.inspect(reference)
-                    assert report["selected_message"] is None and report["recent_messages"] == [], report
-                assert set(row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]) == known
-        print(f"overview clicks: {columns} columns: empty chats stay stored but vanish on leave; only the original sent Session becomes a named row", flush=True)
+
+            def roster():
+                return json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
+
+            requests = w.home / ".config/rui/requests"
+            assert roster() == [], "launch created an empty Session"
+            before = set(requests.glob("*.json"))
+            click_new_chat(screen, frame)
+            screen.wait(lambda frame: "What shall we work on?" in frame and MODEL in frame, "click opens a prospective composer")
+            assert roster() == [] and set(requests.glob("*.json")) == before
+            back_to_overview(screen, "No chats yet.")
+            assert roster() == [], "leaving a blank composer created a Session"
+
+            screen.keys(b"\x1b[H\r")
+            screen.wait(lambda frame: "What shall we work on?" in frame and MODEL in frame, "Enter opens a prospective composer")
+            screen.keys(b"first task")
+            screen.wait(lambda _: screen.capture.draft("first task", 10), "typing reaches the prospective composer")
+            assert roster() == [] and set(requests.glob("*.json")) == before and w.endpoint.requests == []
+            screen.keys(b"\r")
+            screen.contains("first task answered")
+            created, = roster()
+            reference = created["reference"]
+            captured, = set(requests.glob("*.json")) - before
+            record = json.loads(captured.read_bytes())
+            assert record["kind"] == "message" and record["session"] == "", record
+            assert record["require_model"] and record["configuration"]["model"] == MODEL, record
+            wait_for_host(w, [reference], finished, "the first Message finishes")
+            assert len(w.endpoint.requests) == 1, w.endpoint.requests
+            report = w.inspect(reference)
+            sent, = report["recent_messages"]
+            assert sent["outcome"] == "completed" and report["session"]["model"] == MODEL, report
+            listed = back_to_overview(screen, "first task")
+            click_label(screen, listed, "first task")
+            screen.contains("first task answered")
+            assert [row["reference"] for row in roster()] == [reference]
+        print(f"overview clicks: {columns} columns: the first Message creates one chat and leaving an unsent composer creates none", flush=True)
 
 
 def wide_launch_reuses_empty():
     with world("launch-reuse") as w:
+        original = w.session()
         for _ in range(2):
             with w.overview(columns=140, rows=30, keep_launch=True) as screen:
                 screen.keys(b"hello")
-                screen.wait(lambda _: screen.capture.draft("hello", 5), "typing reaches the launch input")
+                screen.wait(lambda _: screen.capture.draft("hello", 5), "typing reaches the resumed input")
                 screen.keys(b"\x7f" * 5)
-                screen.wait(lambda _: screen.capture.draft("", 0), "empty launch draft")
+                screen.wait(lambda _: screen.capture.draft("", 0), "empty resumed draft")
                 back_to_overview(screen)
             rows = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
-            references = {row["reference"] for row in rows}
-            assert len(references) == 1, rows
-            if _ == 0:
-                original = references
-            else:
-                assert references == original, (original, references)
-        report = w.inspect(next(iter(original)))
+            assert [row["reference"] for row in rows] == [original], rows
+        report = w.inspect(original)
         assert report["selected_message"] is None and report["recent_messages"] == [], report
-    print("wide launch: reopening reuses the saved empty Session", flush=True)
+    print("wide launch: reopening reuses a pre-existing empty Session", flush=True)
 
 
 def narrow_launch_resize():
@@ -294,17 +282,13 @@ def new_chat_aliases():
                 assert_inspection_unchanged(before, settled_inspection(w, old))
                 screen.keys(alias + "\r")
                 screen.wait(lambda frame: not is_overview(frame) and "What shall we work on?" in frame
-                            and "Old unchanged" not in frame, "alias opens a new empty chat")
+                            and "Old unchanged" not in frame, "alias opens a prospective composer")
                 assert_inspection_unchanged(before, settled_inspection(w, old))
                 listed = back_to_overview(screen, "Old unchanged")
                 assert "Old unchanged" in listed
         rows = json.loads(w.run("session", "list", "--store", w.store))["sessions"]
-        assert len(rows) == 3, rows
-        for row in rows:
-            if row["reference"] != old:
-                report = w.inspect(row["reference"])
-                assert report["work"]["state"]["kind"] == "idle", report
-    print("overview aliases: no Message and old Current unchanged", flush=True)
+        assert [row["reference"] for row in rows] == [old], rows
+    print("overview aliases: both composers leave the existing Session unchanged", flush=True)
 
 
 def inspection_waits_for_host_retirement():
@@ -349,7 +333,7 @@ def inspection_waits_for_host_retirement():
 def cases():
     opening_and_views()
     flat_list()
-    empty_list()
+    first_send_from_overview()
     wide_launch_reuses_empty()
     narrow_launch_resize()
     inspection_waits_for_host_retirement()

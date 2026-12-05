@@ -132,6 +132,13 @@ const message_replay = rsql.Read(.{
     .cardinality = .one,
 });
 
+const choice_read = rsql.Read(.{
+    .sql = "SELECT provider AS connection,model,reasoning_effort AS effort FROM session_revision WHERE session_ref=?1 AND revision=?2",
+    .Args = struct { session: []const u8, revision: u64 },
+    .Row = @import("../../chat_choice.zig").Choice,
+    .cardinality = .optional,
+});
+
 const creation_receipt_read = rsql.Read(.{
     .sql = "SELECT r.provider,r.model,r.reasoning_effort,r.workspace," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql("r.tool_set_id") ++ ",'') AS tools," ++
@@ -1181,7 +1188,7 @@ pub const Configure = struct {
         switch (at) {
             .facts => return t.decide(r),
             .receipt => {
-                if (!t.receipt_found.get()) return error.CorruptStore;
+                if (t.state.saved.?.created and !t.receipt_found.get()) return error.CorruptStore;
                 return t.finishReplay();
             },
             .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => return t.validate(r, switch (at) {
@@ -1228,6 +1235,11 @@ pub const Configure = struct {
                     r.readInto(creation_receipt_read, .{ .session = t.state.saved.?.target.slice(), .key = command.key.slice() }, &t.replay, &t.receipt_found);
                     return .{ .round = .receipt };
                 }
+                if (!existing.created and !command.reload_skills) {
+                    t.input.reply.* = .{ .accepted = .{ .replayed = true } };
+                    r.read(choice_read, .{ .session = t.state.saved.?.target.slice(), .revision = existing.revision }, &t.input.reply.accepted.choice);
+                    return .{ .round = .receipt };
+                }
                 return t.finishReplay();
             },
             .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .missing = try savedMissing(saved) } }),
@@ -1254,6 +1266,7 @@ pub const Configure = struct {
             .revision = existing.revision,
             .created = existing.created,
             .configuration = if (existing.created) t.input.receipt else null,
+            .choice = if (!existing.created and !command.reload_skills) t.input.reply.accepted.choice orelse return error.CorruptStore else null,
             .skills = if (command.reload_skills) (if (existing.code.eql("skills_reloaded")) .reloaded else if (existing.code.eql("skills_unchanged")) .unchanged else return error.CorruptStore) else null,
             .session = existing.target,
         } });
@@ -1390,7 +1403,7 @@ pub const Configure = struct {
         else if (t.reloaded) |result|
             .{ .accepted = .{ .replayed = false, .revision = t.reads.next.revision, .created = false, .session = command.session, .skills = result.reload_status } }
         else
-            .{ .accepted = .{ .replayed = false, .revision = t.applied.?.revision, .created = command.session.len == 0, .configuration = if (command.session.len == 0) t.input.receipt else null, .session = t.applied.?.session } };
+            .{ .accepted = .{ .replayed = false, .revision = t.applied.?.revision, .created = command.session.len == 0, .configuration = if (command.session.len == 0) t.input.receipt else null, .choice = if (command.session.len != 0) .{ .connection = t.reads.next.provider, .model = t.reads.next.model, .effort = t.reads.next.reasoning_effort } else null, .session = t.applied.?.session } };
     }
 
     pub fn deinit(t: *Configure) void {
@@ -2643,7 +2656,15 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
         .code = command.code,
     };
     switch (command.kind) {
-        .configure => observation.kind = .{ .configure = .{ .revision = command.revision, .created = command.created } },
+        .configure => {
+            observation.kind = .{ .configure = .{ .revision = command.revision, .created = command.created } };
+            if (command.accepted and !command.created and !command.code.eql("skills_reloaded") and !command.code.eql("skills_unchanged")) {
+                var choice: choice_read.Result = null;
+                a.read(choice_read, .{ .session = command.target.slice(), .revision = command.revision }, &choice);
+                try a.run();
+                observation.kind.configure.choice = choice orelse return error.CorruptStore;
+            }
+        },
         .message => {
             observation.kind = .{ .message = null };
             if (!command.accepted) return;

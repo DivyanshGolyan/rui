@@ -3967,6 +3967,37 @@
         ],
         "additionalProperties": false
       },
+      "ChatChoice": {
+        "type": "object",
+        "properties": {
+          "connection": {
+            "type": "string",
+            "x-rui-max-bytes": 16
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 256,
+            "x-rui-max-bytes": 256
+          },
+          "effort": {
+            "enum": [
+              "none",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              null
+            ]
+          }
+        },
+        "required": [
+          "connection",
+          "model",
+          "effort"
+        ],
+        "additionalProperties": false
+      },
       "Configuration": {
         "type": "object",
         "properties": {
@@ -4452,6 +4483,74 @@
                   "revision",
                   "created",
                   "skills"
+                ],
+                "additionalProperties": false
+              },
+              "execution": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "unavailable"
+                  },
+                  "reason": {
+                    "const": "direct_reply_does_not_wait_for_model_processing"
+                  }
+                },
+                "required": [
+                  "status",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "type",
+              "answer",
+              "execution"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "const": "44"
+              },
+              "type": {
+                "const": "configuration_reply"
+              },
+              "answer": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "replayed": {
+                    "type": "boolean"
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "revision": {
+                    "$ref": "#/components/schemas/Decimal"
+                  },
+                  "created": {
+                    "const": false
+                  },
+                  "choice": {
+                    "$ref": "#/components/schemas/ChatChoice"
+                  }
+                },
+                "required": [
+                  "status",
+                  "replayed",
+                  "session",
+                  "revision",
+                  "created",
+                  "choice"
                 ],
                 "additionalProperties": false
               },
@@ -12205,6 +12304,80 @@
                     "additionalProperties": false
                   }
                 ]
+              }
+            },
+            "required": [
+              "version",
+              "type",
+              "key",
+              "delta",
+              "since",
+              "observation"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "const": "44"
+              },
+              "type": {
+                "const": "command_observation"
+              },
+              "key": {
+                "type": "string",
+                "maxLength": 128,
+                "x-rui-max-bytes": 128
+              },
+              "delta": {
+                "const": "full"
+              },
+              "since": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 60,
+                    "x-rui-max-bytes": 60
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "observation": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "kind": {
+                    "const": "configure"
+                  },
+                  "target": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "revision": {
+                    "$ref": "#/components/schemas/Decimal"
+                  },
+                  "created": {
+                    "const": false
+                  },
+                  "choice": {
+                    "$ref": "#/components/schemas/ChatChoice"
+                  }
+                },
+                "required": [
+                  "status",
+                  "kind",
+                  "target",
+                  "revision",
+                  "created",
+                  "choice"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [

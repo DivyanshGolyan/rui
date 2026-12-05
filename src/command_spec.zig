@@ -40,6 +40,7 @@ pub const Spec = struct {
 
     pub fn replyShapes(comptime self: Spec, comptime Wire: type) type {
         const r = self.Reply(Wire);
+        if (@hasDecl(r, "accepted_choice")) return Shapes(.{ r.accepted, r.accepted_create, r.accepted_skills, r.accepted_choice, r.rejected });
         return Shapes(if (@hasDecl(r, "accepted_create"))
             (if (@hasDecl(r, "accepted_skills")) .{ r.accepted, r.accepted_create, r.accepted_skills, r.rejected } else if (@hasDecl(r, "rejected_parts")) .{ r.accepted, r.accepted_create, r.rejected, r.rejected_parts } else .{ r.accepted, r.accepted_create, r.rejected })
         else if (@hasDecl(r, "accepted_skills"))
@@ -106,6 +107,21 @@ fn Observation(comptime name: []const u8, comptime retained_on_rejection: bool) 
         }
     };
 }
+
+const ConfigureObservation = struct {
+    pub fn shapes(comptime Wire: type) type {
+        return Shapes(rejected(Wire).values ++ accepted(Wire).values);
+    }
+
+    pub fn accepted(comptime Wire: type) type {
+        const o = Wire.command_observation_reply;
+        return Shapes(.{ o.revision, o.revision_with_choice });
+    }
+
+    pub fn rejected(comptime _: type) type {
+        return Shapes(.{.{}});
+    }
+};
 
 const MessageObservation = struct {
     pub fn shapes(comptime Wire: type) type {
@@ -244,7 +260,7 @@ pub fn spec(comptime kind: CommandKind) Spec {
             .reply_type = "configuration_reply",
             .summary = "Creates or reconfigures a Session. Retried by its key.",
             .Request = ConfigureRequest,
-            .Observation = Observation("revision", false),
+            .Observation = ConfigureObservation,
             .is_control = false,
         },
         .message => .{

@@ -5,7 +5,7 @@ pub const Follow = struct {
     return_to: ?Reference = null,
     pending: ?Reference = null,
 
-    pub fn next(self: *Follow, from: Reference) ?Reference {
+    pub fn next(self: *Follow, from: ?Reference) ?Reference {
         if (self.pending) |target| {
             self.pending = null;
             self.return_to = from;
