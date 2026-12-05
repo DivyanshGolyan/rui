@@ -37,6 +37,7 @@ const cores = .{
     .{ "app_input.zig", @import("app_input.zig") },
     .{ "attempt.zig", @import("attempt.zig") },
     .{ "attention.zig", @import("attention.zig") },
+    .{ "background_list.zig", @import("background_list.zig") },
     .{ "bash_action_text.zig", @import("bash_action_text.zig") },
     .{ "bash_paths.zig", @import("bash_paths.zig") },
     .{ "BashLifecycle.zig", @import("BashLifecycle.zig") },
