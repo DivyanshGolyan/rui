@@ -5816,6 +5816,38 @@ test "Settings' check of a connection runs the model refresh and reads back why 
     try std.testing.expectEqual(Refresh.Check.idle, backend.check_of.?(backend.context, other));
 }
 
+test "Draft Test checks on the command queue cancel by ticket and free what they withdraw" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const name = @import("connection.zig").Name.parse("work").?;
+    const backend = overview.settingsBackend();
+    const check = backend.edit_connections.?.check.?;
+    const Held = struct {
+        fn count(owner: *const Self, ticket: u64) usize {
+            var held: usize = 0;
+            for (owner.commands.queued()) |job| {
+                if (job == .connection_check and job.connection_check.ticket == ticket) held += 1;
+            }
+            return held;
+        }
+    };
+    // Queued before any dispatch, so no worker runs; each Request is owned by its queued Command.
+    const base = overview.commands.queued().len;
+    try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
+    try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
+    try std.testing.expectEqual(base + 2, overview.commands.queued().len);
+    check.cancel(backend.context, 1);
+    try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
+    try std.testing.expectEqual(@as(usize, 1), Held.count(overview, 2));
+    try std.testing.expectEqual(base + 1, overview.commands.queued().len);
+    // A stale ticket withdraws nothing.
+    check.cancel(backend.context, 99);
+    try std.testing.expectEqual(@as(usize, 1), Held.count(overview, 2));
+    try std.testing.expectEqual(base + 1, overview.commands.queued().len);
+}
+
 test "upgrade quiescence cancels read jobs rather than granting them mutation custody" {
     const Read = struct {
         var cancelled: bool = false;
