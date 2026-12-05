@@ -1380,7 +1380,7 @@ const FakeHost = struct {
             aggregates.queued.count += 1;
             aggregates.queued.newest_admission = value.admission.admission;
             aggregates.queued.newest_position = at;
-            aggregates.queued.newest_content = value.admission.content.value;
+            aggregates.queued.newest_content = value.admission.content;
         }
         if (kinds.eql(.full)) facts.aggregates = aggregates;
         facts.work = .{ .work = if (self.work_state) |state| .{ .state = state, .turn = 1, .operation = 1 } else if (self.held) .{ .state = .{ .working = .{ .since = 1 } }, .turn = 1, .operation = 1 } else .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 };
@@ -2935,7 +2935,7 @@ test "session_reads queued summary ignores background Actions among person and p
             .oldest_position = 1,
             .newest_admission = 2,
             .newest_position = 2,
-            .newest_content = newest.content.value,
+            .newest_content = newest.content,
         }, job.result.queued);
         try std.testing.expectEqual(@as(u64, 2), job.result.queued_line.?.admission);
         try std.testing.expectEqualStrings("update the docs", job.result.queued_line.?.line.slice());
