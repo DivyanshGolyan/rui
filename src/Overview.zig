@@ -15,6 +15,7 @@ const GroupedList = @import("GroupedList.zig");
 const Hover = @import("widgets/Hover.zig");
 const host_identity = @import("host_identity.zig");
 const platform = @import("platform.zig");
+const host_facts = @import("host_facts.zig");
 const host_restart = @import("host_restart.zig");
 const host_restart_all = @import("host_restart_all.zig");
 const host_link = @import("host_link.zig");
@@ -105,34 +106,10 @@ pub const Hooks = struct {
     start_host: *const fn (std.process.Init, []const u8) HostLaunch,
 };
 
-pub const HostLaunch = @import("host_launch.zig").Summary;
-
-const HostObservation = union(enum) {
-    unread,
-    ready: struct { facts: view.Host, paused: bool = false },
-    stopped: platform.StoreLease.LastStop,
-    unavailable,
-    incompatible,
-    unreadable,
-
-    fn facts(self: HostObservation) ?view.Host {
-        return switch (self) {
-            .ready => |ready| ready.facts,
-            else => null,
-        };
-    }
-
-    fn restartSeen(self: HostObservation) host_restart.Seen {
-        return switch (self) {
-            .unread, .ready => .up,
-            .stopped => |stop| .{ .stopped = stop },
-            .unavailable, .incompatible, .unreadable => .held,
-        };
-    }
-};
+pub const HostLaunch = host_facts.Launch;
 
 pub const HostRead = struct {
-    observation: HostObservation = .unavailable,
+    observation: host_facts.Observation = .unavailable,
     memory: ?view.Memory = null,
     connections: ?AppSettings.ConnectionsSnapshot = null,
 };
@@ -400,9 +377,8 @@ upgrade_job: UpgradeJob = .{},
 release_watch: ReleaseWatch = .{},
 host_process: ?struct { started_at: u64, pid: i32 } = null,
 memory_override: ?view.Memory,
-host_observation: HostObservation = .unread,
+host: host_facts.HostFacts = .{},
 connections_seen: ?AppSettings.ConnectionsSnapshot = null,
-host_launch: ?HostLaunch = null,
 /// The live line host_link holds, and the ticket of the dial that opened it.
 line: ?line_client.Line = null,
 line_ticket: ?host_link.Ticket = null,
@@ -596,7 +572,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             const revision = self.state.presentation_revision;
             const host_state = self.hostState();
-            const host_launch = self.host_launch;
+            const host_launch = self.host.launch;
             if (self.root.session != null) {
                 if (self.state.upgrading()) try self.appUpgrade(ctx) else {
                     _ = try service(self);
@@ -630,7 +606,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 ctx.redraw = true;
             }
             try self.root.tickHiddenSettings(ctx);
-            if (self.state.presentation_revision != revision or self.hostState() != host_state or !std.meta.eql(self.host_launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
+            if (self.state.presentation_revision != revision or self.hostState() != host_state or !std.meta.eql(self.host.launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.summary.counts.needs_you)) |text| try ctx.setTitle(text);
         },
@@ -1625,7 +1601,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
     const effects = try view.step(&self.state, value);
     if (held_host and !self.state.holdsHost()) {
-        self.host_observation = .unavailable;
+        self.host.apply(.released);
         self.queueHost(null);
     }
     return self.runEffects(effects);
@@ -1694,7 +1670,7 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
         if (next != .start_host) return err;
-        self.host_launch = .{ .failed = .{ .kind = .worker, .err = err } };
+        self.host.apply(.{ .worker_failed = err });
     };
 }
 
@@ -1796,15 +1772,11 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     switch (self.job) {
         .start_host => {
             outcome catch |err| {
-                self.host_launch = .{ .failed = .{ .kind = .worker, .err = err } };
+                self.host.apply(.{ .worker_failed = err });
                 return null;
             };
-            const launch = answer.start_host.launch;
             const next = try self.takeHostRead(answer.start_host.read, null);
-            self.host_launch = switch (launch) {
-                .ready => null,
-                .failed => if (self.host_observation == .ready) null else launch,
-            };
+            self.host.apply(.{ .launched = answer.start_host.launch });
             return next;
         },
         .host => |ticket| return self.takeHostRead(answer.host, ticket),
@@ -2096,9 +2068,8 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !
 /// Applies a Host read. Only a read host_link asked for (`asked`) answers it, so a read already
 /// under way when host_link asked cannot answer for a Host that changed since.
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
-    self.host_observation = read.observation;
+    self.host.apply(.{ .read = read.observation });
     self.connections_seen = read.connections;
-    if (read.observation == .ready) self.host_launch = null;
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
     // host_link decides whether to start the Host, from what this read says.
@@ -2107,7 +2078,7 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
         .ticket = ticket,
         .seen = read.observation.restartSeen(),
         .instance = if (read.observation.facts()) |host| host.instance else null,
-        .start_available = !self.hostStarting() and self.launchNext() != null,
+        .start_available = !self.hostStarting() and self.host.launchNext() != null,
     } });
 }
 
@@ -2205,7 +2176,7 @@ const HostState = enum {
 fn hostState(self: *const Self) HostState {
     if (self.state.upgrading()) return .paused;
     if (self.hostStarting()) return .starting;
-    return switch (self.host_observation) {
+    return switch (self.host.observation) {
         .unread => .ready,
         .ready => |ready| if (ready.paused) .paused else .ready,
         .unavailable => .paused,
@@ -2217,15 +2188,12 @@ fn hostState(self: *const Self) HostState {
 
 fn hostHeld(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return switch (self.host_observation) {
-        .unread, .ready => false,
-        .stopped, .unavailable, .incompatible, .unreadable => true,
-    };
+    return self.host.observation.held();
 }
 
 fn hostLost(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (!hostHeld(self)) self.host_observation = .unavailable;
+    self.host.apply(.lost);
     if (self.state.upgrading()) return;
     if (self.worker.thread != null and self.job == .host) return;
     self.queueHost(null);
@@ -2237,19 +2205,11 @@ fn queueHost(self: *Self, asked: ?host_link.Ticket) void {
 }
 
 fn hostNext(self: *const Self) ?HostLaunch.Next {
-    if (self.state.holdsHost() or self.hostStarting() or self.host_observation != .stopped) return null;
-    return self.launchNext();
-}
-
-fn launchNext(self: *const Self) ?HostLaunch.Next {
-    return if (self.host_launch) |launch| switch (launch) {
-        .failed => |cause| cause.next(),
-        .ready => .start,
-    } else .start;
+    return self.host.startable(self.state.holdsHost(), self.hostStarting());
 }
 
 fn queueHostStart(self: *Self) void {
-    self.host_launch = null;
+    self.host.apply(.start_asked);
     self.queue(.start_host);
 }
 
@@ -2273,7 +2233,7 @@ fn requestedHostStart(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn hostNotice(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.hostState() == .ready and self.host_launch == null) {
+    if (self.hostState() == .ready and self.host.launch == null) {
         self.app_host_hover.targets = &.{};
         return null;
     }
@@ -2296,7 +2256,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const self: *Self = @ptrCast(@alignCast(raw));
     const state = self.hostState();
     const line = state.line();
-    const detail = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host_launch;
+    const detail = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.launch;
     const mark = marks.marks.get(if (detail != null and detail.? == .failed) .failed else line.mark);
     const notice = if (detail) |value| value.words() else "";
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
@@ -2338,7 +2298,7 @@ fn startHost(self: *Self) HostLaunch {
 fn hostFacts(self: *Self) HostRead {
     const status = client.hostStatus(self.init.io, self.options.store);
     const seen: ?@TypeOf(status.ready) = if (status == .ready) status.ready else null;
-    const observation: HostObservation = switch (status) {
+    const observation: host_facts.Observation = switch (status) {
         .ready => |host| .{ .ready = .{
             .facts = .{ .instance = host.instance, .started_at = host.started_at, .slots = host.active_capacity, .slots_in_use = host.custody_occupied, .served = servedNames(host.capabilities.connections), .limited = @import("connection_limits.zig").limitedNames(host.capabilities.connections.slice(), @intCast(@max(std.Io.Clock.real.now(self.init.io).toSeconds(), 0))) },
             .paused = host.paused,
@@ -3942,7 +3902,7 @@ test "Host line and Settings tail show together without overlap at wide and narr
         }
     };
     HostRecovery.availability = .ready;
-    overview.host_observation = .unread;
+    overview.host.observation = .unread;
     var shown = try rig.shown(46, 12);
     defer shown.deinit();
     const at = view.layout(&overview.state);
@@ -4153,7 +4113,7 @@ test "Host recovery paused shutting down and upgrading offer no start gesture" {
         overview.queue(.{ .host = null });
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expect(hostNotice(overview) == null);
-        overview.host_observation = .{ .stopped = .asked };
+        overview.host.observation = .{ .stopped = .asked };
         overview.state.upgrade.after = .blocked;
         try std.testing.expectEqual(HostState.stopped, overview.hostState());
         try std.testing.expect(!try requestHostStart(overview, &ctx));
@@ -4269,7 +4229,7 @@ test "Host recovery waits across upgrade swap and reobservation before offering 
     HostRecovery.availability = .stopping;
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expect(hostHeld(overview));
-    try std.testing.expectEqual(std.meta.Tag(HostObservation).unavailable, std.meta.activeTag(overview.host_observation));
+    try std.testing.expectEqual(std.meta.Tag(host_facts.Observation).unavailable, std.meta.activeTag(overview.host.observation));
     try std.testing.expectEqual(HostState.paused, overview.hostState());
     try std.testing.expect(!try requestHostStart(overview, &ctx));
     HostRecovery.availability = .ready;
@@ -4434,7 +4394,7 @@ fn readHostOnce(rig: *Rig) !void {
     try overview.dispatch(.all);
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
-    if (overview.host_observation == .ready) return;
+    if (overview.host.observation == .ready) return;
     try walkSoon(overview);
     for (0..6) |_| {
         if (overview.commands.queued().len == 0 or overview.commands.queued()[0] == .start_host) return;
@@ -4583,7 +4543,7 @@ test "the automatic start is spent once per run: a second crash and a failed sta
         var shown = try rig.shown(46, 26);
         defer shown.deinit();
         const text = try shown.text();
-        try std.testing.expectEqual(HostLaunch.Failure.Kind.child_refused, overview.host_launch.?.failed.kind);
+        try std.testing.expectEqual(HostLaunch.Failure.Kind.child_refused, overview.host.launch.?.failed.kind);
         try std.testing.expect(std.mem.indexOf(u8, text, "× Host stopped · ") != null and std.mem.indexOf(u8, text, " · retry") != null);
     }
 }
@@ -4593,11 +4553,11 @@ test "Host recovery retains a worker failure in the same typed launch result" {
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, HostRecovery.operations(), &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    overview.host_observation = .{ .stopped = .asked };
+    overview.host.observation = .{ .stopped = .asked };
     overview.job = .start_host;
     try std.testing.expect(try overview.deliver(error.SystemResources) == null);
-    try std.testing.expectEqual(HostLaunch.Failure.Kind.worker, overview.host_launch.?.failed.kind);
-    try std.testing.expectEqual(error.SystemResources, overview.host_launch.?.failed.err);
+    try std.testing.expectEqual(HostLaunch.Failure.Kind.worker, overview.host.launch.?.failed.kind);
+    try std.testing.expectEqual(error.SystemResources, overview.host.launch.?.failed.err);
     var shown = try rig.shown(46, 26);
     defer shown.deinit();
     try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Host stopped · could not start · retry") != null);
@@ -4608,7 +4568,7 @@ test "before the first Host read the screen says nothing about the Host and hold
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, HostRecovery.operations(), &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    overview.host_observation = .unread;
+    overview.host.observation = .unread;
     try std.testing.expectEqual(HostState.ready, overview.hostState());
     try std.testing.expect(hostNotice(overview) == null);
     try std.testing.expect(!hostHeld(overview));
@@ -7686,8 +7646,8 @@ test "Overview mouse Host line without a start or retry has no hover or click ac
         switch (case) {
             .upgrading => overview.state.upgrade.after = .blocked,
             .starting => overview.queue(.start_host),
-            .incompatible => overview.host_launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } },
-            .store_identity => overview.host_launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } },
+            .incompatible => overview.host.launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } },
+            .store_identity => overview.host.launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } },
             else => {},
         }
         try std.testing.expectEqual(null, overview.hostNext());
@@ -8334,9 +8294,9 @@ const EmptySessionOwner = struct {
     fn joinRead(self: *EmptySessionOwner) !void {
         try wait(&self.frontend().reader);
         const overview = self.rig.overview;
-        const observation = overview.host_observation;
-        overview.host_observation = .unavailable;
-        defer overview.host_observation = observation;
+        const observation = overview.host.observation;
+        overview.host.observation = .unavailable;
+        defer overview.host.observation = observation;
         try self.tick();
         try std.testing.expect(self.frontend().reader.thread == null);
         self.frontend().poll_at = std.math.maxInt(i96);
@@ -8797,10 +8757,10 @@ test "historical empty Session promotes the same row only after a canonical firs
     };
     try chat.submission.task.start(std.testing.io, &chat.submission, EmptySessionOwner.answer);
     try EmptySessionOwner.wait(&chat.submission.task);
-    const observation = fixture.rig.overview.host_observation;
-    fixture.rig.overview.host_observation = .unavailable;
+    const observation = fixture.rig.overview.host.observation;
+    fixture.rig.overview.host.observation = .unavailable;
     try fixture.tick();
-    fixture.rig.overview.host_observation = observation;
+    fixture.rig.overview.host.observation = observation;
     chat.poll_at = std.math.maxInt(i96);
     try std.testing.expect(chat.submission.intent == null);
     try fixture.refresh();
@@ -9573,7 +9533,7 @@ test "upgrade attempt presentation domain ends synthetic pause and publishing wi
     const overview = rig.overview;
     for (runs) |attempt| for (std.enums.values(session_upgrade.After)) |after| for ([_]bool{ false, true }) |observed_paused| {
         overview.state.upgrade = .{ .run = attempt, .after = after };
-        overview.host_observation = .{ .ready = .{ .facts = .{ .started_at = 1, .slots = 4, .slots_in_use = 0 }, .paused = observed_paused } };
+        overview.host.observation = .{ .ready = .{ .facts = .{ .started_at = 1, .slots = 4, .slots_in_use = 0 }, .paused = observed_paused } };
         const paused = attempt.going() or observed_paused;
         try std.testing.expectEqual(paused, overview.hostState() == .paused);
         try std.testing.expectEqual(attempt.going() or after != .open, overview.state.holdsHost());

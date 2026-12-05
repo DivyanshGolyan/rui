@@ -454,7 +454,7 @@ fn work(raw: *anyopaque, _: *ClientTask) !void {
     current = self;
     self.outcome = if (self.runAttempt()) |published| .{ .published = published } else |err| if (err == error.LoginInterrupted and cancelled()) .cancelled else .{ .failed = .{ .cause = err } };
 }
-fn launchSummary(self: *const Self) ?host_launch.Summary {
+fn launchSummary(self: *const Self) ?@import("host_facts.zig").Launch {
     const outcome = self.outcome orelse return null;
     if (outcome != .published) return null;
     const activation = outcome.published.activation catch |err| return .{ .failed = host_launch.failureOf(err) };
