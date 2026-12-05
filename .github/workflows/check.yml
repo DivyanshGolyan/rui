@@ -1,4 +1,4 @@
-name: Compare isolated Linux Promote partitions
+name: Compare isolated Linux Promote partitions with a live engine
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
   compare:
     name: Native isolation comparison (${{ matrix.mode }} first)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +26,10 @@ jobs:
       RUNTIME_ARTIFACT: '15897711111'
       RELEASE_ARTIFACT: '15897666213'
       RELEASE_VERSION: '0.106.3'
+      COMPILED_REST: '15897716150'
+      COMPILED_UNIT: '15897001475'
+      COMPILE_TARGETS: '["admission-debug-integration","chatgpt-login-integration","chatgpt-plan-integration","check-full","cli-image-integration","codex-credential-integration","codex-h2-integration","current-facts-integration","deep-modules","dispatch-debug-integration","host-status-integration","human-cli-integration","installer-integration","login-signal-integration","measurement-check","mysql-wire-integration","overview-integration","public-parts-integration","server-delivery-integration","settings-integration","skills-integration","test-build-translator","test-full","test-logic","test-vaxis-clipboard","transport-h2-integration","ts-client","upgrade-integration"]'
+      MYSQL_TARGETS: '["admission-debug-integration","cli-image-integration","current-facts-integration","host-status-integration","login-signal-integration","overview-integration","settings-integration","test-full","transport-h2-integration"]'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,7 +41,7 @@ jobs:
           compiled: 'true'
           publish-caches: 'false'
       - uses: ./.github/actions/darwin-tmpdir
-      - name: Restore the verified main runtime and release once
+      - name: Restore the archived production inputs once
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SHA: ${{ inputs.base }}
@@ -52,17 +56,24 @@ jobs:
               (.event == "schedule" or .event == "workflow_dispatch")' >/dev/null
           GITHUB_RUN_ID="$ARCHIVE_RUN" python3 -B tests/ci/native_runtime.py restore \
             "$RUNTIME_ARTIFACT" "$RELEASE_ARTIFACT" "$RELEASE_VERSION"
+          mv .zig-cache/o/ci-compiled "$RUNNER_TEMP/rui-runtime-fixtures"
+          GITHUB_RUN_ID="$ARCHIVE_RUN" python3 -B tests/ci/build_artifact.py restore "$COMPILE_TARGETS" \
+            --artifact-id "$COMPILED_REST" --artifact-id "$COMPILED_UNIT" \
+            --release-artifact "$RELEASE_ARTIFACT" --release-version "$RELEASE_VERSION" | tee "$RUNNER_TEMP/rui-restore.log"
+          grep -F "Using verified producer artifact $COMPILED_REST, $COMPILED_UNIT" "$RUNNER_TEMP/rui-restore.log"
+          zig build --fetch=all
       - name: Install the fixtures into a Python environment shared by the lanes
         run: |
           python3 -m venv "$RUNNER_TEMP/namespace-python"
           "$RUNNER_TEMP/namespace-python/bin/python3" -m pip install --disable-pip-version-check \
             -r tests/integration/requirements.txt -r tests/ci/requirements.txt
-      - name: Execute both partitions in both modes on this runner
+      - name: Execute three unchanged partitions in both modes on this runner
         env:
           FIRST: ${{ matrix.mode }}
         run: |
           set -euo pipefail
           evidence="$RUNNER_TEMP/namespace-proof"
+          lane_root="$RUNNER_TEMP/p"
           export PATH="$RUNNER_TEMP/namespace-python/bin:$PATH"
           mkdir -p "$evidence"
           cat > "$RUNNER_TEMP/rui-lane-init.py" <<'INIT'
@@ -121,9 +132,14 @@ jobs:
               time.sleep(0.01)
           print("Isolated non-root runner sees its own same-image process only and reaps orphaned children.", flush=True)
           PY
+          if [ "$1" = mysql ]; then
+            python3 -B tests/ci/run_selected.py "$MYSQL_TARGETS" --check-part all \
+              --ci-artifacts .zig-cache/o/ci-compiled --quarantine promotion --parallel-clock-witnesses
+            exit
+          fi
           exec python3 -B tests/ci/run_selected.py '["check-full"]' --check-part "$1" \
-            --ci-artifacts .zig-cache/o/ci-compiled \
-            --runtime-plan .zig-cache/o/ci-compiled/native-runtime.json
+            --ci-artifacts "$RUNTIME_FIXTURES" --runtime-plan "$RUNTIME_FIXTURES/native-runtime.json" \
+            --quarantine promotion --parallel-clock-witnesses
           LANE
           cat > "$RUNNER_TEMP/rui-lane-isolation" <<'ISOLATE'
           #!/usr/bin/env bash
@@ -136,14 +152,26 @@ jobs:
           tmpdir=$6
           tools=$7
           runner_script=$8
+          evidence=$9
+          zig_global=${10}
+          mysql_targets=${11}
+          variables=()
+          if [ "$phase" = mysql ]; then
+            read -r password < "$lane/mysql-password"
+            test -S "$lane/db/mysqld.sock"
+            variables+=(RUI_TEST_REQUIRE_ENGINES=sqlite,mysql "RUI_TEST_MYSQL_SOCKET=$lane/db/mysqld.sock" \
+              "RUI_TEST_MYSQL_ROOT_PASSWORD=$password" "RUI_TEST_MYSQL_RECORD=$evidence/mysql-dialect-check-record")
+          fi
           mount --make-rprivate /
           mount --bind "$lane/tmp" /tmp
           mount --bind "$lane/darwin" "$(realpath "$tmpdir")"
           cd "$work"
           exec setpriv --reuid "$user_id" --regid "$group_id" --init-groups \
             env -i PATH="$tools" HOME="$lane/home" LC_ALL=C.UTF-8 CI=true GITHUB_ACTIONS=true \
-            TMPDIR="$tmpdir" RUNNER_TEMP="$lane" GITHUB_STEP_SUMMARY="$lane/summary.md" \
-            RUI_FAILURE_ARTIFACTS="$lane/failures" RUI_UPGRADE_OWNS_STARTUP=true \
+            TMPDIR="$tmpdir" RUNNER_TEMP="$lane" GITHUB_STEP_SUMMARY="$evidence/summary.md" \
+            RUI_FAILURE_ARTIFACTS="$evidence/failures" RUI_UPGRADE_OWNS_STARTUP=true \
+            ZIG_GLOBAL_CACHE_DIR="$zig_global" MYSQL_TARGETS="$mysql_targets" \
+            RUNTIME_FIXTURES="${runner_script%/*}/rui-runtime-fixtures" "${variables[@]}" \
             python3 -B "${runner_script%/*}/rui-lane-init.py" bash "$runner_script" "$phase"
           ISOLATE
           /usr/bin/sleep 1200 &
@@ -161,12 +189,33 @@ jobs:
           uid=$(id -u)
           gid=$(id -g)
           run_lane() {
-            local mode=$1 part=$2 lane="$evidence/$1/$2"
-            mkdir -p "$lane"/{tmp,darwin,home,failures}
-            /usr/bin/time -f 'wall=%e user=%U sys=%S peak_kib=%M' -o "$lane/time.txt" \
+            local mode=$1 part=$2 lane="$lane_root/$1/$2" report="$evidence/$1/$2"
+            local status=0
+            mkdir -p "$lane"/{tmp,darwin,home} "$report/failures"
+            if [ "$part" = mysql ]; then
+              local server="rui-ab-mysql-$mode" password
+              mkdir -p "$lane/db"
+              password=$(openssl rand -hex 16)
+              echo "::add-mask::$password"
+              (umask 077; printf '%s\n' "$password" > "$lane/mysql-password")
+              RUI_TEST_MYSQL_ROOT_PASSWORD="$password" python3 -B tests/integration/mysql_server.py \
+                start "$server" "$lane/db" "$lane/db-started" > "$report/mysql-start.log" 2>&1 || return
+              python3 -B tests/integration/mysql_server.py wait "$server" "$lane/db-started" \
+                >> "$report/mysql-start.log" 2>&1 || return
+            fi
+            /usr/bin/time -f 'wall=%e user=%U sys=%S peak_kib=%M' -o "$report/time.txt" \
               sudo unshare --mount --pid --fork --mount-proc --kill-child=TERM \
               bash "$RUNNER_TEMP/rui-lane-isolation" "$PWD" "$lane" "$part" \
-              "$uid" "$gid" "$TMPDIR" "$PATH" "$RUNNER_TEMP/rui-lane-user" > "$lane/acceptance.log" 2>&1
+              "$uid" "$gid" "$TMPDIR" "$PATH" "$RUNNER_TEMP/rui-lane-user" "$report" \
+              "$ZIG_GLOBAL_CACHE_DIR" "$MYSQL_TARGETS" > "$report/acceptance.log" 2>&1 || status=$?
+            if [ "$part" = mysql ]; then
+              docker rm -f "$server" >/dev/null || status=1
+              if ! grep -q 'MySQL settings document: readiness, Session round trip' "$report/acceptance.log"; then
+                echo 'Required live MySQL settings evidence was absent.' >> "$report/acceptance.log"
+                status=1
+              fi
+            fi
+            return "$status"
           }
           second=concurrent
           if [ "$FIRST" = concurrent ]; then second=serial; fi
@@ -174,19 +223,22 @@ jobs:
           for mode in "$FIRST" "$second"; do
             start=$(date +%s%N)
             if [ "$mode" = concurrent ]; then
-              run_lane "$mode" processes & processes=$!
-              run_lane "$mode" callers & callers=$!
-              wait "$processes" || result=1
-              wait "$callers" || result=1
+              run_lane "$mode" mysql & mysql=$!
+              run_lane "$mode" processes || result=1
+              run_lane "$mode" callers || result=1
+              wait "$mysql" || result=1
             else
+              run_lane "$mode" mysql || result=1
               run_lane "$mode" processes || result=1
               run_lane "$mode" callers || result=1
             fi
             stop=$(date +%s%N)
             echo "$mode elapsed milliseconds: $(((stop-start)/1000000))"
-            for part in processes callers; do
-              cat "$evidence/$mode/$part/time.txt"
-              tail -8 "$evidence/$mode/$part/acceptance.log"
+            for part in mysql processes callers; do
+              report="$evidence/$mode/$part"
+              if [ -f "$report/time.txt" ]; then cat "$report/time.txt"; fi
+              if [ -f "$report/mysql-start.log" ]; then cat "$report/mysql-start.log"; fi
+              if [ -f "$report/acceptance.log" ]; then tail -8 "$report/acceptance.log"; fi
             done
           done
           exit "$result"
