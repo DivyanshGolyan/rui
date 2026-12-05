@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "deleted-tool-result",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "deleted-tool-result",
+        "size": "140x40",
+        "files": {
+          "png": "deleted-tool-result@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "efc6c29f507f84f91b8af12fba35e39bb7c5e7c3",
+        "note": "A tool result whose content row a database team deleted from the Store keeps its row; Ctrl-O opens it to a content unavailable line where the output would be",
+        "cells_sha256": "2933d4ceef4d40d52190d1a8c3313750e37d3ae1cab8cd495e3ca28bd29e07f5"
+      }
+    },
+    {
+      "name": "deleted-tool-result",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "deleted-tool-result",
+        "size": "46x30",
+        "files": {
+          "png": "deleted-tool-result@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "efc6c29f507f84f91b8af12fba35e39bb7c5e7c3",
+        "note": "A tool result whose content row a database team deleted from the Store keeps its row; Ctrl-O opens it to a content unavailable line where the output would be",
+        "cells_sha256": "d97ca8dd99b3f54b5289dac895a595b8360f2f7af459733f87d76c5dcd9c4105"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
