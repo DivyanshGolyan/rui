@@ -173,9 +173,11 @@ runs:
           || { [ -n "$BASELINE" ] && [[ "$MATCHED" == "$BASELINE"* ]]; }; }; then
           echo 'present=true' >> "$GITHUB_OUTPUT"
         fi
+    # Cold setups restore these too, as sources fetch_dependencies.sh re-hashes,
+    # so releases do not depend on upstream hosts' uptime.
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: packages-cache
-      if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && steps.build-packages.outputs.present != 'true' }}
+      if: ${{ inputs.save-only != 'true' && (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && steps.build-packages.outputs.present != 'true' }}
       with:
         path: zig-pkg
         key: rui-packages-v1-${{ hashFiles('build.zig.zon') }}
@@ -196,7 +198,7 @@ runs:
         COMPILER_HIT: ${{ steps.compiler-cache.outputs.cache-hit }}
         BUILD_KEY: ${{ steps.build-cache.outputs.cache-primary-key }}
         BUILD_HIT: ${{ steps.build-cache.outputs.cache-hit }}
-        PACKAGES_KEY: ${{ steps.packages-cache.outputs.cache-primary-key }}
+        PACKAGES_KEY: ${{ inputs.cold != 'true' && steps.packages-cache.outputs.cache-primary-key || '' }}
         PACKAGES_HIT: ${{ steps.packages-cache.outputs.cache-hit }}
         RUNNER_KEY: ${{ steps.runner-cache.outputs.cache-primary-key }}
         RUNNER_HIT: ${{ steps.runner-cache.outputs.cache-hit }}
