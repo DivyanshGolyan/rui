@@ -9,7 +9,7 @@ const private_file = @import("private_file.zig");
 
 const Checksum = std.crypto.hash.sha2.Sha256;
 const magic = "rui-host-checkpoint-v1\n";
-const filename = "host.applied";
+pub const filename = "host.applied";
 const max_socket_bytes = @max(platform.max_socket_path_bytes, platform.max_launch_socket_path_bytes);
 const prefix_bytes = magic.len + 1 + @sizeOf(protocol.InstanceId) + @sizeOf(handoff.Digest);
 const length_bytes = @sizeOf(u32);
