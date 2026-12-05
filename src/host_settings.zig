@@ -287,11 +287,13 @@ pub const McpServer = struct {
     bearer_token: Secret(.required) = .{},
     stdio: ?*McpStdio = null,
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
+    background_after_ms: ?Count(u64, 0, std.math.maxInt(i64), default_background_after_ms) = null,
     pub const doc = .{
         .url = "Plain HTTP to a loopback literal.",
         .bearer_token = "HTTP bearer-token source.",
         .stdio = "Local MCP process. Select either stdio or the HTTP URL and token.",
         .call_timeout_ms = "The longest one tool call may run.",
+        .background_after_ms = "Background this server's calls after this many milliseconds; 0 never backgrounds them. Default: execution.backgroundAfterMs.",
     };
 };
 

@@ -75,8 +75,11 @@ pub const Calls = struct {
         const entry = place orelse return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store, .arena = .init(results.allocator) };
-        const timeout_ms = if (servers.find(call.server.slice())) |server| server.timeout_ms else server_settings.default_timeout_ms;
-        active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
+        const server = servers.find(call.server.slice());
+        const timeout_ms = if (server) |found| found.timeout_ms else server_settings.default_timeout_ms;
+        var server_parts = parts;
+        if (server) |found| server_parts.background_after_ms = found.background_after_ms;
+        active.attempt = switch (action_attempt.admit(server_parts, call, timeout_ms, labels)) {
             .attempt => |attempt| attempt,
             .busy, .refused => {
                 active.freeLocal(results.allocator);
@@ -628,7 +631,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
                 const active = calls.entries[0].?;
                 try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
                 try std.testing.expectEqual(@as(std.posix.fd_t, -1), active.running.?.fd());
-                try std.testing.expectError(error.DispatchPermitConsumed, execution_state.custody.consumeLaunchAuthority(active.attempt.token, .{ .action = active.attempt.binding }, std.Io.Clock.Timestamp.now(host.io, .awake)));
+                try std.testing.expectError(error.DispatchPermitConsumed, execution_state.custody.consumeLaunchAuthority(active.attempt.token, .{ .action = active.attempt.binding }, std.Io.Clock.Timestamp.now(host.io, .awake), null));
                 if (case == .shutdown) {
                     _ = host.lifecycle.advance(.stopping);
                     calls.shutdown(results);

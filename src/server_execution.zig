@@ -984,7 +984,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     var mcp_calls: server_mcp.Calls = .{};
     var github_pr_watches: server_github_pr_watch.Calls = .{ .environment = run.shared.github_environment };
     github_pr_watches.useFixtureOrigin(run.shared.probes.githubFixtureOrigin());
-    const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes);
+    var attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes);
+    attempts.background_after_ms = run.settings.background_after_ms;
     workspace.image_calls = .{};
     defer workspace.image_calls.shutdown(toolResults(&run));
     defer shutdownExecution(&run, workspace);
@@ -1189,7 +1190,7 @@ const NativeTurn = struct {
                 break;
             }
         }
-        while (self.run.custody.nextBackgroundDue(observed, self.run.settings.background_after_ms)) |binding| {
+        while (self.run.custody.nextBackgroundDue(observed)) |binding| {
             const reply = self.run.shared.store.backgroundAction(.{ .live_action = binding.action_id }, self.run.shared.probes.storeFaults(.action_result));
             if (reply == .infrastructure_failure or reply == .conflict) {
                 self.run.shared.lifecycle.fenceDispatch("automatic Action promotion", error.ActionPromotionFailed);
@@ -2950,7 +2951,7 @@ fn launchPreparedRequest(
     run.shared.probes.noteTransferStarted();
     if (comptime test_pause.enabled) reachModel(run, .model_before_handoff, binding);
     run.shared.probes.holdAt(.{ .model_launch = binding });
-    run.custody.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(run.shared.io, .awake)) catch |err| {
+    run.custody.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(run.shared.io, .awake), null) catch |err| {
         active.transfer.deinit();
         stderr.print("rui: provider launch failed for operation {d}: {s}\n", .{ binding.operation_id, @errorName(err) });
         run.shared.lifecycle.fenceDispatch("dispatch handoff", err);
@@ -6492,8 +6493,8 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     var mcp: server_mcp.Calls = .{};
     mcp.entries[0] = &active;
     try checkSlotCustodyAgreement(&slots, &custody, &mcp);
-    try custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-    try std.testing.expectError(error.DispatchPermitConsumed, custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+    try custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
+    try std.testing.expectError(error.DispatchPermitConsumed, custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
     try std.testing.expect(custody.claimTerminalDelivery(action_token));
     try std.testing.expect(!custody.claimTerminalDelivery(action_token));
     active.attempt.token = model_token;
