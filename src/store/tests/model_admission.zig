@@ -1232,7 +1232,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
     try store_testing.forEachEngineWith(.{&mysql_seeds}, Cases.run);
 }
 
-test "ordinary MCP physical eligibility cannot hide later no-credit core work" {
+test "an MCP call waiting for its lane does not hide later core work, and no call starts without a free slot" {
     try store_testing.forEachEngine(struct {
         fn propose(storage: *Store, tmp: anytype, key: []const u8, name: []const u8) !u64 {
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;
@@ -1263,13 +1263,14 @@ test "ordinary MCP physical eligibility cannot hide later no-credit core work" {
             try std.testing.expect(mcp_action < core_action);
             for ([_]usize{ 0, 1, 2 }) |free| {
                 const capacity = @import("../../execution_turn.zig").DispatchCapacity.fromFree(free, true);
-                const include_mcp = capacity.hasCredit();
-                const selected = (try storage.nextCoreWork(capacity)).?;
-                if (include_mcp) try std.testing.expectEqual(mcp_action, selected.mcp.action_id) else try std.testing.expectEqual(core_action, selected.action.binding.action_id);
                 const work = try storage.dispatchWork(false, capacity);
-                try std.testing.expect(work.core);
-                try std.testing.expectEqual(include_mcp, work.mcp);
-                try std.testing.expect(!work.bash);
+                try std.testing.expect(!work.core and !work.bash);
+                try std.testing.expectEqual(capacity.hasCredit(), work.mcp);
+                const selected = try storage.nextCoreWork(capacity) orelse {
+                    try std.testing.expect(!capacity.hasCredit());
+                    continue;
+                };
+                try std.testing.expectEqual(mcp_action, selected.mcp.action_id);
             }
             try std.testing.expectEqual(core_action, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action.binding.action_id);
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=0 AND authorized=1 AND resolution_code IS NULL", .{}));

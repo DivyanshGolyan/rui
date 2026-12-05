@@ -299,9 +299,11 @@ pub const CustodyRecord = struct {
     message_checked_generation: ?u64 = null,
 };
 
-pub const DispatchCapacity = packed struct(u3) {
+pub const DispatchCapacity = packed struct(u4) {
     free_credit: enum(u2) { none, one, multiple },
     mcp_open: bool,
+    /// The Bash lane can take a call now: a slot is free and no Bash preparation holds the shared workspace.
+    bash_open: bool = true,
 
     pub fn fromFree(free: usize, mcp_open: bool) DispatchCapacity {
         return .{ .free_credit = if (free == 0) .none else if (free == 1) .one else .multiple, .mcp_open = mcp_open };
@@ -316,7 +318,7 @@ pub const DispatchCapacity = packed struct(u3) {
     }
 
     pub fn workInput(self: DispatchCapacity) DispatchCapacity {
-        return .{ .free_credit = self.free_credit, .mcp_open = self.includesMcp() };
+        return .{ .free_credit = self.free_credit, .mcp_open = self.includesMcp(), .bash_open = self.hasCredit() and self.bash_open };
     }
 };
 

@@ -242,8 +242,6 @@ test "stop rules render the text the stop statements were built from" {
     try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=m.session_ref AND owed.settled=0))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
 }
 
-const capacity_sql = "(?1=1 AND (action.background_position IS NULL OR ?2=1))";
-
 pub fn unresolved(comptime action: []const u8) rules.Expr {
     return rules.of("{action}.resolution_code IS NULL", .{ .action = action });
 }
@@ -258,72 +256,67 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
     });
 }
 
-fn bashReadySql(comptime first: u8) []const u8 {
-    return "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++ " AND NOT " ++ coreCallSql(first) ++ " AND " ++ builtinCallSql(.bash);
+/// An authorized call that has not been attempted may still run.
+const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
+
+fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
+    return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
 }
 
-const next_action_attempt = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,action.bash_timeout_override_ms,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background " ++
-        "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation " ++
-        "ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE " ++ bashReadySql(3) ++ " AND " ++ capacity_sql ++ " " ++
+/// Each call's runner must be ready for it: provider and app calls are not the Host's to start, an MCP call
+/// waits for an open MCP lane, a Bash call for the Bash preparation lane, and a built-in stop_action for its targets.
+const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ ") " ++
+    "AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
+    "AND (NOT " ++ runnerIs(.core) ++ " OR NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
+    "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL))";
+
+/// Every call takes a free execution slot to start, whatever its runner (Divyansh 12-05: no exemption for stop_action).
+const slot_sql = "?1=1";
+
+/// The oldest call any runner can start now, read in one walk of the ready index.
+const next_ready_action = rsql.Read(.{
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background," ++
+        "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server " ++
+        "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+        "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
+        "WHERE " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
         "ORDER BY action.action_id LIMIT 1",
-    .Args = CoreNames.Args(struct { foreground: bool, background: bool }),
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, bash_timeout_override_ms: ?rsql.Positive, session: rsql.SessionHead, background: bool },
+    .Args = struct { slot_free: bool, mcp_open: bool, bash_open: bool },
+    .Row = struct {
+        action_id: rsql.Positive,
+        parent_operation_id: rsql.Positive,
+        turn_id: rsql.Positive,
+        session: rsql.SessionHead,
+        background: bool,
+        bash_timeout_override_ms: ?rsql.Positive,
+        runner: tool_defs.Runner,
+        name: Bounded(tool_defs.max_name_bytes),
+        server: Bounded(tool_defs.max_server_bytes),
+    },
     .cardinality = .optional,
 });
-pub const next_action_attempt_sql = next_action_attempt.sql;
+pub const next_ready_action_sql = next_ready_action.sql;
 
-const local_runners = [_]tool_defs.Runner{ .read_image, .github_pr_watch, .timer };
-const local_ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
-const local_offer_sql = blk: {
-    var sql: []const u8 = "";
-    for (local_runners) |runner| sql = sql ++ (if (sql.len == 0) "" else " OR ") ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
-    break :blk "(" ++ sql ++ ")";
-};
+fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
+    const work = capacity.workInput();
+    a.read(next_ready_action, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, next);
+}
 
-const next_core_action = rsql.Read(.{
-    .compound = true,
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny," ++ coreCaseSql(3) ++
-        "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation " ++
-        "ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE action.authorized=1 AND action.resolution_code IS NULL AND action.attempt_ordinal=0 " ++
-        "AND (active.outcome_code IS NULL OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " AND " ++ coreCallSql(3) ++ " " ++
-        "AND NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL) " ++
-        "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,1 AS auto_deny,'read_image' AS tool " ++
+/// A Message that arrived after an approval was asked declines it; the Host records that decline, which is not a tool call.
+const message_declined_action = rsql.Read(.{
+    .sql = "SELECT action.action_id,s.session_ref AS session " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
         "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
-        "AND " ++ rules.render(messageDeclinesApproval("action", null)) ++ " " ++
-        "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS tool " ++
-        "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
-        "WHERE " ++ local_ready_sql ++ " AND " ++ capacity_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ local_offer_sql ++ " " ++
-        "ORDER BY auto_deny DESC,action_id LIMIT 1",
-    .Args = CoreNames.Args(struct { foreground: bool, background: bool }),
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes), background: bool, auto_deny: bool, tool: SelectionTool },
+        "AND " ++ rules.render(messageDeclinesApproval("action", null)) ++ " ORDER BY action.action_id LIMIT 1",
+    .Args = struct {},
+    .Row = struct { action_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes) },
     .cardinality = .optional,
 });
 
 pub const CoreTool = tool_defs.CoreTool;
-
-const SelectionTool = blk: {
-    const core_names = @typeInfo(CoreTool).@"enum".field_names;
-    var names: []const []const u8 = core_names;
-    for (local_runners) |runner| names = names ++ .{@tagName(runner)};
-    var values: [names.len]u8 = undefined;
-    for (&values, 0..) |*value, i| value.* = @intCast(i);
-    break :blk @Enum(u8, .exhaustive, names, &values);
-};
-
-fn isLocalTool(tool: SelectionTool) bool {
-    inline for (local_runners) |runner| if (tool == @field(SelectionTool, @tagName(runner))) return true;
-    return false;
-}
 
 pub const CoreActionInput = struct {
     binding: ActionAttemptBinding,
@@ -396,63 +389,61 @@ const CoreSelection = struct {
     stop: owed_stop.Result = undefined,
     ending: owed_ending.Result = undefined,
     forward: forward_domain.next.Result = undefined,
-    action: next_core_action.Result = undefined,
-    mcp: next_mcp_action.Result = null,
+    declined: message_declined_action.Result = undefined,
+    ready: next_ready_action.Result = undefined,
 
     fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity) void {
-        const names: CoreNames = .of();
         a.read(owed_stop, .{}, &selection.stop);
-        if (capacity.includesMcp()) a.read(next_mcp_action, .{ .foreground = capacity.hasCredit(), .background = capacity.hasCredit() }, &selection.mcp);
         a.read(owed_ending, .{}, &selection.ending);
         a.read(forward_domain.next, .{}, &selection.forward);
-        a.read(next_core_action, names.args(.{ .foreground = capacity.hasCredit(), .background = capacity.hasCredit() }), &selection.action);
+        a.read(message_declined_action, .{}, &selection.declined);
+        queueNextReady(a, capacity, &selection.ready);
+    }
+
+    fn readyRunner(selection: *const CoreSelection) ?tool_defs.Runner {
+        return if (selection.ready) |ready| ready.runner else null;
     }
 };
 
-fn queueNextActionAttempt(a: anytype, capacity: Capacity, next: *next_action_attempt.Result) void {
-    const names: CoreNames = .of();
-    a.read(next_action_attempt, names.args(.{ .foreground = capacity.hasCredit(), .background = capacity.hasCredit() }), next);
-}
-
 pub const WorkProbe = struct {
     selection: CoreSelection = .{},
-    bash_action: next_action_attempt.Result = undefined,
 
     pub fn queue(probe: *WorkProbe, a: anytype, capacity: Capacity) void {
         probe.selection.queue(a, capacity);
-        queueNextActionAttempt(a, capacity, &probe.bash_action);
     }
 
     pub fn core(probe: *const WorkProbe) bool {
         const found = &probe.selection;
-        return found.stop != null or found.ending != null or found.forward != null or (found.action != null and !isLocalTool(found.action.?.tool));
+        return found.stop != null or found.ending != null or found.forward != null or found.declined != null or found.readyRunner() == .core;
     }
 
     pub fn mcp(probe: *const WorkProbe) bool {
-        return probe.selection.mcp != null or (probe.selection.action != null and isLocalTool(probe.selection.action.?.tool));
+        const runner = probe.selection.readyRunner() orelse return false;
+        return runner != .core and runner != .bash;
     }
 
     pub fn bash(probe: *const WorkProbe) bool {
-        return probe.bash_action != null;
+        return probe.selection.readyRunner() == .bash;
     }
 };
 
+fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child) ReadyAction {
+    return .{ .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
+}
+
+/// The work the core lane takes next: owed stops, endings and forwards first, then a Message's decline, then the
+/// oldest ready call when its runner is not Bash; a Bash call is the Bash lane's.
 pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
     var selection: CoreSelection = .{};
     selection.queue(a, capacity);
     try a.run();
-    const stop = selection.stop;
-    const ending = selection.ending;
-    const forward = selection.forward;
-    const mcp = selection.mcp;
-    const next = selection.action;
-    if (stop) |owed| {
+    if (selection.stop) |owed| {
         var work: OwedStop = .{ .session = owed.child_ref, .key = .{} };
         var buffer: [idempotency_key.max_bytes]u8 = undefined;
         try work.key.set(try owedStopKey(&buffer, owed.child_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
         return .{ .stop = work };
     }
-    if (ending) |owed| {
+    if (selection.ending) |owed| {
         const outcome = try turn_domain.TurnOutcome.decode(owed.outcome_code.slice(), if (owed.outcome_content_id) |id| @intCast(id.get()) else null);
         return .{ .ending = .{
             .turn_id = owed.turn_id.get(),
@@ -463,22 +454,23 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
             .quiet = owed.quiet,
         } };
     }
-    if (forward) |owed| return .{ .forward = owed.forward_id.get() };
-    if (mcp) |call| {
-        if (next == null or call.action_id.get() < next.?.action_id.get())
-            return .{ .mcp = .{ .action_id = call.action_id.get(), .runner = .mcp, .background = call.background, .server = call.server } };
-    }
-    const found = next orelse return null;
-    if (found.auto_deny) return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
-    if (found.tool == .read_image) return .{ .read_image = .{ .action_id = found.action_id.get(), .runner = .read_image, .background = found.background } };
-    if (found.tool == .github_pr_watch) return .{ .github_pr_watch = .{ .action_id = found.action_id.get(), .runner = .github_pr_watch, .background = found.background } };
-    if (found.tool == .timer) return .{ .timer = .{ .action_id = found.action_id.get(), .runner = .timer, .background = found.background } };
-    return .{ .action = .{
-        .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
-        .tool = std.meta.stringToEnum(CoreTool, @tagName(found.tool)) orelse unreachable,
-        .session = found.session,
-        .arguments = try actionContent(a, found.session.slice(), found.action_id.get(), .arguments),
-    } };
+    if (selection.forward) |owed| return .{ .forward = owed.forward_id.get() };
+    if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
+    const found = if (selection.ready) |*row| row else return null;
+    return switch (found.runner) {
+        .bash => null,
+        .mcp => .{ .mcp = readyAction(found) },
+        .read_image => .{ .read_image = readyAction(found) },
+        .github_pr_watch => .{ .github_pr_watch = readyAction(found) },
+        .timer => .{ .timer = readyAction(found) },
+        .core => .{ .action = .{
+            .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
+            .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
+            .session = try .from(&found.session.ref),
+            .arguments = try actionContent(a, &found.session.ref, found.action_id.get(), .arguments),
+        } },
+        .provider, .app => error.CorruptStore,
+    };
 }
 
 const attempt_action = rsql.Write(.{
@@ -586,6 +578,7 @@ pub fn actionContent(a: anytype, session_ref: []const u8, action_id: u64, field:
     return .{ .length = reference.length, .digest = reference.digest };
 }
 
+/// Takes the oldest ready call when it is a Bash call, as the Bash lane does.
 pub const AdmitNextAttempt = struct {
     pub const rounds = transition.rounds(.{ .candidate = .{.always} });
     pub const round_budget = 2;
@@ -598,14 +591,15 @@ pub const AdmitNextAttempt = struct {
     pub const Declined = error{};
 
     input: Input,
-    next: next_action_attempt.Result = undefined,
+    next: next_ready_action.Result = undefined,
     sender_handle: [32]u8 = undefined,
 
     pub fn step(t: *AdmitNextAttempt, r: *transition.Round(AdmitNextAttempt), ran: ?rounds.At) !transition.Next(AdmitNextAttempt) {
         if (ran == null) {
-            queueNextActionAttempt(r, t.input.capacity, &t.next);
+            queueNextReady(r, t.input.capacity, &t.next);
             return .{ .round = .candidate };
         }
+        if (t.next != null and t.next.?.runner != .bash) t.next = null;
         const found = t.next orelse return .{ .done = null };
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(t.input.io, &random);
@@ -1045,57 +1039,20 @@ pub const RecoverUncertain = struct {
     }
 };
 
-const mcp_ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
-
-const mcp_facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,NULL AS timeout_override_ms " ++
-    "FROM action_operation action @index(action_operation_executable) " ++
-    "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-    "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-    "WHERE " ++ mcp_ready_sql ++ " AND " ++ mcpCallSql("action", "operation");
+const ready_facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,";
+const ready_facts_from_sql = "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+    "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref ";
 const ReadyFacts = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool, timeout_override_ms: ?rsql.Positive };
-const next_mcp_action = rsql.Read(.{
-    .compound = true,
-    .sql = "WITH mcp_operations(operation_id) AS (" ++
-        "SELECT active.operation_id FROM turn active @index(turn_one_active_per_session) WHERE active.outcome_code IS NULL " ++
-        "UNION SELECT background.parent_operation_id FROM action_operation background @index(action_operation_background_ready) " ++
-        "WHERE ?2=1 AND background.background_position IS NOT NULL AND background.authorized=1 AND background.resolution_code IS NULL AND background.attempt_ordinal=0) " ++
-        "SELECT action.action_id,tool.server,action.background_position IS NOT NULL AS background " ++
-        "FROM mcp_operations candidate " ++
-        "CROSS JOIN model_operation operation ON operation.operation_id=candidate.operation_id " ++
-        "CROSS JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "CROSS JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
-        "CROSS JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp) ++ " " ++
-        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=operation.operation_id " ++
-        "CROSS JOIN content name ON name.content_id=tool_call.name_content_id AND @payload(name)=@bytes(tool.name) " ++
-        "CROSS JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-        "JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE " ++ mcp_ready_sql ++ " AND " ++ capacity_sql ++ " ORDER BY action.action_id LIMIT 1",
-    .Args = struct { foreground: bool, background: bool },
-    .Row = struct { action_id: rsql.Positive, server: Bounded(tool_defs.max_server_bytes), background: bool },
-    .cardinality = .optional,
-});
-pub const next_mcp_action_sql = next_mcp_action.sql;
 
-fn LocalSelection(comptime runner: tool_defs.Runner) type {
-    return struct {
-        const ready_sql = local_ready_sql ++ " AND " ++ builtinCallSql(runner);
-        const facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,NULL AS timeout_override_ms " ++
-            "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-            "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-            "WHERE " ++ ready_sql;
-        const next = rsql.Read(.{
-            .sql = facts_sql ++ " AND " ++ capacity_sql ++ " ORDER BY action.action_id LIMIT 1",
-            .Args = struct { foreground: bool, background: bool },
-            .Row = ReadyFacts,
-            .cardinality = .optional,
-        });
-        const facts = rsql.Read(.{
-            .sql = facts_sql ++ " AND action.action_id=?1",
-            .Args = struct { action_id: u64 },
-            .Row = ReadyFacts,
-            .cardinality = .optional,
-        });
-    };
+/// What taking a call `runner` runs re-reads by id: the call is still ready and still that runner's.
+fn readyFacts(comptime runner: tool_defs.Runner) type {
+    return rsql.Read(.{
+        .sql = ready_facts_sql ++ (if (runner == .bash) "action.bash_timeout_override_ms" else "NULL") ++ " AS timeout_override_ms " ++ ready_facts_from_sql ++
+            "WHERE action.action_id=?1 AND " ++ ready_sql ++ " AND " ++ builtinCallSql(runner),
+        .Args = struct { action_id: u64 },
+        .Row = ReadyFacts,
+        .cardinality = .optional,
+    });
 }
 
 pub const ReadyAction = struct {
@@ -1104,51 +1061,21 @@ pub const ReadyAction = struct {
     background: bool = false,
     server: Bounded(tool_defs.max_server_bytes) = .{},
 };
-pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity) !?ReadyAction {
-    if (runner == .bash) {
-        var next: next_action_attempt.Result = undefined;
-        queueNextActionAttempt(a, capacity, &next);
-        try a.run();
-        const found = next orelse return null;
-        return .{ .action_id = found.action_id.get(), .runner = .bash, .background = found.background };
-    }
-    if (runner == .read_image or runner == .github_pr_watch or runner == .timer) {
-        const selection = LocalSelection(runner);
-        var next: selection.next.Result = undefined;
-        a.read(selection.next, .{ .foreground = capacity.hasCredit(), .background = capacity.hasCredit() }, &next);
-        try a.run();
-        const found = next orelse return null;
-        return .{ .action_id = found.action_id.get(), .runner = runner, .background = found.background };
-    }
-    if (runner != .mcp) @compileError("only Action runners can select Actions");
-    var row: next_mcp_action.Result = undefined;
-    if (!capacity.includesMcp()) return null;
-    a.read(next_mcp_action, .{ .foreground = capacity.hasCredit(), .background = capacity.hasCredit() }, &row);
-    try a.run();
-    const found = row orelse return null;
-    return .{ .action_id = found.action_id.get(), .runner = .mcp, .background = found.background, .server = found.server };
-}
-const mcp_facts = rsql.Read(.{
-    .sql = mcp_facts_sql ++ " AND action.action_id=?1",
-    .Args = struct { action_id: u64 },
-    .Row = ReadyFacts,
-    .cardinality = .optional,
-});
-const bash_facts = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms AS timeout_override_ms " ++
-        "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE action.action_id=?1 AND " ++ bashReadySql(2),
-    .Args = CoreNames.Args(struct { action_id: u64 }),
-    .Row = ReadyFacts,
-    .cardinality = .optional,
-});
 
-fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *mcp_facts.Result) void {
+/// The oldest ready call when `runner` runs it; null when there is none or another runner's call comes first.
+pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity) !?ReadyAction {
+    if (runner == .core or runner == .provider or runner == .app) @compileError("only Action runners can select Actions");
+    var next: next_ready_action.Result = undefined;
+    queueNextReady(a, capacity, &next);
+    try a.run();
+    const found = if (next) |*row| row else return null;
+    if (found.runner != runner) return null;
+    return readyAction(found);
+}
+
+fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void {
     switch (selected.runner) {
-        .bash => a.read(bash_facts, CoreNames.of().args(.{ .action_id = selected.action_id }), facts),
-        .mcp => a.read(mcp_facts, .{ .action_id = selected.action_id }, facts),
-        inline .read_image, .github_pr_watch, .timer => |runner| a.read(LocalSelection(runner).facts, .{ .action_id = selected.action_id }, facts),
+        inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |runner| a.read(readyFacts(runner), .{ .action_id = selected.action_id }, facts),
         .core, .provider, .app => unreachable,
     }
 }
@@ -1166,7 +1093,7 @@ pub const ResolveSelected = struct {
 
     input: Input,
     final_input: sourced_input.Final = .{},
-    facts: mcp_facts.Result = undefined,
+    facts: ?ReadyFacts = undefined,
     content: content_domain.Import = undefined,
 
     pub fn step(t: *ResolveSelected, r: *transition.Round(ResolveSelected), ran: ?rounds.At) !transition.Next(ResolveSelected) {
@@ -1200,7 +1127,7 @@ pub const AdmitSelected = struct {
     pub const Declined = error{};
 
     input: Input,
-    facts: mcp_facts.Result = undefined,
+    facts: ?ReadyFacts = undefined,
     sender: [32]u8 = undefined,
 
     pub fn step(t: *AdmitSelected, r: *transition.Round(AdmitSelected), ran: ?rounds.At) !transition.Next(AdmitSelected) {
