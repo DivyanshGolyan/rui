@@ -3,6 +3,7 @@ import tempfile
 import unittest
 import zipfile
 
+import maintenance_artifact
 import native_transport_bundle as transport
 
 
@@ -75,7 +76,11 @@ class TransportBundleTest(unittest.TestCase):
                     completed_at='2026-12-04T20:12:23Z')
         job = dict(name='baseline (ubuntu-24.04, x86_64)', conclusion='success', steps=[step])
         created = '2026-12-04T20:12:21Z'
-        self.assertTrue(transport.published_by_linux_baseline([job], created))
-        self.assertFalse(transport.published_by_linux_baseline([job], '2026-12-04T20:12:19Z'))
-        self.assertFalse(transport.published_by_linux_baseline([dict(job, conclusion='failure')], created))
-        self.assertFalse(transport.published_by_linux_baseline([dict(job, name='compiled (ubuntu-24.04)')], created))
+        owners = (job['name'],)
+        self.assertTrue(maintenance_artifact.published_by_maintenance([job], created, owners, transport.PUBLISH_STEP))
+        self.assertFalse(maintenance_artifact.published_by_maintenance(
+            [job], '2026-12-04T20:12:19Z', owners, transport.PUBLISH_STEP))
+        self.assertFalse(maintenance_artifact.published_by_maintenance(
+            [dict(job, conclusion='failure')], created, owners, transport.PUBLISH_STEP))
+        self.assertFalse(maintenance_artifact.published_by_maintenance(
+            [dict(job, name='compiled (ubuntu-24.04)')], created, owners, transport.PUBLISH_STEP))
