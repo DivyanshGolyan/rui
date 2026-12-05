@@ -383,7 +383,7 @@ pub fn revealActivity(self: *Self, key: feed_window.Key) void {
 pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts.Draft) void {
     std.debug.assert(self.session.len == 0);
     self.prospective = creation;
-    self.reading.opening = false;
+    self.reading.opening = feed_reads.owesOpening(self.reading.opening, .draft);
     if (retained) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
         self.input.restoreWithImage(draft.snapshot, draft.image);
@@ -3070,7 +3070,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
 }
 
 fn refreshAcceptedMessage(self: *Self) void {
-    self.reading.opening = true;
+    self.reading.opening = feed_reads.owesOpening(self.reading.opening, .accepted_message);
     self.reading.fills = .{};
     self.poll_at = 0;
     self.notice = Say.quiet("Message accepted; refreshing conversation.");
@@ -3577,10 +3577,9 @@ fn feedState(self: *Self) FeedPolicy.State {
 fn jumpToEnd(self: *Self) !void {
     try self.screen.latest();
     if (self.prospective != null) return;
-    switch (feed_reads.jumpToEnd(self.screen.feed.at_end)) {
-        .follow => self.screen.anchor.follow(),
-        .opening_keep_frame => self.reading.opening = true,
-    }
+    const jump = feed_reads.jumpToEnd(self.screen.feed.at_end);
+    if (jump == .follow) self.screen.anchor.follow();
+    self.reading.opening = feed_reads.owesOpening(self.reading.opening, .{ .jumped = jump });
     self.new_below = 0;
     self.reading.fills = .{};
 }
@@ -3748,7 +3747,7 @@ fn attachCreated(self: *Self, created: Created) !void {
     std.debug.assert(self.prospective != null and self.session.len == 0 and self.reader.thread == null);
     self.session = self.submission.sessionReference();
     self.prospective = null;
-    self.reading.opening = true;
+    self.reading.opening = feed_reads.owesOpening(self.reading.opening, .created);
     self.line.provider = created.route.connection;
     self.line.model = created.route.model;
     self.line.effort = created.route.effort;
@@ -4260,7 +4259,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
             self.live.view = result.live;
             const cursor = result.cursor;
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
-            if (read == .opening) self.reading.opening = false;
+            self.reading.opening = feed_reads.owesOpening(self.reading.opening, .{ .landed = read });
             self.upgrade_activity_stale = false;
             self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.inspection.status_requested);
         }

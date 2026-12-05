@@ -184,6 +184,35 @@ pub fn jumpToEnd(at_end: bool) Jump {
     return if (at_end) .follow else .opening_keep_frame;
 }
 
+/// What makes a chat owe an opening read, which replaces the feed with its newest page, or pays one.
+pub const OpeningEvent = union(enum) {
+    draft,
+    accepted_message,
+    created,
+    jumped: Jump,
+    landed: Read,
+};
+
+pub fn owesOpening(owed: bool, event: OpeningEvent) bool {
+    return switch (event) {
+        .draft => false,
+        .accepted_message, .created => true,
+        .jumped => |jump| owed or jump == .opening_keep_frame,
+        .landed => |read| owed and read != .opening,
+    };
+}
+
+test "feed_reads owes an opening read from acceptance, creation and a jump away from the end until one lands" {
+    for ([_]bool{ false, true }) |owed| {
+        try std.testing.expect(!owesOpening(owed, .draft));
+        try std.testing.expect(owesOpening(owed, .accepted_message));
+        try std.testing.expect(owesOpening(owed, .created));
+        try std.testing.expectEqual(owed, owesOpening(owed, .{ .jumped = .follow }));
+        try std.testing.expect(owesOpening(owed, .{ .jumped = .opening_keep_frame }));
+        for (std.enums.values(Read)) |read| try std.testing.expectEqual(owed and read != .opening, owesOpening(owed, .{ .landed = read }));
+    }
+}
+
 test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and provisional replay" {
     const Key = struct {
         position: u64,
