@@ -985,7 +985,7 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
     const action = self.screen.action_view != null or self.live.work.first_action != null or self.reading.prepared_action != null;
     return .{
-        .held = if (self.submission.view()) |submission| submission.state else null,
+        .held = if (self.submission.view()) |submission| submission.progress.state else null,
         .published = !self.firstPending() and self.submission.published(),
         .draft_empty = self.draftSafeToLeave(),
         .action = action,
@@ -3552,7 +3552,7 @@ fn waitingAction(self: *const Self) ?session_notice.Action {
 
 fn heldOriginal(self: *const Self) ?session_notice.Held {
     const submission = self.submission.view() orelse return null;
-    return .{ .kind = submission.kind, .state = submission.state, .failure = if (self.heldFailure()) |failure| failure.bar else null };
+    return .{ .kind = submission.kind, .state = submission.progress.state, .failure = if (self.heldFailure()) |failure| failure.bar else null };
 }
 
 fn runLine(self: *Self) !void {
@@ -5477,7 +5477,7 @@ test "App Session draft storage still guards pending originals Actions and comma
         switch (pending) {
             .original => {
                 a.self.submission.intent = .{ .decision = .{ .action = 1, .decision = .deny } };
-                a.self.submission.state = .submitting;
+                a.self.submission.progress.state = .submitting;
             },
             .action => a.self.live.work.first_action = 1,
             .command => a.self.inspection.command_running = true,
@@ -5739,8 +5739,8 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
         .{ .not_started, .not_sent, "Esc returns to the overview once Ctrl-R retries the original." },
         .{ .rejected, .published, null },
     }) |case| {
-        self.submission.state = case[0];
-        self.submission.publication = case[1];
+        self.submission.progress.state = case[0];
+        self.submission.progress.publication = case[1];
         self.notice.update(.withdraw);
         self.notice.update(.dismiss);
         self.presence = .here;
@@ -5754,8 +5754,8 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     }
     self.presence = .here;
     self.submission.intent = null;
-    self.submission.state = .not_started;
-    self.submission.publication = .not_sent;
+    self.submission.progress.state = .not_started;
+    self.submission.progress.publication = .not_sent;
     self.inspection.command_running = true;
     try sendKeys(self, "\x07");
     try std.testing.expect(self.presence == .here);
@@ -6094,7 +6094,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     const older = "22222222-89ab-4cde-8012-0123456789ab";
     const newer = "33333333-89ab-4cde-8012-0123456789ab";
     self.submission.intent = .{ .message = self.input.submitText("unconfirmed original") };
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.key = original.*;
     self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", older);
     self.saved_requests.offer(.{ .nanoseconds = 2 }, "09:05", newer);
@@ -6174,7 +6174,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
             1 => .{ .message_then_deny = .{ .ticket = self.input.submitText("reason"), .action = 0xa } },
             else => .{ .message = self.input.submitText("in flight") },
         };
-        self.submission.state = if (case == 2) .submitting else .unconfirmed;
+        self.submission.progress.state = if (case == 2) .submitting else .unconfirmed;
         self.submission.key = original.*;
         self.saved_requests.offer(.{ .nanoseconds = 2 }, null, newer);
         const page = try held.tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
@@ -6352,7 +6352,7 @@ test "Ctrl-R recovers only as Ctrl-R, never with Shift hidden by its reported te
         self.live.work.actions.retry_offer = 31;
         self.live.work.turn = 7;
         self.submission.intent = .{ .message = self.input.submitText("unconfirmed original") };
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         self.submission.key = "01234567-89ab-4cde-8012-0123456789ab".*;
         try held.keys(case.bytes);
         try std.testing.expectEqual(case.recovery, self.submission.retry != null);
@@ -6856,7 +6856,7 @@ test "app settings starts the overview's run and keeps the original submission; 
     const self = &held.self;
     const original = self.input.submitText("original indeterminate model input");
     self.submission.intent = .{ .message = original };
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.key = @splat('K');
     self.submission.retry = @splat('K');
     for ([_]session_upgrade.After{ .open, .blocked }) |after| {
@@ -7409,7 +7409,7 @@ test "upgrade holds refuse archive shortcuts and slash commands without consumin
         if (path == .slash_unarchive) held.self.line.archive_state = .archived;
         const original = held.self.input.submitText("original request");
         held.self.submission.intent = .{ .message = original };
-        held.self.submission.state = .unconfirmed;
+        held.self.submission.progress.state = .unconfirmed;
         held.self.submission.key = @splat('H');
         try sendKeys(&held.self, switch (path) {
             .slash_archive => "/archive",
@@ -8283,7 +8283,7 @@ fn optimisticInputRows() !void {
         try std.testing.expect(std.mem.startsWith(u8, idle[21], "╭") and std.mem.endsWith(u8, idle[21], "╮"));
         // From the box's top edge down nothing moves; the feed above it ends one row lower now that no row is reserved for the way back.
         for (idle[21..24], pending[21..24]) |before, during| try std.testing.expectEqualStrings(before, during);
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
         errdefer for (unconfirmed, 0..) |line, row| std.debug.print("optimistic width={d} row={d}: {s}\n", .{ width, row, line });
         const message_row = ChromeFixture.find(&unconfirmed, "(faded) original model input");
@@ -8293,7 +8293,7 @@ fn optimisticInputRows() !void {
         try std.testing.expect(note_row.? > message_row.?);
         for (idle[21..23], unconfirmed[21..23]) |before, after| try std.testing.expectEqualStrings(before, after);
         try std.testing.expectEqualStrings("original model input", try self.input.message(original));
-        self.submission.state = .rejected;
+        self.submission.progress.state = .rejected;
         const rejected = try fixture.rowsAtWidth(width);
         try std.testing.expect(ChromeFixture.find(&rejected, "(faded) original model input") != null);
         const rejected_note = ChromeFixture.find(&rejected, "Rejected · /discard");
@@ -8532,7 +8532,7 @@ test "App Session retains Permission Decision state past a key and five seconds"
     self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .state = .submitting, .key = @splat('K') };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 3 lines"), .now_ms = ChromeFixture.now() - 6_000 } });
     try fixture.press(.{ .codepoint = 'a', .text = "a" });
     const unconfirmed = try fixture.rows();
@@ -8584,7 +8584,7 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     try std.testing.expect(ChromeFixture.find(&changed_key, "Rejected") != null);
     for (changed_key) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     const changed_state = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&changed_state, "Not confirmed") != null);
     for (changed_state) |line| try std.testing.expect(std.mem.indexOf(u8, line, "message_too_long") == null);
@@ -8611,7 +8611,7 @@ test "SessionFrontend submission presentation domain keeps Message notes separat
             .{ .message = ticket }
         else
             .{ .decision = .{ .action = 19, .decision = .allow_once } };
-        self.submission.state = case.state;
+        self.submission.progress.state = case.state;
         self.submission.key = @splat('K');
         if (case.rejection) {
             var code: protocol.Bounded(protocol.max_code_bytes) = .{};
@@ -8722,7 +8722,7 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
         else
             .{ .decision = .{ .action = 19, .decision = .allow_once } };
         self.submission.key = @splat('K');
-        self.submission.state = .not_started;
+        self.submission.progress.state = .not_started;
         try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
         try held.keys("kept draft\x1b[D");
         const cursor = self.input.composition().cursor;
@@ -8792,7 +8792,7 @@ test "SessionFrontend keeps refused environment diagnosis attached and repair de
     defer held.self.submission.environment = .empty;
     const original = held.self.input.submitText("original model input");
     held.self.submission.intent = .{ .message = original };
-    held.self.submission.state = .not_started;
+    held.self.submission.progress.state = .not_started;
     held.self.submission.key = @splat('K');
     try held.self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
     const attached = try rowWith(held, "Environment too large");
@@ -8846,7 +8846,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
     try std.testing.expectEqual(Submission.State.rejected, self.submission.view().?.state);
     _ = self.input.takeCommand();
-    self.submission.state = .not_started;
+    self.submission.progress.state = .not_started;
     self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, null);
     self.files.details = try fixture.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
@@ -9441,7 +9441,7 @@ fn localQueueHandoff() !void {
         const ticket = self.input.submitText("queued original");
         self.submission.intent = .{ .message = ticket };
         self.submission.key = @splat('K');
-        self.submission.state = .submitting;
+        self.submission.progress.state = .submitting;
         defer {
             self.submission.intent = null;
             self.input.release(ticket) catch unreachable;
@@ -9511,7 +9511,7 @@ fn constrainedQueueRecovery() !void {
         const ticket = self.input.submitText("original");
         self.submission.intent = .{ .message = ticket };
         self.submission.key = @splat('K');
-        self.submission.state = state;
+        self.submission.progress.state = state;
         defer {
             self.submission.intent = null;
             self.input.release(ticket) catch unreachable;
@@ -9553,7 +9553,7 @@ fn scrollbackQueueRecovery() !void {
     const ticket = self.input.submitText("original");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     defer {
         self.submission.intent = null;
         self.input.release(ticket) catch unreachable;
@@ -9563,7 +9563,7 @@ fn scrollbackQueueRecovery() !void {
     try std.testing.expect(ChromeFixture.findEnding(&shown, "ctrl+r retries ─╯") != null);
     self.screen.feed.at_end = false;
     for ([_]Submission.State{ .unconfirmed, .rejected }) |state| {
-        self.submission.state = state;
+        self.submission.progress.state = state;
         const historical = try fixture.rows();
         const action = if (state == .rejected) "/discard ─╯" else "ctrl+r retries ─╯";
         try std.testing.expect(ChromeFixture.findEnding(&historical, action) != null);
@@ -9579,7 +9579,7 @@ fn localQueueImage() !void {
     const ticket = self.input.submitText("caption");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
-    self.submission.state = .submitting;
+    self.submission.progress.state = .submitting;
     defer {
         self.submission.intent = null;
         self.input.release(ticket) catch unreachable;
@@ -9648,7 +9648,7 @@ fn queuedAdmissionRecovery() !void {
     const ticket = self.input.submitText("uncertain queued input");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.markPublished();
     defer {
         self.submission.intent = null;
@@ -9692,7 +9692,7 @@ fn uncertainAppliedHandoff() !void {
     const original = self.input.submitText("keyed original");
     self.submission.intent = .{ .message = original };
     self.submission.key = @splat('K');
-    self.submission.state = .unconfirmed;
+    self.submission.progress.state = .unconfirmed;
     self.submission.markPublished();
     defer {
         self.submission.intent = null;
@@ -10545,7 +10545,7 @@ test "Ctrl-R after the retry hint leaves the Session or root frame only recovers
         try std.testing.expectEqual(@as(?u64, 91), self.app_content.drawnRetryOffer());
         self.submission.intent = .{ .session_retry = 47 };
         self.submission.key = @splat('K');
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         try held.keys("\x12");
         try std.testing.expectEqualDeep(Submission.Intent{ .session_retry = 47 }, self.submission.intent.?);
         try std.testing.expectEqual(@as([36]u8, @splat('K')), self.submission.retry);
@@ -10558,7 +10558,7 @@ test "a stale Session retry refreshes the chat and releases the draft for sendin
     const self = &held.self;
     try held.keys("keep editing");
     self.submission.intent = .{ .session_retry = 91 };
-    self.submission.state = .rejected;
+    self.submission.progress.state = .rejected;
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("retry_unavailable");
     try self.presentAdmission(.{ .rejected = .{ .kind = .session_retry, .code = code } });
@@ -11433,7 +11433,7 @@ test "repair details rewrite from byte zero on first repeated and changed held f
         const cursor = self.input.composition().cursor;
         for (cases) |case| {
             self.submission.key = @splat(case.key);
-            self.submission.state = case.state;
+            self.submission.progress.state = case.state;
             self.submission.last_error = case.last_error;
             if (case.replace_failure) self.holdFailure(.{ .say = .attention("Original needs repair · details"), .key = .status }, case.page);
             const expected = try std.fmt.allocPrint(std.testing.allocator, "Original reserved request: {s}\n{s}\n{s}", .{ self.submission.key, case.body, case.error_line });
@@ -11486,7 +11486,7 @@ test "repair details own their page identity and one Escape returns without inhe
             else
                 .{ .message = message };
             self.submission.key = original_key.*;
-            self.submission.state = switch (original) {
+            self.submission.progress.state = switch (original) {
                 .unconfirmed_message, .decision => .unconfirmed,
                 .rejected_message => .rejected,
                 .unsaved_message => .not_started,
@@ -11545,7 +11545,7 @@ test "repair details keep explicit command cancellation and return to the adopte
         const action_file = if (action) try held.adopt(2) else null;
         defer if (action_file) |file| file.close(std.testing.io);
         self.submission.intent = .{ .message = self.input.submitText("exact original") };
-        self.submission.state = .unconfirmed;
+        self.submission.progress.state = .unconfirmed;
         self.submission.key = "01234567-89ab-4cde-8012-0123456789ab".*;
         try self.showSubmissionFailure();
         if (!action) {
@@ -11588,7 +11588,7 @@ test "chat info repair details never overwrite the active reader staging file" {
     self.files.details = try held.tmp.dir.createFile(std.testing.io, "original-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
     self.submission.intent = .{ .message = self.input.submitText("original message") };
-    self.submission.state = .not_started;
+    self.submission.progress.state = .not_started;
     self.submission.key = @splat('K');
     Staging.ready.store(false, .release);
     try self.launch(self.freeze(.activity), Staging.run);

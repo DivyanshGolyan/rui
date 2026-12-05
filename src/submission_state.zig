@@ -51,7 +51,43 @@ pub fn writeGuide(held: Recovery, out: *std.Io.Writer) std.Io.Writer.Error!void 
     }
 }
 
-pub fn failed(publication: Publication) State {
+/// How far the held original got: whether it was sent and whether its capture may have been published.
+/// The worker reports capture and publication; the owner reports start, launch, failure, rejection and retirement.
+pub const Progress = struct {
+    state: State = .not_started,
+    publication: Publication = .not_sent,
+
+    pub const Event = enum {
+        /// A new original begins: nothing sent, nothing published.
+        begin,
+        /// Its worker started.
+        launched,
+        /// The worker began a capture.
+        capturing,
+        /// The capture reached the Store.
+        published,
+        /// The worker failed; whether it may retry depends on how far the capture got.
+        failed,
+        /// The Host answered with a rejection.
+        rejected,
+        /// The original left; a later one starts unsent.
+        retired,
+    };
+
+    pub fn update(self: *Progress, event: Event) void {
+        switch (event) {
+            .begin => self.* = .{},
+            .launched => self.state = .submitting,
+            .capturing => self.publication = capturing(self.publication),
+            .published => self.publication = .published,
+            .failed => self.state = failed(self.publication),
+            .rejected => self.state = .rejected,
+            .retired => self.publication = .not_sent,
+        }
+    }
+};
+
+fn failed(publication: Publication) State {
     return if (publication == .not_sent) .not_started else .unconfirmed;
 }
 
@@ -67,7 +103,7 @@ pub fn discardable(state: State, in_flight: bool) bool {
     return !in_flight and state == .rejected;
 }
 
-pub fn capturing(publication: Publication) Publication {
+fn capturing(publication: Publication) Publication {
     return if (publication == .not_sent) .unknown else publication;
 }
 
@@ -90,12 +126,6 @@ test "an exit names the held original by how far it got, else the last accepted 
     }
 }
 
-test "a failed Admission retries only an original whose capture may have been published" {
-    try std.testing.expectEqual(State.not_started, failed(.not_sent));
-    try std.testing.expectEqual(State.unconfirmed, failed(.unknown));
-    try std.testing.expectEqual(State.unconfirmed, failed(.published));
-}
-
 test "Ctrl-R resends any original not rejected, and only an unconfirmed plain Message with nothing in flight goes as a Message" {
     for (std.enums.values(State)) |state| {
         try std.testing.expectEqual(state != .rejected, retries(state));
@@ -112,8 +142,22 @@ test "/discard drops only a rejected original once its worker joined" {
     }
 }
 
-test "a capture leaves an unsent original's publication unknown and keeps one an earlier capture reached" {
-    try std.testing.expectEqual(Publication.unknown, capturing(.not_sent));
-    try std.testing.expectEqual(Publication.unknown, capturing(.unknown));
-    try std.testing.expectEqual(Publication.published, capturing(.published));
+test "every progress event, from every state and publication, moves the original as its rule says" {
+    for (std.enums.values(State)) |state| for (std.enums.values(Publication)) |publication| for (std.enums.values(Progress.Event)) |event| {
+        errdefer std.debug.print("state={s} publication={s} event={s}\n", .{ @tagName(state), @tagName(publication), @tagName(event) });
+        var progress: Progress = .{ .state = state, .publication = publication };
+        progress.update(event);
+        const want: Progress = switch (event) {
+            .begin => .{},
+            .launched => .{ .state = .submitting, .publication = publication },
+            // A capture leaves an unsent original's publication unknown and keeps one an earlier capture reached.
+            .capturing => .{ .state = state, .publication = if (publication == .published) .published else .unknown },
+            .published => .{ .state = state, .publication = .published },
+            // A failure before any capture leaves the original unsent; after one it may have been published.
+            .failed => .{ .state = if (publication == .not_sent) .not_started else .unconfirmed, .publication = publication },
+            .rejected => .{ .state = .rejected, .publication = publication },
+            .retired => .{ .state = state, .publication = .not_sent },
+        };
+        try std.testing.expectEqual(want, progress);
+    };
 }
