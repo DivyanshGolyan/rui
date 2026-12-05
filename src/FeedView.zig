@@ -2430,7 +2430,7 @@ fn quoteIntentWitness() !void {
     for ([_]bool{ false, true }) |backwards| {
         input.init();
         _ = input.append("leftRIGHT");
-        input.editors[input.active].setCursor(4);
+        input.editor().setCursor(4);
         // The answer's blank row under it is the fourth row; a 3-row frame would bottom-anchor past the first line.
         _ = try testFrame(&view, arena.allocator(), 16, 4);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<8;4;3M" else "\x1b[<8;1;1M");
@@ -2472,7 +2472,7 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
     for (std.enums.values(Case)) |case| {
         input.init();
         _ = input.append("leftRIGHT");
-        input.editors[input.active].setCursor(4);
+        input.editor().setCursor(4);
         window.trim(window.count, 0);
         try appendQuoteTestRow(window, 1, "first\nsecond\nthird\n");
         anchor.follow();
@@ -2494,7 +2494,7 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
             .draft => {
                 _ = input.append("!");
             },
-            .caret => input.editors[input.active].setCursor(0),
+            .caret => input.editor().setCursor(0),
             .wrong_button => {},
         }
         const draft = try arena.allocator().dupe(u8, input.composition().bytes);

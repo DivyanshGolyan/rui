@@ -68,7 +68,7 @@ revision: u64 = 0,
 
 pub fn init(self: *Self) void {
     self.* = .{};
-    for (&self.editors, 0..) |*editor, bank| editor.* = self.empty(@intCast(bank));
+    for (&self.editors, 0..) |*each, bank| each.* = self.empty(@intCast(bank));
 }
 
 fn empty(self: *Self, bank: u1) Editor {
@@ -86,9 +86,9 @@ pub fn replace(self: *Self, change: Editor.Replacement) Editor.KeyOutcome {
 pub const Insertion = struct { owner: *const Self, revision: u64, bank: u1, caret: usize };
 
 pub fn insertionTarget(self: *const Self) ?Insertion {
-    const editor = &self.editors[self.active];
-    if (!editor.takesInsertion()) return null;
-    return .{ .owner = self, .revision = self.revision, .bank = self.active, .caret = editor.cursor() };
+    const current = &self.editors[self.active];
+    if (!current.takesInsertion()) return null;
+    return .{ .owner = self, .revision = self.revision, .bank = self.active, .caret = current.cursor() };
 }
 
 pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body: []const u8) !Editor.KeyOutcome {
@@ -119,16 +119,21 @@ pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body:
 }
 
 fn tracked(self: *Self, comptime Outcome: type, comptime method: anytype, args: anytype) Outcome {
-    const editor = &self.editors[self.active];
-    const edits = editor.edits;
-    const outcome = @call(.auto, method, .{editor} ++ args);
-    if (editor.edits != edits) self.changed();
+    const current = &self.editors[self.active];
+    const edits = current.edits;
+    const outcome = @call(.auto, method, .{current} ++ args);
+    if (current.edits != edits) self.changed();
     return outcome;
 }
 
+/// The editor the draft is typed into now; the other bank holds a sent message until it is released.
+pub fn editor(self: *Self) *Editor {
+    return &self.editors[self.active];
+}
+
 pub fn composition(self: *const Self) View {
-    const editor = &self.editors[self.active];
-    return .{ .bytes = editor.text(), .cursor = editor.cursor() };
+    const current = &self.editors[self.active];
+    return .{ .bytes = current.text(), .cursor = current.cursor() };
 }
 
 pub fn isPasting(self: *const Self) bool {
@@ -136,12 +141,12 @@ pub fn isPasting(self: *const Self) bool {
 }
 
 pub fn snapshot(self: *const Self) Snapshot {
-    const editor = &self.editors[self.active];
+    const current = &self.editors[self.active];
     return .{
-        .bytes = editor.text(),
-        .cursor = editor.cursor(),
+        .bytes = current.text(),
+        .cursor = current.cursor(),
         .anchor = self.recall.shown,
-        .rejected = editor.rejected,
+        .rejected = current.rejected,
     };
 }
 
@@ -153,8 +158,8 @@ pub fn restoreWithImage(self: *Self, draft: Snapshot, attachment: ?Image) void {
     std.debug.assert(draft.bytes.len <= capacity and draft.cursor <= draft.bytes.len);
     self.clear();
     self.images[self.active] = attachment;
-    const editor = &self.editors[self.active];
-    editor.restore(draft.bytes, draft.cursor, draft.rejected);
+    const current = &self.editors[self.active];
+    current.restore(draft.bytes, draft.cursor, draft.rejected);
     _ = self.recall.update(.{ .shows = draft.anchor });
 }
 
@@ -310,14 +315,14 @@ pub fn land(self: *Self, step: Step, found: ?Found) Landing {
 }
 
 pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
-    const editor = &self.editors[self.active];
-    editor.* = self.empty(self.active);
+    const current = &self.editors[self.active];
+    current.* = self.empty(self.active);
     const bank = &self.banks[self.active];
     const start = @intFromBool(found.slash);
     if (found.slash) bank[0] = '/';
     if (try file.readPositionalAll(io, bank[start..][0..found.length], 0) != found.length) return error.TruncatedDisplayScratch;
     const length = start + found.length;
-    std.debug.assert(editor.set(bank[0..length], length) == null);
+    std.debug.assert(current.set(bank[0..length], length) == null);
     self.revision +%= 1;
     _ = self.recall.update(.{ .shows = found.at });
 }
