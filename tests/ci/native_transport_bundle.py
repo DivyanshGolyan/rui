@@ -4,19 +4,28 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import stat
+import subprocess
 import tempfile
+import zipfile
 
-from build_artifact import digest
+from build_artifact import api, digest, download_artifact
+from historical_upgrade_artifact import trusted_run
 
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBRARIES = ("libcrypto.a", "libssl.a", "libnghttp2.a")
 HEADERS = {"openssl": ("ssl.h", "configuration.h"), "nghttp2": ("nghttp2.h", "nghttp2ver.h")}
 RECEIPT = "transport.json"
+PUBLISH_STEP = "Publish pinned Linux transport independently of Actions cache"
+MAX_ARCHIVE = 32 * 1024 * 1024
+MAX_CONTENTS = 128 * 1024 * 1024
+RESTORE_ERRORS = (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile)
 
 
 def identity(compiler, tools):
@@ -86,6 +95,73 @@ def verify(bundle, binding):
         raise ValueError("Transport bundle contents differ from its receipt")
 
 
+def unpack(archive, expected_digest, destination, binding):
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Transport artifact destination already exists")
+    if expected_digest != "sha256:" + digest(archive):
+        raise ValueError("Transport artifact archive digest differs")
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix="rui-transport-inputs-") as directory:
+        staged = Path(directory)
+        with zipfile.ZipFile(archive) as bundle:
+            if sum(item.file_size for item in bundle.infolist()) > MAX_CONTENTS:
+                raise ValueError("Transport artifact exceeds its unpacked size limit")
+            for item in bundle.infolist():
+                name = item.filename
+                if item.is_dir() and name in ("include/", "include/openssl/", "include/nghttp2/", "lib/"):
+                    continue
+                path = PurePosixPath(name)
+                if (stat.S_ISLNK(item.external_attr >> 16)
+                        or not (name == RECEIPT or name in (f"lib/{lib}" for lib in LIBRARIES)
+                                or re.fullmatch(r"include/(?:openssl|nghttp2)/[A-Za-z0-9_.+-]+\.h", name))):
+                    raise ValueError("Unexpected path in transport artifact")
+                target = staged.joinpath(*path.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(item) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+        verify(staged, binding)
+        staged.rename(destination)
+
+
+def published_by_linux_baseline(jobs, created):
+    return any(job["name"] == "baseline (ubuntu-24.04, x86_64)" and job["conclusion"] == "success"
+               and any(step["name"] == PUBLISH_STEP and step["conclusion"] == "success"
+                       and step["started_at"] <= created <= step["completed_at"] for step in job["steps"])
+               for job in jobs)
+
+
+def restore_artifact(destination, binding):
+    key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    name = f"ci-linux-transport-v1-{key}"
+    repository = os.environ["GITHUB_REPOSITORY"]
+    repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
+    root = f"repos/{repository}/actions"
+    artifacts = api(f"{root}/artifacts?name={name}&per_page=4", timeout=5)["artifacts"]
+    for artifact in artifacts:
+        workflow = artifact.get("workflow_run")
+        checksum = artifact.get("digest") or ""
+        if (artifact["name"] != name or artifact["expired"] or not 0 < artifact["size_in_bytes"] <= MAX_ARCHIVE
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", checksum) or not workflow
+                or workflow["head_branch"] != "main" or workflow["repository_id"] != repo_id
+                or workflow["head_repository_id"] != repo_id or workflow["id"] == int(os.environ["GITHUB_RUN_ID"])):
+            continue
+        run_id = workflow["id"]
+        run = api(f"{root}/runs/{run_id}", timeout=5)
+        if run["status"] != "completed" or not trusted_run(run, repo_id, workflow["head_sha"]):
+            continue
+        jobs = api(f"{root}/runs/{run_id}/jobs?per_page=100", timeout=5)["jobs"]
+        if not published_by_linux_baseline(jobs, artifact["created_at"]):
+            continue
+        try:
+            with tempfile.TemporaryDirectory(dir=destination.parent, prefix="rui-transport-download-") as directory:
+                archive = Path(directory) / "inputs.zip"
+                download_artifact(f"{root}/artifacts/{artifact['id']}/zip", archive, opportunistic=True)
+                unpack(archive, checksum, destination, binding)
+            print(f"Verified pinned transport artifact {artifact['id']} from main maintenance run {run_id}.")
+            return
+        except RESTORE_ERRORS as error:
+            print(f"::warning::Pinned transport artifact {artifact['id']} unavailable ({type(error).__name__}).")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
@@ -97,6 +173,8 @@ def main():
     producer.add_argument("bundle", type=Path)
     consumer = subcommands.add_parser("verify")
     consumer.add_argument("bundle", type=Path)
+    fallback = subcommands.add_parser("restore-artifact")
+    fallback.add_argument("bundle", type=Path)
     arguments = parser.parse_args()
     try:
         binding = identity(arguments.compiler, arguments.tools)
@@ -104,8 +182,13 @@ def main():
             print(hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest())
         elif arguments.command == "pack":
             pack(arguments.source, arguments.bundle, binding)
-        else:
+        elif arguments.command == "verify":
             verify(arguments.bundle, binding)
+        else:
+            try:
+                restore_artifact(arguments.bundle, binding)
+            except RESTORE_ERRORS as error:
+                print(f"::warning::Pinned transport artifact lookup unavailable ({type(error).__name__}); use the cold build.")
     except (KeyError, OSError, ValueError) as error:
         raise SystemExit(f"Transport bundle: {error}") from error
 

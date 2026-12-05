@@ -1,5 +1,9 @@
 name: Linux release transport bundle
 description: Verify the pinned transport libraries without restoring project compiler caches
+inputs:
+  durable:
+    description: Look for a trusted maintenance artifact after a cache miss
+    default: 'false'
 outputs:
   key:
     description: Exact identity of the build tools and transport inputs
@@ -9,7 +13,7 @@ outputs:
     value: ${{ steps.restore.outputs.cache-hit }}
   bundle:
     description: Path to a fully verified bundle
-    value: ${{ steps.verify.outputs.bundle }}
+    value: ${{ steps.verify.outputs.bundle || steps.artifact.outputs.bundle }}
 runs:
   using: composite
   steps:
@@ -40,3 +44,16 @@ runs:
         python3 -B tests/ci/native_transport_bundle.py \
             --compiler "$RUNNER_TEMP/rui-zig/zig" --tools "$RUNNER_TEMP/rui-native-tools.txt" verify "$bundle"
         echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+    - name: Restore the verified transport artifact after a cache miss
+      id: artifact
+      if: ${{ inputs.durable == 'true' && steps.identity.outputs.key != '' && steps.verify.outputs.bundle == '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        bundle="$RUNNER_TEMP/rui-linux-transport-artifact"
+        python3 -B tests/ci/native_transport_bundle.py \
+            --compiler "$RUNNER_TEMP/rui-zig/zig" --tools "$RUNNER_TEMP/rui-native-tools.txt" restore-artifact "$bundle"
+        if [ -f "$bundle/transport.json" ]; then echo "bundle=$bundle" >> "$GITHUB_OUTPUT"; fi
