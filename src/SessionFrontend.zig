@@ -1614,11 +1614,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
         else if (self.tools.open) blk: {
-            self.app_tools.caps = caps;
-            self.app_tools.now_s = now_ms / std.time.ms_per_s;
             self.tools_stopping = said.stopping;
-            self.app_tools.stopping = self.tools_stopping.slice();
-            break :blk .{ .instead = self.app_tools.widget() };
+            break :blk .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, self.tools_stopping.slice()) };
         } else if (palette) |widget_|
             .{ .inline_panel = widget_ }
         else

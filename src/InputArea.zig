@@ -58,8 +58,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const room = size.height - footer_rows;
     const composer = self.composer.frame(if (self.panel) |panel| switch (panel) {
         .inline_panel, .full, .instead => |widget_| widget_,
-    } else null, self.marker, size.height);
-    self.composer.instead = self.panel != null and self.panel.? == .instead;
+    } else null, if (self.panel != null and self.panel.? == .instead) .hidden else .shown, self.marker, size.height);
     const content = if (permission) |card|
         try card.drawInput(ctx.withConstraints(.{}, .{ .width = at.width, .height = room }), if (card.consent.row == .draft) composer else null)
     else

@@ -25,8 +25,7 @@ caret: bool = true,
 title: []const u8 = "",
 legend: vaxis.Style = .{},
 panel: ?vxfw.Widget = null,
-/// The panel takes the draft's place: the text, its caret and placeholder are not drawn, and the draft stays as it was.
-instead: bool = false,
+draft: Draft = .shown,
 /// A control centred on the top edge, such as the way back to the feed's end; it takes the centre from the hidden-lines label.
 marker: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
@@ -62,8 +61,12 @@ pub fn present(self: *Self, props: Props) void {
 
 /// Lays the composer out in an input area `area_height` rows tall with `panel` above the text and `marker` on the top edge;
 /// the text takes at most a third (draft_layout.cap).
-pub fn frame(self: *Self, panel: ?vxfw.Widget, marker: ?vxfw.Widget, area_height: u16) vxfw.Widget {
+/// `hidden`: the panel takes the draft's place, so the text, its caret and placeholder are not drawn, and the draft stays as it was.
+pub const Draft = enum { shown, hidden };
+
+pub fn frame(self: *Self, panel: ?vxfw.Widget, draft: Draft, marker: ?vxfw.Widget, area_height: u16) vxfw.Widget {
     self.panel = panel;
+    self.draft = draft;
     self.marker = marker;
     self.max_rows = layout.cap(area_height);
     return self.widget();
@@ -95,10 +98,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const rule: u16 = @intFromBool(boxed);
     const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
-    const image_rows: u16 = @intFromBool(!self.instead and self.image_attached and height > 2 * rule + 1);
+    const image_rows: u16 = @intFromBool(self.draft == .shown and self.image_attached and height > 2 * rule + 1);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
-    const text = if (self.instead) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
-    const shown = if (self.instead) @TypeOf(text_drawn.shown){} else text_drawn.shown;
+    const text = if (self.draft == .hidden) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
+    const shown = if (self.draft == .hidden) @TypeOf(text_drawn.shown){} else text_drawn.shown;
     const panel = if (self.panel) |child| try child.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = height - text.size.height - 2 * rule - image_rows })) else null;
     const panel_rows: u16 = if (panel) |drawn_panel| drawn_panel.size.height else 0;
     const text_row = rule + panel_rows + image_rows;
@@ -164,8 +167,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = @import("part_text.zig").first_image, .style = self.quiet }, .{ .wrap = .none });
-    if (!self.instead and !self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
-    if (self.caret and !self.instead) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
+    if (self.draft == .shown and !self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
+    if (self.caret and self.draft == .shown) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
     var children: [2]vxfw.SubSurface = undefined;
     var count: usize = 0;
     if (panel) |drawn| {
@@ -456,8 +459,8 @@ test "Composer measures panels once between its rules without changing draft or 
         var panel: Panel = .{ .rows = rows };
         var composer: Self = .{ .editor = &editor };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
-        const before = try composer.frame(null, null, 6).draw(ctx);
-        const after = try composer.frame(panel.widget(), null, 6).draw(ctx);
+        const before = try composer.frame(null, .shown, null, 6).draw(ctx);
+        const after = try composer.frame(panel.widget(), .shown, null, 6).draw(ctx);
         const child = after.children[0];
         // A closed box needs three rows and five columns; the panel sits two columns in (side line plus ground) when it is drawn.
         const closed = height >= 3 and width >= 5;
@@ -493,8 +496,8 @@ test "Composer frame caps the text at a third of the input area" {
     var composer: Self = .{ .editor = &editor };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 20 }, .cell_size = .{} };
     // The text takes min(draft rows, draft_layout.cap(area)) rows between two rules: a 12-row area caps it at 4, a 30-row area at 10.
-    try std.testing.expectEqual(@as(u16, 4 + 2), (try composer.frame(null, null, 12).draw(ctx)).size.height);
-    try std.testing.expectEqual(@as(u16, 10 + 2), (try composer.frame(null, null, 30).draw(ctx)).size.height);
+    try std.testing.expectEqual(@as(u16, 4 + 2), (try composer.frame(null, .shown, null, 12).draw(ctx)).size.height);
+    try std.testing.expectEqual(@as(u16, 10 + 2), (try composer.frame(null, .shown, null, 30).draw(ctx)).size.height);
 }
 
 pub fn testMessageLayout() !void {
@@ -547,7 +550,7 @@ test "SUI-249 the way back sits centred on the top edge, and the hidden-lines la
         var composer: Self = .{ .editor = &editor, .title = "Retry deadline info" };
         const height: u16 = if (hidden) 5 else 8;
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
-        const surface = try composer.frame(null, marker.widget(), height).draw(ctx);
+        const surface = try composer.frame(null, .shown, marker.widget(), height).draw(ctx);
         const inner = width - 2 * box_side;
         // The marker and a ground cell each side are centred in the cells between the two side columns, so ─ meets them on both sides.
         const column: ?usize = layout.labelColumn(7 + 2, inner);
