@@ -100,7 +100,8 @@ pub const SinkState = struct {
     }
 };
 
-const select_piece = "SELECT chunk_index,SUBSTRING(bytes,{d},{d}) AS part FROM content_chunk WHERE content_id={d} AND chunk_index={d}";
+// A scalar subquery answers every chunk, NULL for one a database team deleted.
+const select_piece = "SELECT {d} AS chunk_index,(SELECT SUBSTRING(bytes,{d},{d}) FROM content_chunk WHERE content_id={d} AND chunk_index={d}) AS part";
 const select_start = "SELECT part FROM (";
 const select_end = ") AS chunks ORDER BY chunk_index";
 
@@ -113,7 +114,7 @@ pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, o
     while (left > 0) {
         const n = @min(left, chunk_bytes - @as(usize, @intCast(position % chunk_bytes)));
         if (position != offset) size += " UNION ALL ".len;
-        size += std.fmt.count(select_piece, .{ position % chunk_bytes + 1, n, id, position / chunk_bytes });
+        size += std.fmt.count(select_piece, .{ position / chunk_bytes, position % chunk_bytes + 1, n, id, position / chunk_bytes });
         position += n;
         left -= n;
     }
@@ -125,13 +126,14 @@ pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, o
     while (left > 0) {
         const n = @min(left, chunk_bytes - @as(usize, @intCast(position % chunk_bytes)));
         if (position != offset) writer.writeAll(" UNION ALL ") catch return error.StoreConnectionLost;
-        writer.print(select_piece, .{ position % chunk_bytes + 1, n, id, position / chunk_bytes }) catch return error.StoreConnectionLost;
+        writer.print(select_piece, .{ position / chunk_bytes, position % chunk_bytes + 1, n, id, position / chunk_bytes }) catch return error.StoreConnectionLost;
         position += n;
         left -= n;
     }
     writer.writeAll(select_end) catch return error.StoreConnectionLost;
     connection.endQuery() catch return error.StoreConnectionLost;
     var failure: ?Failure = null;
+    var gone = false;
     var filled: usize = 0;
     var value_left: usize = 0;
     var rows: usize = 0;
@@ -159,9 +161,13 @@ pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, o
             .value => |maybe_n| {
                 if (!awaiting_value) failure = error.CorruptStore;
                 awaiting_value = false;
-                const n = maybe_n orelse 0;
                 const at = offset + filled;
                 const expected = @min(dest.len - filled, chunk_bytes - @as(usize, @intCast(at % chunk_bytes)));
+                const n = maybe_n orelse {
+                    gone = true;
+                    filled += expected;
+                    continue;
+                };
                 if (n != expected or n == 0) failure = error.CorruptStore;
                 value_left = n;
             },
@@ -183,6 +189,7 @@ pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, o
         }
     }
     if (failure) |err| return err;
+    if (gone) return error.ContentNotFound;
     const expected_rows = (offset % chunk_bytes + dest.len - 1) / chunk_bytes + 1;
     if (filled != dest.len or value_left != 0 or awaiting_value or rows != expected_rows or columns != 1) return error.CorruptStore;
 }
