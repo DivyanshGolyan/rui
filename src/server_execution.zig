@@ -1174,7 +1174,7 @@ const NativeTurn = struct {
         const observed = std.Io.Clock.Timestamp.now(self.run.shared.io, .awake);
         const store = self.run.shared.store;
         const generation = store.recordedGeneration();
-        var cursor: usize = 0;
+        var cursor: execution.CustodyPool.WatchCursor = .{};
         while (self.run.custody.nextMessageWatch(&cursor, generation)) |watch| {
             // Only a Message admitted to the Action's Session can turn the answer from no to yes, and that commit touches the Session.
             if (watch.checked) |since| if (!store.sessionChanged(&watch.watch.session, since, generation)) continue;
