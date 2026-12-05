@@ -631,8 +631,15 @@ const builtin_names_sql = blk: {
     break :blk names;
 };
 
+const max_rui_names_bytes = blk: {
+    var bytes: usize = 0;
+    for (std.enums.values(tool_record.Tool)) |tool| bytes += @tagName(tool).len + 1;
+    break :blk bytes;
+};
+
 const success_facts = rsql.Read(.{
-    .sql = "SELECT r.revision AS frozen_revision,coalesce(" ++ tool_set.namesSql("o.tool_set_id") ++ ",'') AS tool_names,coalesce(" ++ tool_set.appNamesSql("o.tool_set_id") ++ ",'') AS app_names," ++
+    .sql = "SELECT r.revision AS frozen_revision,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .rui) ++ ",'') AS rui_names," ++
+        "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ ",'') AS mcp_names,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
         "s.permission_mode,s.revision," ++
@@ -640,7 +647,7 @@ const success_facts = rsql.Read(.{
         "FROM model_operation o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
-    .Row = struct { frozen_revision: ?rsql.Positive = null, tool_names: *Bounded(tool_set.max_offered_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0 },
+    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0 },
     .cardinality = .optional,
 });
 
@@ -938,7 +945,8 @@ const HistoryVisitor = struct {
 };
 
 pub const Batch = struct {
-    offered_names: Bounded(tool_set.max_offered_names_bytes),
+    rui_names: Bounded(max_rui_names_bytes),
+    mcp_names: Bounded(tool_set.max_names_bytes),
     offered_app_names: Bounded(tool_set.max_app_names_bytes),
     withdrawn: [batch_identities]bool,
     history_visitor: HistoryVisitor,
@@ -1009,12 +1017,12 @@ pub const Batch = struct {
         batch.last = true;
     }
 
-    fn offeredAppText(batch: *const Batch) []const u8 {
-        return batch.offered_app_names.slice();
+    fn offered(batch: *const Batch) tool_record.Offered {
+        return .{ .rui = batch.rui_names.slice(), .mcp = batch.mcp_names.slice(), .apps = batch.offered_app_names.slice(), .historical_digests = &batch.identity_digests, .withdrawn = &batch.withdrawn };
     }
 
-    fn pointOfferedApps(batch: *Batch, success: *success_facts.Row) void {
-        success.app_names = &batch.offered_app_names;
+    fn successFacts(batch: *Batch) success_facts.Row {
+        return .{ .rui_names = &batch.rui_names, .mcp_names = &batch.mcp_names, .app_names = &batch.offered_app_names };
     }
 
     fn find(batch: *Batch, value: *const content_domain.Import) ?*Identity {
@@ -1305,8 +1313,7 @@ pub const SettleSuccess = struct {
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
         const batch = t.input.batch;
         const operation_id = t.input.binding.operation_id;
-        t.success = .{ .tool_names = &batch.offered_names, .app_names = undefined };
-        batch.pointOfferedApps(&t.success);
+        t.success = batch.successFacts();
         r.read(attempt_facts, .{ .operation_id = operation_id, .closes = true }, &t.facts);
         r.readInto(success_facts, .{ .operation_id = operation_id }, &t.success, &t.success_found);
         r.read(pending_messages, .{ .operation_id = operation_id }, &t.pending);
@@ -1341,7 +1348,7 @@ pub const SettleSuccess = struct {
             .positions = positions,
             .first_item_position = first_item_position,
             .purpose = purpose,
-            .tools = .{ .names = batch.offered_names.slice(), .apps = batch.offeredAppText(), .historical_digests = &batch.identity_digests, .withdrawn = &batch.withdrawn },
+            .tools = batch.offered(),
             .settling = t.success,
             .call_items = call_items,
         };
@@ -1525,6 +1532,8 @@ const Settlement = struct {
             .hosted_pattern_content_id = neutral.pattern,
             .call_failed = neutral.call_failed,
         });
+        if (record.kind == .function_call or neutral.hosted_action != null)
+            try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
         if (neutral.hosted_action != null) try s.recordTargets(a, batch, record.ordinal, neutral.target_count, region.start, region.end);
         s.imported_items += 1;
         if (s.purpose != .assistant_response or record.kind != .message) return;
@@ -1546,6 +1555,7 @@ const Settlement = struct {
             .item_ordinal = record.ordinal,
             .content_id = text,
         });
+        try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .assistant);
     }
 
     noinline fn recordTargets(s: *Settlement, a: anytype, batch: *Batch, item_ordinal: u64, expected: u64, start: u64, end: u64) !void {

@@ -607,3 +607,40 @@ test("restart-owned document bytes are erased on close and fatal restart", { tim
 		}
 	}
 });
+
+test("collection search finds a queued Message in each Session and opens its exact text", { skip, timeout: 30_000 }, async t => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-search-")));
+	const rui = await connect(join(root, "store"), {
+		providers: { openai: { endpoint: "https://127.0.0.1:1/v1/responses", key: "local-fixture" } },
+		execution: { paused: true },
+	});
+	try {
+		const texts = new Map<string, string>();
+		for (const label of ["clipboard", "parser"]) {
+			const session = await rui.sessions.create({ workspace: root, model: "model-a", connection: "openai", label }, { idempotencyKey: `create:${label}` });
+			const text = `Review the ${label} regression`;
+			await session.send(text, { idempotencyKey: `send:${label}` });
+			texts.set(session.id, text);
+		}
+		const request = { query: "regression", kinds: ["user"], limit: 1 } as const;
+		let page = await rui.sessions.search(request, { signal: t.signal });
+		while (page.status === "building" || (page.status === "ready" && page.catchingUp)) {
+			page = await rui.sessions.search(request, { signal: t.signal });
+		}
+		for (;;) {
+			assert.equal(page.status, "ready");
+			for (const hit of page.hits) {
+				assert.equal(hit.kind, "user");
+				assert.equal(hit.witnesses[0]?.part, null);
+				assert.equal(await rui.getSession(hit.sessionId).readContent(hit), texts.get(hit.sessionId));
+				assert.ok(texts.delete(hit.sessionId));
+			}
+			if (page.next === null) break;
+			page = await rui.sessions.search({ cursor: page.next }, { signal: t.signal });
+		}
+		assert.equal(texts.size, 0);
+	} finally {
+		await rui.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});

@@ -196,6 +196,7 @@ const cores = .{
     .{ "session_notice.zig", @import("session_notice.zig") },
     .{ "session_pin.zig", @import("session_pin.zig") },
     .{ "session_reading.zig", @import("session_reading.zig") },
+    .{ "session_search.zig", @import("session_search.zig") },
     .{ "session_settings.zig", @import("session_settings.zig") },
     .{ "session_upgrade.zig", @import("session_upgrade.zig") },
     .{ "session_work.zig", @import("session_work.zig") },

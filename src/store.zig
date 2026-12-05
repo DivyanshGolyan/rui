@@ -138,6 +138,7 @@ pub const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 
 test {
     _ = @import("store/Store.zig");
+    _ = opening;
     _ = @import("store/domain/action.zig");
     _ = @import("store/domain/sourced_input.zig");
     _ = @import("store/domain/action_read.zig");

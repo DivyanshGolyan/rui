@@ -361,6 +361,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/session-search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Search public Session Activity, or continue from an opaque cursor. */
+        post: operations["sessionSearch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/public-parts": {
         parameters: {
             query?: never;
@@ -521,7 +538,7 @@ export interface components {
         AccountEmail: string;
         ActionBackgroundConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_background_reply";
             answer: {
@@ -537,7 +554,7 @@ export interface components {
         };
         ActionBackgroundReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_background_reply";
             answer: {
@@ -554,7 +571,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_background_reply";
             answer: {
@@ -569,7 +586,7 @@ export interface components {
         };
         ActionBackgroundRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "action_background";
             store: string;
@@ -585,7 +602,7 @@ export interface components {
         };
         ActionPublishRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "action_publish";
             store: string;
@@ -595,7 +612,7 @@ export interface components {
         };
         ActionStopConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_stop_reply";
             answer: {
@@ -611,7 +628,7 @@ export interface components {
         };
         ActionStopReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_stop_reply";
             answer: {
@@ -624,7 +641,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_stop_reply";
             answer: {
@@ -639,7 +656,7 @@ export interface components {
         };
         ActionStopRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "action_stop";
             store: string;
@@ -649,7 +666,7 @@ export interface components {
         };
         ActivityContentRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "activity_content";
             store: string;
@@ -879,7 +896,7 @@ export interface components {
         };
         ActivityPageReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "activity_page";
             end: components["schemas"]["Decimal"];
@@ -894,7 +911,7 @@ export interface components {
             since: string | null;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "activity_page";
             /** @constant */
@@ -903,7 +920,7 @@ export interface components {
         };
         ActivityPageRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "activity_page";
             store: string;
@@ -937,7 +954,7 @@ export interface components {
         };
         ActivitySearchReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "activity_search";
             items: components["schemas"]["ActivitySearchItem"][];
@@ -945,7 +962,7 @@ export interface components {
         };
         ActivitySearchRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "activity_search";
             store: string;
@@ -1035,7 +1052,7 @@ export interface components {
         };
         ConfigureConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1056,7 +1073,7 @@ export interface components {
         };
         ConfigureReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1075,7 +1092,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1108,7 +1125,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1130,7 +1147,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1152,7 +1169,7 @@ export interface components {
         };
         ConfigureRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "configure";
             store: string;
@@ -1195,7 +1212,7 @@ export interface components {
         Decimal: string;
         ErrorReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @enum {string} */
             type: "invocation_error" | "observation_error" | "busy" | "unsupported" | "host_unavailable" | "result_unavailable" | "action_unavailable" | "activity_unavailable" | "failed_response_unavailable" | "parts_unavailable";
             code: string;
@@ -1215,7 +1232,7 @@ export interface components {
         };
         HostInfoReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "host_info";
             store: string;
@@ -1236,21 +1253,21 @@ export interface components {
         };
         HostInfoRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "host_info";
             store: string;
         };
         HostPauseReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "host_pause_reply";
             paused: boolean;
         };
         HostPauseRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "host_pause";
             store: string;
@@ -1430,14 +1447,14 @@ export interface components {
         };
         HostStopReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "host_stop_reply";
             /** @constant */
             status: "acknowledged";
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "host_stop_reply";
             /** @constant */
@@ -1446,13 +1463,13 @@ export interface components {
         };
         HostStopRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "host_stop";
             store: string;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "host_stop";
             store: string;
@@ -1479,7 +1496,7 @@ export interface components {
         };
         InspectSessionReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1503,7 +1520,7 @@ export interface components {
             execution: components["schemas"]["domainreportExecutionJson"];
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1525,7 +1542,7 @@ export interface components {
             execution: components["schemas"]["domainreportExecutionJson"];
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1544,7 +1561,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1561,7 +1578,7 @@ export interface components {
         };
         InspectSessionRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "inspect_session";
             store: string;
@@ -1569,7 +1586,7 @@ export interface components {
             since?: string | null;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "inspect_session";
             store: string;
@@ -1578,7 +1595,7 @@ export interface components {
             profile: "full";
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "inspect_session";
             store: string;
@@ -1590,7 +1607,7 @@ export interface components {
         };
         ListSessionsReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
@@ -1603,7 +1620,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
@@ -1616,7 +1633,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
@@ -1626,7 +1643,7 @@ export interface components {
             next: null;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["ArchivedRowFields"][];
@@ -1642,7 +1659,7 @@ export interface components {
         };
         ListSessionsRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "list_sessions";
             store: string;
@@ -1656,7 +1673,7 @@ export interface components {
             after_reference?: string;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "list_sessions";
             store: string;
@@ -1670,7 +1687,7 @@ export interface components {
         };
         MessageConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1722,7 +1739,7 @@ export interface components {
         };
         MessageReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1744,7 +1761,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1780,7 +1797,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1805,7 +1822,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1831,7 +1848,7 @@ export interface components {
         };
         MessageRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "message";
             store: string;
@@ -1848,7 +1865,7 @@ export interface components {
             require_model?: true;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "message";
             store: string;
@@ -1861,7 +1878,7 @@ export interface components {
         };
         ModelInterruptionConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "model_interruption_reply";
             answer: {
@@ -1880,7 +1897,7 @@ export interface components {
         };
         ModelInterruptionReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "model_interruption_reply";
             answer: {
@@ -1895,7 +1912,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "model_interruption_reply";
             answer: {
@@ -1913,7 +1930,7 @@ export interface components {
         };
         ModelInterruptionRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "model_interruption";
             store: string;
@@ -1936,13 +1953,13 @@ export interface components {
         };
         ModelListReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "model_list";
             connections: components["schemas"]["ModelListEntry"][];
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "model_refresh";
             connections: components["schemas"]["ModelListEntry"][];
@@ -1955,13 +1972,13 @@ export interface components {
         };
         ModelListRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "model_list";
             store: string;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "model_list";
             store: string;
@@ -1970,7 +1987,7 @@ export interface components {
             connection: string;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "model_list";
             store: string;
@@ -1986,7 +2003,7 @@ export interface components {
         };
         ObserveCommandReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -1999,7 +2016,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2039,7 +2056,7 @@ export interface components {
             };
         } | ({
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2067,7 +2084,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2100,7 +2117,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2134,7 +2151,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2166,7 +2183,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2203,7 +2220,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2241,7 +2258,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2269,7 +2286,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2307,7 +2324,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2346,7 +2363,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2379,7 +2396,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2413,7 +2430,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2446,7 +2463,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2480,7 +2497,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2499,7 +2516,7 @@ export interface components {
             };
         }) | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2551,7 +2568,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2597,7 +2614,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2643,7 +2660,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2689,7 +2706,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2727,7 +2744,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2785,7 +2802,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2835,7 +2852,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2873,7 +2890,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2883,7 +2900,7 @@ export interface components {
         };
         ObserveCommandRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "observe_command";
             store: string;
@@ -2914,7 +2931,7 @@ export interface components {
         };
         PermissionDecisionConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "permission_decision_reply";
             answer: {
@@ -2932,7 +2949,7 @@ export interface components {
         };
         PermissionDecisionReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "permission_decision_reply";
             answer: {
@@ -2946,7 +2963,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "permission_decision_reply";
             answer: {
@@ -2963,7 +2980,7 @@ export interface components {
         };
         PermissionDecisionRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "permission_decision";
             store: string;
@@ -2998,7 +3015,7 @@ export interface components {
         };
         PublicPartContentRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "public_part_content";
             store: string;
@@ -3011,7 +3028,7 @@ export interface components {
         };
         PublicPartsReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "public_parts";
             session: string;
@@ -3020,7 +3037,7 @@ export interface components {
         };
         PublicPartsRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "public_parts";
             store: string;
@@ -3036,7 +3053,7 @@ export interface components {
         };
         ReadActionArgumentsRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "read_action_arguments";
             store: string;
@@ -3045,7 +3062,7 @@ export interface components {
         };
         ReadActionCallIdRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "read_action_call_id";
             store: string;
@@ -3054,7 +3071,7 @@ export interface components {
         };
         ReadActionReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_read";
             session: string;
@@ -3074,7 +3091,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_read";
             session: string;
@@ -3104,7 +3121,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "action_read";
             session: string;
@@ -3130,7 +3147,7 @@ export interface components {
         };
         ReadActionRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "read_action";
             store: string;
@@ -3141,15 +3158,41 @@ export interface components {
         };
         ReadResultRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "read_result";
             store: string;
             key: string;
         };
+        SearchHit: {
+            session: string;
+            position: components["schemas"]["Decimal"];
+            ordinal: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            kind: "user" | "assistant" | "call";
+            session_label: string | null;
+            archived: boolean;
+            snippet: string;
+            highlights: {
+                offset: components["schemas"]["Decimal"];
+                length: components["schemas"]["Decimal"];
+            }[];
+            witnesses: components["schemas"]["SearchWitness"][];
+        };
+        SearchWitness: {
+            /** @enum {string} */
+            field: "text" | "name" | "description";
+            part: components["schemas"]["Decimal"] | null;
+            byte_offset: components["schemas"]["Decimal"];
+            snippet: string;
+            highlights: {
+                offset: components["schemas"]["Decimal"];
+                length: components["schemas"]["Decimal"];
+            }[];
+        };
         SessionArchiveConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_archive_reply";
             answer: {
@@ -3168,7 +3211,7 @@ export interface components {
         };
         SessionArchiveReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_archive_reply";
             answer: {
@@ -3184,7 +3227,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_archive_reply";
             answer: {
@@ -3202,7 +3245,7 @@ export interface components {
         };
         SessionArchiveRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "session_archive";
             store: string;
@@ -3212,7 +3255,7 @@ export interface components {
         };
         SessionPinConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_pin_reply";
             answer: {
@@ -3227,7 +3270,7 @@ export interface components {
         };
         SessionPinReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_pin_reply";
             answer: {
@@ -3239,7 +3282,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_pin_reply";
             answer: {
@@ -3253,7 +3296,7 @@ export interface components {
         };
         SessionPinRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "session_pin";
             store: string;
@@ -3263,7 +3306,7 @@ export interface components {
         };
         SessionRetryConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_retry_reply";
             answer: {
@@ -3278,7 +3321,7 @@ export interface components {
         };
         SessionRetryReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_retry_reply";
             answer: {
@@ -3290,7 +3333,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_retry_reply";
             answer: {
@@ -3304,7 +3347,7 @@ export interface components {
         };
         SessionRetryRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "session_retry";
             store: string;
@@ -3340,9 +3383,40 @@ export interface components {
             work: components["schemas"]["SessionWork"];
             peers: components["schemas"]["PeerFacts"];
         };
+        SessionSearchReply: {
+            /** @constant */
+            version: "44";
+            /** @constant */
+            type: "session_search";
+            /** @enum {string} */
+            status: "ready" | "building" | "restart" | "unsupported";
+            hits: components["schemas"]["SearchHit"][];
+            next: string | null;
+            catching_up: boolean;
+        };
+        SessionSearchRequest: {
+            /** @constant */
+            version: "44";
+            /** @constant */
+            kind: "session_search";
+            store: string;
+            query: string;
+            /** @description Each at most once, in the order the enum lists them. */
+            kinds?: ("user" | "assistant" | "call")[];
+            /** @enum {string} */
+            archive?: "all" | "active" | "archived";
+            limit?: components["schemas"]["Decimal"];
+        } | {
+            /** @constant */
+            version: "44";
+            /** @constant */
+            kind: "session_search";
+            store: string;
+            cursor: string;
+        };
         SessionStopConflictReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_stop_reply";
             answer: {
@@ -3361,7 +3435,7 @@ export interface components {
         };
         SessionStopReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_stop_reply";
             answer: {
@@ -3380,7 +3454,7 @@ export interface components {
             };
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "session_stop_reply";
             answer: {
@@ -3398,7 +3472,7 @@ export interface components {
         };
         SessionStopRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "session_stop";
             store: string;
@@ -3414,7 +3488,7 @@ export interface components {
         };
         SkillSuggestionsReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "skill_suggestions";
             revision: components["schemas"]["Decimal"];
@@ -3426,7 +3500,7 @@ export interface components {
         };
         SkillSuggestionsRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "skill_suggestions";
             store: string;
@@ -3434,7 +3508,7 @@ export interface components {
             prefix: string;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "skill_suggestions";
             store: string;
@@ -3463,7 +3537,7 @@ export interface components {
         };
         ToolsReloadReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "tools_reload_reply";
             instance: string;
@@ -3474,13 +3548,13 @@ export interface components {
         };
         ToolsReloadRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "tools_reload";
             store: string;
         } | {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "tools_reload";
             store: string;
@@ -3488,7 +3562,7 @@ export interface components {
         };
         ToolsStatusReply: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             type: "tools_status";
             instance: string;
@@ -3507,7 +3581,7 @@ export interface components {
         };
         ToolsStatusRequest: {
             /** @constant */
-            version: "43";
+            version: "44";
             /** @constant */
             kind: "tools_status";
             store: string;
@@ -3902,7 +3976,7 @@ export interface components {
     responses: never;
     parameters: {
         /** @description The wire version this document describes. Any other version is refused. */
-        WireVersion: "43";
+        WireVersion: "44";
         /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
         HostInstance: string;
         /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it, and a request without it is refused. */
@@ -4794,6 +4868,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListSessionsReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    sessionSearch: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The wire version this document describes. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionSearchReply"];
                 };
             };
             /** @description A refusal or failure. */

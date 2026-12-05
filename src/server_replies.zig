@@ -170,6 +170,7 @@ pub const Replies = struct {
             .read_action_call_id => |*command| Replies.deliverActionContent(self, reply, command, true),
             .inspect_session => |*request_value| try Replies.replyInspectSession(self, reply, request_value, number),
             .list_sessions => |*request_value| try Replies.replyListSessions(self, reply, request_value, number),
+            .session_search => |*command| try Replies.replySessionSearch(self, reply, command),
             .activity_page => |*command| try Replies.replyActivityPage(self, reply, command),
             .activity_search => |*command| try Replies.replyActivitySearch(self, reply, command),
             .public_parts => |*command| try Replies.replyPublicParts(self, reply, command, number),
@@ -494,6 +495,18 @@ pub const Replies = struct {
             return Replies.refuseRead(self, fd, "Session list", err);
         };
         _ = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/json", .value = page } }, .{});
+    }
+
+    noinline fn replySessionSearch(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "session_search")) !void {
+        const search = @import("session_search.zig");
+        const wire = @import("session_search_reply.zig");
+        const page = try createUnfilled(self.allocator, search.Page);
+        defer self.allocator.destroy(page);
+        self.store.searchSessions(&command.request, page) catch |err| switch (err) {
+            error.InvalidQuery, error.InvalidCursor => return refuse(fd, 409, .activity_unavailable, @errorName(err)),
+            else => return Replies.refuseRead(self, fd, "session search", err),
+        };
+        try replyJsonGrowing(fd, 200, wire.max_bytes, wire.render, .{page});
     }
 
     noinline fn replyActivityPage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "activity_page")) !void {

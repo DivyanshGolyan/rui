@@ -179,6 +179,13 @@ pub const ContentReader = struct {
         return self.read(start, destination);
     }
 
+    pub fn visitCorpus(access: anytype, visitor: anytype, field: @import("../../session_search.zig").Field, part: ?u32, location: ContentLocation) !void {
+        var reader: ContentReader = undefined;
+        reader.open(location);
+        defer reader.close();
+        try visitor.content(field, part, &reader, access, location.reference.length);
+    }
+
     pub fn close(self: *ContentReader) void {
         std.debug.assert(self.active);
         self.window.release();
