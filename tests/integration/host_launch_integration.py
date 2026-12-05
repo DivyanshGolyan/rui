@@ -1501,8 +1501,22 @@ def host_refusal_receipts(root, env):
     bare = None
     try:
         bare = spawn([RUI, "--store", directory, "--connection", "codex"], env=selected_env, cwd=root, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-        _, diagnostic = bare.communicate(timeout=COMMAND_TIMEOUT)
-        assert bare.returncode == 1 and diagnostic.decode() == child.stderr, (bare.returncode, diagnostic, child)
+        output = bytearray()
+        screen = ScreenCapture(COLUMNS, ROWS, reply=answers_to(master))
+        until = time.monotonic() + COMMAND_TIMEOUT
+        while not all(marker in screen.completed for marker in ("settings invalid", "retry")):
+            remaining = until - time.monotonic()
+            assert remaining > 0 and select.select([master], [], [], remaining)[0], (bare.poll(), screen.completed, output)
+            chunk = os.read(master, 65536)
+            assert chunk and len(output) + len(chunk) < PTY_OUTPUT_LIMIT, output
+            output.extend(chunk)
+            screen.feed(chunk)
+        assert "restore" not in screen.completed, screen.completed
+        assert status(directory, selected_env)["status"] == "unavailable", "a refused Host stayed running behind the Overview"
+        os.write(master, b"\x03")
+        assert wait_for_terminal_exit(bare, master, output, time.monotonic() + 5) == 0, output
+        diagnostic = bare.stderr.read().decode()
+        assert "internal_unexpected" not in diagnostic, diagnostic
     finally:
         if bare is not None and bare.poll() is None:
             bare.kill()
