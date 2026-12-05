@@ -116,6 +116,8 @@ app_palette: Palette = .{ .menu = undefined },
 tools: background_list.State = .{},
 tool_rows: background_list.Rows = .{},
 app_tools: BackgroundTools = undefined,
+/// The overview's tool stops still out, copied each frame for the list to draw.
+tools_stopping: overview_view.ToolsStopping = .{},
 app_info: ChatInfo = undefined,
 info_edit: ?ChatInfo.Edit = null,
 info_bytes: [@max(status_page.max_label_bytes, status_page.max_model_bytes)]u8 = undefined,
@@ -355,6 +357,7 @@ pub const Lender = struct {
     pub const Said = struct {
         notice: ?Say = null,
         stoppable: bool = false,
+        stopping: overview_view.ToolsStopping = .{},
     };
 };
 
@@ -498,7 +501,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
-    self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows };
+    self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .tools = chromeClick(.tools), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
 }
@@ -824,7 +827,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                     try self.app_info.standaloneWidget().handleEvent(ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
                 },
                 .tools => {
-                    self.toolsEvent(.open);
+                    try self.toolsEvent(.open);
                     try self.app_hooks.root.focusInput(ctx);
                 },
                 .details => {
@@ -1143,7 +1146,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     // While the list is open the draft is hidden, so nothing reaches it: the list takes the keys but Tab, and a paste goes nowhere.
     if (self.tools.open) switch (event) {
         .key_press => |key| if (background_list.press(&self.tools, self.tool_rows.listed(), toolsKey(key))) |effect| {
-            self.runToolsEffect(effect);
+            try self.runToolsEffect(effect);
             ctx.consumeAndRedraw();
             return;
         },
@@ -1346,7 +1349,7 @@ fn attachImage(self: *Self, bytes: []u8) void {
 }
 
 fn toolsKey(key: vaxis.Key) background_list.Key {
-    // Stopping a tool from the list arrives with the Host request that carries it; until then Enter does nothing here.
+    if (keypress.isEnter(key)) return .enter;
     return switch (keypress.named(key) orelse return .other) {
         .up => .up,
         .down => .down,
@@ -1356,17 +1359,24 @@ fn toolsKey(key: vaxis.Key) background_list.Key {
     };
 }
 
-fn toolsEvent(self: *Self, event: background_list.Event) void {
-    self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), event));
+fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    try self.toolsEvent(.{ .stop_row = action });
+    ctx.consumeAndRedraw();
+}
+
+fn toolsEvent(self: *Self, event: background_list.Event) !void {
+    try self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), event));
 }
 
 /// The draft swap needs nothing more: the composer draws the list while it is open and the draft again after.
-fn runToolsEffect(self: *Self, effect: background_list.Effect) void {
+fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
     switch (effect) {
         // Opening reads the rows again at once, so the list starts from the Host's newest values.
         .take_keys => self.poll_at = 0,
         .none, .restore_draft => {},
-        .stop => |action| _ = action,
+        // The overview owns the request: its row says stopping while it is out, and a second ask sends nothing.
+        .stop => |action| _ = try self.converseAdmission(.{ .stop_action = action }),
     }
 }
 
@@ -1604,9 +1614,10 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .{ .full = self.app_info.bodyWidget() }
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
-        else if (self.tools.open)
-            .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s) }
-        else if (palette) |widget_|
+        else if (self.tools.open) blk: {
+            self.tools_stopping = said.stopping;
+            break :blk .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, self.tools_stopping.slice()) };
+        } else if (palette) |widget_|
             .{ .inline_panel = widget_ }
         else
             null,
@@ -3422,7 +3433,7 @@ fn converse(self: *Self, input: overview_view.ConversationInput) !void {
 fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
     const host_intent = switch (input) {
         .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
-        .stop, .archive, .unarchive, .pin => true,
+        .stop, .stop_action, .archive, .unarchive, .pin => true,
     };
     if (host_intent and self.prospective != null) return .refused;
     if (host_intent and self.hostHeld()) return .refused;
@@ -4281,7 +4292,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             if (result.line) |*line| self.line = line.*;
             if (result.tools) |*rows| {
                 self.tool_rows = rows.*;
-                self.toolsEvent(.rows);
+                try self.toolsEvent(.rows);
             }
             self.live.view = result.live;
             const cursor = result.cursor;
@@ -7095,6 +7106,8 @@ const ArchiveOverview = struct {
     pins: usize = 0,
     pin_requested: ?bool = null,
     stops: usize = 0,
+    action_stops: usize = 0,
+    stopped_action: u64 = 0,
     host_inputs: usize = 0,
     cancels: usize = 0,
     archived: ?overview_view.Reference = null,
@@ -7112,7 +7125,7 @@ const ArchiveOverview = struct {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         switch (input) {
             .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => {},
-            .stop, .archive, .unarchive, .pin => self.host_inputs += 1,
+            .stop, .stop_action, .archive, .unarchive, .pin => self.host_inputs += 1,
         }
         const effects = try overview_view.step(&self.state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
         for (effects.slice()) |effect| switch (effect) {
@@ -7127,6 +7140,10 @@ const ArchiveOverview = struct {
                 self.pin_requested = request.pinned;
             },
             .stop => self.stops += 1,
+            .stop_action => |request| {
+                self.action_stops += 1;
+                self.stopped_action = request.action;
+            },
             .cancel_upgrade => self.cancels += 1,
             else => return error.TestUnexpectedEffect,
         };
@@ -7136,7 +7153,7 @@ const ArchiveOverview = struct {
     fn line(raw: *anyopaque, can_stop: bool) Lender.Said {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         const said = overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
-        return .{ .notice = said.notice, .stoppable = said.stoppable };
+        return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
     }
 
     fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
@@ -13375,6 +13392,70 @@ test "SUI-19 message and composer layout" {
         uncertainAppliedHandoff,
     };
     for (cases) |case| try case();
+}
+
+test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; every chat over it shows the stop until the Host answers" {
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    const Chat = struct {
+        fn open(lender: Lender) !*HeldFrontend {
+            const held = try HeldFrontend.create();
+            errdefer held.destroy();
+            held.size = .{ .width = 100, .height = 24 };
+            held.self.lender = lender;
+            held.self.line = .{ .read = .{ .revision = 1, .end = 1 }, .model = try .from("model"), .background = 2 };
+            held.self.tool_rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = .{}, .since = 1 });
+            held.self.tool_rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1 });
+            var ctx = held.context();
+            try @import("Chip.zig").activate(&held.self.chrome.tools, &ctx);
+            return held;
+        }
+
+        /// The row actions that still offer a click on their stop.
+        fn offered(held: *HeldFrontend) ![]const u64 {
+            _ = try held.shown();
+            const tools = &held.self.app_tools;
+            var actions: [background_list.max_rows]u64 = undefined;
+            for (tools.stops[0..tools.stop_count], 0..) |offer, at| actions[at] = offer.action;
+            return std.testing.allocator.dupe(u64, actions[0..tools.stop_count]);
+        }
+    };
+    const held = try Chat.open(overview.lender());
+    defer held.destroy();
+    // Enter stops the highlighted tool; a second Enter while that stop is out sends nothing.
+    try held.keys("\r\r");
+    try std.testing.expectEqual(@as(usize, 1), overview.action_stops);
+    try std.testing.expectEqual(@as(u64, 7), overview.stopped_action);
+    var offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{9}, offered);
+    std.testing.allocator.free(offered);
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "stopping") != null);
+    // A click on the other row's stop stops that tool.
+    var ctx = held.context();
+    const click = held.self.app_tools.stops[0];
+    try held.self.app_tools.widget().handleEvent(&ctx, .{ .mouse = .{ .col = @intCast(click.rect.col), .row = @intCast(click.rect.row), .button = .left, .type = .press, .mods = .{} } });
+    try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
+    try std.testing.expectEqual(@as(u64, 9), overview.stopped_action);
+    // A chat opened again over the same overview still shows both stops out, and sends nothing for them.
+    const again = try Chat.open(overview.lender());
+    defer again.destroy();
+    offered = try Chat.offered(again);
+    try std.testing.expectEqualSlices(u64, &.{}, offered);
+    std.testing.allocator.free(offered);
+    try again.keys("\r");
+    try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
+    // The Host refuses tool 9's stop and is unsure of tool 7's: both rows offer their stop again.
+    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 9 }, .outcome = .{ .failed = "action_finished" } } });
+    offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{9}, offered);
+    std.testing.allocator.free(offered);
+    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 7 }, .outcome = .{ .unconfirmed = "stop-handle" } } });
+    offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 9 }, offered);
+    std.testing.allocator.free(offered);
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 3), overview.action_stops);
 }
 
 test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows move it and Esc gives the draft back" {
