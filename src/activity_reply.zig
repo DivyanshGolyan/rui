@@ -123,12 +123,12 @@ pub const QueuedJson = struct {
     value: *const activity_facts.Queued,
 
     pub const openapi_name = "Queued";
-    pub const json_shape = .{ "{\"count\":\"", H.decimal, "\",\"oldest_position\":\"", H.decimal, "\",\"newest_admission\":\"", H.decimal, "\",\"newest_position\":\"", H.decimal, "\",\"newest_content\":", H{ .optional_json = protocol.ContentValueJson }, "}" };
+    pub const json_shape = .{ "{\"count\":\"", H.decimal, "\",\"oldest_position\":\"", H.decimal, "\",\"newest_admission\":\"", H.decimal, "\",\"newest_position\":\"", H.decimal, "\",\"newest_content\":", H{ .optional_json = protocol.AvailableContentJson }, "}" };
     pub const max_json_bytes = shapeBytes(json_shape);
 
     pub fn writeJson(self: *const QueuedJson, out: *std.Io.Writer) !void {
         const queued = self.value;
-        try writeShape(out, json_shape, .{ queued.count, queued.oldest_position, queued.newest_admission, queued.newest_position, if (queued.newest_content) |value| protocol.ContentValueJson{ .value = value } else null });
+        try writeShape(out, json_shape, .{ queued.count, queued.oldest_position, queued.newest_admission, queued.newest_position, if (queued.newest_content) |value| protocol.AvailableContentJson{ .value = value } else null });
     }
 };
 

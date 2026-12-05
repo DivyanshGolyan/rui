@@ -75,7 +75,7 @@ pub const ActivityPage = struct {
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
         const Work = struct { creator: ?JsonString(protocol.session_id_bytes), read_version: JsonString(protocol.SinceToken.max_bytes), state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions, revision: JsonString(20), workspace: JsonString(protocol.max_workspace_bytes) };
-        const Queued = struct { count: JsonString(20), oldest_position: JsonString(20), newest_admission: JsonString(20), newest_position: JsonString(20), newest_content: ?Ref };
+        const Queued = struct { count: JsonString(20), oldest_position: JsonString(20), newest_admission: JsonString(20), newest_position: JsonString(20), newest_content: ?JsonAvailableContent };
         const Wire = struct { version: JsonString(8), type: JsonString(32), delta: JsonEnum(enum { full }), since: ?JsonString(SessionToken.max_bytes), end: JsonString(20), direction: JsonEnum(@FieldType(ActivityCursor, "direction")), items: Items, more: bool, aggregates: ?struct { as_of: JsonString(20), call_activity: struct { total: JsonString(20), entries: Calls }, queued: Queued }, work: Work };
         var storage: [2 * activity_reply.max_page_bytes]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&storage);
@@ -220,7 +220,10 @@ pub const ActivityPage = struct {
             else
                 queued.newest_admission == 0 or queued.oldest_position == 0 or queued.oldest_position > queued.newest_position or
                     queued.newest_position > as_of or queued.count > queued.newest_position - queued.oldest_position + 1 or
-                    !mutation_answer.matchesMessageAdmission(queued.newest_content orelse return error.InvalidActivityPage, queued.newest_admission)) return error.InvalidActivityPage;
+                    switch (queued.newest_content orelse return error.InvalidActivityPage) {
+                        .value => |value| !mutation_answer.matchesMessageAdmission(value, queued.newest_admission),
+                        .unavailable => false,
+                    }) return error.InvalidActivityPage;
             aggregates.queued = queued;
             page.facts.aggregates = aggregates;
         }
@@ -2421,7 +2424,7 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
     defer roundtrip.deinit();
     try std.testing.expectEqualDeep(maximum.value.value, roundtrip.value.value);
     var facts: protocol.ActivityFacts = .{ .end = std.math.maxInt(i64) - 1, .aggregates = .{ .as_of = std.math.maxInt(i64) - 1 }, .count = 16 };
-    facts.aggregates.?.queued = .{ .count = std.math.maxInt(i64) - 1_000_000_000_000_000_000, .oldest_position = 1_000_000_000_000_000_000, .newest_admission = std.math.maxInt(i64), .newest_position = std.math.maxInt(i64) - 1, .newest_content = .{ .text = .{ .length = 1, .digest = @splat(1) } } };
+    facts.aggregates.?.queued = .{ .count = std.math.maxInt(i64) - 1_000_000_000_000_000_000, .oldest_position = 1_000_000_000_000_000_000, .newest_admission = std.math.maxInt(i64), .newest_position = std.math.maxInt(i64) - 1, .newest_content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(1) } } } };
     for (&facts.items, 0..) |*item, index| item.* = .{
         .position = index + 1,
         .ordinal = 1,
@@ -2689,15 +2692,19 @@ test "an activity page's queued Messages are none or a span at its boundary" {
     var facts: protocol.ActivityFacts = .{ .end = 40, .aggregates = .{ .as_of = 40 }, .work = .{ .work = .{ .state = .{ .working = .{ .since = 1 } } }, .revision = 1 } };
     try facts.work.workspace.set("/w");
     const Case = struct { queued: protocol.Queued, valid: bool };
-    const text: content_value.Value = .{ .text = .{ .length = 1, .digest = @splat(1) } };
+    const reference: content_value.Reference = .{ .length = 1, .digest = @splat(1) };
+    const text: content_value.Available = .{ .value = .{ .text = reference } };
     for ([_]Case{
         .{ .queued = .{}, .valid = true },
         .{ .queued = .{ .count = 2, .oldest_position = 31, .newest_admission = 9, .newest_position = 40, .newest_content = text }, .valid = true },
         .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = text }, .valid = true },
-        .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .parts = .{ .identity = text.text, .owner = .{ .message = 9 } } } }, .valid = true },
-        .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .parts = .{ .identity = text.text, .owner = .{ .message = 8 } } } }, .valid = false },
-        .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .parts = .{ .identity = text.text, .owner = .{ .action = 9 } } } }, .valid = false },
+        .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .message = 9 } } } } }, .valid = true },
+        .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .message = 8 } } } } }, .valid = false },
+        .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .action = 9 } } } } }, .valid = false },
+        .{ .queued = .{ .count = 2, .oldest_position = 31, .newest_admission = 9, .newest_position = 40, .newest_content = .unavailable }, .valid = true },
         .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40 }, .valid = false },
+        .{ .queued = .{ .newest_content = .unavailable }, .valid = false },
+        .{ .queued = .{ .count = 1, .oldest_position = 41, .newest_admission = 9, .newest_position = 41, .newest_content = .unavailable }, .valid = false },
         .{ .queued = .{ .newest_content = text }, .valid = false },
         .{ .queued = .{ .newest_admission = 9 }, .valid = false },
         .{ .queued = .{ .count = 1, .oldest_position = 41, .newest_admission = 9, .newest_position = 41, .newest_content = text }, .valid = false },
@@ -2709,6 +2716,7 @@ test "an activity page's queued Messages are none or a span at its boundary" {
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
+        if (case.queued.newest_content) |content| try std.testing.expectEqual(content == .unavailable, std.mem.indexOf(u8, writer.buffered(), "\"newest_content\":{\"type\":\"unavailable\"}") != null);
         if (case.valid) {
             try std.testing.expectEqualDeep(case.queued, (try ActivityPage.parse(writer.buffered(), .{})).facts.aggregates.?.queued);
         } else try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(writer.buffered(), .{}));

@@ -587,7 +587,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         job.result.queue_cutoff = aggregates.as_of;
         const queued = aggregates.queued;
         if (queued.count != 0 and queued.newest_admission != job.queued_line) {
-            job.result.queued_line = .{ .admission = queued.newest_admission, .line = (try readFirstLine(reads, job, queued.newest_position, queued.newest_content orelse return error.InvalidActivityPage, .fails)).? };
+            job.result.queued_line = .{ .admission = queued.newest_admission, .line = switch (queued.newest_content orelse return error.InvalidActivityPage) {
+                .value => |value| (try readFirstLine(reads, job, queued.newest_position, value, .fails)).?,
+                .unavailable => plain(session_line.max_line_bytes, View.unavailable_words),
+            } };
         }
     }
     try job.files.inspection.setLength(task.io, 0);
@@ -1377,7 +1380,7 @@ const FakeHost = struct {
             aggregates.queued.count += 1;
             aggregates.queued.newest_admission = value.admission.admission;
             aggregates.queued.newest_position = at;
-            aggregates.queued.newest_content = value.admission.content.value;
+            aggregates.queued.newest_content = value.admission.content;
         }
         if (kinds.eql(.full)) facts.aggregates = aggregates;
         facts.work = .{ .work = if (self.work_state) |state| .{ .state = state, .turn = 1, .operation = 1 } else if (self.held) .{ .state = .{ .working = .{ .since = 1 } }, .turn = 1, .operation = 1 } else .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 };
@@ -2932,7 +2935,7 @@ test "session_reads queued summary ignores background Actions among person and p
             .oldest_position = 1,
             .newest_admission = 2,
             .newest_position = 2,
-            .newest_content = newest.content.value,
+            .newest_content = newest.content,
         }, job.result.queued);
         try std.testing.expectEqual(@as(u64, 2), job.result.queued_line.?.admission);
         try std.testing.expectEqualStrings("update the docs", job.result.queued_line.?.line.slice());
@@ -2940,6 +2943,18 @@ test "session_reads queued summary ignores background Actions among person and p
         try std.testing.expect(std.mem.indexOf(u8, host.shown, "Received message") != null);
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "Background Action"));
     }
+}
+
+test "session_reads queued summary shows the newest queued Message a database team deleted as content unavailable" {
+    var gone = FakeHost.message(2).admission;
+    gone.content = .unavailable;
+    const tail = [_]FakeHost.Tail{ .{ .value = FakeHost.message(1) }, .{ .value = .{ .admission = gone } } };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 2, .held = true, .content_texts = &.{ FakeHost.text, "" } };
+    var job: Job = .{ .opening = true, .line_read = .{ .revision = 1, .end = 2 } };
+    try host.read(&job);
+    try std.testing.expectEqualDeep(protocol.Queued{ .count = 2, .oldest_position = 1, .newest_admission = 2, .newest_position = 2, .newest_content = .unavailable }, job.result.queued);
+    try std.testing.expectEqual(@as(u64, 2), job.result.queued_line.?.admission);
+    try std.testing.expectEqualStrings(View.unavailable_words, job.result.queued_line.?.line.slice());
 }
 
 test "session_reads advances through pages containing only hidden background Actions" {

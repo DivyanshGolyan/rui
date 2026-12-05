@@ -13115,7 +13115,7 @@
           "newest_content": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ContentValue"
+                "$ref": "#/components/schemas/AvailableContent"
               },
               {
                 "type": "null"

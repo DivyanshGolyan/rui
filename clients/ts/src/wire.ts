@@ -3111,7 +3111,7 @@ export interface components {
             oldest_position: components["schemas"]["Decimal"];
             newest_admission: components["schemas"]["Decimal"];
             newest_position: components["schemas"]["Decimal"];
-            newest_content: components["schemas"]["ContentValue"] | null;
+            newest_content: components["schemas"]["AvailableContent"] | null;
         };
         ReadActionArgumentsRequest: {
             /** @constant */

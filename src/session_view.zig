@@ -1264,7 +1264,9 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
 }
 
 /// Drawn where a message's text would be when a database team deleted its content (#2371).
-pub const unavailable_body = Mark.body ++ Mark.summary ++ "content unavailable" ++ Mark.reset ++ "\n";
+pub const unavailable_body = Mark.body ++ Mark.summary ++ unavailable_words ++ Mark.reset ++ "\n";
+/// What a client shows for content a database team deleted (#2371).
+pub const unavailable_words = "content unavailable";
 
 fn open(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value) !value_reads.Display {
     return switch (try value_reads.Display.openActivity(reads, item.position, item.ordinal, value, scratch)) {

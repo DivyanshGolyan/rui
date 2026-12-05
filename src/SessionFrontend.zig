@@ -10757,7 +10757,7 @@ fn paginatedReplayCount() !void {
             job.feed_page = FeedPolicy.request(read, frontend.feedState());
             job.line_read = .{ .revision = 1, .end = end };
             job.queued_line = 1;
-            if (job.feed_page.?.kinds == .all) facts.aggregates = .{ .as_of = activity_facts.Aggregates.position(end, facts.direction == .forward, facts.more, last), .queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 1, .newest_position = 1, .newest_content = content } };
+            if (job.feed_page.?.kinds == .all) facts.aggregates = .{ .as_of = activity_facts.Aggregates.position(end, facts.direction == .forward, facts.more, last), .queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 1, .newest_position = 1, .newest_content = .{ .value = content } } };
             try frontend.launch(job, reads.scan);
             var buffer: [16384]u8 = undefined;
             var out = std.Io.Writer.fixed(&buffer);
