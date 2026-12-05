@@ -9,6 +9,8 @@ pub const Lint = enum {
     @"hand-set-flag",
     @"scattered-transition",
     @"shallow-module",
+    @"shell-state",
+    @"core-read",
 
     pub fn name(lint: Lint) []const u8 {
         return @tagName(lint);
@@ -25,6 +27,8 @@ pub const Lint = enum {
             .@"field-leak", .@"shallow-module" => "why do these fields or functions exist, and how are they used? Hide them behind a narrow interface, and fix a type's leaks together rather than one at a time.",
             .@"hand-set-flag" => "which one place knows when this field must change? Derive it from what was last drawn, or have the functions return what happened and let that place set it.",
             .@"scattered-transition" => "where is the one decision table for this state? Give the state's own type one transition function that takes what happened and returns the next state; the handlers call it.",
+            .@"shell-state" => "which core decides with this fact? Move it into that core's State and have the shell report what happened as an Event.",
+            .@"core-read" => "what does the shell need to know? Have the core hand it out as a value (its View, an Effect, facts), so the core alone decides from its State.",
         };
     }
 };
