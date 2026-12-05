@@ -12,7 +12,7 @@ import sys
 import tempfile
 import traceback
 
-from qualification import ISOLATED_MYSQL_TARGETS
+from qualification import isolated_lane
 from steps import record_failure
 
 
@@ -54,12 +54,7 @@ def init(environment, *command):
 
 
 def lanes(groups):
-    if len(groups) != 2:
-        raise ValueError('isolated suites require exactly two named groups')
-    process, mysql = groups
-    targets = set(mysql['targets'])
-    if (process['part'] != 'execution' or process['targets'] != ['check-full'] or mysql['part'] != 'all'
-            or not {'host-status-integration', 'settings-integration'} <= targets <= ISOLATED_MYSQL_TARGETS):
+    if [isolated_lane(group) for group in groups] != ['processes', 'settings']:
         raise ValueError('isolated suites require the checked process and live settings groups')
     return groups
 
@@ -80,15 +75,15 @@ def run_group(group, command, temporary, root):
     name = group['name']
     if not re.fullmatch(r'[a-z][a-z0-9+-]*', name):
         raise ValueError('invalid isolated group name')
-    processes = group['part'] == 'execution'
-    lane = root / ('processes' if processes else 'settings')
+    lane_name = isolated_lane(group)
+    lane = root / lane_name
     lane.mkdir()
     for directory in ('tmp', 'fixture-tmp', 'home'):
         (lane / directory).mkdir()
     env = os.environ.copy()
     for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN'):
         env.pop(key, None)
-    if processes:
+    if lane_name == 'processes':
         for key in ('RUI_TEST_REQUIRE_ENGINES', 'RUI_TEST_MYSQL_ROOT_PASSWORD', 'RUI_TEST_MYSQL_SOCKET',
                     'RUI_TEST_MYSQL_RECORD'):
             env.pop(key, None)

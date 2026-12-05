@@ -113,12 +113,20 @@ def pack_promotion_callers(matrix):
     return {"include": separate}
 
 
+def isolated_lane(group):
+    part, targets = group["part"], group["targets"]
+    if part == "execution" and targets == ["check-full"]:
+        return "processes"
+    if part == "all" and {"host-status-integration", "settings-integration"} <= set(targets) <= ISOLATED_MYSQL_TARGETS:
+        return "settings"
+    return None
+
+
 def pair_promotion_processes(matrix):
     rows = matrix["include"]
-    processes = [row for row in rows if row["part"] == "execution" and row["targets"] == ["check-full"]]
-    engine = [row for row in rows if row["part"] == "all" and row["live_mysql"] and not row["resource"]
-              and not row["live_postgres"] and not row["mysql_dialect"] and not row.get("groups")
-              and {"host-status-integration", "settings-integration"} <= set(row["targets"]) <= ISOLATED_MYSQL_TARGETS]
+    processes = [row for row in rows if isolated_lane(row) == "processes"]
+    engine = [row for row in rows if isolated_lane(row) == "settings" and row["live_mysql"] and not row["resource"]
+              and not row["live_postgres"] and not row["mysql_dialect"] and not row.get("groups")]
     if len(processes) != 1 or len(engine) != 1:
         return matrix
     execution, mysql = processes[0], engine[0]

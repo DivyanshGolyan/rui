@@ -1,7 +1,7 @@
 """Qualification owns the matrix aliases consumed by red reproduction."""
 import unittest
 
-from qualification import matrix_targets, pack_promotion_callers, pair_promotion_processes, shards
+from qualification import isolated_lane, matrix_targets, pack_promotion_callers, pair_promotion_processes, shards
 
 
 class MatrixIdentityTest(unittest.TestCase):
@@ -60,6 +60,21 @@ class MatrixIdentityTest(unittest.TestCase):
                           ("measure-repeat-work", ["measure-repeat-work"], "all")])
         self.assertEqual(sum(1 for row in rows if not row["resource"]), 1)
         self.assertEqual(matrix_targets("native"), (("native", "all"),))
+
+    def test_isolation_classifies_only_compatible_work(self):
+        for part in ('execution', 'callers', 'all'):
+            for targets, admitted_part, lane in (
+                (['check-full'], 'execution', 'processes'),
+                (['check-full', 'transport-h2-integration'], None, None),
+                (['host-status-integration', 'settings-integration'], 'all', 'settings'),
+                (['host-status-integration', 'settings-integration', 'transport-h2-integration'], 'all', 'settings'),
+                (['host-status-integration', 'settings-integration', 'upgrade-integration'], None, None),
+                (['host-status-integration'], None, None),
+                (['settings-integration'], None, None),
+            ):
+                with self.subTest(part=part, targets=targets):
+                    self.assertEqual(isolated_lane(dict(part=part, targets=targets)),
+                                     lane if part == admitted_part else None)
 
     def test_promotion_pairs_only_the_proven_live_engine_and_process_lanes(self):
         targets = ["check-full", "host-status-integration", "settings-integration", "transport-h2-integration"]
