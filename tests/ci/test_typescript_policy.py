@@ -1,8 +1,12 @@
 from contextlib import chdir
 import hashlib
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import call, patch
 import zipfile
 
 import formal_evidence
@@ -36,6 +40,24 @@ class TypescriptPolicyTest(unittest.TestCase):
         self.assertEqual((False, None), owner.previous(main))
         self.assertEqual((False, None), owner.previous(main, verify_pr=True))
         self.assertEqual((False, None), owner.previous(dict(main, RUI_BINARY="", GITHUB_REF="refs/heads/topic")))
+
+    def test_fresh_policy_propagates_each_npm_failure_and_stops_at_that_command(self):
+        install, check, tests = (owner.INSTALL, *owner.CHECKS)
+        for failure in (None, install, check, tests):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory, chdir(directory):
+                client = Path("clients/ts")
+                client.mkdir(parents=True)
+
+                def run(command, **_):
+                    return subprocess.CompletedProcess(command, 3 if command == failure else 0)
+
+                commands = (install, check, tests)
+                if failure:
+                    commands = commands[:commands.index(failure) + 1]
+                with (patch.dict(os.environ, clear=True), patch.object(sys, "argv", ["typescript_policy.py"]),
+                      patch.object(owner.subprocess, "run", side_effect=run) as npm):
+                    self.assertEqual(3 if failure else 0, owner.main())
+                self.assertEqual([call(command, cwd=client) for command in commands], npm.call_args_list)
 
     def test_another_policy_checks_archive_cannot_supply_a_typescript_verdict(self):
         claim = {"inputs": "same bytes", "source": "source", "run": 10, "passed": True}
