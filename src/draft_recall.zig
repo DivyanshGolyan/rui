@@ -106,7 +106,8 @@ test "a key steps through sent messages only while the draft is empty or shows o
         errdefer std.debug.print("shown={} older={} typing={} draft_empty={}\n", .{ shown != null, older, typing, draft_empty });
         var recall: Recall = .{ .shown = shown };
         const typed = typing or (shown == null and !draft_empty);
-        try std.testing.expectEqual(if (typed) Recall.Effect.typed else .queued, recall.update(.{ .pressed = .{ .older = older, .typing = typing, .draft_empty = draft_empty } }));
+        const want: Recall.Effect = if (typed) .typed else .queued;
+        try std.testing.expectEqual(want, recall.update(.{ .pressed = .{ .older = older, .typing = typing, .draft_empty = draft_empty } }));
         try std.testing.expectEqual(@as(i32, if (typed) 0 else if (older) -1 else 1), recall.pending);
     };
 }
