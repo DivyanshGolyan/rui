@@ -10,6 +10,7 @@ import zipfile
 
 import formal_evidence as owner
 import git_command
+import policy_evidence as carrier
 from test_formal_models import check
 
 
@@ -23,31 +24,34 @@ class FormalEvidenceTest(unittest.TestCase):
 
     def write(self, receipt, *, extra=False):
         with zipfile.ZipFile(self.archive, "w") as bundle:
-            bundle.writestr(owner.RESULT, owner.encode(receipt))
+            bundle.writestr(owner.RESULT, carrier.encode(receipt))
             if extra:
                 bundle.writestr("unrelated.json", "{}")
         return "sha256:" + hashlib.sha256(self.archive.read_bytes()).hexdigest()
 
+    def archive_matches(self, digest, expected):
+        return carrier.verified_archive(self.archive, digest, expected, owner.RESULT)
+
     def test_verdict_requires_the_exact_archive_and_complete_matching_claim(self):
         digest = self.write(self.receipt)
-        self.assertTrue(owner.verified_archive(self.archive, digest, self.receipt))
+        self.assertTrue(self.archive_matches(digest, self.receipt))
         for field, value in (("inputs", "changed model"), ("image", ["ubuntu24", "image2", "X64"]),
                              ("java", ["changed runtime"]), ("tlc", "different jar"), ("cases", {})):
             with self.subTest(field=field):
                 changed = dict(self.receipt, inputs=dict(self.inputs, **{field: value}))
-                self.assertFalse(owner.verified_archive(self.archive, digest, changed))
+                self.assertFalse(self.archive_matches(digest, changed))
         for field, value in (("passed", False), ("source", "other"), ("run", 11)):
             with self.subTest(field=field):
-                self.assertFalse(owner.verified_archive(self.archive, digest, dict(self.receipt, **{field: value})))
+                self.assertFalse(self.archive_matches(digest, dict(self.receipt, **{field: value})))
 
     def test_unavailable_invalid_or_augmented_archives_are_misses(self):
-        self.assertFalse(owner.verified_archive(self.archive, "sha256:" + "0" * 64, self.receipt))
+        self.assertFalse(self.archive_matches("sha256:" + "0" * 64, self.receipt))
         digest = self.write(self.receipt, extra=True)
-        self.assertFalse(owner.verified_archive(self.archive, digest, self.receipt))
+        self.assertFalse(self.archive_matches(digest, self.receipt))
         self.archive.write_bytes(b"not a valid archive")
-        self.assertFalse(owner.verified_archive(self.archive, digest, self.receipt))
+        self.assertFalse(self.archive_matches(digest, self.receipt))
         verified_garbage = "sha256:" + hashlib.sha256(self.archive.read_bytes()).hexdigest()
-        self.assertFalse(owner.verified_archive(self.archive, verified_garbage, self.receipt))
+        self.assertFalse(self.archive_matches(verified_garbage, self.receipt))
 
     def test_only_the_completed_earlier_main_promotion_can_supply_evidence(self):
         git_command.git("init", "-q", cwd=self.directory)
@@ -57,29 +61,29 @@ class FormalEvidenceTest(unittest.TestCase):
         source = git_command.git("rev-parse", "HEAD", cwd=self.directory)
         earlier = git_command.git("rev-parse", "HEAD^", cwd=self.directory)
         run = dict(head_branch="main", head_sha=earlier, repository={"id": 7}, head_repository={"id": 7},
-                   path=owner.WORKFLOW, event="schedule", status="completed", run_attempt=1)
+                   path=carrier.WORKFLOW, event="schedule", status="completed", run_attempt=1)
         producer = dict(id=10, head_branch="main", head_sha=earlier, repository_id=7, head_repository_id=7)
         with chdir(self.directory):
-            self.assertTrue(owner.trusted_run(run, producer, 7, source, 11))
-            self.assertFalse(owner.trusted_run(run, producer, 7, source, 10))
-            self.assertFalse(owner.trusted_run(run, producer, 7, earlier, 11))
-            self.assertFalse(owner.trusted_run(run, producer, 8, source, 11))
+            self.assertTrue(carrier.trusted_run(run, producer, 7, source, 11))
+            self.assertFalse(carrier.trusted_run(run, producer, 7, source, 10))
+            self.assertFalse(carrier.trusted_run(run, producer, 7, earlier, 11))
+            self.assertFalse(carrier.trusted_run(run, producer, 8, source, 11))
             for field, value in (("status", "in_progress"), ("run_attempt", 2), ("head_branch", "feature"),
                                  ("path", ".github/workflows/check.yml"), ("event", "pull_request"),
                                  ("head_repository", {"id": 8})):
                 with self.subTest(field=field):
-                    self.assertFalse(owner.trusted_run(dict(run, **{field: value}), producer, 7, source, 11))
+                    self.assertFalse(carrier.trusted_run(dict(run, **{field: value}), producer, 7, source, 11))
 
     def test_publish_step_must_pass_on_the_policy_worker_that_created_the_archive(self):
         created = "2026-12-04T23:00:02Z"
         step = dict(name=owner.PUBLISH_STEP, conclusion="success", started_at="2026-12-04T23:00:01Z",
                     completed_at="2026-12-04T23:00:03Z")
-        job = dict(name=owner.POLICY_JOB, conclusion="success", steps=[step])
-        self.assertTrue(owner.published_by_policy([job], created))
-        self.assertFalse(owner.published_by_policy([job], "2026-12-04T23:00:04Z"))
-        self.assertFalse(owner.published_by_policy([dict(job, name="policy")], created))
-        self.assertFalse(owner.published_by_policy([dict(job, conclusion="failure")], created))
-        self.assertFalse(owner.published_by_policy([dict(job, steps=[dict(step, conclusion="skipped")])], created))
+        job = dict(name=carrier.POLICY_JOB, conclusion="success", steps=[step])
+        self.assertTrue(carrier.published_by_policy([job], created, owner.PUBLISH_STEP))
+        self.assertFalse(carrier.published_by_policy([job], "2026-12-04T23:00:04Z", owner.PUBLISH_STEP))
+        self.assertFalse(carrier.published_by_policy([dict(job, name="policy")], created, owner.PUBLISH_STEP))
+        self.assertFalse(carrier.published_by_policy([dict(job, conclusion="failure")], created, owner.PUBLISH_STEP))
+        self.assertFalse(carrier.published_by_policy([dict(job, steps=[dict(step, conclusion="skipped")])], created, owner.PUBLISH_STEP))
 
     def test_untrusted_or_unavailable_current_checkout_selects_fresh_execution(self):
         context = dict(RUI_CI_VERIFIED_FORMAL="true", GITHUB_REF="refs/heads/main", GITHUB_RUN_ATTEMPT="1",
@@ -98,14 +102,15 @@ class FormalEvidenceTest(unittest.TestCase):
         output = self.directory / "output"
         context = dict(RUNNER_TEMP=str(self.directory), GITHUB_OUTPUT=str(output))
         failure = ["OnlyLatestOwnerWrites breaks"]
-        owner.publish(claim, failure, context)
+        carrier.publish(claim, failure, context, entry=owner.RESULT, output_key="formal-artifact")
         self.assertEqual(failure, ["OnlyLatestOwnerWrites breaks"])
         self.assertFalse(receipt.exists())
         self.assertFalse(output.exists())
         with redirect_stdout(StringIO()) as log:
-            owner.publish(claim, [], dict(context, RUNNER_TEMP=str(self.directory / "absent")))
+            carrier.publish(claim, [], dict(context, RUNNER_TEMP=str(self.directory / "absent")),
+                            entry=owner.RESULT, output_key="formal-artifact")
         self.assertIn("publication unavailable", log.getvalue())
         self.assertFalse(output.exists())
-        owner.publish(claim, [], context)
-        self.assertEqual(receipt.read_text(), owner.encode(self.receipt))
+        carrier.publish(claim, [], context, entry=owner.RESULT, output_key="formal-artifact")
+        self.assertEqual(receipt.read_text(), carrier.encode(self.receipt))
         self.assertEqual(output.read_text(), "formal-artifact=verified-formal\n")
