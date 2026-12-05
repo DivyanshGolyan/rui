@@ -44,6 +44,7 @@ const View = @import("session_view.zig");
 const departure = @import("session_departure.zig");
 const ConsentPolicy = @import("session_consent.zig");
 const reader_policy = @import("session_reading.zig");
+const chat_open = @import("chat_open.zig");
 const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
 const FeedPolicy = feed_reads.Policy(feed_window.Key);
@@ -157,12 +158,8 @@ live: struct {
     queued_line: ?queued_line.Shown = null,
 } = .{},
 new_below: usize = 0,
-reveal_queued: ?feed_window.Key = null,
-reveal_asked: ?reader_policy.Asked = null,
 open_group: @import("activity_group.zig").OpenGroup = .{},
-expansion: Expansion = .{},
-/// Counts the page's asks to open or reveal; a read answers only the ask it was made for.
-ask_generation: u64 = 0,
+asks: Asks = .{},
 presence: departure.Presence = .here,
 notice: ?Say = null,
 notice_buffer: [notice_capacity]u8 = undefined,
@@ -374,8 +371,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
 
 /// Queue an exact public Activity target after this Session opens.
 pub fn revealActivity(self: *Self, key: feed_window.Key) void {
-    self.dropMessageRequest();
-    self.reveal_queued = key;
+    _ = self.asks.update(.{ .reveal = key });
 }
 
 pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts.Draft) void {
@@ -1374,7 +1370,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             try self.app_info.widget().handleEvent(ctx, .tick);
             if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
-            if (self.expansion.step(.frame_drawn) == .expand_in_view) {
+            if (self.asks.update(.frame_drawn) == .expand_in_view) {
                 ctx.redraw = true;
                 if (try self.expand()) |peer| try self.follow(ctx, &peer);
             }
@@ -2964,20 +2960,20 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
     if (self.reader.thread == null and self.reading.prepared_action == null) {
-        if (try self.takeReveal()) |key| {
-            const job = self.freeze(.fill);
-            job.feed_read = .fill_below;
-            job.reveal = key;
-            try self.launch(job, reads.reveal);
-        }
-        if (self.reader.thread == null) switch (self.expansion.step(.reader_idle)) {
+        switch (try self.readerIdle()) {
+            .reveal => |key| {
+                const job = self.freeze(.fill);
+                job.feed_read = .fill_below;
+                job.reveal = key;
+                try self.launch(job, reads.reveal);
+            },
             .launch => |request| {
                 const job = self.freeze(if (request.target == .tool) .tool else .message);
                 job.target = request.target;
                 try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
             },
             else => {},
-        };
+        }
         if (self.reader.thread == null and !self.reading.opening.owed) if (self.input.nextStep()) |recall| {
             const job = self.freeze(.recall);
             job.recall = recall;
@@ -3380,8 +3376,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
             if (action != .latest and screen.view == .message) try screen.leaveMessage() else try self.jumpToEnd();
         },
         .expand => if (screen.view == .message) try screen.leaveMessage() else {
-            self.dropMessageRequest();
-            _ = self.expansion.step(.expand_key);
+            _ = self.asks.update(.expand_key);
         },
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.recover(null),
@@ -3424,7 +3419,7 @@ fn shownWork(self: *const Self) protocol.session_work.Kind {
 }
 
 fn scroll(self: *Self, down: bool, rows: usize) !void {
-    if (self.reveal_queued != null or self.reveal_asked != null) self.dropMessageRequest();
+    _ = self.asks.update(.scrolled);
     const screen = self.screen;
     if (screen.view == .feed) {
         const amount: i32 = @intCast(@min(rows, std.math.maxInt(i32)));
@@ -3455,87 +3450,9 @@ fn settledView(self: *const Self) bool {
         self.reading.prepared_action == null and !self.commandActive();
 }
 
-const OpenRequest = struct { target: reads.Target, asked: reader_policy.Asked };
-
-/// A message or tool output the user asked to open, from the ask to the read that answers it.
-const Expansion = struct {
-    queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
-    reading: ?OpenRequest = null,
-
-    const Event = union(enum) {
-        /// A newer ask supersedes the queued one.
-        dropped,
-        /// The expand key opens what is in view once the next frame has drawn it.
-        expand_key,
-        opened: OpenRequest,
-        frame_drawn,
-        reader_idle,
-        /// The read for a message or tool ended, with the page's ask when it completed.
-        read_settled: ?reader_policy.Asked,
-    };
-
-    const Effect = union(enum) { none, expand_in_view, launch: OpenRequest, show: OpenRequest };
-
-    fn step(self: *Expansion, event: Event) Effect {
-        switch (event) {
-            .dropped => self.queued = .none,
-            .expand_key => self.queued = .after_frame,
-            .opened => |request| self.queued = .{ .ready = request },
-            .frame_drawn => if (self.queued == .after_frame) {
-                self.queued = .none;
-                return .expand_in_view;
-            },
-            .reader_idle => if (self.queued == .ready) {
-                const request = self.queued.ready;
-                self.queued = .none;
-                self.reading = request;
-                return .{ .launch = request };
-            },
-            .read_settled => |completed| {
-                const request = self.reading orelse return .none;
-                self.reading = null;
-                if (completed) |now| if (reader_policy.messageShows(request.asked, now)) return .{ .show = request };
-            },
-        }
-        return .none;
-    }
-};
-
-test "an open request waits for its frame or an idle reader, and shows only an answer to the current ask" {
-    const asked: reader_policy.Asked = .{ .place = .feed, .sent = 1, .generation = 1 };
-    const tool: OpenRequest = .{ .target = .{ .tool = .{ .key = .{ .position = 4 }, .open = true } }, .asked = asked };
-    var expansion: Expansion = .{};
-    try std.testing.expect(expansion.step(.frame_drawn) == .none);
-    try std.testing.expect(expansion.step(.reader_idle) == .none);
-    try std.testing.expect(expansion.step(.{ .read_settled = asked }) == .none);
-
-    _ = expansion.step(.expand_key);
-    try std.testing.expect(expansion.step(.reader_idle) == .none);
-    try std.testing.expect(expansion.step(.frame_drawn) == .expand_in_view);
-    try std.testing.expect(expansion.step(.frame_drawn) == .none);
-
-    _ = expansion.step(.expand_key);
-    _ = expansion.step(.dropped);
-    try std.testing.expect(expansion.step(.frame_drawn) == .none);
-
-    _ = expansion.step(.{ .opened = tool });
-    try std.testing.expect(expansion.step(.frame_drawn) == .none);
-    try std.testing.expectEqual(tool, expansion.step(.reader_idle).launch);
-    try std.testing.expect(expansion.step(.reader_idle) == .none);
-    // An ask during the read queues behind it; the read's answer still shows while its ask is current.
-    _ = expansion.step(.expand_key);
-    try std.testing.expectEqual(tool, expansion.step(.{ .read_settled = asked }).show);
-    try std.testing.expect(expansion.step(.frame_drawn) == .expand_in_view);
-
-    const newer: reader_policy.Asked = .{ .place = .feed, .sent = 1, .generation = 2 };
-    const elsewhere: reader_policy.Asked = .{ .place = .elsewhere, .sent = 1, .generation = 1 };
-    for ([_]?reader_policy.Asked{ null, newer, elsewhere }) |completed| {
-        _ = expansion.step(.{ .opened = tool });
-        _ = expansion.step(.reader_idle);
-        try std.testing.expect(expansion.step(.{ .read_settled = completed }) == .none);
-        try std.testing.expect(expansion.reading == null);
-    }
-}
+/// A message or tool output the user asked to open, or an Activity to reveal, from the ask to the
+/// read that answers it.
+const Asks = chat_open.Opening(reads.Target, feed_window.Key);
 
 fn pagePlace(self: *const Self) reader_policy.Place {
     return switch (self.screen.view) {
@@ -3545,22 +3462,19 @@ fn pagePlace(self: *const Self) reader_policy.Place {
 }
 
 fn pageAsked(self: *const Self) reader_policy.Asked {
-    return .{ .place = self.pagePlace(), .sent = self.admission.sent, .generation = self.ask_generation };
+    return self.asks.asked(self.pagePlace(), self.admission.sent);
 }
 
-fn takeReveal(self: *Self) !?feed_window.Key {
-    const key = self.reveal_queued orelse return null;
-    if (self.reading.opening.owed or self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null) return null;
-    if (self.screen.view != .feed) try self.screen.latest();
-    self.reveal_queued = null;
-    self.reveal_asked = self.pageAsked();
-    return key;
+/// Steps the open and reveal asks with the reader free; a reveal first returns to the feed.
+fn readerIdle(self: *Self) !Asks.Effect {
+    const covered = self.reading.opening.owed or self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
+    const effect = self.asks.update(.{ .reader_idle = .{ .covered = covered, .sent = self.admission.sent } });
+    if (effect == .reveal and self.screen.view != .feed) try self.screen.latest();
+    return effect;
 }
 
 fn dropMessageRequest(self: *Self) void {
-    self.ask_generation += 1;
-    _ = self.expansion.step(.dropped);
-    self.reveal_queued = null;
+    _ = self.asks.update(.dropped);
 }
 
 fn expand(self: *Self) !?[session_id.bytes]u8 {
@@ -3610,12 +3524,12 @@ fn toggleTool(self: *Self, key: feed_window.Key) void {
         self.notice = Say.attention("64 tool rows are open; close one to open another.");
         return;
     };
-    _ = self.expansion.step(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
+    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
     if (open) self.notice = Say.quiet("Opening tool output…");
 }
 
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
-    _ = self.expansion.step(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
+    _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice = Say.quiet("Opening message…");
 }
 
@@ -3888,7 +3802,7 @@ fn settleReader(self: *Self) !void {
         self.info_effect = info_save.step(self.info_effect, .{ .worker_done = .{ .kind = .copy, .ok = end == .complete and self.job.result.copied == .clipboard } });
     }
     try self.settleConfigureObservations(end);
-    const opened: ?OpenRequest = if (phase == .message or phase == .tool) switch (self.expansion.step(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
+    const opened: ?Asks.Request = if (phase == .message or phase == .tool) switch (self.asks.update(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
         .show => |request| request,
         else => null,
     } else null;
@@ -3903,8 +3817,7 @@ fn settleReader(self: *Self) !void {
     if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
     const inspection = self.readInspection();
     if (self.job.reveal != null and phase == .fill) {
-        defer self.reveal_asked = null;
-        if (end == .complete and self.reveal_asked != null and reader_policy.messageShows(self.reveal_asked.?, self.pageAsked())) {
+        if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
             if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
         }
         if (end.preparationFailure()) self.notice = Say.attention("Activity target unavailable.");
@@ -4139,7 +4052,7 @@ test "Activity reveal pins the exact row and preserves the draft" {
     try std.testing.expectEqual(@as(usize, 4), self.input.composition().cursor);
     self.revealActivity(.{ .position = 10 });
     try self.scroll(false, 1);
-    try std.testing.expect(self.reveal_queued == null);
+    try std.testing.expect(self.asks.reveal == .none);
 }
 
 test "Activity reveal retains the exact folded row while surrounding rows exceed the window" {
@@ -4180,13 +4093,14 @@ test "Activity reveal leaves other pages but waits for a held permission" {
         held.self.input.editors[held.self.input.active].setCursor(4);
         held.screen.view = view;
         held.self.revealActivity(key);
-        try std.testing.expectEqualDeep(key, (try held.self.takeReveal()).?);
+        try std.testing.expectEqualDeep(key, (try held.self.readerIdle()).reveal);
         try std.testing.expectEqual(.feed, held.screen.view);
-        try std.testing.expect(reader_policy.messageShows(held.self.reveal_asked.?, held.self.pageAsked()));
+        try std.testing.expect(reader_policy.messageShows(held.self.asks.reveal.reading, held.self.pageAsked()));
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), held.self.input.composition().cursor);
+        const asked = held.self.asks.reveal.reading;
         held.self.dropMessageRequest();
-        try std.testing.expect(!reader_policy.messageShows(held.self.reveal_asked.?, held.self.pageAsked()));
+        try std.testing.expect(!reader_policy.messageShows(asked, held.self.pageAsked()));
     }
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -4195,7 +4109,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     defer file.close(std.testing.io);
     held.self.app_consent.highlight = .deny;
     held.self.revealActivity(key);
-    try std.testing.expectEqual(@as(?feed_window.Key, null), try held.self.takeReveal());
+    try std.testing.expect(try held.self.readerIdle() == .none);
     try std.testing.expectEqual(.action, held.screen.view);
     try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
     try std.testing.expectEqual(.deny, held.self.app_consent.highlight);
@@ -4203,7 +4117,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     held.self.app_consent.withdraw();
     held.self.app_input.permission = null;
     held.screen.withdrawAction();
-    try std.testing.expectEqualDeep(key, (try held.self.takeReveal()).?);
+    try std.testing.expectEqualDeep(key, (try held.self.readerIdle()).reveal);
     try std.testing.expectEqual(.feed, held.screen.view);
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
 }
@@ -8052,12 +7966,12 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
         self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
         self.reading.opening.owed = false;
         for (0..2) |round| {
-            self.expansion.reading = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = self.pageAsked() };
+            self.asks.reading = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = self.pageAsked() };
             self.job.phase = .tool;
             try self.reader.start(std.testing.io, &fault, Fault.run);
             try self.settleReader();
             try std.testing.expectEqual(round + 1, fault.lost);
-            try std.testing.expect(self.expansion.reading == null);
+            try std.testing.expect(self.asks.reading == null);
             try std.testing.expect(!fixture.screen.feed.opened.has(key));
         }
     }
@@ -10034,7 +9948,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     try fixture.page(.opening, &.{ .{ .key = 40, .text = summary, .target = target }, .{ .key = 50, .text = "settled\n" } }, true, true);
     _ = try held.draw();
     _ = try held.self.expand();
-    try std.testing.expectEqualDeep(target, held.self.expansion.queued.ready.target.message);
+    try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
     held.screen.feed.opened = try held.screen.feed.opened.update(.{ .toggle = .{ .position = 40 } });
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
@@ -10042,7 +9956,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     held.screen.anchor.follow();
     _ = try held.draw();
     _ = try held.self.expand();
-    try std.testing.expectEqualDeep(target, held.self.expansion.queued.ready.target.message);
+    try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
     try std.testing.expect(held.screen.feed.opened.has(.{ .position = 40 }));
     try fixture.page(.scan, &.{ .{ .key = 60, .text = "provisional\n", .provisional = true }, .{ .key = 61, .text = "between\n" } }, false, true);
     try fixture.page(.scan, &.{ .{ .key = 61, .text = "between\n" }, .{ .key = 62, .text = "applied\n" } }, false, true);
@@ -10310,8 +10224,8 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     try std.testing.expect(std.mem.indexOf(u8, held.screen.feed.document.text(), "WHOLE answer") == null);
     try held.keys("\x0f");
     try held.settle();
-    try std.testing.expect(self.expansion.queued == .ready);
-    try std.testing.expectEqualDeep(content_value.Value{ .text = reference }, self.expansion.queued.ready.target.message.content);
+    try std.testing.expect(self.asks.queued == .ready);
+    try std.testing.expectEqualDeep(content_value.Value{ .text = reference }, self.asks.queued.ready.target.message.content);
     _ = try self.update(.allow_margin);
     try std.testing.expectEqual(ReadPhase.message, self.job.phase);
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", extra, source);
@@ -10330,15 +10244,15 @@ test "SessionFrontend steps fold: a group toggle starts no read and a step toggl
 
     self.foldOpen(.{ .group = group });
     try std.testing.expect(self.screen.feed.groupOpen(group));
-    try std.testing.expect(self.expansion.queued == .none);
+    try std.testing.expect(self.asks.queued == .none);
 
     self.foldOpen(.{ .group = group });
     try std.testing.expect(!self.screen.feed.groupOpen(group));
-    try std.testing.expect(self.expansion.queued == .none);
+    try std.testing.expect(self.asks.queued == .none);
 
     self.foldOpen(.{ .step = step });
-    try std.testing.expect(self.expansion.queued == .ready);
-    const opened = self.expansion.queued.ready.target.tool;
+    try std.testing.expect(self.asks.queued == .ready);
+    const opened = self.asks.queued.ready.target.tool;
     try std.testing.expect(opened.open);
     try std.testing.expectEqual(step, opened.key);
 }
@@ -10426,11 +10340,11 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expect(std.mem.indexOf(u8, closed, "Exit code: 7") == null);
     var ctx = held.context();
     try appClick(self, &ctx, .{ .key = key, .offset = 0 });
-    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.expansion.queued.ready.target);
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     self.dropMessageRequest();
     try held.keys("\x0f");
     try held.settle();
-    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.expansion.queued.ready.target);
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     try std.testing.expect(!window.opened.has(key));
     const resident = try std.testing.allocator.dupe(u8, window.text(key).bytes);
     defer std.testing.allocator.free(resident);
@@ -10457,7 +10371,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expectEqualStrings(opened, try held.shown());
     try held.keys("\x0f");
     try held.settle();
-    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = false } }, self.expansion.queued.ready.target);
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = false } }, self.asks.queued.ready.target);
     try Step.toggle(self, &listener, row.buffered(), null);
     try std.testing.expect(!window.opened.has(key));
     try std.testing.expectEqualStrings(closed, try held.shown());
@@ -10480,7 +10394,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     while (!window.opened.full()) : (position += 1) window.opened = try window.opened.update(.{ .toggle = .{ .position = position } });
     try held.keys("\x0f");
     try held.settle();
-    try std.testing.expect(self.expansion.queued == .none);
+    try std.testing.expect(self.asks.queued == .none);
     try std.testing.expect(!window.opened.has(key));
 }
 
@@ -10975,22 +10889,22 @@ test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen
             _ = try held.draw();
             try held.keys("\x0f");
             try held.settle();
-            errdefer std.debug.print("boundary Ctrl-O expected {any}, got {s}\n{s}\n", .{ expected, @tagName(held.self.expansion.queued), held.shown() catch "frame unavailable" });
+            errdefer std.debug.print("boundary Ctrl-O expected {any}, got {s}\n{s}\n", .{ expected, @tagName(held.self.asks.queued), held.shown() catch "frame unavailable" });
             if (expected) |value| {
-                try std.testing.expect(held.self.expansion.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.expansion.queued.ready.target.message);
-            } else try std.testing.expect(held.self.expansion.queued == .none);
+                try std.testing.expect(held.self.asks.queued == .ready);
+                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
+            } else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
             held.self.dropMessageRequest();
             var ctx = held.context();
             try appClick(&held.self, &ctx, .{ .key = .{ .position = key }, .offset = index * line_length });
-            errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.expansion.queued) });
+            errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.asks.queued) });
             if (expected) |value| {
-                try std.testing.expect(held.self.expansion.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.expansion.queued.ready.target.message);
-            } else try std.testing.expect(held.self.expansion.queued == .none);
+                try std.testing.expect(held.self.asks.queued == .ready);
+                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
+            } else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
     };

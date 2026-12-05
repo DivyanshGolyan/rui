@@ -11044,7 +11044,7 @@ test "search opens exact Activity and preserves a prospective composer" {
         const opened = fixture.frontend();
         try std.testing.expect(!opened.isDraft());
         try std.testing.expectEqualStrings(&reference, opened.session);
-        try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.reveal_queued);
+        try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.asks.reveal.queued);
         try std.testing.expectEqualStrings("unsent draft", overview.prospect.?.input.snapshot.bytes);
         try std.testing.expectEqual(@as(usize, 4), overview.prospect.?.input.snapshot.cursor);
         try std.testing.expect(try rig.press("\x1b") == null);
