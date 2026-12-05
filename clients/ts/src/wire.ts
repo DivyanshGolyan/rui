@@ -3875,6 +3875,17 @@ export interface components {
             result: components["schemas"]["domainreport_full_shapeFullStored"] | null;
             acceptance_position: components["schemas"]["Decimal"] | null;
         };
+        domainreport_full_shapeFullAvailableInline: {
+            /** @constant */
+            type: "text";
+            bytes: components["schemas"]["Decimal"];
+            sha256: string;
+            /** @description Text of any length, saved as content. */
+            text: string;
+        } | {
+            /** @constant */
+            type: "unavailable";
+        };
         domainreport_full_shapeFullCall: {
             operation: components["schemas"]["Decimal"];
             call_ordinal: components["schemas"]["Decimal"];
@@ -3957,7 +3968,7 @@ export interface components {
         };
         domainreport_full_shapeFullResolution: {
             code: string;
-            content: components["schemas"]["domainreport_full_shapeFullInline"] | null;
+            content: components["schemas"]["domainreport_full_shapeFullAvailableInline"] | null;
         };
         domainreport_full_shapeFullResult: {
             operation: components["schemas"]["Decimal"];
