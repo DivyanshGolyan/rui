@@ -596,7 +596,12 @@ pub fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead)
                 self.connection_notice = "Could not open the saved base URL.";
                 return;
             };
-            self.openConnectionEditor(.{ .edit = .{ .target = request.target, .base_url = base_url } });
+            self.openConnectionEditor(.{ .edit = .{
+                .target = request.target,
+                .base_url = base_url,
+                .responses_path = detail.responses_path,
+                .keyless = detail.credential == .keyless,
+            } });
         },
     }
 }
@@ -614,7 +619,7 @@ pub fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.Connection
             .unchanged => "No changes to save.",
             .conflict => if (kind == .add) "That route ID is already in use." else "Connection changed. Reopen it to edit.",
             .reserved => "That route ID is reserved.",
-            .failed => "Could not save. Key cleanup also failed.",
+            .failed => "Could not save. Exit Rui for private key cleanup instructions.",
             .unconfirmed => "Save could not be confirmed. Review settings.",
         },
         .failed => "Could not save the connection.",

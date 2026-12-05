@@ -65,7 +65,7 @@ import codex_fixture
 import os_semantics
 from terminal_screen import (BOX_TEXT_INSET, composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text, overview_selected)
-from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from human_cli_fixture import chat_info_close, chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -660,6 +660,12 @@ def clipboard_paste_case(*, protocol_only=False):
             raw_output(master, lambda screen: "Clipboard caption" in screen)
             os.write(master, b"\x1b[200~ ordinary\x1b[201~")
             raw_output(master, lambda screen: "Clipboard caption ordinary" in screen)
+            # A terminal blur cancels the open bracketed paste. Its remaining
+            # bytes, including shortcuts, must not reach the draft or the root.
+            os.write(master, b"\x1b[200~\x1b[O\x03stale\x1b[201~\x1b[I after-blur")
+            raw_output(master, lambda screen: "Clipboard caption ordinary after-blur" in screen)
+            assert caller.poll() is None, "stale pasted Ctrl-C exited Rui"
+            assert "stale" not in draft_area(current_screen(master))
             paste(master, b"text/plain", b"x" * 65_538)
             raw_output(master, lambda screen: "Paste too long" in screen and "Clipboard caption" in screen)
             paste(master, b"image/png", png)
@@ -679,7 +685,7 @@ def clipboard_paste_case(*, protocol_only=False):
             request = json.loads(endpoint.requests[0])
             parts = next(item["content"] for item in reversed(request["input"]) if item.get("role") == "user")
             assert [part["type"] for part in parts] == ["input_text", "input_image"], parts
-            assert parts[0]["text"] == "Clipboard caption ordinary", parts
+            assert parts[0]["text"] == "Clipboard caption ordinary after-blur", parts
             assert parts[1]["image_url"] == "data:image/png;base64," + base64.b64encode(png).decode(), parts
 
             delayed_png = (pathlib.Path(__file__).parents[2] / "src/codecs/fixtures/image-input/pixel.png").read_bytes()
@@ -805,7 +811,7 @@ def persistent_copy_case():
             panel_frame(master, lambda frame: len(capture.clipboard) == copied + 1,
                         b"\x1b[B" * 6 + b"\x1b[C" * 2 + b"\r")
             assert capture.clipboard[-1] == osc52(answer), capture.clipboard
-            panel_frame(master, lambda frame: "Copy last answer" not in frame, b"\x1b")
+            chat_info_close(master)
             copied_code = sent("/copy code")
             assert copied_code == osc52(code), copied_code
             assert any(line.strip() == "print('é')" for line in lines), lines
@@ -1086,14 +1092,14 @@ def silent_read_edit_cases():
             original = termios.tcgetattr(slave)
             held, release = threading.Event(), threading.Event()
             try:
-                caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
-                    env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-                read_terminal(master)
                 def hold(response):
                     held.set()
                     assert release.wait(15), "silent read was not released"
                     return response
-                proxy = canonical.ReplyProxy(host, route, hold)
+                proxy = canonical.ReplyProxy(host, route, hold, match_record={"direction": "forward"})
+                caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
+                    env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
+                read_terminal(master)
                 terminal_gate(caller, master, held, ("silent observation", route))
                 os.write(master, "visible café!\x1b[D\x1b[DX".encode())
                 output = keyed_frame(master, b"", lambda screen, x, y: composer_text(screen) == "visible cafXé!", timeout=5)
@@ -1566,7 +1572,9 @@ def renderer_cases():
                 assert f"rui action {name} --store $'{store}' --session {oversized_session} --action {action}" in detached, detached
             assert not (workspace / "renderer-oversized-effect").exists()
         marker = answer("oversized")
-        with terminal(oversized_session) as tty:
+        # This Session already has a pending proposal. Its first complete
+        # frame can show the choice with the editor hidden.
+        with terminal(oversized_session, opening=False) as tty:
             tty.wait(CHOICE)
             assert "printf oversized" not in tty.capture.completed, tty.capture.completed
             records = set((home / ".config/rui/requests").glob("*.json"))
@@ -1937,7 +1945,8 @@ def main(selected="all"):
         defaults(preferences_home, "--store", alias,
             "--connection", "codex", "--model", "gpt-6-luna")
         saved = preferences_home / ".config/rui/preferences"
-        assert saved.read_text() == f"version=4\nstore={store.resolve()}\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=\npermission_mode=\n"
+        assert saved_fields(saved, "store", "connection", "model", "notifications", "reasoning_effort", "permission_mode") == (
+            str(store.resolve()), "codex", "gpt-6-luna", "on", "", "")
         preference_edits(preferences_home, store)
         original_preferences = saved.read_text()
         for invalid_saved in (
@@ -1968,7 +1977,7 @@ def main(selected="all"):
         (linked_home / ".config/rui").symlink_to(saved.parent, target_is_directory=True)
         defaults(linked_home, "--store", store,
             "--connection", "codex", "--model", "gpt-6-luna", success=False)
-        assert saved.read_text() == f"version=4\nstore={store.resolve()}\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=\npermission_mode=\n"
+        assert saved.read_text() == original_preferences, "rejected symlink save changed preferences"
         backup = saved.parent / "saved-preferences"
         saved.rename(backup)
         os.mkfifo(saved, mode=0o600)
@@ -2315,9 +2324,9 @@ def main(selected="all"):
             blocked = spawn([str(fixture.RUI)], cwd=workspace,
                 env={**os.environ, "HOME": str(blocked_home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
             overview_frame(master, overview_title)
-            refused = overview_frame(master, lambda frame: "Not created: NotDir" in frame,
-                                     keys=b"\x1b[H\r", ready=False)
-            assert "What shall we work on?" not in refused, refused
+            keyed_frame(master, b"\x1b[H\r", lambda frame, x, y: "What shall we work on?" in frame)
+            keyed_frame(master, b"retain this draft\r", lambda frame, x, y:
+                        "Message could not be saved: NotDir" in frame and "retain this draft" in frame)
             os.write(master, b"\x03")
             output, errors = terminal_exit(blocked, master, timeout=20)
             assert blocked.returncode == 0 and errors.startswith(b"\nYour chats keep working while you are away.\n"), (output, errors)
@@ -2526,7 +2535,7 @@ def main(selected="all"):
             configured_body = "\n".join(geometry["rows"][geometry["top"]:geometry["input"] - 1])
             for receipt in ("Store:", "Session:", "key:", "admitted:", "replayed:"):
                 assert receipt not in configured_body, configured
-            panel_frame(master, lambda frame: "Copy last answer" not in frame, b"\x1b")
+            chat_info_close(master)
             chat_info_frame(master)
             assert "Your chats keep working while you are away." in terminal_step(master, "\x03", "Your chats keep working")
             assert entered.wait(timeout=5) == 0
@@ -3022,7 +3031,7 @@ def main(selected="all"):
             model_choice_frame(master, b"\x1b[A\r", query="")
             model_choice_frame(master, b"r", query="r")
             panel_frame(master, lambda frame: not model_choice_shown(frame) and "Copy last answer" in frame, b"\x1b")
-            restored = panel_frame(master, lambda frame: "Copy last answer" not in frame and " · r retry" in frame, b"\x1b")
+            restored = chat_info_close(master, lambda frame: " · r retry" in frame)
             assert "Host starting" not in restored, restored
             assert proxy.mutations == [("/v1/message", original)], "a lost observation retransmitted the Message"
             os.write(master, b"\x03")

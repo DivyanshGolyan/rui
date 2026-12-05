@@ -42,13 +42,12 @@ Admission, stop and every terminal outcome claim the existing Session sequence i
 A Turn outcome's provenance is its terminal Turn's causing model Operation.
 Full, Current and exact Action inspection keep independent authorities.
 A frontend draws `sign` and `line` and never learns which tool wrote the row; a UI that cannot draw a link shows the peer's label or ID.
-A description's `"` shows as written, except in an exact command or field, where it is escaped.
+A description's `"` shows as written, as it does in a multiline exact command, and a one-line exact field escapes it.
 Later corruption confined to undisplayed payload bytes need not be detected by polling.
 Descriptions grant neither execution nor permission authority.
 The frontend commits the snapshot and its cursor together only after successful joined presentation.
 D219: a resolved `model_call` appears at its original admission position even within an earlier captured end, and a forward follower already past it must reread that range.
 Host wall-clock times order nothing and can repeat or step back.
-A `call` or `approval_requested` row's `description` is null for an unknown tool, for arguments no tool accepted, or for an app call.
 Core built-in tools never request permission.
 Forwarding never alters the child's row or backfills a captured ancestor feed prefix.
 `out_of_quota`'s `resets_at` is the provider's estimate, not a lock.
@@ -69,6 +68,19 @@ A plan's GET borrows a lease from the Host's one sign-in worker only when no mod
 A model-list reply never waits for the network, and the Host retains no fact snapshot between requests.
 `openai_listed` records only models.dev's OpenAI-list membership, for the D151 merge and D154 list; it is not availability or capability.
 Batches share one queued write transaction with source publication last, because `model_id` is the primary key and separately committed batches would erase old facts before publication.
+
+### Search Session history
+
+`POST /v1/session-search` searches public Activity across the selected SQLite Store. The request supplies `query` with optional `kinds`, `archive`, and `limit`, or it supplies `cursor` to continue a page.
+The query accepts up to eight words in 256 UTF-8 bytes. ASCII letters match without regard to case. Every word must occur within the same Activity entry.
+The search includes a person's Message at its admission, each assistant message, and each public tool call name or description. Only Text parts of a multipart Message contribute to matches.
+A Session Retry keeps the original Message at the same admission address. New assistant messages and calls from the Retry have their own addresses.
+Each hit carries the Session reference, exact decimal-string `position` and `ordinal`, kind, current Session label and archive state, and matching excerpts. A witness names its field and Text part when present, with byte offsets and highlight lengths.
+Open the hit through the existing public Activity reader for its Session. A tool call's exact content is its original arguments. The Activity row has its description.
+
+The Host returns the newest matching publications first. A continuation resumes below the last examined publication and excludes newer publications. A bounded search page can carry a continuation even when it has no hits.
+A call that names a linked Session uses that Session’s current label, or its reference if it has no label. The index marks such calls and each candidate uses one exact Activity read at its existing publication address. A call-inclusive page can examine up to 128 candidates, including linked calls whose current description does not match. Label changes affect calls reached on later pages without moving the cursor’s publication ceiling.
+`building` means the Host is indexing the initial history. `catching_up` on a ready page means newer Activity is still being indexed. `restart` asks the caller to start the query again after an index generation change. `unsupported` is the result on a MySQL Store.
 
 ### Work state and wait conditions
 
@@ -118,7 +130,7 @@ Intake's ownership scales with simultaneous live exchanges, not dormant Sessions
 The former connection quotas and thread-per-connection model are not constraints; any cap, buffering or isolation machinery needs demonstrated resource and progress justification.
 Demand scaling promises neither unlimited memory nor throughput; genuine resource failures preserve exact uncertainty recovery.
 One local-work stack serves ordinary capture, reply production and cleanup; the other is reserved for stateful control service, and ordinary work cannot borrow it.
-Once `kind` is known, content the kind cannot carry fails before capture; before `kind`, at most three scalar content strings are captured.
+Once `kind` is known, content the kind cannot carry fails before capture; before `kind`, at most four content fields are captured, a Message's `text` or an Action's `value` with the `instructions`, `outputSchema` and `appTools` documents.
 Control service permits admission and durable acknowledgment, not a connection held until stop or cancellation completes.
 If admission is unavailable or the reply is lost, recover core controls with the original idempotency key and inputs.
 

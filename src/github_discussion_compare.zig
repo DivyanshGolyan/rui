@@ -433,7 +433,7 @@ fn emit(output: []Event, len: *usize, change: Change, record: Record) error{Pend
 
 fn removable(record: Record) bool {
     return switch (record) {
-        .review_request, .conversation, .inline_comment, .reaction => true,
+        .review_request, .conversation, .inline_comment => true,
         else => false,
     };
 }

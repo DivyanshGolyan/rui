@@ -23,6 +23,15 @@ pub fn pin(io: std.Io) !void {
     pinned = buffer[0..length :0];
 }
 
+/// Adopt the process owner's original path across a separately linked object.
+pub fn adoptPinned(value: [:0]const u8) void {
+    if (pinned) |existing| {
+        std.debug.assert(std.mem.eql(u8, existing, value));
+    } else {
+        pinned = value;
+    }
+}
+
 pub fn path(io: std.Io) ![:0]const u8 {
     if (pinned) |value| return value;
     if (!builtin.is_test) unreachable;

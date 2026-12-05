@@ -37,6 +37,9 @@ def main():
             assert result.returncode == 0, (args, result.stdout, result.stderr)
             return result.stdout
 
+        def sessions():
+            return json.loads(cli("session", "list", "--store", store, "--all"))["sessions"]
+
         cli("defaults", "configure", "--store", store, "--connection", "codex", "--model", "gpt-5.5")
         master, slave = open_pty(columns=50, rows=12)
         catalog = AppModelCatalog(host)
@@ -62,10 +65,7 @@ def main():
                        env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
         launch = read_terminal(master, "What shall we work on?", composer=True)
         assert "Chats  Archived" in launch and any(split_pane_row(row)[1] for row in launch.splitlines()), launch
-        initial = host_process.wait_for(
-            lambda: json.loads(cli("session", "list", "--store", store, "--all"))["sessions"],
-            "wide launch Session")
-        assert len(initial) == 1, initial
+        assert sessions() == [], "opening the wide composer created a Session"
         overview_frame(master, overview_title, b"\x1b")
         app_model_open(master, b"luna", catalog=catalog)
         preferences = config / "preferences"
@@ -79,20 +79,15 @@ def main():
         overview_frame(master, overview_title, b"\x1b")
         open_new_chat(master)
 
-        def created_session():
-            rows = json.loads(cli("session", "list", "--store", store, "--all"))["sessions"]
-            references = {row["reference"] for row in rows}
-            fresh = references - {initial[0]["reference"]}
-            return fresh.pop() if len(rows) == 2 and len(fresh) == 1 else None
-
-        session = host_process.wait_for(created_session, "Session after failed save")
-        report = json.loads(cli("session", "inspect", "--store", store, "--session", session))
-        assert report["selected_message"] is None and report["recent_messages"] == [], report
-        assert report["session"]["model"] == "gpt-5.5", report
+        assert sessions() == [], "failed default save left a Session before Send"
         saved = json.loads(cli("defaults", "inspect"))
         assert saved["model"] == "gpt-5.5", saved
         os.write(master, b"hello\r")
         read_terminal(master, "Hello", composer=True)
+        admitted = sessions()
+        assert len(admitted) == 1, admitted
+        report = json.loads(cli("session", "inspect", "--store", store, "--session", admitted[0]["reference"]))
+        assert report["session"]["model"] == "gpt-5.5", report
         os.write(master, b"\x03")
         _, errors = terminal_exit(caller, master)
         assert caller.returncode == 0, errors

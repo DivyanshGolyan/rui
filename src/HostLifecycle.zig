@@ -408,7 +408,7 @@ fn stopObserved(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan, con
 fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
     const until = nowNanos(io) + product_defaults.host_shutdown_seconds * std.time.ns_per_s;
     while (true) {
-        const process_retired = client.upgradeGenerationRetired(allocator, io, plan.snapshot.pid, plan.snapshot.started, until) catch false;
+        const process_retired = identity.retired(plan.snapshot.pid, plan.snapshot.started) catch false;
         if (process_retired) {
             if (platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned) return true;
             if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| {

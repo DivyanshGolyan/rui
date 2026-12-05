@@ -92,10 +92,25 @@ test('build layouts share partition groups across repins without crossing parts'
     reordered(6, 'compiled', 'macOS-ARM64'),
     {...reordered(7, 'compiled'), key: reordered(7, 'compiled').key + '-extra'},
     cache(8, main, 'Linux-X64', 'compiled-unit'), reordered(9, 'compiled-unit'),
+    {...reordered(10, 'compiled-unit'), key: reordered(10, 'compiled-unit').key.replace('v2', 'v5')},
   ];
   const result = await run(entries);
   assert.ifError(result.error);
-  assert.deepEqual(result.ids, [3, 5, 6, 7, 9]);
+  assert.deepEqual(result.ids, [3, 5, 6, 7, 10]);
+});
+
+test('a legacy unit writer cannot displace a compacted unit snapshot', async () => {
+  const main = 'refs/heads/main';
+  const current = cache(1, main, 'Linux-X64', 'compiled-unit');
+  current.key = current.key.replace('v2', 'v5');
+  const laterLegacy = cache(2, main, 'Linux-X64', 'compiled-unit');
+  const laterPartial = cache(3, main, 'Linux-X64', 'compiled-unit');
+  laterPartial.key += '-partial-123-1';
+  const otherTools = cache(4, main, 'Linux-X64', 'compiled-unit');
+  otherTools.key = otherTools.key.replace('a'.repeat(64), 'd'.repeat(64));
+  const result = await run([current, laterLegacy, laterPartial, otherTools]);
+  assert.ifError(result.error);
+  assert.deepEqual(result.ids, [1, 4]);
 });
 
 function buildKeyPolicy() {
@@ -166,9 +181,12 @@ test('build restores keep each part apart and seed parts without snapshots from 
     assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
   }
   assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
+  const unitWorker = setupOf(job('linux_early_units'));
+  assert.match(unitWorker, /^ +compiled: 'true'$/m);
+  assert.match(unitWorker, /^ +packages-from-artifact: 'false'$/m);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
   const v4 = v2.replace('v2', 'v4');
-  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2]]) {
+  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2.replace('v2', 'v5')]]) {
     const keys = nameKeys(part, 'd'.repeat(64), 'b'.repeat(64));
     assert.deepEqual(order.map(output => keys[output]).filter(key => key !== ''), [
       `${prefix}${part}.${'d'.repeat(64)}-`,
@@ -185,7 +203,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
-    const expression = guard.replace(/inputs\.(?:compiled|cold)|steps\.caches\.outputs\.(?:packages-hit|build-hit)/g, name => {
+    const expression = guard.replace(/inputs\.(?:compiled|cold|packages-from-artifact)|steps\.caches\.outputs\.packages-hit/g, name => {
       assert.ok(Object.hasOwn(values, name), `unknown guard input ${name}`);
       return JSON.stringify(values[name]);
     });
@@ -193,13 +211,16 @@ test('build restores keep each part apart and seed parts without snapshots from 
     return Function(`return (${expression})`)();
   };
   for (const compiled of ['true', 'false']) {
-    for (const cold of ['true', 'false']) {
-      for (const buildHit of ['true', 'false', '']) {
+    for (const packagesFromArtifact of ['true', 'false']) {
+      for (const cold of ['true', 'false']) {
         for (const packagesHit of ['true', 'false', '']) {
-          const values = {'inputs.compiled': compiled, 'inputs.cold': cold,
-            'steps.caches.outputs.build-hit': buildHit, 'steps.caches.outputs.packages-hit': packagesHit};
-          assert.equal(decideFetch(values), compiled !== 'true' && (cold === 'true' || packagesHit !== 'true'),
-            JSON.stringify(values));
+          const values = {
+            'inputs.compiled': compiled, 'inputs.cold': cold,
+            'inputs.packages-from-artifact': packagesFromArtifact, 'steps.caches.outputs.packages-hit': packagesHit,
+          };
+          const suppliesPackages = compiled === 'true' && packagesFromArtifact === 'true';
+          assert.equal(decideFetch(values), !suppliesPackages && (cold === 'true' || packagesHit !== 'true'),
+                       JSON.stringify(values));
         }
       }
     }
@@ -325,7 +346,8 @@ test('compiled restores its v4 snapshot, then seeds from the v2 baseline', () =>
     for (const part of ['all', 'compiled', 'compiled-unit', 'compiled-other', 'codegen', 'baseline']) {
       if (platform === 'Linux-X64' && part === 'compiled') continue;
       const ordinary = keys(part, deps, sources, platform);
-      const version = platform === 'macOS-ARM64' && part === 'compiled' ? 'v3' : 'v2';
+      const version = platform === 'macOS-ARM64' && part === 'compiled' ? 'v3'
+        : platform === 'Linux-X64' && part === 'compiled-unit' ? 'v5' : 'v2';
       const prefix = `rui-build-${version}-${platform}-0.17.1-${'a'.repeat(64)}-`;
       assert.equal(ordinary.key, `${prefix}${part}.${deps}-${sources}`);
       const restoreKeys = order.map(field => ordinary[field]).filter(Boolean);
@@ -427,6 +449,27 @@ test('main keeps the newest build runner per CPU model and the newest package se
   assert.deepEqual(result.ids, [2, 3, 4, 7, 8]);
 });
 
+test('a new runner cache retires the old archive only on the matching CPU', async () => {
+  const main = 'refs/heads/main';
+  const runner = (id, version, cpu, suffix = '') => ({
+    ...cache(id, main), key: `rui-runner-v${version}-Linux-X64-0.17.1-${'a'.repeat(64)}-${cpu.repeat(16)}-${'b'.repeat(64)}${suffix}`,
+  });
+  const result = await run([runner(1, 3, 'a'), runner(2, 2, 'a'), runner(3, 2, 'a', '-partial-12-1'), runner(4, 2, 'b')]);
+  assert.ifError(result.error);
+  assert.deepEqual(result.ids, [1, 4]);
+});
+
+test('runner caches transfer only the global compiler cache', () => {
+  const action = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  const restore = action.split('    - name: Capture missing exact keys')[0].split('id: runner-cache\n')[1];
+  const save = action.match(/steps\.save-keys\.outputs\.runner-key != ''[^\n]*\n(?: {6}[^\n]+\n)+/)[0];
+  for (const step of [restore, save]) {
+    assert.match(step, /^        path: ~\/\.cache\/zig$/m);
+    assert.doesNotMatch(step, /ci-compiled|\.zig-cache/);
+  }
+  assert.match(action, /^        CPU: rui-runner-v3-/m);
+});
+
 test('an unreadable inventory deletes nothing', async () => {
   const caches = Array.from({length: 101}, (_, i) => cache(i + 1, 'refs/pull/1/merge'));
   const result = await run(caches, {inventory: true});
@@ -505,7 +548,7 @@ test('cleanup follows every cache producer, including failed workflows with succ
     'privileged cleanup must use default-branch code, not producer code or caches');
 });
 
-test('cold release restores only the stock driver after selecting empty caches', () => {
+test('cold release keeps project caches empty and verifies any restored library inputs', () => {
   const root = `${__dirname}/../..`;
   const setup = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
   const release = readFileSync(`${root}/.github/workflows/release-platform.yml`, 'utf8');
@@ -518,7 +561,9 @@ test('cold release restores only the stock driver after selecting empty caches',
   assert.match(release, /cache-mode: read/);
   assert.match(release, /publish-caches: 'false'/);
   assert.match(release, /reuse-release-maker: 'true'/);
-  assert.doesNotMatch(coldExecution, /reuse-release-maker/);
+  assert.match(release, /uses: \.\/\.github\/actions\/setup\/transport-cache\n\s+id: transport\n\s+if:.*inputs\.platform == 'linux-x86_64'/);
+  assert.match(release, /TRANSPORT_BUNDLE: \$\{\{ steps\.transport\.outputs\.bundle \}\}/);
+  assert.doesNotMatch(coldExecution, /reuse-release-maker|transport-cache/);
 });
 
 test('post-publication cleanup retains partial saves and reconciles later concurrent saves', async () => {
@@ -590,9 +635,11 @@ test('publishers save after work without capping setup or shard recovery', () =>
       const save = steps.findIndex(step => /save-only: 'true'/.test(step));
       const label = `${file}/${name}`;
       assert.ok(save > setup, `${label} must save after setup and work`);
-      assert.match(steps[save], name === 'previous_release'
-        ? /if: \$\{\{ success\(\) && steps\.setup\.outcome == 'success' \}\}/
-        : /if: \$\{\{ always\(\) \}\}/, label);
+      const saveCondition = {
+        previous_release: /if: \$\{\{ success\(\) && steps\.setup\.outcome == 'success' \}\}/,
+        linux_suites: /if: \$\{\{ always\(\) && steps\.restore\.outputs\.runtime != 'true' \}\}/,
+      };
+      assert.match(steps[save], saveCondition[name] ?? /if: \$\{\{ always\(\) \}\}/, label);
       assert.match(steps[save], /uses: \.\/\.github\/actions\/setup\/caches\n/, label);
       assert.doesNotMatch(steps[save], /timeout-minutes:/, `${label} uploads retain the save window`);
       assert.doesNotMatch(steps[setup], /timeout-minutes:/, `${label} must not cap cold setup`);
@@ -669,6 +716,7 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   assert.match(action, /WORK_OUTCOME: \$\{\{ inputs.work-outcome \}\}/);
   assert.match(action, /JOB_SUCCESS: \$\{\{ job.status == 'success' \}\}/);
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
+  assert.match(setup, /^    - name: Mark restored manifests unread for publication\n      if: .*inputs\.check-part == 'compiled-unit'/m);
   assert.match(setup, /test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "RUI_CACHE_COMPILER_READY=true"/);
 });
 
@@ -800,7 +848,8 @@ test('every saved cache x work outcome x restore state chooses exact, partial, o
   const saves = Object.fromEntries(action.split(/(?=^    - uses: actions\/cache\/save@)/m).slice(1)
     .map(step => [step.match(/key: \$\{\{ steps.save-keys.outputs.([a-z]+)-key \}\}/)[1], step]));
   const maintenance = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
-  const actionlint = workflowSteps(maintenance.baseline).find(step => step.includes('uses: actions/cache/save@'));
+  const actionlint = workflowSteps(maintenance.baseline)
+    .find(step => step.includes('uses: actions/cache/save@') && step.includes('runner.temp }}/actionlint'));
   assert.doesNotMatch(actionlint, /always\(\)/, 'actionlint remains save-on-success');
   assert.match(actionlint, /success\(\)/);
   assert.match(actionlint, /steps\.actionlint-install\.outcome == 'success'/);
@@ -872,7 +921,7 @@ test('partial compilation restores by existing prefixes without claiming an exac
   const digest = 'a'.repeat(64);
   for (const [kind, key, prefix] of [
     ['build', `rui-build-v2-Linux-X64-0.17.1-${digest}-compiled.${digest}-${digest}`, `rui-build-v2-Linux-X64-0.17.1-${digest}-compiled.${digest}-`],
-    ['runner', `rui-runner-v2-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-${digest}`, `rui-runner-v2-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-`],
+    ['runner', `rui-runner-v3-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-${digest}`, `rui-runner-v3-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-`],
   ]) {
     const partial = saveKey({kind, key, setupOutcome: 'success', workOutcome: 'failure', runId: '123', runAttempt: '1'});
     assert.ok(partial.startsWith(prefix));

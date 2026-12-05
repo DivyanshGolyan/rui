@@ -171,7 +171,7 @@ test "frozen launch hands MCP argv cwd and environment sources to the child Host
     defer owned.deinit(gpa);
     a.deinit();
     try std.testing.expectEqual(ProviderIntent.explicit, try decode(owned.bytes, "/host", b, gpa, checks, &failure));
-    const config = &b.tools.mcp.slice()[0].stdio.?;
+    const config = b.tools.mcp.slice()[0].stdio.?;
     try std.testing.expectEqualStrings("local-mcp", config.command.slice());
     try std.testing.expectEqualStrings("--mode=serve", config.args.entries[0]);
     try std.testing.expectEqualStrings("", config.args.entries[1]);

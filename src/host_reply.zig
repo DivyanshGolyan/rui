@@ -38,7 +38,12 @@ pub fn renderConfigureReply(
 ) !void {
     const shapes = protocol.configuration_reply;
     try switch (result) {
-        .accepted => |value| if (value.configuration) |config| response.appendShape(shapes.accepted_create, .{ value.replayed, value.session.slice(), value.revision, value.created, config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), @import("creation_receipt_wire.zig").NamesJson{ .value = config.tools.slice() }, @import("creation_receipt_wire.zig").NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger }) else if (value.skills) |status| response.appendShape(shapes.accepted_skills, .{ value.replayed, value.session.slice(), value.revision, status }) else response.appendShape(shapes.accepted, .{ value.replayed, value.session.slice(), value.revision, value.created }),
+        .accepted => |value| if (value.configuration) |config| response.appendShape(shapes.accepted_create, .{ value.replayed, value.session.slice(), value.revision, value.created, config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), @import("creation_receipt_wire.zig").NamesJson{ .value = config.tools.slice() }, @import("creation_receipt_wire.zig").NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger }) else if (value.skills) |status|
+            response.appendShape(shapes.accepted_skills, .{ value.replayed, value.session.slice(), value.revision, status })
+        else if (!value.created and value.choice != null)
+            response.appendShape(shapes.accepted_choice, .{ value.replayed, value.session.slice(), value.revision, protocol.ChatChoiceJson{ .value = value.choice.? } })
+        else
+            response.appendShape(shapes.accepted, .{ value.replayed, value.session.slice(), value.revision, value.created }),
         .rejected => |value| renderToolRejection(response, session, value, shapes.rejected),
         .conflict => response.appendShape(shapes.conflict, .{session}),
         .infrastructure_failure => renderStatic(response, .invocation_error, "canonical_store_failure"),
@@ -200,7 +205,11 @@ pub fn renderFullCommandObservation(
     if (observation.code.len != 0) try response.appendShape(shapes.code, .{observation.code.slice()});
     if (observation.kind == .message) try response.appendShape(shapes.state, .{observation.requestState() orelse return error.InvalidCommandObservation});
     switch (observation.kind) {
-        .configure => |configured| if (observation.status == .accepted) try response.appendShape(shapes.revision, .{ configured.revision, configured.created }),
+        .configure => |configured| if (observation.status == .accepted) {
+            if (!configured.created and observation.code.len == 0 and configured.choice != null) {
+                try response.appendShape(shapes.revision_with_choice, .{ configured.revision, protocol.ChatChoiceJson{ .value = configured.choice.? } });
+            } else try response.appendShape(shapes.revision, .{ configured.revision, configured.created });
+        },
         .message => |*maybe_message| if (observation.status == .accepted) {
             const message = if (maybe_message.*) |*value| value else return error.InvalidCommandObservation;
             const accepted = message.queue orelse return error.InvalidCommandObservation;
@@ -528,7 +537,15 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
 
     var configured = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .configure = .{ .revision = max, .created = false } } };
     try configured.target.set(&escaped_session);
-    try std.testing.expectEqual(observations.maxBytes(.configure), try Worst.observation(&escaped_key, configured));
+    const legacy_bound = protocol.shapeBytes(observations.head(.configure)) + protocol.shapeBytes(observations.code) +
+        protocol.shapeBytes(observations.revision) + protocol.shapeBytes(observations.tail);
+    try std.testing.expectEqual(legacy_bound, try Worst.observation(&escaped_key, configured));
+    configured.code = .{};
+    configured.kind.configure.choice = .{ .connection = config.connection, .model = config.model, .effort = config.reasoning_effort };
+    const choice_bound = protocol.shapeBytes(observations.head(.configure)) +
+        protocol.shapeBytes(observations.revision_with_choice) + protocol.shapeBytes(observations.tail);
+    try std.testing.expectEqual(choice_bound, try Worst.observation(&escaped_key, configured));
+    try std.testing.expect(choice_bound <= observations.maxBytes(.configure));
 
     var stopped = command_reply.CommandObservation{ .status = .accepted, .code = code, .kind = .{ .session_stop = .{
         .selection = .{ .selected_turn_id = max, .admission_cutoff = max },

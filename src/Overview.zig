@@ -12,6 +12,7 @@ const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
 const ConnectionChange = @import("host_start.zig").ConnectionChange;
+const ConnectionFailure = @import("host_start.zig").ConnectionFailure;
 const ConnectionName = @import("connection.zig").Name;
 const SignIn = @import("SignIn.zig");
 const AppScreen = @import("AppScreen.zig");
@@ -36,6 +37,7 @@ const stderr = @import("stderr.zig");
 const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
+const configure_outcome = @import("configure_outcome.zig");
 const say_text = @import("testing/say_text.zig");
 const provider_selection = @import("provider_selection.zig");
 const connection_names = @import("connection_names.zig");
@@ -371,6 +373,7 @@ const Signals = struct {
 init: std.process.Init,
 options: Options,
 signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
+connection_failures: std.ArrayList(ConnectionFailure) = .empty,
 hooks: Hooks,
 ops: Operations,
 state: view.State,
@@ -493,7 +496,10 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const ended = startup: {
         self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
-        break :startup app.run(self.root.widget(), .{ .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake } });
+        break :startup app.run(self.root.widget(), .{
+            .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
+            .clipboard = .{ .currentTarget = Root.clipboardGeneration, .choices = SessionFrontend.clipboard_choices },
+        });
     };
     self.stopApp();
     app.deinit();
@@ -839,6 +845,10 @@ fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
     self.started = created.reference;
     self.opened = created.reference;
     if (self.app_session) |*attached| attached.session = created.reference;
+    if (self.options.home.len != 0) try self.rememberConfirmed(.{
+        .revision = created.defaults_revision,
+        .accepted = .{ .store = created.store, .choice = created.route },
+    });
     if (self.state.left) return;
     const next = try self.event(.{ .composer_admitted = created.reference });
     std.debug.assert(next == null);
@@ -849,19 +859,23 @@ fn defaultsRevision(raw: *anyopaque) !u64 {
     return (try preferences.load(self.options.home)).defaults_revision;
 }
 
-fn rememberConfirmed(raw: *anyopaque, revision: u64, store: ?[]const u8, choice: @import("SessionSubmission.zig").Choice) !void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    const identity = if (store) |canonical|
-        try protocol.Bounded(protocol.max_store_bytes).from(canonical)
-    else
-        (try client.resolveClientPaths(self.init.io, self.options.store)).store_identity;
-    if (!try preferences.rememberChat(self.options.home, revision, .{
-        .store = identity,
-        .connection = choice.connection,
-        .model = choice.model,
-        .effort = choice.effort,
-    })) return;
-    const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
+fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
+    const failure: view.RememberChatFailure = settled: {
+        const revision = confirmed.revision orelse break :settled .read;
+        const choice = confirmed.accepted.choice;
+        const remembered = preferences.rememberChat(self.options.home, revision, .{
+            .store = confirmed.accepted.store,
+            .connection = choice.connection,
+            .model = choice.model,
+            .effort = choice.effort,
+        }, confirmed.default_effort) catch break :settled .publish;
+        if (remembered) {
+            const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
+            std.debug.assert(next == null);
+        }
+        return;
+    };
+    const next = try self.event(.{ .remember_chat_failed = failure });
     std.debug.assert(next == null);
 }
 
@@ -904,7 +918,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .preferences = if (self.options.home.len != 0) .{ .revision = defaultsRevision, .remember = rememberConfirmed } else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref });
@@ -1084,7 +1098,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
-    const guidance = has_failure or self.upgrade_guidance or text.buffered().len != 0 or
+    const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgrade.run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
@@ -1105,13 +1119,30 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
 noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure, text: []const u8) !void {
     if (self.upgrade_report) |*report| _ = stderr.writeReceipt(report.written());
     _ = stderr.write(text);
-    if (left) |held| return self.leaveFinished(held, departure);
+    const reported = self.reportConnectionFailures();
+    if (left) |held| {
+        try self.leaveFinished(held, departure);
+        return reported;
+    }
+    try reported;
     try sign_in_ended;
     TerminalApp.detached(self.options.store, null, null);
     try ended;
     _ = try answered;
     try saved;
     try kept;
+}
+
+fn reportConnectionFailures(self: *const Self) !void {
+    if (self.connection_failures.items.len == 0) return;
+    var bytes: [1024]u8 = undefined;
+    var output = std.Io.File.stderr().writerStreaming(self.init.io, &bytes);
+    try self.writeConnectionFailures(&output.interface);
+    try output.interface.flush();
+}
+
+fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
+    for (self.connection_failures.items) |*failure| try failure.writeReport(writer);
 }
 
 fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
@@ -1287,15 +1318,19 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     };
     if (self.state.notice) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
     const notice = try view.noticeSegments(ctx.arena, &self.state, ctx.max.width.?, self.caps);
-    const Stack = @import("widgets/Stack.zig");
-    const footer_visible = view.footerShown(&self.state);
-    const children = try ctx.arena.alloc(Stack.Child, @as(usize, 1) + @intFromBool(footer_visible) + @intFromBool(notice != null));
-    if (notice) |text| children[0] = .{ .widget = try rich(ctx, self.caps, text) };
-    if (footer_visible) children[children.len - 2] = .{ .widget = footer.widget() };
-    children[children.len - 1] = .{ .widget = self.settingsWidget() };
-    const stack = try ctx.arena.create(Stack);
-    stack.* = .{ .children = children };
-    var surface = try stack.widget().draw(ctx);
+    var children: [3]vxfw.Widget = undefined;
+    var count: usize = 0;
+    if (notice) |text| {
+        children[count] = try rich(ctx, self.caps, text);
+        count += 1;
+    }
+    if (view.footerShown(&self.state)) {
+        children[count] = footer.widget();
+        count += 1;
+    }
+    children[count] = self.settingsWidget();
+    const column: vxfw.BoundedColumn = .{ .after = children[0 .. count + 1] };
+    var surface = try column.widget().draw(ctx);
     surface.widget = self.bottomWidget();
     return surface;
 }
@@ -1357,14 +1392,12 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card);
-    const Stack = @import("widgets/Stack.zig");
-    const header = try ctx.arena.create(Stack);
-    const header_rows: []const Stack.Child = &.{
-        .{ .widget = list_top_space.widget() },
-        .{ .widget = self.app_new_session.widget() },
-        .{ .widget = self.app_header.widget() },
+    const header = try ctx.arena.create(vxfw.BoundedColumn);
+    const header_rows = [_]vxfw.Widget{ list_top_space.widget(), self.app_new_session.widget(), self.app_header.widget() };
+    header.* = .{
+        .before = try ctx.arena.dupe(vxfw.Widget, if (card != null) header_rows[1..] else &header_rows),
+        .priority = .top,
     };
-    header.* = .{ .priority = .top, .children = try ctx.arena.dupe(Stack.Child, if (card != null) header_rows[1..] else header_rows) };
     self.app_screen.header = header.widget();
     defer {
         self.app_sessions.endFrame();
@@ -1569,6 +1602,8 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
             const overview = owner(raw);
             if (overview.state.left or overview.job_count == max_jobs) return error.ConnectionSettingsBusy;
+            // Reserve the recovery receipt before a write can stage a private key.
+            try overview.connection_failures.ensureUnusedCapacity(overview.init.gpa, 1);
             const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
             overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
         }
@@ -1621,6 +1656,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 
 fn destroy(self: *Self) void {
     self.root.deinit();
+    self.connection_failures.deinit(self.init.gpa);
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     if (self.prospect) |retained| retained.input.deinit(self.init.gpa);
@@ -1660,6 +1696,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
 
 /// Runs what the view asked for: queues the reads and writes, and runs host_link's line effects.
 fn runEffects(self: *Self, effects: view.Effects) !EventResult {
+    if (effects.remember_chat) |remember| try self.rememberConfirmed(remember);
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
@@ -1803,7 +1840,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .defaults => |edit| {
             const readiness: preferences.Readinesses = .initFill(.configured);
-            _ = try preferences.updateSettings(self.options.home, edit.edit, &readiness);
+            _ = try preferences.update(self.options.home, edit.edit, &readiness);
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
         .saved_connections => self.answer = .{ .saved_connections = self.readSavedConnections() },
@@ -1947,6 +1984,9 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .connection_edit => |edit| {
             const result = if (outcome) |_| answer.connection_edit.result else |err| @as(connection_editor.Result, .{ .failed = .{ .cause = err } });
             if (outcome) |_| self.root.updateConnections(.{ .saved = answer.connection_edit.saved }) else |_| {}
+            if (result == .answered and result.answered == .failed) {
+                self.connection_failures.appendAssumeCapacity(result.answered.failed);
+            }
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
             if (self.state.left) switch (result) {
                 .failed => |problem| return problem.cause,
@@ -4308,6 +4348,11 @@ test "Host recovery availability is independent of admission pause for the whole
         try std.testing.expectEqual(reachable, frontend.app_input.permission != null);
         try std.testing.expectEqual(@as(u64, 1), frontend.live.queued.count);
         try std.testing.expectEqual(@as(u64, 1), frontend.live.work.state.bash.running);
+        // Readers here scan a Store that does not exist, so each one fails as soon as it runs.
+        // Retire the feed read before polling, so no tick can settle it and the poll owns the next read.
+        try std.testing.expectEqual(reachable, frontend.reader.thread != null);
+        frontend.reader.cancel();
+        frontend.reader.join() catch {};
         frontend.poll_at = 0;
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
@@ -5422,7 +5467,7 @@ test "pending model discovery yields to queued Session work and list reads" {
     Stub.requests = 0;
     Stub.overtook = false;
     const overview = rig.overview;
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
     try overview.dispatch(.all);
     try rig.answered();
@@ -5457,22 +5502,22 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
     const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } };
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 1), Stub.requests);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 2), Stub.requests);
     try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
@@ -5498,7 +5543,7 @@ test "model refresh worker installs a successful reply" {
     defer rig.close();
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
     try overview.dispatch(.all);
     try rig.answered();
@@ -6608,6 +6653,14 @@ test "App settings typed saves own their strings and settle through the Overview
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    const confirmed: preferences.LastChat = .{
+        .store = try .from("/store"),
+        .connection = provider_route.nameOf(.codex),
+        .model = try .from("remembered-model"),
+        .effort = .high,
+    };
+    const original_revision = (try preferences.load(home)).defaults_revision;
+    try std.testing.expect(try preferences.rememberChat(home, original_revision, confirmed, .keep));
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests", .provider = "codex", .model = "gpt-6-luna" }, fake_operations, &cancellation);
     defer rig.close();
@@ -6625,6 +6678,7 @@ test "App settings typed saves own their strings and settle through the Overview
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = true }));
     try std.testing.expect(try rig.settle() == null);
     const saved = try preferences.load(home);
+    try std.testing.expect(saved.last_chat == null and saved.defaults_revision > original_revision);
     try std.testing.expectEqualStrings("codex", saved.provider.slice());
     try std.testing.expectEqualStrings("gpt-5.5", saved.model.slice());
     try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), saved.reasoning_effort);
@@ -6637,6 +6691,7 @@ test "App settings typed saves own their strings and settle through the Overview
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
     const page = &overview.root.settings_page;
+    try std.testing.expect(try preferences.rememberChat(home, saved.defaults_revision, confirmed, .keep));
     page.select(.notifications);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
@@ -6645,6 +6700,7 @@ test "App settings typed saves own their strings and settle through the Overview
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
+    try std.testing.expect((try preferences.load(home)).lastChat("/store") != null);
 
     page.select(.permissions);
     for ([_]protocol.PermissionMode{ .bypass, .ask }) |mode| {
@@ -6802,6 +6858,38 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     backend.move_connection.?(backend.context, other, .up);
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, other));
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
+}
+
+test "Connections keeps staged key cleanup instructions after a failed save on screen or departure" {
+    for ([_]bool{ false, true }) |leaving| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const backend = overview.settingsBackend();
+        const name = ConnectionName.parse("edge").?;
+        try backend.edit_connections.?.submit(backend.context, name, .{ .remove = @splat(0) });
+        overview.job = overview.jobs[0];
+        overview.job_count = 0;
+        if (leaving) _ = try overview.event(.leave);
+        overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
+            .cause = error.InputOutput,
+            .cleanup = .{ .cause = error.AccessDenied, .key_file = try .from("/store/owner's staged key") },
+        } } } } };
+        if (leaving) {
+            try std.testing.expectError(error.InputOutput, overview.deliver({}));
+        } else {
+            try std.testing.expectEqual(null, try overview.deliver({}));
+            try std.testing.expectEqualStrings("Could not save. Exit Rui for private key cleanup instructions.", overview.root.settings_page.connection_notice.?);
+        }
+        var bytes: [512]u8 = undefined;
+        var receipt = std.Io.Writer.fixed(&bytes);
+        try overview.writeConnectionFailures(&receipt);
+        try std.testing.expectEqualStrings(
+            "Connection not saved (InputOutput); private key cleanup unconfirmed (AccessDenied). Remove the unreferenced staged key with: rm -f -- $'/store/owner\\'s staged key'\n",
+            receipt.buffered(),
+        );
+    }
 }
 
 test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {
@@ -8372,7 +8460,7 @@ const EmptySessionOwner = struct {
         unreachable;
     }
 
-    fn configure(_: std.process.Init, _: client.ReadContext, _: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
+    fn configure(_: std.process.Init, _: client.ReadContext, _: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
         const edit = attempt.edit;
         const row = canonical(reference);
         switch (edit) {
@@ -8387,7 +8475,7 @@ const EmptySessionOwner = struct {
         }
         row.revision += 1;
         configurations += 1;
-        return .{ .accepted = row.revision };
+        return .{ .outcome = .{ .accepted = null } };
     }
 
     fn frontend(self: *EmptySessionOwner) *SessionFrontend {
@@ -8580,6 +8668,119 @@ const EmptySessionOwner = struct {
         }
     }
 };
+
+test "accepted chat preference failures reach the terminal on completion and departure" {
+    const wire = @import("testing/fake_host.zig");
+    const replies = @import("command_reply.zig");
+    const Case = struct {
+        kind: enum { first_message, configure },
+        departing: bool,
+        read_failure: bool,
+
+        pub fn answer(_: *@This(), fd: std.posix.fd_t) !void {
+            var request_buffer: [8192]u8 = undefined;
+            const request = try wire.readRequest(fd, &request_buffer) orelse return;
+            if (!request.is("/v1/message")) return error.UnexpectedRequest;
+            const message = EmptySessionOwner.message;
+            const config: replies.CreationConfiguration = .{
+                .connection = view.pn(.codex),
+                .model = try .from("gpt-6-luna"),
+                .workspace = try .from("/work"),
+                .tools = .{},
+                .loaded_tools = .{},
+                .reasoning_effort = .low,
+                .permission_mode = .ask,
+                .compaction_trigger = null,
+            };
+            var body: protocol.ResponseBuffer = .{};
+            try body.render(@import("host_reply.zig").renderMessageReply, .{ "", replies.MessageReply{ .accepted = .{
+                .replayed = false,
+                .admission_id = 37,
+                .content = .{ .text = .{ .length = message.len, .digest = protocol.contentDigest(message) } },
+                .session = try .from("k7m2qx"),
+                .configuration = &config,
+            } } });
+            wire.respond(fd, "200 OK", "application/json", "", body.slice());
+        }
+
+        fn configured(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
+            _ = try EmptySessionOwner.configure(init, read, store, reference, attempt);
+            return .{ .outcome = .{ .accepted = .{ .store = try .from(store), .choice = .{
+                .connection = view.pn(.codex),
+                .model = try .from(attempt.edit.model),
+                .effort = .low,
+            } } } };
+        }
+
+        pub fn run(case: *@This(), _: *@This(), _: std.Io.Dir, store: []const u8) !void {
+            const fixture = try EmptySessionOwner.create();
+            defer fixture.destroy();
+            const rig = fixture.rig;
+            const overview = rig.overview;
+            overview.options.store = store;
+            try overview.state.host.?.served.insert(view.pn(.codex));
+            overview.hooks.configure = configured;
+            switch (case.kind) {
+                .first_message => try std.testing.expect(try rig.press("\r") == null),
+                .configure => {
+                    _ = try fixture.resumeHistoricalEmpty();
+                    try std.testing.expect(try rig.press("\t\r") == null);
+                    try std.testing.expect(try rig.press("gpt-5.5") == null);
+                },
+            }
+            const frontend = fixture.frontend();
+            const fault = if (case.read_failure) ".config/rui/preferences" else ".config/rui/.preferences.lock";
+            const file = try fixture.tmp.dir.openFile(std.testing.io, fault, .{});
+            defer file.close(std.testing.io);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.fchmod(file.handle, 0o644));
+            defer std.debug.assert(std.c.fchmod(file.handle, 0o600) == 0);
+            switch (case.kind) {
+                .first_message => {
+                    try std.testing.expect(try rig.press(EmptySessionOwner.message ++ "\r") == null);
+                    try std.testing.expect(frontend.submission.task.thread != null);
+                    try EmptySessionOwner.wait(&frontend.submission.task);
+                },
+                .configure => {
+                    try std.testing.expect(try rig.press("\r") == null);
+                    frontend.poll_at = std.math.maxInt(i96);
+                    try fixture.tick();
+                    try EmptySessionOwner.wait(&frontend.reader);
+                },
+            }
+            const expected = if (case.read_failure) "read New chat preferences" else "remember them for New chat";
+            if (case.departing) {
+                _ = try overview.event(.leave);
+                const result = frontend.settleDeparture(.detached, {});
+                try std.testing.expectEqual(SessionFrontend.Outcome.detached, try result.end);
+                try std.testing.expect(!frontend.isDraft());
+                var bytes: [1024]u8 = undefined;
+                var departure = std.Io.Writer.fixed(&bytes);
+                overview.departureText(&departure);
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, departure.buffered(), expected));
+            } else {
+                switch (case.kind) {
+                    .first_message => try fixture.tick(),
+                    .configure => {
+                        try fixture.joinRead();
+                        try std.testing.expect(std.mem.indexOf(u8, view.footerNotice(&overview.state).?.words, expected) != null);
+                        try fixture.readCurrent();
+                    },
+                }
+                var shown = try rig.shown(140, 40);
+                defer shown.deinit();
+                const frame = try shown.text();
+                errdefer std.debug.print("{s}\n", .{frame});
+                try std.testing.expect(std.mem.indexOf(u8, frame, expected) != null);
+            }
+            try std.testing.expect(!frontend.isDraft());
+        }
+    };
+    for (std.enums.values(@FieldType(Case, "kind"))) |kind| for ([_]bool{ true, false }) |departing| for ([_]bool{ false, true }) |read_failure| {
+        errdefer std.debug.print("confirmation {t}, departing={}, read_failure={}\n", .{ kind, departing, read_failure });
+        var case: Case = .{ .kind = kind, .departing = departing, .read_failure = read_failure };
+        try wire.withHost(&case, &case);
+    };
+}
 
 test "Overview reader wake settles only the open Session and preserves sidebar focus" {
     const fixture = try EmptySessionOwner.create();
@@ -8831,6 +9032,60 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try fixture.refresh();
     try fixture.expectVisible(&.{});
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.count);
+}
+
+test "a prospective composer resumes after its Overview rereads the listing on upgrade completion" {
+    const version: upgrade_status.Version = .{ .schema = 61, .patch = 1 };
+    const runs = [_]upgrade_status.Run{
+        .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } },
+        .{ .ended = .{ .how = .{ .up_to_date = version }, .outcome = .unchanged } },
+        .{ .ended = .{ .how = .{ .upgraded = .{ .version = version, .restarted = true } }, .outcome = .compatible } },
+    };
+    for (runs) |ended| {
+        var stage: []const u8 = "open and edit";
+        errdefer std.debug.print("upgrade ended: {t}; stage {s}\n", .{ ended.ended.how, stage });
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        try overview.state.host.?.served.insert(view.pn(.codex));
+        try std.testing.expect(try rig.press("\rUnsent café\x1b[D\x1b[D") == null);
+        const chat = fixture.frontend();
+        const backend = chat.app_info.backend;
+        const choose = backend.choose_draft.?;
+        try choose(backend.context, .{ .effort = .high });
+        const cursor = chat.input.composition().cursor;
+        const creation = chat.draftCreation().?;
+        stage = "quiesce";
+        try overview.startUpgrade();
+        try fixture.tick();
+        try std.testing.expect(chat.reader.thread == null);
+        stage = "end and check hold";
+        _ = try overview.event(.{ .upgrade = ended });
+        try std.testing.expect(overview.state.holdsHost());
+        try std.testing.expectError(error.Busy, choose(backend.context, .{ .effort = .medium }));
+        try std.testing.expect(try rig.press("\r") == null);
+        try std.testing.expect(chat.submission.intent == null);
+        try fixture.tick();
+        try std.testing.expect(chat.reader.thread == null);
+        stage = "refresh listing";
+        _ = try view.testWalk(&overview.state);
+        const delta: view.Delta = if (overview.state.walk.phase.walking.since) .changed else .full;
+        _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{
+            .delta = delta,
+            .since = .{ .instance = overview.state.read_instance.?, .generation = EmptySessionOwner.generation + 1 },
+        } } } });
+        try std.testing.expectEqual(session_upgrade.After.open, overview.state.upgrade.after);
+        stage = "check retained draft";
+        try std.testing.expectEqualStrings("Unsent café", chat.input.composition().bytes);
+        try std.testing.expectEqual(cursor, chat.input.composition().cursor);
+        try std.testing.expectEqualDeep(creation, chat.draftCreation().?);
+        try overview.state.host.?.served.insert(view.pn(.codex));
+        stage = "edit again";
+        try choose(backend.context, .{ .effort = .medium });
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .medium), chat.draftCreation().?.route.effort);
+        try std.testing.expect(chat.reader.thread == null and chat.session.len == 0);
+    }
 }
 
 test "a prospective composer survives upgrade handoff without a Session ID" {

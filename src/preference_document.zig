@@ -43,12 +43,23 @@ pub fn validAbsoluteText(path: []const u8) bool {
 
 pub const Change = union(enum) { keep, set: []const u8 };
 
+pub const EffortEdit = union(enum) {
+    keep,
+    set: model_capability.ReasoningEffort,
+    clear,
+
+    pub fn fromText(text: []const u8) ?EffortEdit {
+        if (std.mem.eql(u8, text, "default")) return .clear;
+        return .{ .set = std.meta.stringToEnum(model_capability.ReasoningEffort, text) orelse return null };
+    }
+};
+
 pub const Edit = struct {
     store: Change = .keep,
     provider: Change = .keep,
     model: union(enum) { keep, set: []const u8, clear } = .keep,
     notifications: ?bool = null,
-    reasoning_effort: union(enum) { keep, set: model_capability.ReasoningEffort, clear } = .keep,
+    reasoning_effort: EffortEdit = .keep,
     permission_mode: union(enum) { keep, set: PermissionMode, clear } = .keep,
 };
 

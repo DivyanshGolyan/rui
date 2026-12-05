@@ -137,5 +137,6 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .sender = peer.session,
         }),
     }
+    if (source == .person) try a.registerCorpusPublication(&target.ref, position, .user);
     return admission_id;
 }

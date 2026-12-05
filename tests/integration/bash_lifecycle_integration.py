@@ -74,9 +74,9 @@ def prove_pid_publication(root):
     print(json.dumps({"bash_pid_publication": "passed"}, sort_keys=True))
 
 
-def endpoint_for(name, command, stdin=None):
+def endpoint_for(name, command, stdin=None, timeout_ms=None):
     responses = []
-    bash_fixture.add_exchange(responses, name, command, stdin=stdin)
+    bash_fixture.add_exchange(responses, name, command, stdin=stdin, timeout_ms=timeout_ms)
     endpoint = fixture.SuccessEndpoint(responses)
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     thread.start()
@@ -153,7 +153,7 @@ def hold_incomplete_connection(host, store, session):
     return connection
 
 
-def prove_faulted_cleanup_cuts_off_pipe(root, fault):
+def prove_faulted_cleanup_cuts_off_pipe(root, fault, reason):
     name = f"lifecycle-{fault}-tail"
     state = root / name
     state.mkdir(mode=0o700)
@@ -205,9 +205,12 @@ else:
             writer_outcome,
         )
     )
+    leader_path = state / "leader-pid"
+    command = "; ".join((bash_fixture.publish_pid(leader_path),
+                         bash_fixture.start_detached_shell(writer_command, writer_ready),
+                         "exec sleep 30"))
     endpoint, thread, endpoint_url = endpoint_for(
-        name,
-        bash_fixture.start_detached_shell(writer_command, writer_ready),
+        name, command, timeout_ms=2000 if reason == "timed_out" else None,
     )
     host = None
     detached_pid = None
@@ -220,8 +223,15 @@ else:
             f"bash-{fault}",
             gated=True,
         )
+        action = bash_fixture.action_for(store, session)["action"]
         fixture.wait_for(writer_ready.exists, f"{fault} writer readiness")
         detached_pid = int(detached_pid_path.read_text())
+        leader = int(leader_path.read_text())
+        if reason == "stopped":
+            reply = fixture.command("action", "stop", "--store", store, "--session", session,
+                                    "--action", action, "--key", f"{name}-stop",
+                                    "--record", state / "stop.json")
+            assert reply["answer"]["status"] == "accepted", reply
         fixture.wait_for(
             lambda: control_closed_while_host_alive(host, store, session),
             f"{fault} tail entered blocked shutdown",
@@ -239,7 +249,12 @@ else:
             f"{fault} original owner retirement",
             timeout=12,
         )
-        host.communicate(timeout=5)
+        _, stderr = host.communicate(timeout=5)
+        phase = "reaping" if fault == "reap-watchdog" else "checking_group"
+        diagnostics = [line for line in stderr.decode().splitlines() if "Bash cleanup unconfirmed" in line]
+        expected = (f"rui: Bash cleanup unconfirmed action={action} original_pid={leader} "
+                    f"original_pgid={leader} reason={reason} phase={phase} signal_failed=")
+        assert len(diagnostics) == 1 and diagnostics[0] in (expected + "true", expected + "false"), diagnostics
         host = None
         assert bash_fixture.rows(
             store,
@@ -485,7 +500,8 @@ def main():
                 endpoint.server_close()
                 thread.join(timeout=5)
 
-        prove_faulted_cleanup_cuts_off_pipe(root, "cleanup-watchdog")
+        prove_faulted_cleanup_cuts_off_pipe(root, "cleanup-watchdog", "timed_out")
+        prove_faulted_cleanup_cuts_off_pipe(root, "reap-watchdog", "stopped")
 
         name = "lifecycle-forced-reap"
         state = root / name

@@ -38,6 +38,7 @@ const model_adapter = @import("model_adapter.zig");
 const providers = @import("providers.zig");
 const api_key = @import("api_key.zig");
 const host_start = @import("host_start.zig");
+const host_serve_runtime = @import("host_serve_runtime.zig");
 const host_settings = @import("host_settings.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
 const launch_transfer = @import("host_launch_transfer.zig");
@@ -54,18 +55,11 @@ const slash_commands = @import("slash_commands.zig").conversation;
 const session_view = @import("session_view.zig");
 const provider_selection = @import("provider_selection.zig");
 const protocol = @import("protocol.zig");
-const server = @import("server.zig");
 const signal_stack = @import("signal_stack.zig");
 const product_defaults = @import("product_defaults.zig");
 const test_poll = @import("test_poll");
 
-// Zig otherwise reserves a 256 KiB alternate signal stack as static TLS, and
-// glibc zeroes every thread's TLS block, so each thread kept it resident.
-// signal_stack.zig gives each Rui thread one in fresh pages instead.
-pub const std_options: std.Options = .{
-    .signal_stack_size = null,
-    .log_scope_levels = &.{.{ .scope = .vaxis, .level = .err }},
-};
+pub const std_options = @import("runtime_options.zig").options;
 
 extern "c" fn rui_launch_detached(executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize) c_int;
 extern "c" fn rui_launch_detached_observed(executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize, startup_read: *c_int) c_int;
@@ -77,30 +71,25 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 
 pub fn main(init: std.process.Init) !void {
     run(init) catch |err| {
-        if (recordRestartUncertainty(err)) std.process.exit(@backingInt(exit_status));
-        const code = caller_error.of(err);
-        if (err != error.Reported and err != error.CallerFailure and err != error.InvalidInvocation and !reportedByOwner(err)) {
-            reportCallerCode(code);
-        } else if (exit_status == .done) {
-            recordExit(if (err == error.InvalidInvocation) .invalid else caller_exit.forCode(.not_sent, code));
-        }
+        settleFailure(.of(err));
         std.process.exit(@backingInt(exit_status));
     };
 }
 
-fn recordRestartUncertainty(err: anyerror) bool {
-    if (err != error.HostRestartUnconfirmed) return false;
-    recordExit(.unconfirmed);
-    return true;
+fn settleFailure(failure: caller_exit.FinalFailure) void {
+    switch (failure) {
+        .report => |code| reportCallerCode(code),
+        .record_if_done => |status| if (exit_status == .done) recordExit(status),
+        .restart_unconfirmed => recordExit(.unconfirmed),
+    }
 }
 
 test "CLI-34 reported restart uncertainty retains its exit status" {
     const saved_status = exit_status;
     defer exit_status = saved_status;
     exit_status = .done;
-    try std.testing.expect(!recordRestartUncertainty(error.HostRestartFailed));
-    try std.testing.expectEqual(caller_exit.Status.done, exit_status);
-    try std.testing.expect(recordRestartUncertainty(error.HostRestartUnconfirmed));
+    try std.testing.expectEqual(.report, std.meta.activeTag(caller_exit.FinalFailure.of(error.HostRestartFailed)));
+    settleFailure(.of(error.HostRestartUnconfirmed));
     try std.testing.expectEqual(caller_exit.Status.unconfirmed, exit_status);
 }
 
@@ -166,7 +155,7 @@ fn run(init: std.process.Init) !void {
                 return std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&output, "{{\"schema_version\":{d},\"minimum_schema_version\":{d}}}\n", .{ schema.schema_version, schema.minimum_schema_version }));
             },
         },
-        .new_session => |tail| return @call(.never_inline, newSession, .{ init, tail }) catch |err| return if (reportedByOwner(err)) reportedFailure(err) else err,
+        .new_session => |tail| return @call(.never_inline, newSession, .{ init, tail }) catch |err| return if (caller_exit.reportedByOwner(err)) reportedFailure(err) else err,
         .resource_help => |resource| return printHelp(init.io, .{ .resource = resource }),
         .command_help => |definition| {
             failure_held.resource = @tagName(definition.resource);
@@ -214,10 +203,6 @@ fn run(init: std.process.Init) !void {
             return;
         },
     };
-}
-
-fn reportedByOwner(err: anyerror) bool {
-    return err == error.InvalidModel or err == error.InvalidLabel or err == error.HostStopped or err == error.InteractiveTerminalRequired or err == error.CallerFailure;
 }
 
 fn reportedFailure(err: anyerror) anyerror {
@@ -281,6 +266,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .session_send => try message(init, parsed, null),
         .session_inspect => try inspect(init, parsed),
         .session_list => try sessions(init, parsed),
+        .session_search => try searchSessions(init, parsed),
         .session_stop => try stopSession(init, parsed),
         .session_archive => try archiveSession(init, parsed, true),
         .session_unarchive => try archiveSession(init, parsed, false),
@@ -813,11 +799,10 @@ fn planIssuer(init: std.process.Init, record: credential_location.Record, fixtur
 }
 
 fn effortEdit(text: []const u8) !@FieldType(preferences.Edit, "reasoning_effort") {
-    if (std.mem.eql(u8, text, "default")) return .clear;
-    return .{ .set = std.meta.stringToEnum(model_capability.ReasoningEffort, text) orelse {
+    return @import("preference_document.zig").EffortEdit.fromText(text) orelse {
         stderr.diagnostic("rui: --reasoning-effort is none, low, medium, high, xhigh, max or default; no preferences saved.\n", .{});
         return error.InvalidArguments;
-    } };
+    };
 }
 
 fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
@@ -2246,7 +2231,7 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     defer std.heap.c_allocator.destroy(settings);
     settings.* = .{};
     defer settings.deinit();
-    var tuning = try server.Tuning.fromOptions(parsed);
+    var tuning = try @import("server_host.zig").Tuning.fromOptions(parsed);
     tuning.home = init.environ_map.get("HOME");
     tuning.github_environment = init.environ_map;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2267,19 +2252,25 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
-    var startup: server.StartupLifetime = undefined;
-    try startup.start(host_start.shutdownPolicy(settings));
-    defer startup.deinit();
-    var connected: providers.Connected = .{};
-    defer connected.wipe();
-    var failure: ?start_report.Failure = null;
-    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
-    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{ .serving = .{ .deadline = deadline, .cancel = startup.cancellation() } }) catch |err| {
-        if (err == error.Cancelled) return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, error.EffectAwareShutdown);
-        failure = preparation_failure;
-        return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, err);
-    };
-    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure, &startup));
+    const host_entry = @import("host_serve_entry.zig");
+    const request: host_entry.Request = .{ .directory = selected, .prepared = prepared, .tuning = tuning };
+    if (@import("transport_options").linked_host_serve) {
+        const own_executable = try @import("self_executable.zig").path(io);
+        return switch (host_entry.invoke(.{
+            .process = init.minimal,
+            .environment = init.environ_map,
+            .request = request,
+            .own_executable = own_executable,
+        })) {
+            .done => {},
+            .refusal => |rejected| writeRefusal(io, &rejected.failure, rejected.status),
+            .failure => |failed| failure: {
+                settleFailure(failed);
+                break :failure error.Reported;
+            },
+        };
+    }
+    return host_serve_runtime.run(init, request, settleHostServe);
 }
 
 const HostAdmissionSource = union(enum) { layered: *const cli_args.Parsed, frozen: []const u8 };
@@ -2312,12 +2303,11 @@ fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *
     };
 }
 
-fn finishServe(io: std.Io, lifetime: host_start.ShutdownPolicy, store: start_report.Store, failure: *const ?start_report.Failure, result: anyerror!void) !void {
-    if (failure.*) |*value| return writeRefusal(io, value, .unclassified);
-    result catch |err| {
-        if (err == error.EffectAwareShutdown and lifetime == .stdin) return;
-        if (start_report.classify(store, err)) |value| return writeRefusal(io, &value, caller_exit.knownError(err));
-        return err;
+fn settleHostServe(io: std.Io, outcome: host_serve_runtime.Outcome) !void {
+    return switch (outcome) {
+        .done => {},
+        .refusal => |rejected| writeRefusal(io, &rejected.failure, rejected.status),
+        .failure => |err| err,
     };
 }
 
@@ -2353,13 +2343,14 @@ test "start report CLI publishes once before settling every Host outcome" {
         for ([_]start_report.Store{ .sqlite, .mysql }) |store| {
             for ([_]bool{ false, true }) |supplied| {
                 for ([_]?anyerror{ null, error.EffectAwareShutdown, error.RuntimeDirectoryInUse, error.StoreAlreadyOwned, error.StoreLocked, error.StoreFenced, error.OutOfMemory }) |err| {
-                    var failure: ?start_report.Failure = if (supplied)
+                    const failure: ?start_report.Failure = if (supplied)
                         .init(.store_fenced, "the MySQL Store lost ownership or its connection; restart the Host")
                     else
                         null;
                     Probe.used = 0;
                     exit_status = .done;
-                    const outcome = finishServe(io, lifetime, store, &failure, if (err) |value| value else {});
+                    const result = host_serve_runtime.finish(lifetime, store, failure, if (err) |value| value else {});
+                    const outcome = settleHostServe(io, result);
                     const expected = if (supplied) supplied_line else if (err != null and err.? == error.RuntimeDirectoryInUse) fallback_line else if (err != null and (err.? == error.StoreAlreadyOwned or (store == .mysql and err.? == error.StoreLocked))) mysql_line else "";
                     if (expected.len != 0) {
                         try std.testing.expectError(error.Reported, outcome);
@@ -2594,7 +2585,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     if (observed) |outcome| {
         const key: [36]u8 = saved.key.slice()[0..36].*;
         outcome.* = if (reply.answer) |answer| switch (answer.result) {
-            .accepted => |admission| .{ .accepted = admission.configure.revision },
+            .accepted => |admission| .{ .accepted = if (admission.configure.choice) |choice| .{ .store = saved.store, .choice = choice } else null },
             .rejected => .rejected,
             .conflict => .{ .unconfirmed = .{ .key = key, .store = saved.store } },
         } else |_| .{ .unconfirmed = .{ .key = key, .store = saved.store } };
@@ -2889,29 +2880,27 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     });
 }
 
-pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
-    const Outcome = @import("configure_outcome.zig").Outcome;
+pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
+    var completion: @import("configure_outcome.zig").Completion = .{};
     switch (attempt) {
         .edit => |edit| {
             var tools_buffer: InfoTools = undefined;
             const input = try infoConfiguration(destination, reference, &edit, &tools_buffer);
             const parsed: cli_args.Parsed = .{ .definition = cli_args.live_configure };
             var step: ?client.Step = .store;
-            var outcome: Outcome = .not_sent;
-            _ = configureCaptured(init, read.requests(), &parsed, .{ .store = destination, .session = reference }, input, &step, &outcome) catch |err| {
+            _ = configureCaptured(init, read.requests(), &parsed, .{ .store = destination, .session = reference }, input, &step, &completion.outcome) catch |err| {
                 if (err == error.CanonicalStoreFailure) return err;
                 stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
-                return outcome;
+                return completion;
             };
-            return outcome;
+            return completion;
         },
         .slash => |line| {
-            var outcome: Outcome = .not_sent;
-            sessionCommandWithOutcome(init, read, destination, reference, line, &outcome) catch |err| {
+            sessionCommandWithOutcome(init, read, destination, reference, line, &completion) catch |err| {
                 if (err == error.CanonicalStoreFailure) return err;
-                return outcome;
+                return completion;
             };
-            return outcome;
+            return completion;
         },
     }
 }
@@ -2949,11 +2938,11 @@ fn infoConfiguration(store: []const u8, session: []const u8, edit: *const ChatIn
     return input;
 }
 
-pub fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8) !void {
+fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8) !void {
     return sessionCommandWithOutcome(init, read, destination, reference, input_buffer, null);
 }
 
-fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*@import("configure_outcome.zig").Outcome) !void {
+fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*@import("configure_outcome.zig").Completion) !void {
     const requests_context = read.requests();
     const command = switch (slash_commands.parse(input_buffer)) {
         .command => |command| command,
@@ -2999,8 +2988,7 @@ fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, d
             var arguments: [live_capacity][]const u8 = undefined;
             const spelled = liveArguments(command.name, argument, &arguments) catch
                 return std.Io.File.stdout().writeStreamingAll(init.io, typed_usage);
-            const accepted = try liveConfigure(init, requests_context, live, spelled, typed_usage, observed);
-            if (accepted and command.name == .effort and spelled.len == 2) try saveEffortDefault(init, spelled[1]);
+            _ = try liveConfigure(init, requests_context, live, spelled, typed_usage, observed);
         },
         else => return error.UnknownArgument,
     }
@@ -3116,7 +3104,9 @@ test "the CLI refuses a line the table does not admit, which the frontend never 
     }
 }
 
-fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
+const live_stdin_notice = "Rui: Terminal stdin belongs to this Session. Set instructions separately with rui session configure --instructions -; redirect schema input from a file.\n";
+
+fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Completion) !bool {
     var nothing = std.heap.FixedBufferAllocator.init(&.{});
     var problem: cli_args.Refusal = undefined;
     const parsed = cli_args.live_configure.parse(arguments, nothing.allocator(), &problem) catch {
@@ -3129,10 +3119,13 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         return false;
     }
     inline for ([_][]const u8{ "instructions", "output-schema" }) |content| if (std.mem.eql(u8, parsed.get(content) orelse "", "-")) {
-        try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Terminal stdin belongs to this Session. Set instructions separately with rui session configure --instructions -; redirect schema input from a file.\n");
+        try std.Io.File.stdout().writeStreamingAll(init.io, live_stdin_notice);
         return false;
     };
-    return configure(init, requests_context, &parsed, live, false, observed) catch |err| {
+    if (observed) |completion| if (parsed.get("reasoning-effort")) |text| {
+        completion.default_effort = try effortEdit(text);
+    };
+    return configure(init, requests_context, &parsed, live, false, if (observed) |completion| &completion.outcome else null) catch |err| {
         if (err == error.InvalidModel or err == error.InvalidLabel) return false;
         stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
         if (err == error.CanonicalStoreFailure) return err;
@@ -3140,26 +3133,45 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
     };
 }
 
-fn saveEffortDefault(init: std.process.Init, level: []const u8) !void {
-    const edit: preferences.Edit = .{ .reasoning_effort = if (std.mem.eql(u8, level, "default")) .clear else .{
-        .set = std.meta.stringToEnum(model_capability.ReasoningEffort, level) orelse return,
-    } };
-    const home = init.environ_map.get("HOME") orelse {
-        stderr.diagnostic("rui: /effort changed this Session only; saving it for new Sessions needs an absolute HOME.\n", .{});
-        return;
-    };
-    const readiness: preferences.Readinesses = .initFill(.configured);
-    _ = preferences.update(home, edit, &readiness) catch |err| {
-        const said = preferences.failure(err);
-        if (said.saved) {
-            stderr.diagnostic("rui: /effort saved for new Sessions; {s}.\n", .{said.reason.?});
-        } else stderr.diagnostic("rui: /effort changed this Session only; not saved for new Sessions ({s}).\n", .{said.reason orelse @tagName(caller_error.of(preferenceFailure(err)))});
-        return;
-    };
-    try std.Io.File.stdout().writeStreamingAll(init.io, if (edit.reasoning_effort == .clear)
-        "Rui: New Sessions start at their model's default effort.\n"
-    else
-        "Rui: New Sessions start at this effort when their model offers it.\n");
+test "a live Session refuses a stdin schema or stdin instructions and applies nothing else in that line" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(io, &home_buffer)];
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = [_][*:0]const u8{"rui"};
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &environment, .preopens = .empty };
+    const page = try tmp.dir.createFile(io, "page", .{ .read = true });
+    defer page.close(io);
+    var token: client.Cancellation = .{};
+    var origin: client.FailureOrigin = .local;
+    const context: client.Requests = .{ .io = io, .cancellation = &token, .failure_origin = &origin };
+    const live: LiveAddress = .{ .store = home, .session = "k7m2qx" };
+    for ([_][]const []const u8{
+        &.{ "--instructions", "-" },
+        &.{ "--output-schema", "-" },
+        &.{ "--reasoning-effort", "high", "--output-schema", "-" },
+        &.{ "--output-schema", "-", "--label", "Map the parser" },
+    }) |arguments| {
+        try page.setLength(io, 0);
+        try io.vtable.fileSeekTo(io.userdata, page, 0);
+        const saved = std.c.fcntl(1, std.posix.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        try std.testing.expect(saved >= 0);
+        defer _ = std.c.close(saved);
+        try std.testing.expect(std.c.dup2(page.handle, 1) >= 0);
+        const accepted = liveConfigure(init, context, live, arguments, "Usage: /configure\n", null);
+        try std.testing.expect(std.c.dup2(saved, 1) >= 0);
+        errdefer std.debug.print("arguments={s}\n", .{arguments[0]});
+        try std.testing.expect(!try accepted);
+        var bytes: [512]u8 = undefined;
+        const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
+        try std.testing.expectEqualStrings(live_stdin_notice, printed);
+    }
 }
 
 const setup_capacity = cli_args.live_setup.tokenCapacity();
@@ -4444,6 +4456,79 @@ fn sinceArgument(text: []const u8) error{InvalidSince}!protocol.SinceToken {
         _ = @import("stderr.zig").write("rui: --since takes the since value of an earlier rui session list, unchanged.\n");
         return error.InvalidSince;
     };
+}
+
+fn writeSearchText(out: *std.Io.Writer, text: []const u8) !void {
+    var safe: @import("TerminalText.zig") = .{ .mode = .line };
+    try safe.feed(out, text);
+    try safe.finish(out);
+}
+
+test "session search human text escapes terminal controls" {
+    var storage: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&storage);
+    try writeSearchText(&out, "name\x1b[31m\nnext");
+    try std.testing.expectEqualStrings("name\\x1b[31m\\nnext", out.buffered());
+}
+
+fn searchSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
+    const search = @import("session_search.zig");
+    var request: search.Request = undefined;
+    if (parsed.get("cursor")) |cursor| {
+        var value: search.Cursor = .{};
+        if (cursor.len == 0) return error.InvalidArguments;
+        value.set(cursor) catch return error.InvalidArguments;
+        request = .{ .continue_from = value };
+    } else {
+        var start: search.Start = .{ .query = .{} };
+        const query = parsed.positional.?;
+        if (query.len == 0) return error.InvalidArguments;
+        start.query.set(query) catch return error.InvalidArguments;
+        if (parsed.get("kind")) |kind| {
+            start.kinds = .empty;
+            start.kinds.insert(std.meta.stringToEnum(search.Kind, kind) orelse unreachable);
+        }
+        if (parsed.get("limit")) |limit| start.limit = try std.fmt.parseInt(u8, limit, 10);
+        request = .{ .start = start };
+    }
+    var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const store = try selectedStore(init, parsed.get("store"), &selected_buffer);
+    const file = try renderScratch(init);
+    defer file.close(init.io);
+    var buffer: client.ReplyBuffer = .{};
+    const reply = (client.Requests{ .io = init.io }).searchSessions(store, &request, file, &buffer) catch |err| return readTransportFailure(init.io, store, err);
+    const page = switch (try protocol_reply.SessionSearchReply.decode(init.io, file, reply)) {
+        .page => |page| page,
+        .failure => |failure| {
+            try writeCommandReply(init.io, reply.command, .stderr);
+            return readFailureError(failure);
+        },
+    };
+    if (parsed.has("json")) {
+        var output: JsonOutput = undefined;
+        const writer = output.init(init.io, .stdout);
+        @import("session_search_reply.zig").writePage(writer, &page) catch |err| return output.failure(err);
+        writer.writeByte('\n') catch |err| return output.failure(err);
+        try output.finish();
+    } else {
+        var output_buffer: [protocol.content_window_bytes]u8 = undefined;
+        var output = std.Io.File.stdout().writerStreaming(init.io, &output_buffer);
+        if (page.status != .ready) try output.interface.print("{t}\n", .{page.status});
+        for (page.hits[0..page.count]) |hit| {
+            try output.interface.print("{s} {d}.{d} {t} ", .{ hit.session.slice(), hit.position, hit.ordinal, hit.kind });
+            if (hit.session_label) |label| try writeSearchText(&output.interface, label.slice());
+            if (hit.archived) try output.interface.writeAll(" [archived]");
+            try output.interface.writeAll("\n  ");
+            try writeSearchText(&output.interface, hit.witnesses[0].snippet.slice());
+            try output.interface.writeByte('\n');
+        }
+        if (page.next) |next| {
+            try output.interface.writeAll("Next: ");
+            try writeSearchText(&output.interface, next.slice());
+            try output.interface.writeByte('\n');
+        }
+        try output.interface.flush();
+    }
 }
 
 fn sessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {

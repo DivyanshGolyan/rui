@@ -242,6 +242,20 @@ pub const routes = [_]Route{
         }, .{ live_list_deltas, live_list_deltas, live_list_deltas, .{"window"} }),
     },
     .{
+        .path = "/v1/session-search",
+        .kind = .session_search,
+        .summary = "Search public Session Activity, or continue from an opaque cursor.",
+        .variants = &.{
+            variant(protocol.session_search_request.head ++ protocol.session_search_request.query ++ .{
+                Optional(protocol.session_search_request.kinds),
+                Optional(protocol.session_search_request.archive),
+                Optional(protocol.session_search_request.limit),
+            } ++ .{"}"}, .{}),
+            variant(protocol.session_search_request.head ++ protocol.session_search_request.continuation, .{}),
+        },
+        .reply = jsonReply(.{search_wire.page_head ++ .{BoundedListOf(SearchHit, @import("session_search.zig").max_hits, false)} ++ search_wire.page_tail}),
+    },
+    .{
         .path = "/v1/public-parts",
         .kind = .public_parts,
         .summary = "The complete certified, ordered part list of a Message or Action Resolution parts value, addressed by its owner in the Session.",
@@ -341,6 +355,14 @@ fn isOptional(comptime part: anytype) bool {
 fn actionValuesShape() @TypeOf(.{protocol.action_read_reply.values_head} ++ .{BoundedListOf(protocol.action_read_reply.item, @import("action_read.zig").page_items, false)} ++ protocol.action_read_reply.values_tail) {
     return .{protocol.action_read_reply.values_head} ++ .{BoundedListOf(protocol.action_read_reply.item, @import("action_read.zig").page_items, false)} ++ protocol.action_read_reply.values_tail;
 }
+
+const search_wire = @import("session_search_reply.zig");
+const SearchWitness = struct {
+    pub const openapi_shape = search_wire.witness_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"]}"};
+};
+const SearchHit = struct {
+    pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
+};
 
 const PublicPart = struct {
     pub const openapi_name = "PublicPart";
@@ -562,8 +584,9 @@ const ToolNames = struct {
 
 fn observationSchema(d: *Document) anyerror!Value {
     const o = protocol.command_observation_reply;
-    var kinds: [std.meta.tags(protocol.CommandKind).len + 2]Value = undefined;
+    var kinds: [std.meta.tags(protocol.CommandKind).len + 3]Value = undefined;
     kinds[0] = try d.shapeSchema(o.absent);
+    kinds[kinds.len - 2] = try d.shapeSchema(tuple(o.statusHead(.configure, .accepted)) ++ o.revision_with_choice ++ o.tail);
     kinds[kinds.len - 1] = try d.shapeSchema(o.not_modified);
     inline for (comptime std.meta.tags(protocol.CommandKind), 1..) |kind, index| {
         if (comptime kind == .message) {
@@ -580,7 +603,10 @@ fn observationSchema(d: *Document) anyerror!Value {
             kinds[index] = try d.anyOf(&variants);
             continue;
         }
-        const bodies = command_spec.spec(kind).Observation.shapes(protocol).values;
+        const bodies = if (comptime kind == .configure)
+            .{ .{}, o.revision }
+        else
+            command_spec.spec(kind).Observation.shapes(protocol).values;
         var variants: [2 * bodies.len]Value = undefined;
         inline for (bodies, 0..) |body, at| {
             variants[2 * at] = try d.shapeSchema(tuple(o.head(kind)) ++ body ++ o.tail);
@@ -1492,7 +1518,7 @@ fn publishedRequestSchemas() !void {
                 try std.testing.expectEqual(@as(usize, 3), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));
             },
-            .list_sessions, .host_stop, .tools_reload => {
+            .list_sessions, .session_search, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));
             },
@@ -2252,6 +2278,58 @@ fn publishedResponseRoutes() !void {
 const ActivitySearchItem = struct {
     pub const openapi_shape = activity_reply.SearchMatchJson.head ++ .{ ListOf(activity_reply.SearchHitJson), "]}" };
 };
+
+test "Configure choice Host replies conform and decode with their request binding" {
+    const host = @import("host_reply.zig");
+    const client = @import("protocol_reply.zig");
+    const reply = @import("command_reply.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var document: Document = .init(allocator);
+    const built = try document.build();
+    const schemas = built.object.get("components").?.object.get("schemas").?.object;
+    const session = try protocol.Bounded(protocol.max_session_bytes).from("k7m2qx");
+    var choice: @import("chat_choice.zig").Choice = .{
+        .connection = @import("connection.zig").Name.parse("marlin-2").?,
+        .model = try .from("model/\"quoted\""),
+    };
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    for ([_]?protocol.ReasoningEffort{ null, .high }) |effort| {
+        choice.effort = effort;
+        try host.renderConfigureReply(.{ .writer = &out.writer }, session.slice(), .{ .accepted = .{
+            .replayed = effort != null,
+            .session = session,
+            .revision = 37,
+            .choice = choice,
+        } });
+        const mutation: client.CommandReply = .{ .status = 200, .body = out.written() };
+        const direct = try client.decodeMutationReply(mutation, session.slice(), .configure).answer;
+        try std.testing.expectEqual(effort != null, direct.replayed);
+        try std.testing.expectEqual(@as(u64, 37), direct.result.accepted.configure.revision);
+        try std.testing.expectEqualDeep(choice, direct.result.accepted.configure.choice.?);
+        try std.testing.expectError(error.RequestBindingMismatch, client.decodeMutationReply(mutation, "09azvw", .configure).answer);
+        try std.testing.expectError(error.RequestBindingMismatch, client.decodeMutationReply(mutation, "", .configure).answer);
+        const direct_json = try std.json.parseFromSliceLeaky(Value, allocator, out.written(), .{});
+        try std.testing.expect(conforms(schemas, schemas.get("ConfigureReply").?, direct_json));
+        out.clearRetainingCapacity();
+
+        const observation: reply.CommandObservation = .{ .status = .accepted, .target = session, .kind = .{ .configure = .{ .revision = 37, .choice = choice } } };
+        try host.renderFullCommandObservation(.{ .writer = &out.writer }, "k", &observation, "abababababababababababababababab.42.k7m2qx");
+        const full: client.CommandReply = .{ .status = 200, .body = out.written() };
+        const facts = (try client.ObservationReply.parse(full, "k", null)).observation.facts;
+        try std.testing.expectEqualStrings(session.slice(), facts.target.?.slice());
+        try std.testing.expectEqual(@as(?u64, 37), facts.revision);
+        try std.testing.expectEqualDeep(choice, facts.choice.?);
+        try std.testing.expectError(error.RequestBindingMismatch, client.ObservationReply.parse(full, "other", null));
+        const observed_json = try std.json.parseFromSliceLeaky(Value, allocator, out.written(), .{});
+        try std.testing.expect(conforms(schemas, schemas.get("ObserveCommandReply").?, observed_json));
+        out.clearRetainingCapacity();
+        try host.renderFullCommandObservation(.{ .writer = &out.writer }, "k", &observation, "abababababababababababababababab.42.09azvw");
+        try std.testing.expectError(error.RequestBindingMismatch, client.ObservationReply.parse(.{ .status = 200, .body = out.written() }, "k", null));
+        out.clearRetainingCapacity();
+    }
+}
 
 test "Command observation schema requires full metadata or a token-only repeat" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

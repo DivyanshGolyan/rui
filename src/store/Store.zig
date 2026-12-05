@@ -1077,6 +1077,40 @@ pub const Store = struct {
         return .read;
     }
 
+    pub fn registerCorpusPublication(self: *Store, session: []const u8, position: u64, search_kind: @import("../session_search.zig").Kind) !void {
+        if (self.engine != .sqlite) return;
+        try self.engine.sqlite.registerCorpusPublication(session, position, search_kind);
+    }
+
+    pub fn catchUpCorpus(self: *Store) !bool {
+        if (self.engine != .sqlite) return false;
+        return self.queue().run(catchUpCorpusHeld, .{self});
+    }
+
+    fn catchUpCorpusHeld(self: *Store) !bool {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, self.engine.sqlite.catchUpCorpus(&access, reads_domain.ItemRead.visitCorpus));
+    }
+
+    pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
+        return self.queue().run(searchSessionsHeld, .{ self, request, out });
+    }
+
+    fn searchSessionsHeld(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
+        if (self.engine != .sqlite) {
+            out.reset(.unsupported);
+            return;
+        }
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.corpus_search, self.engine.sqlite.searchCorpus(&access, reads_domain.ItemRead.visitCorpus, request, out));
+    }
+
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
         return self.queue().run(searchActivityHeld, .{ self, request, out });
     }
@@ -1378,8 +1412,7 @@ pub const Store = struct {
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
             .bash => self.queue().run(readBashExecutionInputHeld, .{ self, binding, out }),
-            .read_image => self.queue().run(readImageExecutionInputHeld, .{ self, binding, out }),
-            .github_pr_watch => self.queue().run(readGithubPrWatchExecutionInputHeld, .{ self, binding, out }),
+            .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, .{ self, runner, binding, out }),
             .mcp => self.queue().run(readMcpExecutionInputHeld, .{ self, binding, out }),
             .core, .provider, .app => @compileError("only Action runners have execution input"),
         };
@@ -1393,20 +1426,15 @@ pub const Store = struct {
         return entry.finish(Ordinary.action_attempt, action_domain.readMcpExecutionInput(&access, binding, out));
     }
 
-    fn readGithubPrWatchExecutionInputHeld(self: *Store, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
+    fn readLocalExecutionInputHeld(self: *Store, runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.action_attempt, action_domain.readGithubPrWatchExecutionInput(&access, binding, out));
-    }
-
-    fn readImageExecutionInputHeld(self: *Store, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(self, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.action_attempt, action_domain.readImageExecutionInput(&access, binding, out));
+        return entry.finish(Ordinary.action_attempt, switch (runner) {
+            inline .read_image, .github_pr_watch, .timer => |local_runner| action_domain.readLocalExecutionInput(&access, local_runner, binding, out),
+            else => unreachable,
+        });
     }
 
     fn readBashExecutionInputHeld(self: *Store, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
@@ -1449,19 +1477,33 @@ pub const Store = struct {
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, context: anytype, comptime handoff: anytype) !void {
-        const cutoff = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
         defer self.queue().release();
-        try handoff(context, cutoff);
+        try handoff(context, watch);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding) !u64 {
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        const cutoff = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
+        const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
         try self.settle();
-        return cutoff;
+        return watch;
+    }
+
+    /// The newest generation whose touched Sessions the change ring holds; every commit through it is recorded.
+    pub fn recordedGeneration(self: *Store) u64 {
+        self.lockChanges();
+        defer self.unlockChanges();
+        return self.changes.newest;
+    }
+
+    /// Whether a commit after `since`, through `through`, may have touched `session`.
+    pub fn sessionChanged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
+        self.lockChanges();
+        defer self.unlockChanges();
+        return self.changes.mayHaveChanged(session, since, through);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
@@ -1655,7 +1697,7 @@ pub const Store = struct {
     }
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
-        if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch) @compileError("only Action runners can select Actions");
+        if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch and runner != .timer) @compileError("only Action runners can select Actions");
         return self.queue().run(nextActionHeld, .{ self, runner, capacity });
     }
     fn nextActionHeld(self: *Store, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
@@ -1666,8 +1708,7 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, switch (runner) {
             .bash => action_domain.nextAction(&access, .bash, capacity),
             .mcp => action_domain.nextAction(&access, .mcp, capacity),
-            .read_image => action_domain.nextAction(&access, .read_image, capacity),
-            .github_pr_watch => action_domain.nextAction(&access, .github_pr_watch, capacity),
+            inline .read_image, .github_pr_watch, .timer => |local_runner| action_domain.nextAction(&access, local_runner, capacity),
             .core, .provider, .app => unreachable,
         });
     }
@@ -2105,6 +2146,7 @@ fn destroyRing(ring: *change_ring.Ring) void {
 pub const Ordinary = struct {
     pub const none = error{};
     const page = error{ SessionNotFound, InvalidCursor };
+    const corpus_search = error{ InvalidQuery, InvalidCursor };
     const content = error{ContentNotFound};
     const activity_content = content || error{ContentIsParts};
     const public_parts = error{ ContentNotFound, ContentIsText };

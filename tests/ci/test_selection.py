@@ -522,7 +522,27 @@ class DeepModulesSelectionTest(unittest.TestCase):
                 self.assertEqual(fast & {"deep-modules", "deep-modules-test"}, expected)
 
 
+class SharedHarnessSelectionTest(unittest.TestCase):
+    def test_a_host_process_change_runs_its_own_contract_on_the_pr_tier(self):
+        from ci_plan import plan
+        from docs_only import ChangeKind
+        result = select(["tests/integration/host_process.py"], "review", AVAILABLE)
+        self.assertIn("host-process-test", result["fast_targets"])
+        ready = plan(result, event_name="pull_request", draft=False, promotion=False,
+                     change_kind=ChangeKind.NORMAL).outputs
+        self.assertIn("host-process-test", ready["targets"])
+
+
 class SelectionTest(unittest.TestCase):
+    def test_dispatch_retention_runs_on_its_linux_owners_without_a_second_full_dispatch(self):
+        witness = "dispatch-retention-integration"
+        retry = select(["src/retry_policy.zig"], "review", AVAILABLE)
+        self.assertIn(witness, retry["targets"])
+        self.assertNotIn(witness, retry["native_targets"])
+        fixture = select(["tests/integration/dispatch_integration.py"], "review", AVAILABLE)
+        self.assertIn("dispatch-integration", fixture["targets"])
+        self.assertNotIn(witness, fixture["targets"])
+
     def test_ordered_message_capture_selects_provider_and_capture_witnesses(self):
         for path in ("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",
                      "src/cli_args.zig", "src/cli_grammar.zig", "tests/integration/cli_image_integration.py"):
@@ -1346,6 +1366,15 @@ class SelectionTest(unittest.TestCase):
                 result = select([path], "review", AVAILABLE)
                 self.assertTrue({"public-parts-integration", "check"} & set(result["targets"]))
 
+    def test_host_serve_boundary_keeps_its_product_acceptance(self):
+        for path in ("src/host_serve_entry.zig", "src/host_serve_object.zig",
+                     "src/host_serve_runtime.zig", "src/runtime_options.zig"):
+            with self.subTest(path=path):
+                result = select([path], "review", AVAILABLE)
+                for platform in ("targets", "native_targets"):
+                    self.assertTrue({"host-launch-integration", "public-parts-integration", "upgrade-integration"}
+                                    <= set(result[platform]))
+
     def test_shared_fixture_helpers_keep_composed_and_separate_consumers(self):
         for name in ("host_process.py",):
             path = f"tests/integration/{name}"
@@ -1756,8 +1785,13 @@ fi
                     self.assertNotIn('persist-credentials: true', checkout)
                 if name == 'qualify-macos.yml':
                     self.assertIn('workflow_call:', workflow)
-                self.assertEqual(workflow.count("publish-caches: 'false'"),
-                                 workflow.count('uses: ./.github/actions/setup'))
+                setup_calls = workflow.count('uses: ./.github/actions/setup')
+                if name == 'release-platform.yml':
+                    transport = Path('.github/actions/setup/transport-cache/action.yml').read_text()
+                    self.assertIn('actions/cache/restore@', transport)
+                    self.assertNotIn('actions/cache/save@', transport)
+                    setup_calls -= workflow.count('uses: ./.github/actions/setup/transport-cache')
+                self.assertEqual(workflow.count("publish-caches: 'false'"), setup_calls)
         for path in Path('.github/workflows').glob('*.yml'):
             if path.name not in read_only:
                 workflow = path.read_text()
@@ -2028,9 +2062,9 @@ case "$fixture" in
     human_cli_integration.py|terminal_restoration_integration.py|canonical_failure_integration.py)
         test "$RUI_TEST_TERMINAL_NOTICE" = notice || exit 46 ;;
 esac
-if [ "$fixture" = human_cli_integration.py ]; then
-    fixture="$fixture${3:+:$3}"
-fi
+case "$fixture" in
+    human_cli_integration.py|dispatch_integration.py) fixture="$fixture${3:+:$3}" ;;
+esac
 identity="$fixture.$2"
 printf "%s %s\\n" "$identity" "$$" >> "$GATE_DIR/peer-pids"
 if [ "$CHECK_TIMING" = 1 ]; then
@@ -2046,7 +2080,8 @@ if [ "$CHECK_OVERLAP" = 1 ]; then
     case "$TEST_PART:$identity" in
         parallel-execution:admission_integration.sh.release|parallel-execution:peer_integration.py.release)
             touch "$GATE_DIR/isolated.started"
-            test -e "$GATE_DIR/dispatch_integration.py.release.done" || exit 44
+            test -e "$GATE_DIR/dispatch_integration.py:independent.release.done" &&
+                test -e "$GATE_DIR/dispatch_integration.py:core.release.done" || exit 44
             if [ "$base_fixture" = peer_integration.py ]; then
                 test -e "$GATE_DIR/admission_integration.sh.release.done" || exit 44
             fi ;;
@@ -2196,6 +2231,8 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                                     "native": "native",
                                     "admission_integration.sh": "admission",
                                     "dispatch_integration.py": "dispatch",
+                                    "dispatch_integration.py:core": "dispatch",
+                                    "dispatch_integration.py:independent": "dispatch-independent",
                                     "bash_owner_integration.py": "bash-owner",
                                     "bash_integration.py": "bash",
                                     "peer_integration.py": "peer",
@@ -2520,10 +2557,11 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "terminal_restoration_integration.py release", "canonical_failure_integration.py release",
         }
         self.assertEqual(outputs["parallel"], parallel_expected | {"native "})
-        self.assertEqual(outputs["parallel-execution"], outputs["execution"])
+        phases = {"dispatch_integration.py:independent release", "dispatch_integration.py:core release"}
+        self.assertEqual(outputs["parallel-execution"], outputs["execution"] - {"dispatch_integration.py release"} | phases)
         exclusive = {"admission_integration.sh release", "peer_integration.py release"}
         self.assertEqual(outputs["parallel-execution-exclusive"], exclusive)
-        self.assertEqual(outputs["parallel-execution-batch"], outputs["execution"] - exclusive)
+        self.assertEqual(outputs["parallel-execution-batch"], outputs["parallel-execution"] - exclusive)
         self.assertEqual(outputs["execution"] & outputs["callers"], set())
         self.assertEqual(outputs["execution"] | outputs["callers"], parallel_expected)
         self.assertIn("dispatch_integration.py release", outputs["execution"])
@@ -2559,9 +2597,9 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
 
     def test_parallel_execution_drains_failed_peers_before_stale_socket_fixtures(self):
         result, lines = self.run_part("parallel-execution", fail="dispatch_integration.py peer_integration.py",
-                                      overlap=True, hold="dispatch_integration.py")
+                                      overlap=True, hold="dispatch_integration.py:independent dispatch_integration.py:core")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(self.failed_records(result, lines), {"dispatch", "peer"})
+        self.assertEqual(self.failed_records(result, lines), {"dispatch", "dispatch-independent", "peer"})
         self.assertEqual(lines[-2:], ["admission_integration.sh release", "peer_integration.py release"])
 
     def test_failure_or_invalid_part_cannot_report_success(self):

@@ -285,7 +285,7 @@ pub const Tools = struct {
 pub const McpServer = struct {
     url: Url(.loopback_http) = .{},
     bearer_token: Secret(.required) = .{},
-    stdio: ?McpStdio = null,
+    stdio: ?*McpStdio = null,
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
     pub const doc = .{
         .url = "Plain HTTP to a loopback literal.",
@@ -391,7 +391,7 @@ fn osBytesBound(bytes: usize) usize {
     return @max(quotedBound(bytes), "{\"hex\":\"\"}".len + 2 * bytes);
 }
 fn composedBound(comptime T: type) usize {
-    if (@typeInfo(T) == .optional) return @max(4, composedBound(@typeInfo(T).optional.child));
+    if (@typeInfo(T) == .optional) return @max(4, composedBound(Held(T)));
     if (comptime isList(T)) return 2 + connection.max_list * (6 * connection.max_document_bytes + 2);
     if (comptime isKind(T)) return switch (T.kind) {
         .text => quotedBound(T.max_bytes),
@@ -431,7 +431,7 @@ pub fn unresolved(settings: *const Settings) bool {
 fn unresolvedValue(comptime T: type, value: *const T) bool {
     if (comptime isList(T)) return true;
     if (@typeInfo(T) == .optional) {
-        if (value.*) |*present| return unresolvedValue(@typeInfo(T).optional.child, present);
+        if (presentOf(value)) |present| return unresolvedValue(Held(T), present);
         return true;
     }
     if (comptime isKind(T)) {
@@ -538,9 +538,30 @@ fn isKind(comptime T: type) bool {
         else => false,
     };
 }
+/// An optional field is inline (`?U`, present in place) or boxed (`?*U`, allocated only while present).
+fn isBoxed(comptime T: type) bool {
+    return @typeInfo(T) == .optional and @typeInfo(@typeInfo(T).optional.child) == .pointer;
+}
+/// The settings type an optional field holds, whether inline or boxed.
+pub fn Held(comptime T: type) type {
+    const child = @typeInfo(T).optional.child;
+    return if (@typeInfo(child) == .pointer) @typeInfo(child).pointer.child else child;
+}
+/// The pointer presentOf returns for a pointer to an optional field; constness follows the field pointer.
+fn Present(comptime P: type) type {
+    const info = @typeInfo(P).pointer;
+    const field = info.child;
+    if (isBoxed(field)) return ?@typeInfo(field).optional.child;
+    return ?(if (info.attrs.@"const") *const Held(field) else *Held(field));
+}
+/// The value an optional field holds, or null when it is absent.
+pub fn presentOf(value: anytype) Present(@TypeOf(value)) {
+    const boxed = comptime isBoxed(@typeInfo(@TypeOf(value)).pointer.child);
+    return if (comptime boxed) value.* else if (value.*) |*present| present else null;
+}
 fn collect(comptime T: type, comptime value: T, comptime prefix: []const u8, comptime doc: []const u8, comptime nullable: bool) []const Leaf {
     if (comptime isList(T)) return &.{listLeaf(prefix, doc)};
-    if (@typeInfo(T) == .optional) return collect(@typeInfo(T).optional.child, value orelse .{}, prefix, doc, true);
+    if (@typeInfo(T) == .optional) return collect(Held(T), if (comptime isBoxed(T)) .{} else value orelse .{}, prefix, doc, true);
     if (comptime isKind(T)) {
         switch (T.kind) {
             .named => {
@@ -713,7 +734,7 @@ fn fieldKeys(comptime T: type) []const []const u8 {
 }
 fn collectGroups(comptime T: type, comptime prefix: []const u8, comptime doc: []const u8, comptime nullable: bool) []const Group {
     if (comptime isList(T)) return &.{};
-    if (@typeInfo(T) == .optional) return collectGroups(@typeInfo(T).optional.child, prefix, doc, true);
+    if (@typeInfo(T) == .optional) return collectGroups(Held(T), prefix, doc, true);
     if (comptime isKind(T)) return switch (T.kind) {
         .named => &[_]Group{.{ .pattern = prefix, .kind = .named, .doc = doc, .max_entries = T.max, .name_max_bytes = max_mcp_name_bytes, .name_format = if (T.Child == McpServer) .mcp else .env }} ++ collectGroups(T.Child, joined(prefix, "*"), doc, false),
         .presets => &.{.{ .pattern = prefix, .kind = .named, .doc = doc, .max_entries = preset_value.max_presets, .name_max_bytes = preset_value.max_preset_name_bytes, .name_format = .preset }},
@@ -898,13 +919,12 @@ fn object(value: std.json.Value, at: []const u8, read: *const Read) Error!std.js
 }
 fn readValue(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, read: *const Read) Error!void {
     if (@typeInfo(T) == .optional) {
-        const Child = @typeInfo(T).optional.child;
         if (value == .null) {
             vacate(T, dest, null);
             return;
         }
-        if (dest.* == null) resetVacant(T, dest, .{});
-        return readValue(Child, &dest.*.?, value, at, read);
+        try ensurePresent(T, dest, read.gpa);
+        return readValue(Held(T), presentOf(dest).?, value, at, read);
     }
     if (comptime isList(T)) return readList(dest, value, at, read);
     if (comptime isKind(T)) return readKind(T, dest, value, at, read);
@@ -1138,10 +1158,10 @@ pub fn assign(settings: *Settings, gpa: std.mem.Allocator, leaf_path: []const u8
     try assignAt(Settings, settings, leaf_path, value, leaf_path, &read);
 }
 fn cliValue(comptime T: type, input: []const u8, at: []const u8, read: *const Read) Error!std.json.Value {
-    const Bare = if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
+    const Bare = if (@typeInfo(T) == .optional) Held(T) else T;
     if (comptime isKind(Bare) and Bare.kind == .path) return .{ .string = input };
     if (std.mem.eql(u8, input, "null") or std.mem.startsWith(u8, input, "\"") or std.mem.startsWith(u8, input, "{") or std.mem.startsWith(u8, input, "[")) return parseJson(read, input, at);
-    if (@typeInfo(T) == .optional) return cliValue(@typeInfo(T).optional.child, input, at, read);
+    if (@typeInfo(T) == .optional) return cliValue(Held(T), input, at, read);
     if (comptime isKind(T)) switch (T.kind) {
         .text, .path, .url, .choice => return .{ .string = input },
         .count, .flag => return parseJson(read, input, at),
@@ -1158,8 +1178,8 @@ fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: []const u8
     if (remaining.len == 0) return readValue(T, dest, try cliValue(T, input, full, read), full, read);
     if (comptime isList(T)) return unknown(read.failure, full);
     if (@typeInfo(T) == .optional) {
-        if (dest.* == null) resetVacant(T, dest, .{});
-        return assignAt(@typeInfo(T).optional.child, &dest.*.?, remaining, input, full, read);
+        try ensurePresent(T, dest, read.gpa);
+        return assignAt(Held(T), presentOf(dest).?, remaining, input, full, read);
     }
     const dot = std.mem.indexOfScalar(u8, remaining, '.');
     const head = remaining[0 .. dot orelse remaining.len];
@@ -1265,6 +1285,26 @@ fn editDistance(a: []const u8, b: []const u8) usize {
     return row[b.len];
 }
 
+/// A boxed field's allocation, which records the allocator that frees it.
+fn Header(comptime U: type) type {
+    return struct { gpa: std.mem.Allocator, value: U };
+}
+/// Makes an absent optional field present with its defaults; a boxed field allocates its box with gpa.
+fn ensurePresent(comptime T: type, dest: *T, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+    if (dest.* != null) return;
+    if (comptime isBoxed(T)) {
+        const header = try gpa.create(Header(Held(T)));
+        header.* = .{ .gpa = gpa, .value = .{} };
+        dest.* = &header.value;
+    } else resetVacant(T, dest, .{});
+}
+/// Frees a box after its contents were released, and leaves the field absent.
+fn unbox(comptime T: type, slot: *T) void {
+    const box = slot.* orelse return;
+    const header: *Header(Held(T)) = @fieldParentPtr("value", box);
+    header.gpa.destroy(header);
+    slot.* = null;
+}
 fn resetVacant(comptime T: type, value: *T, comptime replacement: T) void {
     std.crypto.secureZero(u8, std.mem.asBytes(value));
     value.* = replacement;
@@ -1283,7 +1323,8 @@ fn moveSlot(comptime T: type, dest: *T, source: *T) void {
 fn wipeValue(comptime T: type, value: *T) void {
     if (comptime isList(T)) return;
     if (@typeInfo(T) == .optional) {
-        if (value.*) |*present| wipeValue(@typeInfo(T).optional.child, present);
+        if (presentOf(value)) |present| wipeValue(Held(T), present);
+        if (comptime isBoxed(T)) unbox(T, value);
         return;
     }
     if (comptime isKind(T)) {
@@ -1310,7 +1351,8 @@ fn wipeValue(comptime T: type, value: *T) void {
 fn dispose(comptime T: type, value: *T) void {
     if (comptime isList(T)) return value.deinit();
     if (@typeInfo(T) == .optional) {
-        if (value.*) |*present| dispose(@typeInfo(T).optional.child, present);
+        if (presentOf(value)) |present| dispose(Held(T), present);
+        if (comptime isBoxed(T)) unbox(T, value);
         return;
     }
     if (comptime isKind(T)) {
@@ -1343,7 +1385,7 @@ pub fn anchor(settings: *Settings, host_dir: []const u8) error{SettingsInvalid}!
 fn anchorValue(comptime T: type, value: *T, host_dir: []const u8) error{SettingsInvalid}!void {
     if (comptime isList(T)) return;
     if (@typeInfo(T) == .optional) {
-        if (value.*) |*present| try anchorValue(@typeInfo(T).optional.child, present, host_dir);
+        if (presentOf(value)) |present| try anchorValue(Held(T), present, host_dir);
         return;
     }
     if (comptime isKind(T)) {
@@ -1467,7 +1509,7 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
     try checkServedConnections(settings, failure);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
         var buffer: [max_leaf_path_bytes]u8 = undefined;
-        if (server.stdio) |*stdio| {
+        if (server.stdio) |stdio| {
             if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
             if (stdio.command.slice().len == 0)
@@ -1501,7 +1543,7 @@ fn writeOsBytes(bytes: []const u8, out: *std.Io.Writer) std.Io.Writer.Error!void
 fn writeValue(comptime T: type, value: *const T, out: *std.Io.Writer) std.Io.Writer.Error!void {
     if (comptime isList(T)) return value.write(out);
     if (@typeInfo(T) == .optional) {
-        if (value.*) |*present| return writeValue(@typeInfo(T).optional.child, present, out);
+        if (presentOf(value)) |present| return writeValue(Held(T), present, out);
         return out.writeAll("null");
     }
     if (comptime isKind(T)) {
@@ -1635,7 +1677,7 @@ fn expectSame(comptime T: type, a: *const T, b: *const T) !void {
     }
     if (@typeInfo(T) == .optional) {
         try std.testing.expectEqual(a.* == null, b.* == null);
-        if (a.*) |*present| try expectSame(@typeInfo(T).optional.child, present, &b.*.?);
+        if (presentOf(a)) |present| try expectSame(Held(T), present, presentOf(b).?);
         return;
     }
     if (comptime isKind(T)) {
@@ -1813,7 +1855,7 @@ fn validateShape(comptime T: type, value: *const T, at: []const u8, failure: *st
         return;
     }
     if (@typeInfo(T) == .optional) {
-        if (value.*) |*present| try validateShape(@typeInfo(T).optional.child, present, at, failure);
+        if (presentOf(value)) |present| try validateShape(Held(T), present, at, failure);
         return;
     }
     if (comptime isKind(T)) {
@@ -1963,6 +2005,10 @@ test "Host settings seal a single transport per MCP name after composition" {
             try std.testing.expect(std.mem.indexOf(u8, canonical.written(), "stdio-secret") == null);
         }
     }
+}
+
+test "Host settings MCP server stays small because stdio is stored out of line" {
+    try std.testing.expect(@sizeOf(McpServer) < 16 * 1024);
 }
 
 test "Host settings named sets replace and removed credentials are wiped" {
@@ -2354,14 +2400,45 @@ const VacancyWitness = struct {
     fn mysqlCopies(bytes: *const MysqlBytes) usize {
         return copies(bytes.raw) + if (bytes.parsed) |parsed| copies(std.mem.asBytes(parsed)) else @as(usize, 0);
     }
+    /// Counts marker bytes held behind boxed optional pointers, which `asBytes` of the parent cannot see.
+    fn boxedCopies(comptime T: type, value: *const T) usize {
+        if (@typeInfo(T) == .optional) {
+            const present = presentOf(value) orelse return 0;
+            const own = if (comptime isBoxed(T)) copies(std.mem.asBytes(present)) else 0;
+            return own + boxedCopies(Held(T), present);
+        } else if (comptime isList(T)) {
+            return 0;
+        } else if (comptime isKind(T)) {
+            return switch (T.kind) {
+                .providers => boxedCopies(T.Table, &value.entries),
+                .named => blk: {
+                    var total: usize = 0;
+                    for (&value.values) |*entry| total += boxedCopies(T.Child, entry);
+                    break :blk total;
+                },
+                else => 0,
+            };
+        }
+        return switch (@typeInfo(T)) {
+            .@"struct" => |info| blk: {
+                var total: usize = 0;
+                inline for (info.field_names, info.field_types) |name, Field| total += boxedCopies(Field, &@field(value, name));
+                break :blk total;
+            },
+            .@"union" => switch (value.*) {
+                inline else => |*payload| boxedCopies(@TypeOf(payload.*), payload),
+            },
+            else => 0,
+        };
+    }
     fn expectCopies(settings: *const Settings, expected: usize) !void {
-        var count = copies(std.mem.asBytes(settings));
+        var count = copies(std.mem.asBytes(settings)) + boxedCopies(Settings, settings);
         if (settings.store == .mysql) count += mysqlCopies(&settings.store.mysql.url.bytes);
         try std.testing.expectEqual(expected, count);
     }
     fn markTails(comptime T: type, value: *T) void {
         if (@typeInfo(T) == .optional) {
-            if (value.*) |*present| markTails(@typeInfo(T).optional.child, present);
+            if (presentOf(value)) |present| markTails(Held(T), present);
         } else if (comptime isList(T)) {} else if (comptime isKind(T)) {
             switch (T.kind) {
                 .secret => if (T.default_source == .mysql) {
@@ -2760,7 +2837,7 @@ const UnresolvedWitness = struct {
     fn visit(comptime T: type, value: *T, root: *const Settings, gpa: std.mem.Allocator) !usize {
         if (comptime isList(T)) return 0;
         if (@typeInfo(T) == .optional) {
-            if (value.*) |*present| return visit(@typeInfo(T).optional.child, present, root, gpa);
+            if (presentOf(value)) |present| return visit(Held(T), present, root, gpa);
             return 0;
         }
         if (comptime isKind(T)) {

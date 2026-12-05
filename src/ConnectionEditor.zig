@@ -21,7 +21,12 @@ pub const Target = struct {
 
 pub const Screen = union(enum) {
     add,
-    edit: struct { target: Target, base_url: Bounded(endpoint_bytes) },
+    edit: struct {
+        target: Target,
+        base_url: Bounded(endpoint_bytes),
+        responses_path: ?Bounded(endpoint_bytes) = null,
+        keyless: bool = false,
+    },
     remove: Target,
 
     fn target(self: *const Screen) ?*const Target {
@@ -361,6 +366,31 @@ fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, focused: bool
     return .{ .text = mask, .caret = caret };
 }
 
+fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!?[]const u8 {
+    const path = switch (self.screen) {
+        .add => connection.Family.responses.defaultPath(),
+        .edit => if (self.screen.edit.responses_path) |*path| path.slice() else return null,
+        .remove => return null,
+    };
+    const keyless = switch (self.authentication) {
+        .keyless => true,
+        .keep => self.screen.edit.keyless,
+        else => false,
+    };
+    var buffer: [endpoint_bytes]u8 = undefined;
+    const request = connection.previewResponsesUrl(&buffer, self.url.text(), path, keyless) orelse return null;
+    const prefix = "Request URL: ";
+    const width = ctx.max.size().width -| 3;
+    if (width <= prefix.len) return null;
+    // Keep room for the form even at the Host's full URL bound.
+    const limit: u16 = @intCast(@min(@as(usize, width) * 2 - prefix.len, std.math.maxInt(u16)));
+    const visible = line.fit(ctx, request, limit).text;
+    if (visible.len == request.len) return try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ prefix, request });
+    const ellipsis = "...";
+    const suffix = line.viewport(ctx, request, request.len, limit - @as(u16, ellipsis.len) + 1, .codepoint).text;
+    return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, ellipsis, suffix });
+}
+
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const width = Panel.valueWidth(ctx.max.size().width);
@@ -387,7 +417,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const subtitle: ?[]const u8 = if (self.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
     else if (removing) @as(?[]const u8, "Chats stay readable. This route stops serving after the saved change is applied.") else switch (self.check) {
-        .idle => null,
+        .idle => try self.requestPreview(ctx),
         .pending => "Testing connection…",
         .finished => |message| message,
     };
@@ -461,6 +491,20 @@ const TestDriver = struct {
         try self.send(.{ .key_press = .{ .codepoint = 'x', .text = bytes } });
         try self.send(.paste_end);
         _ = try self.frame(46, 30);
+    }
+
+    fn previewDraws(self: *TestDriver, width: u16, request: []const u8) !bool {
+        const surface = try self.frame(width, 30);
+        for (surface.children) |child| {
+            var text: std.Io.Writer.Allocating = .init(self.arena.allocator());
+            for (0..child.surface.size.height) |row_index| {
+                for (0..child.surface.size.width) |col| {
+                    try text.writer.writeAll(child.surface.readCell(@intCast(col), @intCast(row_index)).char.grapheme);
+                }
+            }
+            if (std.mem.indexOf(u8, text.written(), request) != null) return true;
+        }
+        return false;
     }
 
     fn row(self: *TestDriver, label: []const u8) !void {
@@ -556,6 +600,34 @@ test "Connection editor adds each Host credential mode from a visible form" {
         try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
         try std.testing.expectEqualSlices(u8, &@as([connection.max_document_bytes]u8, @splat(0)), &drive.editor.source_bank);
     }
+}
+
+test "Connection editor previews the default or preserved request path while the URL changes" {
+    var fixture: TestBackend = .{ .want = undefined };
+    var add = try TestDriver.init(.add, &fixture);
+    defer add.deinit();
+    _ = try add.frame(46, 30);
+    try add.key(vaxis.Key.tab);
+    try add.key(vaxis.Key.tab);
+    try add.paste("http://localhost:8700/v1/");
+    try std.testing.expect(try add.previewDraws(46, "http://localhost:8700/v1/responses"));
+    try add.key(vaxis.Key.tab);
+    try add.key(vaxis.Key.enter);
+    try add.row("API key");
+    try std.testing.expect(!try add.previewDraws(140, "Request URL:"));
+
+    var saved = try TestDriver.init(.{ .edit = .{
+        .target = try testTarget(),
+        .base_url = try .from("https://gateway.example/v1"),
+        .responses_path = try .from("/custom/respond"),
+    } }, &fixture);
+    defer saved.deinit();
+    try std.testing.expect(try saved.previewDraws(46, "https://gateway.example/v1/custom/respond"));
+    try saved.key(vaxis.Key.tab);
+    try saved.send(.{ .key_press = .{ .codepoint = 'u', .mods = .{ .ctrl = true } } });
+    try saved.paste("https://other.example/edge/");
+    try std.testing.expect(try saved.previewDraws(140, "https://other.example/edge/custom/respond"));
+    try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
 }
 
 test "Connection editor tabs to a newly selected key source before redraw" {

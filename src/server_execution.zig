@@ -5,6 +5,7 @@ const connection_names = @import("connection_names.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
+const server_timer = @import("server_timer.zig");
 const server_github_pr_watch = @import("server_github_pr_watch.zig");
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const server_mcp_settings = @import("server_mcp_settings.zig");
@@ -950,11 +951,15 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer shutdownExecution(&run, slots, workspace);
     defer mcp_calls.shutdown(toolResults(&run));
     defer github_pr_watches.shutdown(toolResults(&run));
+    var timers: server_timer.Calls = .{};
+    defer timers.shutdown(run.shared.allocator);
 
     workspace.turn_state = .{ .capacity_was_full = slots.len == 0 };
     var measurement: LifecycleMeasurement = .{};
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
+    const index_corpus = run.shared.store.kind() == .sqlite;
+    var corpus_through: ?u64 = null;
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
             .run = &run,
@@ -964,6 +969,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
             .measurement = &measurement,
             .mcp = &mcp_calls,
             .watches = &github_pr_watches,
+            .timers = &timers,
             .images = &workspace.image_calls,
             .attempts = attempts,
             .fenced = false,
@@ -971,6 +977,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.shared.lifecycle.resetDispatchWake();
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(&run, &drain, workspace, &native, outcome)) |wait| wait else break;
+        const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
+            catchUpCorpus(run.shared.store, &corpus_through);
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
@@ -978,6 +986,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
                     run.shared.lifecycle.fenceDispatch("live line settlement", err);
                     break;
                 };
+                if (corpus_pending) {
+                    heap_release.worked = true;
+                    continue;
+                }
                 if (heap_release.due(slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
                 const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
                 const kind_ms: u32 = switch (kind) {
@@ -1008,6 +1020,18 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
 }
 
+fn catchUpCorpus(store: *store_module.Store, through: *?u64) bool {
+    const generation = store.commitGeneration();
+    if (through.* == generation) return false;
+    const pending = store.catchUpCorpus() catch |err| pending: {
+        if (err != error.StoreFenced) stderr.print("rui: session search indexing paused: {s}\n", .{@errorName(err)});
+        break :pending false;
+    };
+    // Sample before taking the Store queue so a concurrent publication owes another pass.
+    if (!pending) through.* = generation;
+    return pending;
+}
+
 fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
     const until = run.shared.lifecycle.drainUntil() orelse return std.math.maxInt(u64);
     const decision = drain.observe(.{
@@ -1034,6 +1058,7 @@ const NativeTurn = struct {
     measurement: *LifecycleMeasurement,
     mcp: *server_mcp.Calls,
     watches: ?*server_github_pr_watch.Calls = null,
+    timers: ?*server_timer.Calls = null,
     images: ?*server_read_image.Calls = null,
     attempts: action_attempt.Parts,
     fenced: bool,
@@ -1113,10 +1138,13 @@ const NativeTurn = struct {
 
     pub noinline fn advanceLiveBash(self: *NativeTurn) bool {
         const observed = std.Io.Clock.Timestamp.now(self.run.shared.io, .awake);
-        const generation = self.run.shared.store.commitGeneration();
+        const store = self.run.shared.store;
+        const generation = store.recordedGeneration();
         var cursor: usize = 0;
         while (self.run.custody.nextMessageWatch(&cursor, generation)) |watch| {
-            const interrupt = self.run.shared.store.messageAfterActionLaunch(watch.binding, watch.cutoff) catch |err| {
+            // Only a Message admitted to the Action's Session can turn the answer from no to yes, and that commit touches the Session.
+            if (watch.checked) |since| if (!store.sessionChanged(&watch.watch.session, since, generation)) continue;
+            const interrupt = store.messageAfterActionLaunch(watch.binding, watch.watch.cutoff) catch |err| {
                 self.run.shared.lifecycle.fenceDispatch("Message Action selection", err);
                 break;
             };
@@ -1138,7 +1166,8 @@ const NativeTurn = struct {
         const mcp_progress = self.mcp.service(toolResults(self.run));
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
-        return advanceBash(self.run, self.slots, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress;
+        const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
+        return advanceBash(self.run, self.slots, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress or timer_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -1179,6 +1208,7 @@ const NativeTurn = struct {
     pub fn workInFlight(self: *const NativeTurn) bool {
         if (hasOwnedSlots(self.slots) or self.mcp.any()) return true;
         if (self.watches) |watches| if (watches.any()) return true;
+        if (self.timers) |timers| if (timers.any()) return true;
         return if (self.images) |images| images.any() else false;
     }
 
@@ -1193,7 +1223,7 @@ const NativeTurn = struct {
     }
 
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
-        const active_slots = ActiveSlots{ .slots = self.slots, .mcp = self.mcp, .images = self.images, .watches = self.watches };
+        const active_slots = ActiveSlots{ .slots = self.slots, .mcp = self.mcp, .images = self.images, .watches = self.watches, .timers = self.timers };
         const active_actions = store_module.ActiveOperationFilter{
             .context = &active_slots,
             .containsFn = activeActionContains,
@@ -1231,7 +1261,7 @@ const NativeTurn = struct {
     }
 
     pub fn runCoreAction(self: *NativeTurn) execution_turn.Admission {
-        return runNextCoreAction(self.run, self.attempts, self.mcp, self.images, self.watches);
+        return runNextCoreAction(self.run, self.attempts, self.mcp, self.images, self.watches, self.timers);
     }
 
     pub noinline fn admitBash(self: *NativeTurn) execution_turn.Admission {
@@ -1779,6 +1809,7 @@ const ActiveSlots = struct {
     mcp: ?*const server_mcp.Calls = null,
     images: ?*const server_read_image.Calls = null,
     watches: ?*const server_github_pr_watch.Calls = null,
+    timers: ?*const server_timer.Calls = null,
 };
 
 fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
@@ -1799,6 +1830,7 @@ fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     if (active.mcp) |mcp| if (mcp.contains(action_id)) return true;
     if (active.images) |images| if (images.contains(action_id)) return true;
     if (active.watches) |watches| if (watches.contains(action_id)) return true;
+    if (active.timers) |timers| if (timers.contains(action_id)) return true;
     for (active.slots) |slot| switch (slot) {
         .bash_preparing => |value| if (value.attempt.binding.action_id == action_id) return true,
         .bash => |value| if (value.attempt.binding.action_id == action_id) return true,
@@ -1827,6 +1859,11 @@ fn advanceBash(run: *Run, slots: []ExecutionSlot, workspace: *Workspace) bool {
                 };
             }
             made_progress = made_progress or service.made_progress;
+            if (service.cleanup) |cutoff| {
+                @import("stderr.zig").diagnostic("rui: Bash cleanup unconfirmed action={d} original_pid={d} original_pgid={d} reason={t} phase={t} signal_failed={}\n", .{
+                    active.attempt.binding.action_id, cutoff.spawn_pgid, cutoff.spawn_pgid, cutoff.reason, cutoff.phase, cutoff.signal_failed,
+                });
+            }
             if (service.timeout_action) |action| {
                 run.shared.probes.traceActionDeadline("bash_deadline_serviced", action.deadline_ns, action.signal_failed, active.attempt.binding);
             }
@@ -1854,7 +1891,7 @@ fn advanceBash(run: *Run, slots: []ExecutionSlot, workspace: *Workspace) bool {
     return made_progress;
 }
 
-noinline fn runNextCoreAction(run: *Run, attempts: action_attempt.Parts, mcp: *server_mcp.Calls, images: ?*server_read_image.Calls, watches: ?*server_github_pr_watch.Calls) execution_turn.Admission {
+noinline fn runNextCoreAction(run: *Run, attempts: action_attempt.Parts, mcp: *server_mcp.Calls, images: ?*server_read_image.Calls, watches: ?*server_github_pr_watch.Calls, timers: ?*server_timer.Calls) execution_turn.Admission {
     const work = (run.shared.store.nextCoreWork(run.custody.dispatchCapacity(!mcp.full())) catch |err| {
         run.shared.lifecycle.fenceDispatch("core tool selection", err);
         return .retry_later;
@@ -1864,6 +1901,7 @@ noinline fn runNextCoreAction(run: *Run, attempts: action_attempt.Parts, mcp: *s
         .mcp => |call| mcp.admit(attempts, toolResults(run), run.settings.mcp_servers, call),
         .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
+        .timer => |call| if (timers) |calls| calls.admit(attempts, run.shared.allocator, run.shared.io, call) else .retry_later,
         .ending => |*owed| runOwedEnding(run, owed),
         .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),

@@ -267,19 +267,21 @@ def launch_records(pid):
     return {name: (PROCESS_RECORDS / str(pid) / name).read_bytes() for name in ("cmdline", "environ")}
 
 
-def process_commands():
+def process_commands(pids):
+    if not pids:
+        return []
     candidates = []
     if _module.PROC_FS:
-        for entry in PROCESS_RECORDS.iterdir():
-            if not entry.name.isdigit():
-                continue
+        for pid in sorted(pids):
             try:
-                argv = (entry / "cmdline").read_bytes().split(b"\0")
-                candidates.append((int(entry.name), [part.decode() for part in argv if part]))
+                argv = (PROCESS_RECORDS / str(pid) / "cmdline").read_bytes().split(b"\0")
+                candidates.append((pid, [part.decode() for part in argv if part]))
             except (FileNotFoundError, ProcessLookupError, PermissionError, UnicodeDecodeError):
                 continue
         return candidates
-    listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5, check=True)
+    listing = subprocess.run(["ps", "-p", ",".join(map(str, sorted(pids))), "-o", "pid=,command="],
+                             capture_output=True, text=True, timeout=5)
+    assert listing.returncode == 0 or (listing.returncode == 1 and not listing.stdout and not listing.stderr), listing
     for line in listing.stdout.splitlines():
         try:
             pid_text, command = line.strip().split(maxsplit=1)

@@ -231,7 +231,8 @@ fn cancelEdit(self: *Self) void {
 
 pub fn capture(self: *Self, outcome: enum { failed, retained, shown }) void {
     self.capture_failed = outcome == .failed;
-    if (outcome == .shown and !self.hasChoice() and self.pending == null) self.refresh();
+    // A status re-read updates the values only: a save's outcome stays until its owner clears it.
+    if (outcome == .shown and !self.hasChoice() and self.pending == null) self.readSession();
 }
 
 pub fn refresh(self: *Self) void {
@@ -2004,6 +2005,37 @@ test "SUI-136 an unconfirmed choice opens a new edit instead of retrying" {
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.hasChoice());
     try std.testing.expectEqual(@as(usize, 1), fixture.save_calls);
+}
+
+test "SUI-136 a status re-read keeps an unconfirmed outcome in the panel and the standalone choice" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    var page: Self = .{ .backend = fixture.backend() };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]bool{ false, true }) |standalone| {
+        fixture.session.permission = .bypass;
+        const row: usize = if (standalone) effort_row else permissions_row;
+        if (standalone) {
+            try page.openStandaloneChoice(&ctx, .effort);
+        } else {
+            page.refresh();
+            page.panel.selected = permissions_row;
+            try press(&page, &ctx, vaxis.Key.enter);
+            try press(&page, &ctx, vaxis.Key.down);
+        }
+        try press(&page, &ctx, vaxis.Key.enter);
+        fixture.state_value = .unconfirmed;
+        try page.widget().handleEvent(&ctx, .tick);
+        // The Host may have applied the edit; the re-read shows its value beside the notice.
+        fixture.session.permission = .ask;
+        page.capture(.shown);
+        try std.testing.expectEqualStrings(" · not confirmed · /requests", page.failures[row].?);
+        try std.testing.expectEqual(standalone, page.standaloneUnconfirmed());
+        try std.testing.expectEqual(.ask, page.session.permission);
+        page.closeStandaloneChoice();
+    }
 }
 
 test "SUI-136 field notices clear only for the observed Configure key" {

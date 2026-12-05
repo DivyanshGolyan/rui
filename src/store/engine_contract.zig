@@ -34,6 +34,7 @@ const round_budgets = shared_fixtures.round_budgets;
 const pass_budgets = shared_fixtures.pass_budgets;
 const rsql = @import("rsql.zig");
 const schema = @import("schema.zig");
+const session_search = @import("../session_search.zig");
 const SessionPinReply = @import("../command_reply.zig").SessionPinReply;
 const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleCallsForTestingWithFaults = shared_fixtures.settleCallsForTestingWithFaults;
@@ -437,12 +438,18 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
     return entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Counted).run(&entry, &counted));
 }
 
+fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
+    return switch (point) {
+        .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
+        else => round_budgets.get(point),
+    };
+}
+
 fn contentRoundBudget(engine: store_testing.Engine, point: EntryPoint) u16 {
-    return switch (engine) {
-        .sqlite, .mysql => switch (point) {
-            .readOwnedContent, .readHostToolSetText, .searchActivity, .findTools, .readSkills => 1,
-            else => 0,
-        },
+    return switch (point) {
+        .catchUpCorpus, .searchSessions => @intFromBool(engine == .sqlite),
+        .readOwnedContent, .readHostToolSetText, .searchActivity, .findTools, .readSkills => 1,
+        else => 0,
     };
 }
 
@@ -1611,6 +1618,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try compactedTurn(&storage, &tmp, &meter, &replies);
     try coreTurn(&storage, &tmp, &meter, &replies);
     try mcpTurn(case, &meter, &replies);
+    try localRunnerTurn(case, &meter, &replies, .timer);
     try localRunnerTurn(case, &meter, &replies, .read_image);
     try localRunnerTurn(case, &meter, &replies, .github_pr_watch);
     try findTurn(&storage, &tmp, &meter, &replies);
@@ -1648,7 +1656,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
             failed = true;
             continue;
         };
-        if (!case.rerun and measured.rounds != round_budgets.get(point)) failed = true;
+        if (!case.rerun and measured.rounds != roundBudget(case.engine, point)) failed = true;
         if (!case.rerun and measured.content_rounds != contentRoundBudget(case.engine, point)) failed = true;
         if (case.engine == .mysql and !case.rerun) {
             std.testing.expectEqual(measured.shape.expected(), measured.shape.queries) catch {
@@ -1667,7 +1675,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
             std.debug.print(".{s} = {d} (budget {d}), content {d} (budget {d})\n", .{
                 @tagName(point),
                 measured.rounds,
-                round_budgets.get(point),
+                roundBudget(case.engine, point),
                 measured.content_rounds,
                 contentRoundBudget(case.engine, point),
             });
@@ -1766,6 +1774,22 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     try submitTestMessage(storage, tmp, "budget-plain-input", "budget-plain-key", session.slice(), "hello");
     try meter.stop(.submitMessageWithModel);
+    meter.start();
+    const catching_up = try storage.catchUpCorpus();
+    try meter.stop(.catchUpCorpus);
+    try std.testing.expect(!catching_up);
+    const corpus = try std.testing.allocator.create(session_search.Page);
+    defer std.testing.allocator.destroy(corpus);
+    const corpus_request: session_search.Request = .{ .start = .{ .query = try session_search.Query.from("hello") } };
+    meter.start();
+    try storage.searchSessions(&corpus_request, corpus);
+    try meter.stop(.searchSessions);
+    if (storage.engine == .sqlite) {
+        try std.testing.expect(corpus.status == .ready and corpus.count == 1);
+        try std.testing.expect(corpus.hits[0].session.eql(session.slice()));
+    } else {
+        try std.testing.expect(corpus.status == .unsupported and corpus.count == 0);
+    }
     const search = try std.testing.allocator.create(protocol.ActivitySearchFacts);
     defer std.testing.allocator.destroy(search);
     var search_request: protocol.ActivitySearch = .{ .session = session, .kinds = .initOne(.admission), .limit = 1 };
@@ -1841,17 +1865,17 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
 }
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
-    const tool = if (runner == .read_image) "read_image" else "watch_github_pr";
-    const decoded = if (runner == .read_image) "{\"path\":\"image.png\"}" else "{\"url\":\"https://github.com/org/repo/pull/42\"}";
-    const encoded = if (runner == .read_image) "{\\\"path\\\":\\\"image.png\\\"}" else "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}";
+    const tool, const decoded, const encoded = switch (runner) {
+        .read_image => .{ "read_image", "{\"path\":\"image.png\"}", "{\\\"path\\\":\\\"image.png\\\"}" },
+        .github_pr_watch => .{ "watch_github_pr", "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
+        .timer => .{ "timer", "{\"interval_minutes\":1,\"message\":\"Reminder\"}", "{\\\"interval_minutes\\\":1,\\\"message\\\":\\\"Reminder\\\"}" },
+        else => unreachable,
+    };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const previous = meter.storage;
-    meter.storage = &storage;
-    defer meter.storage = previous;
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try completeConfiguration("budget-" ++ tool, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
     configure.configuration.tools = try .of(&.{tool});
@@ -1866,9 +1890,16 @@ fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *stor
     const selected = (try replies.keep(storage.nextAction(runner, .fromFree(1, false)))).?;
     const binding = (try replies.keep(storage.admitActionAttempt(selected, 1234, .{}))).?.permit.binding;
     var input: ActionExecutionInput = undefined;
-    meter.start();
+    var sample: RoundMeter = .{ .storage = &storage, .checked = meter.checked };
+    sample.start();
     try storage.readActionExecutionInput(runner, binding, &input);
-    try meter.stop(if (runner == .read_image) .readImageExecutionInput else .readGithubPrWatchExecutionInput);
+    try sample.stop(.readLocalExecutionInput);
+    const measured = sample.measured.get(.readLocalExecutionInput).?;
+    if (runner == .timer) {
+        meter.measured.set(.readLocalExecutionInput, measured);
+    } else if (meter.checked) {
+        try std.testing.expectEqual(meter.measured.get(.readLocalExecutionInput).?, measured);
+    }
     _ = replies.keep(&input);
 }
 

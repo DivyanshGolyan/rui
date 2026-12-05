@@ -1772,6 +1772,7 @@ pub const CommandObservation = struct {
     code: ?protocol.Bounded(protocol.max_code_bytes) = null,
     revision: ?u64 = null,
     created: ?bool = null,
+    choice: ?@import("chat_choice.zig").Choice = null,
     input: ?content_value.Value = null,
     state: ?protocol.MessageRequestState = null,
     queue: ?struct { admission: u64, admitted_at: u64 } = null,
@@ -1821,6 +1822,7 @@ pub const CommandObservation = struct {
         }
         if (self.state) |state| try writer.print(",\"state\":\"{s}\"", .{@tagName(state)});
         if (self.revision) |revision| try writer.print(",\"revision\":\"{d}\",\"created\":{}", .{ revision, self.created.? });
+        if (self.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
         if (self.input) |input| {
             try writer.writeAll(",\"input\":");
             try (protocol.MessageInputJson{ .value = input }).writeJson(writer);
@@ -1941,6 +1943,7 @@ pub const CommandObservation = struct {
             @field(observed, name) = @field(facts, name);
         };
         if (comptime @hasField(Facts, "revision")) observed.revision = try decimalId(facts.revision, false);
+        if (comptime @hasField(Facts, "choice")) observed.choice = facts.choice.value;
         if (comptime @hasField(Facts, "retry_offer")) observed.retry_offer = try decimalId(facts.retry_offer, false);
         if (comptime @hasField(Facts, "input")) observed.input = facts.input.contentValue(protocol.max_sqlite_content_bytes) catch return error.InvalidObservation;
         if (comptime @hasField(Facts, "state")) observed.state = std.meta.stringToEnum(protocol.MessageRequestState, facts.state.slice()) orelse return error.InvalidObservation;
@@ -3808,6 +3811,7 @@ fn observationFieldSample() !CommandObservation {
     var sample = try CommandObservation.parse(.{ .status = 200, .body = body }, "k");
     sample.revision = 31;
     sample.created = true;
+    sample.choice = .{ .connection = @import("connection.zig").Name.parse("marlin").?, .model = try protocol.Bounded(protocol.max_model_bytes).from("example-model") };
     sample.binding = .{ .turn = 37, .operation = 41, .attempt = 0 };
     sample.result = .{ .status = .cancelled, .code = try protocol.Bounded(protocol.max_code_bytes).from("cancelled"), .text = null };
     sample.recovery = .{ .more = false };
@@ -4492,6 +4496,48 @@ test "approval and ending activity require a valid explicit child session" {
     }
 }
 
+test "Configure choice is a closed object on addressed acceptances only" {
+    const valid = "{\"connection\":\"marlin\",\"model\":\"example-model\",\"effort\":null}";
+    const direct = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\",\"answer\":{";
+    const direct_tail = "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
+    const observed = testing_observation_prefix ++ "{";
+    const observed_tail = "}}";
+    const accepted = "\"status\":\"accepted\",\"revision\":\"31\",\"created\":";
+    const direct_address = "\"session\":\"k7m2qx\",\"replayed\":false,";
+    const observed_address = "\"kind\":\"configure\",\"target\":\"k7m2qx\",";
+    const legacy_direct = try decodeMutationReply(.{ .status = 200, .body = direct ++ direct_address ++ accepted ++ "false" ++ direct_tail }, "k7m2qx", .configure).answer;
+    try std.testing.expectEqual(null, legacy_direct.result.accepted.configure.choice);
+    const legacy_observed = try CommandObservation.parse(.{ .status = 200, .body = observed ++ observed_address ++ accepted ++ "false" ++ observed_tail }, "k");
+    try std.testing.expectEqual(null, legacy_observed.choice);
+
+    inline for (.{
+        "null",
+        "{\"connection\":\"Marlin\",\"model\":\"example-model\",\"effort\":null}",
+        "{\"connection\":\"marlin\",\"model\":\"has space\",\"effort\":null}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\"}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\",\"effort\":\"unknown\"}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\",\"effort\":null,\"extra\":false}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\",\"model\":\"other\",\"effort\":null}",
+    }) |bad| {
+        const invalid_direct = direct ++ direct_address ++ accepted ++ "false,\"choice\":" ++ bad ++ direct_tail;
+        try std.testing.expectError(error.InvalidResponse, decodeMutationReply(.{ .status = 200, .body = invalid_direct }, "k7m2qx", .configure).answer);
+        const invalid_observed = observed ++ observed_address ++ accepted ++ "false,\"choice\":" ++ bad ++ observed_tail;
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = invalid_observed }, "k"));
+    }
+    const rejected = "\"status\":\"rejected\",\"code\":\"unknown_session\"";
+    const member = ",\"choice\":" ++ valid;
+    inline for (.{ accepted ++ "true", accepted ++ "false,\"skills\":\"reloaded\"", rejected }) |fields| {
+        const invalid = direct ++ direct_address ++ fields ++ member ++ direct_tail;
+        try std.testing.expectError(error.InvalidResponse, decodeMutationReply(.{ .status = 200, .body = invalid }, "k7m2qx", .configure).answer);
+    }
+    const conflict = direct ++ direct_address ++ "\"status\":\"conflict\",\"code\":\"idempotency_key_conflict\"" ++ member ++ direct_tail;
+    try std.testing.expectError(error.InvalidResponse, decodeMutationReply(.{ .status = 409, .body = conflict }, "k7m2qx", .configure).answer);
+    inline for (.{ accepted ++ "true", accepted ++ "false,\"code\":\"skills_reloaded\"", rejected }) |fields| {
+        const invalid = observed ++ observed_address ++ fields ++ member ++ observed_tail;
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = invalid }, "k"));
+    }
+}
+
 test "keyed observation decodes full and unchanged metadata with request binding" {
     const token_text = "abababababababababababababababab.42.k7m2qx";
     const token = try SessionToken.parse(token_text);
@@ -5077,4 +5123,106 @@ test "model refresh validates ticket status and model data as one reply" {
     const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\",\"cause\":\"none\"}";
     try std.testing.expectError(error.InvalidModelList, modelRefresh(allocator, invalid, ticket));
     try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, invalid[0 .. invalid.len - 1], ticket));
+}
+
+pub const SessionSearchReply = union(enum) {
+    page: @import("session_search.zig").Page,
+    failure: ReadFailure,
+
+    pub fn decode(io: std.Io, file: std.Io.File, reply: ReportReply) !SessionSearchReply {
+        const search = @import("session_search.zig");
+        const wire_reply = @import("session_search_reply.zig");
+        const bytes = switch (reply) {
+            .command => |command| return .{ .failure = try decodeReadFailure(command, false) },
+            .report => |report| report.bytes,
+        };
+        if (bytes == 0 or bytes > wire_reply.max_bytes) return error.InvalidSessionSearch;
+        const Highlight = struct { offset: JsonString(20), length: JsonString(20) };
+        const Witness = struct { field: JsonEnum(search.Field), part: ?JsonString(20), byte_offset: JsonString(20), snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1) };
+        const Hit = struct { session: JsonString(protocol.session_id_bytes), position: JsonString(20), ordinal: JsonString(20), kind: JsonEnum(search.Kind), session_label: ?JsonString(protocol.max_label_bytes), archived: bool, snippet: JsonString(search.max_snippet_bytes), highlights: JsonArray(Highlight, 1), witnesses: JsonArray(Witness, search.max_terms) };
+        const Wire = struct { version: JsonString(8), type: JsonString(32), status: JsonEnum(@FieldType(search.Page, "status")), hits: JsonArray(Hit, search.max_hits), next: ?JsonString(search.max_cursor_bytes), catching_up: bool };
+        var input_buffer: [protocol.content_window_bytes]u8 = undefined;
+        var file_reader = file.reader(io, &.{});
+        var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
+        var storage: [protocol.content_window_bytes * 2]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&storage);
+        var reader = std.json.Reader.init(fixed.allocator(), &body.interface);
+        defer reader.deinit();
+        const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{}) catch return error.InvalidSessionSearch;
+        if (body.remaining != .nothing or !wire.version.eql(protocol.wire_version) or !wire.type.eql("session_search")) return error.InvalidSessionSearch;
+        var page: search.Page = undefined;
+        page.reset(wire.status.value);
+        page.catching_up = wire.catching_up;
+        if (wire.next) |next| page.next = next.value;
+        if (page.status != .ready and (wire.hits.count != 0 or page.next != null)) return error.InvalidSessionSearch;
+        if ((page.status == .restart or page.status == .unsupported) and page.catching_up) return error.InvalidSessionSearch;
+        for (wire.hits.slice(), 0..) |hit, i| {
+            if (hit.witnesses.count == 0 or hit.highlights.count != 1) return error.InvalidSessionSearch;
+            var target = &page.hits[i];
+            target.session = hit.session.value;
+            if (!@import("session_id.zig").valid(target.session.slice())) return error.InvalidSessionSearch;
+            target.position = try decimalId(hit.position, false);
+            target.ordinal = try decimalId(hit.ordinal, true);
+            target.kind = hit.kind.value;
+            target.session_label = if (hit.session_label) |label| label.value else null;
+            target.archived = hit.archived;
+            target.witness_count = @intCast(hit.witnesses.count);
+            for (hit.witnesses.slice(), 0..) |witness, j| {
+                if (witness.highlights.count != 1) return error.InvalidSessionSearch;
+                const offset = try decimalId(witness.highlights.values[0].offset, true);
+                const length = try decimalId(witness.highlights.values[0].length, false);
+                const snippet = witness.snippet.slice();
+                const end = offset +| length;
+                if (end > snippet.len or snippet[@intCast(offset)] & 0xc0 == 0x80 or
+                    (end < snippet.len and snippet[@intCast(end)] & 0xc0 == 0x80)) return error.InvalidSessionSearch;
+                target.witnesses[j] = .{ .field = witness.field.value, .part = if (witness.part) |part| std.math.cast(u32, try decimalId(part, true)) orelse return error.InvalidSessionSearch else null, .byte_offset = try decimalId(witness.byte_offset, true), .snippet = witness.snippet.value, .highlights = .{.{ .offset = @intCast(offset), .length = @intCast(length) }} };
+            }
+            const first = &target.witnesses[0];
+            if (!hit.snippet.eql(first.snippet.slice()) or try decimalId(hit.highlights.values[0].offset, true) != first.highlights[0].offset or try decimalId(hit.highlights.values[0].length, false) != first.highlights[0].length) return error.InvalidSessionSearch;
+        }
+        page.count = @intCast(wire.hits.count);
+        return .{ .page = page };
+    }
+};
+
+test "session search page preserves exact Activity addresses and rejects invalid highlights" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "search", .{ .read = true });
+    defer file.close(io);
+    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_search\",\"status\":\"ready\",\"hits\":[{\"session\":\"k7m2qx\",\"position\":\"182\",\"ordinal\":\"0\",\"kind\":\"call\",\"session_label\":\"Parser\",\"archived\":false,\"snippet\":\"parser test\",\"highlights\":[{\"offset\":\"0\",\"length\":\"6\"}],\"witnesses\":[{\"field\":\"description\",\"part\":null,\"byte_offset\":\"12\",\"snippet\":\"parser test\",\"highlights\":[{\"offset\":\"0\",\"length\":\"6\"}]}]}],\"next\":\"cursor\",\"catching_up\":true}";
+    try file.writePositionalAll(io, wire, 0);
+    const result = try SessionSearchReply.decode(io, file, .{ .report = .{ .bytes = wire.len } });
+    try std.testing.expectEqual(@as(u64, 182), result.page.hits[0].position);
+    try std.testing.expectEqual(@as(u64, 0), result.page.hits[0].ordinal);
+    try std.testing.expectEqualStrings("cursor", result.page.next.?.slice());
+    var encoded: [@import("session_search_reply.zig").max_bytes]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&encoded);
+    try @import("session_search_reply.zig").writePage(&writer, &result.page);
+    try std.testing.expectEqualStrings(wire, writer.buffered());
+
+    const unicode = try std.mem.replaceOwned(u8, std.testing.allocator, wire, "parser test", "é");
+    defer std.testing.allocator.free(unicode);
+    for ([_]struct { range: []const u8, valid: bool }{
+        .{ .range = "\"offset\":\"0\",\"length\":\"2\"", .valid = true },
+        .{ .range = "\"offset\":\"0\",\"length\":\"1\"", .valid = false },
+        .{ .range = "\"offset\":\"1\",\"length\":\"1\"", .valid = false },
+    }) |example| {
+        const body = try std.mem.replaceOwned(u8, std.testing.allocator, unicode, "\"offset\":\"0\",\"length\":\"6\"", example.range);
+        defer std.testing.allocator.free(body);
+        try file.writePositionalAll(io, body, 0);
+        const decoded = SessionSearchReply.decode(io, file, .{ .report = .{ .bytes = body.len } });
+        if (example.valid) {
+            const match = try decoded;
+            try std.testing.expectEqual(@as(u16, 2), match.page.hits[0].witnesses[0].highlights[0].length);
+        } else try std.testing.expectError(error.InvalidSessionSearch, decoded);
+    }
+    const building = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_search\",\"status\":\"building\",\"hits\":[],\"next\":null,\"catching_up\":true}";
+    try file.writePositionalAll(io, building, 0);
+    const pending = try SessionSearchReply.decode(io, file, .{ .report = .{ .bytes = building.len } });
+    try std.testing.expect(pending.page.status == .building and pending.page.catching_up);
+    const bad = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_search\",\"status\":\"building\",\"hits\":[],\"next\":\"cursor\",\"catching_up\":false}";
+    try file.writePositionalAll(io, bad, 0);
+    try std.testing.expectError(error.InvalidSessionSearch, SessionSearchReply.decode(io, file, .{ .report = .{ .bytes = bad.len } }));
 }

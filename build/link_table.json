@@ -1,5 +1,5 @@
 {
-  "inputs": "4f1984b9a4e24e787d7c8bacf8ded8cc",
+  "inputs": "42ef71242d5fefb1124f30852dc53681",
   "targets": {
     "activity-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "admission-debug-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
@@ -31,8 +31,10 @@
     "direct-pty-controls": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "dispatch-debug-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "dispatch-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
+    "dispatch-retention-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "host-allocator-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "host-launch-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
+    "host-memory": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "host-status-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "host-stop-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "human-cli-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
