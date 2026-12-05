@@ -50,6 +50,7 @@ const cores = .{
     .{ "chat_choice.zig", @import("chat_choice.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },
+    .{ "chat_open.zig", @import("chat_open.zig") },
     .{ "chatgpt_plan_wire.zig", @import("chatgpt_plan_wire.zig") },
     .{ "citation_marker.zig", @import("citation_marker.zig") },
     .{ "cli_args.zig", @import("cli_args.zig") },
