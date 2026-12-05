@@ -1,4 +1,4 @@
-name: Compare serial and isolated Linux shared-batch acceptance
+name: Compare the complete Linux CLI and TypeScript promotion batch
 on: workflow_dispatch
 
 permissions:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [serial-first, parallel-first]
+        order: [serial-first]
     env:
       ARCHIVE_SOURCE: 0c3a1a7392b9dc25012fc4d09d90165bb7869a9b
       ARCHIVE_RUN: '47439970544'
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          targets: '["human-cli-integration","ts-client"]'
+          targets: '["chatgpt-login-integration","codex-credential-integration","deep-modules","human-cli-integration","measurement-check","public-parts-integration","skills-integration","test-logic","ts-client"]'
           compiled: 'true'
           publish-caches: 'false'
       - uses: ./.github/actions/linux-live-engines

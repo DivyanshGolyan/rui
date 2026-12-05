@@ -8,7 +8,15 @@ import sys
 import time
 
 
-TARGETS = ('human-cli-integration', 'ts-client')
+TARGETS = (
+    'chatgpt-login-integration', 'codex-credential-integration', 'deep-modules',
+    'human-cli-integration', 'measurement-check', 'public-parts-integration',
+    'skills-integration', 'test-logic', 'ts-client',
+)
+LANES = {
+    'cli-and-companions': [target for target in TARGETS if target != 'ts-client'],
+    'typescript': ['ts-client'],
+}
 CONTROLLER = str(Path('tests/ci/isolated_linux_suites.py').resolve())
 
 
@@ -58,7 +66,7 @@ def main():
             outcomes = [execute(TARGETS, 'shared', arm)]
         else:
             with ThreadPoolExecutor(max_workers=2) as workers:
-                lanes = [workers.submit(execute, [target], target, arm) for target in TARGETS]
+                lanes = [workers.submit(execute, targets, name, arm) for name, targets in LANES.items()]
                 outcomes = [lane.result() for lane in lanes]
         records[mode] = dict(seconds=time.monotonic() - start, lanes=outcomes)
         for outcome in outcomes:
