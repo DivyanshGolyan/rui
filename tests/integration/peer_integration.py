@@ -389,6 +389,7 @@ def main():
         assert ask.returncode == 0, ask
         ask_key = json.loads(ask.stdout)["context"]["key"]
         run(installed, "defaults", "configure", "--store", unrelated_store, home=home)
+        saved_defaults = (home / ".config" / "rui" / "preferences").read_bytes()
         endpoint.defaults_restored.set()
 
         assert endpoint.b_received.wait(20), "B never received the peer Message"
