@@ -121,7 +121,8 @@ def run(rui, admin):
         return
     measure(rui, admin, socket, password, "Store round trips")
     name = f"rui-proxysql-{os.getpid()}"
-    config = tempfile.NamedTemporaryFile(prefix="rui-proxysql-", suffix=".cnf")
+    # Docker opens both bind sources in the host mount namespace.
+    config = tempfile.NamedTemporaryFile(dir=os.path.dirname(socket), prefix="rui-proxysql-", suffix=".cnf")
     proxy = mysql_server.proxy_socket_path(socket, name)
     try:
         mysql_server.start_proxy(name, socket, password, config.name)
