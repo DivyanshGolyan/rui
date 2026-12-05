@@ -102,7 +102,7 @@ pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Cu
     }
 }
 
-pub const Inspection = union(enum) { requests, command, copy: Copy };
+pub const Inspection = @import("slash_route.zig").Inspection;
 
 pub const Copy = slash_commands.Copy;
 
