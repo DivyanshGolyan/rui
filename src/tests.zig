@@ -172,6 +172,7 @@ test {
     _ = @import("core_tools.zig");
     _ = @import("stop_action_tool.zig");
     _ = @import("read_transcript.zig");
+    _ = @import("search_sessions_tool.zig");
     _ = @import("find_tools.zig");
     _ = @import("find_tools_tests.zig");
     _ = @import("mcp_refresh_tests.zig");

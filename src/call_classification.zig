@@ -65,6 +65,9 @@ pub const CallFacts = struct {
     }
 
     pub fn label(self: *const CallFacts) ?[]const u8 {
+        if (self.tool) |tool| {
+            if (tool.owner == .rui and std.mem.eql(u8, tool.name, @tagName(Tool.search_sessions))) return "Search sessions";
+        }
         const arguments = self.bashArguments() orelse return null;
         if (arguments.description.len == 0) return null;
         return arguments.description.slice();

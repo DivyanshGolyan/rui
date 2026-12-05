@@ -424,6 +424,20 @@ pub const read_transcript_record: Record = .{
     .input_schema = read_transcript_schema,
 };
 
+const search = @import("session_search.zig");
+const search_sessions_record: Record = .{
+    .name = "search_sessions",
+    .owner = .rui,
+    .description = "Search public Activity across this Store's active and archived Sessions, newest first. Give query with optional kinds, archive and limit, or give a previous page's next cursor alone. A ready page has hits with session, position, ordinal, snippet and per-term witnesses. Use read_transcript with id=session and full=position.ordinal to open a hit. Even an empty page can have a next cursor. Retry an initial query later for building, start it again for restart, and check unsupported for Stores without search.",
+    .input_schema = "{\"type\":\"object\",\"properties\":{" ++
+        std.fmt.comptimePrint("\"query\":{{\"type\":\"string\",\"minLength\":1,\"maxLength\":{d},\"description\":\"Words to find within one Activity entry (up to {d} UTF-8 bytes).\"}},", .{ search.max_query_bytes, search.max_query_bytes }) ++
+        "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"user\",\"assistant\",\"call\"]},\"minItems\":1,\"uniqueItems\":true}," ++
+        "\"archive\":{\"type\":\"string\",\"enum\":[\"all\",\"active\",\"archived\"]}," ++
+        std.fmt.comptimePrint("\"limit\":{{\"type\":\"integer\",\"minimum\":1,\"maximum\":{d}}},", .{search.max_hits}) ++
+        std.fmt.comptimePrint("\"cursor\":{{\"type\":\"string\",\"minLength\":1,\"maxLength\":{d}}}", .{search.max_cursor_bytes}) ++
+        "},\"oneOf\":[{\"required\":[\"query\"],\"not\":{\"required\":[\"cursor\"]}},{\"required\":[\"cursor\"],\"maxProperties\":1}],\"additionalProperties\":false}",
+};
+
 pub const skill_record: Record = .{
     .name = "skill",
     .owner = .rui,
@@ -668,6 +682,7 @@ pub const built_in_rows = std.enums.EnumArray(Tool, BuiltInRow).init(.{
     .message_agent = .{ .record = &message_agent_record, .runner = .core },
     .read_image = .{ .record = &read_image_record, .runner = .read_image },
     .read_transcript = .{ .record = &read_transcript_record, .runner = .core },
+    .search_sessions = .{ .record = &search_sessions_record, .runner = .core },
     .skill = .{ .record = &skill_record, .runner = .core },
     .start_agent = .{ .record = &start_agent_record, .runner = .core },
     .stop_action = .{ .record = &stop_action_record, .runner = .core },

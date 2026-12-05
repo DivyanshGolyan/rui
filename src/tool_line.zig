@@ -16,6 +16,7 @@ pub const Call = union(enum) {
     message_agent: []const u8,
     read_image,
     read_transcript: ?Bounded(session_id.bytes),
+    search_sessions: []const u8,
     skill,
     start_agent,
     stop_action,
@@ -50,6 +51,7 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
         .message_agent => .{ .message_agent = if (facts.subject) |id| (if (id.len > session_id.bytes) return error.InvalidLine else id) else "" },
         .read_image => .read_image,
         .read_transcript => .{ .read_transcript = if (facts.subject) |id| Bounded(session_id.bytes).from(id) catch return error.InvalidLine else null },
+        .search_sessions => .{ .search_sessions = words.slice() },
         .skill => .skill,
         .start_agent => .start_agent,
         .stop_action => .stop_action,
@@ -65,7 +67,7 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
 fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
     const rejected = facts.rejection != null;
     return switch (tool orelse .web_search) {
-        .web_search => facts.label != null,
+        .web_search, .search_sessions => facts.label != null,
         .bash => facts.label != null or !rejected,
         .message_agent => facts.subject != null or !rejected,
         .find_tools, .read_transcript, .skill => true,
@@ -77,7 +79,7 @@ fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
 fn lineOf(call: Call) tool_presentation.Line.Error!tool_presentation.Line {
     const Line = tool_presentation.Line;
     return switch (call) {
-        .bash => |label| Line.plain(label),
+        .bash, .search_sessions => |label| Line.plain(label),
         .message_agent => |id| if (id.len == 0) Line.plain("Message an agent") else Line.linked("Message ", id, ""),
         .find_tools => Line.plain("Find tools"),
         .read_image => Line.plain("Read an image"),
@@ -256,6 +258,9 @@ test "TPR-4 a saved call's line is derived from its tool, label and subject, and
         .{ .facts = .{ .name = "read_transcript" }, .plain = "Read own transcript" },
         .{ .facts = .{ .name = "read_transcript", .subject = "zzzzzz" }, .plain = "Read zzzzzz's transcript", .peer = "zzzzzz" },
         .{ .facts = .{ .name = "read_transcript", .subject = "zzzzzz", .subject_label = peer }, .plain = "Read Review the WAL's transcript", .peer = "zzzzzz" },
+        .{ .facts = .{ .name = "search_sessions", .label = "Search sessions" }, .plain = "Search sessions" },
+        .{ .facts = .{ .name = "search_sessions", .label = "Investigate ticket" }, .plain = "Investigate ticket" },
+        .{ .facts = .{ .name = "search_sessions" }, .plain = null },
         .{ .facts = .{ .name = "skill" }, .plain = "Use skills" },
         .{ .facts = .{ .name = "stop_action" }, .plain = "Stop an Action" },
         .{ .facts = .{ .name = "start_agent" }, .plain = "Start an agent" },
@@ -325,6 +330,7 @@ test "TPR-4 every tool decides over its whole domain whether a saved call serves
         .{ .name = "message_agent", .rule = .with_a_subject_or_no_rejection },
         .{ .name = "read_image", .rule = .unless_rejected },
         .{ .name = "read_transcript", .rule = .always },
+        .{ .name = "search_sessions", .rule = .with_a_label },
         .{ .name = "skill", .rule = .always },
         .{ .name = "start_agent", .rule = .unless_the_tool_was_unknown },
         .{ .name = "stop_action", .rule = .unless_the_tool_was_unknown },

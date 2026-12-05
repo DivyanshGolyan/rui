@@ -127,7 +127,7 @@ test "a call is checked against the offered records before its arguments" {
 }
 
 test "a frozen function keeps its owner when its public name becomes built in" {
-    for ([_][]const u8{ "read_transcript", "bash", "web_search" }) |public_name| {
+    for ([_][]const u8{ "read_transcript", "search_sessions", "bash", "web_search" }) |public_name| {
         for ([_]Owner{ .mcp, .app }) |owner| {
             const offer: Offered = switch (owner) {
                 .mcp => .{ .mcp = public_name },
@@ -139,6 +139,7 @@ test "a frozen function keeps its owner when its public name becomes built in" {
             const facts = try inspectCall(&name, name.bytes.len, &args, &offer);
             try std.testing.expectEqual(@as(?protocol.ProposalRejection, null), classifyCall(&facts));
             try std.testing.expectEqual(owner, facts.tool.?.owner);
+            try std.testing.expect(facts.label() == null);
             try std.testing.expect(facts.bash == null and !facts.read_transcript);
         }
     }
