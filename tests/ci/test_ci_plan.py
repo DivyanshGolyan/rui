@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from ci_plan import plan
 from docs_only import ChangeKind
-from qualification import pack_promotion_callers, shards, split_build
+from qualification import pack_promotion_callers, pair_promotion_processes, shards, split_build
 
 
 def selection(documentation=False):
@@ -139,7 +139,7 @@ class PlanTest(unittest.TestCase):
                 expected = dict(
                     change_kind='documentation' if documentation and event == 'pull_request' else 'normal',
                     draft_run=draft, targets=linux, linux_compile_targets=linux, native_targets=mac,
-                    linux_matrix=(pack_promotion_callers(shards(linux, mysql_suites=original['mysql_suites']))
+                    linux_matrix=(pair_promotion_processes(pack_promotion_callers(shards(linux, mysql_suites=original['mysql_suites'])))
                                   if promotion else shards([] if pr_job else linux, mysql_suites=original['mysql_suites'])),
                     macos_matrix=shards(mac, 'macos', mysql_suites=original['mysql_suites'],
                                         split_native_full=promotion),
