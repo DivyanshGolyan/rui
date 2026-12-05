@@ -176,3 +176,18 @@ test "archive and unarchive act only from the state they change, and say why not
         if (case[2].len == 0) try std.testing.expectEqual(Do.unarchive, unarchive) else try say_text.expect(case[2], unarchive.say);
     }
 }
+
+test "every listed chat command dispatches to its existing owner" {
+    const cases = .{
+        .{ "/archive", Command.archive },                               .{ "/unarchive", Command.unarchive },
+        .{ "/rename a name", Command{ .inspection = .command } },       .{ "/copy", Command{ .inspection = .{ .copy = .answer } } },
+        .{ "/copy code", Command{ .inspection = .{ .copy = .code } } }, .{ "/copy file", Command{ .inspection = .{ .copy = .file } } },
+        .{ "/effort high", Command{ .inspection = .command } },         .{ "/setup", Command{ .inspection = .command } },
+        .{ "/requests", Command{ .inspection = .requests } },           .{ "/result key", Command{ .inspection = .command } },
+        .{ "/reload-skills", Command{ .inspection = .command } },       .{ "/reload-tools", Command{ .inspection = .command } },
+        .{ "/new", Command.new_session },                               .{ "/clear", Command.new_session },
+        .{ "/model", Command.model },                                   .{ "/pin", Command{ .pin = true } },
+        .{ "/unpin", Command{ .pin = false } },                         .{ "/configurex", Command.unknown },
+    };
+    inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
+}

@@ -12999,21 +12999,6 @@ test "new and clear navigate without sending or changing the old chat and reject
     }
 }
 
-test "every listed chat command dispatches to its existing owner" {
-    const cases = .{
-        .{ "/archive", Slash.archive },                               .{ "/unarchive", Slash.unarchive },
-        .{ "/rename a name", Slash{ .inspection = .command } },       .{ "/copy", Slash{ .inspection = .{ .copy = .answer } } },
-        .{ "/copy code", Slash{ .inspection = .{ .copy = .code } } }, .{ "/copy file", Slash{ .inspection = .{ .copy = .file } } },
-        .{ "/effort high", Slash{ .inspection = .command } },         .{ "/setup", Slash{ .inspection = .command } },
-        .{ "/requests", Slash{ .inspection = .requests } },           .{ "/result key", Slash{ .inspection = .command } },
-        .{ "/reload-skills", Slash{ .inspection = .command } },       .{ "/reload-tools", Slash{ .inspection = .command } },
-        .{ "/new", Slash.new_session },                               .{ "/clear", Slash.new_session },
-        .{ "/model", Slash.model },                                   .{ "/pin", Slash{ .pin = true } },
-        .{ "/unpin", Slash{ .pin = false } },                         .{ "/configurex", Slash.unknown },
-    };
-    inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
-}
-
 test "conversation slash pin and unpin share organization admission without model or command dispatch" {
     for ([_]bool{ false, true }) |pinned| for ([_]bool{ false, true }) |completion| {
         const held = try HeldFrontend.withEmptySkills();
