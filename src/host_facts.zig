@@ -66,6 +66,7 @@ pub const Launch = union(enum) {
 
         pub fn words(self: Failure) []const u8 {
             if (self.handover_words) |words_for_handover| return words_for_handover;
+            if (self.refusal_code == .settings_invalid) return "settings invalid";
             return switch (self.kind) {
                 .setup, .worker, .os_launch => "could not start",
                 .child_refused => "refused to start",

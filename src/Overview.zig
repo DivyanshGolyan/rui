@@ -72,6 +72,8 @@ pub const Options = struct {
     selectors: new_session_selection.Intent = .{},
     open: ?view.Reference = null,
     restoration: ?*const handoff.Payload = null,
+    /// The start New Session already tried and the person can retry from the Host line.
+    launch: ?HostLaunch = null,
 };
 
 pub const Relaunch = struct {
@@ -1428,6 +1430,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
     try self.state.init(init.gpa, .{ .cwd = options.workspace, .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
     errdefer self.state.deinit();
+    if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
 }
 
@@ -4310,6 +4313,7 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
         .{ .launch = .{ .ready = {} }, .words = "" },
         .{ .launch = .{ .failed = .{ .kind = .os_launch, .err = error.HostLaunchFailed } }, .words = "could not start", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed } }, .words = "refused to start", .retry = true },
+        .{ .launch = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal_code = .settings_invalid } }, .words = "settings invalid", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .readiness_timeout, .err = error.HostReadinessUnconfirmed } }, .words = "start timed out", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } }, .words = "not the same Store" },
         .{ .launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } }, .words = "different Rui version" },
