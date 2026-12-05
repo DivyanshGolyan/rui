@@ -394,7 +394,7 @@ fn read(
             var normalized: codec_abi.Normalized = .{};
             if (lines == 1) {
                 if (first_line.len == 0) return error.EmptySseData;
-                codecs.normalize(stream, first_line, &normalized);
+                codecs.normalize(stream, &storage.scratch, first_line, &normalized);
                 if (whole_start == event_data.length and normalized.whole and !normalized.discard and wholeVerbatim(&normalized, first_line.len)) {
                     if (event_data.length + first_line.len > limit) return error.EventDataScratchExhausted;
                     try event_data.charge(first_line.len);
@@ -410,7 +410,7 @@ fn read(
                 try appendFragments(event_data, limit, first_line, &normalized);
             } else {
                 const staged = events[@intCast(staged_start)..@intCast(event_data.length)];
-                codecs.normalize(stream, staged, &normalized);
+                codecs.normalize(stream, &storage.scratch, staged, &normalized);
                 if (normalized.discard) {
                     if (wholeVerbatim(&normalized, staged.len)) {
                         try event_data.shiftDown(whole_start, staged_start);

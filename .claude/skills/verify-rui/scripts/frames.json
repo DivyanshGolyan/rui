@@ -874,7 +874,7 @@
       "steps": [{"wait": "Chats  Archived"}],
       "expect": ["Chats  Archived", "Settings"],
       "absent": ["What shall we work on?", "enter open", "+ New chat"],
-      "expect_regex": ["(?m)^[╭+][─-]+ Chats  Archived [─-]+ \\+ [─-]+[╮+]$"],
+      "expect_regex": ["(?m)^[╭+][─-]+ Chats  Archived [─-]+ [⌕S]  \\+ [─-]+[╮+]$"],
       "comparison": {"before": {"absent": ["What shall we work on?", "enter open"], "expect_regex": []}},
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -4783,6 +4783,119 @@
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-editor",
+      "note": "The custom endpoint editor shows the stable route ID, endpoint and supported authentication without a search or candidate test.",
+      "open": "Fix retry deadline",
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "no usage limits to show"},
+        {"wait": "a Add connection"},
+        {"text": "a"},
+        {"wait": "Add custom endpoint"}
+      ],
+      "expect": ["Route ID", "Base URL", "No credentials", "Save connection"],
+      "absent": ["Search connections", "Test connection"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-saved",
+      "note": "Saving a keyless endpoint adds its own pending row while leaving the running Host and its original connection in place.",
+      "open": "Fix retry deadline",
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "no usage limits to show"},
+        {"wait": "a Add connection"},
+        {"text": "a"},
+        {"wait": "Add custom endpoint"},
+        {"text": "pty-gateway"},
+        {"keys": ["Tab"]},
+        {"text": "PTY Gateway"},
+        {"keys": ["Tab"]},
+        {"text": "http://localhost:8800/v1"},
+        {"keys": ["Tab", "Tab", "Enter"]},
+        {"wait": "Saved, not active"},
+        {"wait": "Connection saved."}
+      ],
+      "expect": ["codex", "pty-gateway", "PTY Gateway", "Saved, not active"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-edit",
+      "note": "Edit prefills the saved endpoint and keeps the credential by default while the stable route ID remains visible.",
+      "open": "Fix retry deadline",
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "no usage limits to show"},
+        {"wait": "a Add connection"},
+        {"wait": "Saved, not active"},
+        {"keys": ["Down"]},
+        {"wait": "e Edit"},
+        {"text": "e"},
+        {"wait": "Edit connection"}
+      ],
+      "expect": ["Edit connection", "pty-gateway", "PTY Gateway", "Keep current source", "Save changes"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-remove",
+      "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+      "open": "Fix retry deadline",
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "no usage limits to show"},
+        {"wait": "a Add connection"},
+        {"wait": "Saved, not active"},
+        {"keys": ["Down"]},
+        {"wait": "e Edit"},
+        {"text": "e"},
+        {"wait": "Edit connection"},
+        {"text": " Revised"},
+        {"keys": ["Tab", "Tab", "Tab", "Enter"]},
+        {"wait": "Changes saved."},
+        {"wait": "e Edit"},
+        {"text": "x"},
+        {"wait": "Remove connection?"}
+      ],
+      "expect": ["Remove connection?", "pty-gateway", "Chats stay readable.", "Cancel", "PTY Gateway Revised"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-removed",
+      "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
+      "open": "Fix retry deadline",
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "no usage limits to show"},
+        {"wait": "a Add connection"},
+        {"wait": "Saved, not active"},
+        {"keys": ["Down"]},
+        {"wait": "e Edit"},
+        {"wait": "PTY Gateway Revised"},
+        {"text": "x"},
+        {"wait": "Remove connection?"},
+        {"keys": ["Enter"]},
+        {"gone": "Remove connection?"},
+        {"wait": "PTY Gateway Revised"},
+        {"text": "x"},
+        {"wait": "Remove connection?"},
+        {"keys": ["Tab", "Enter"]},
+        {"wait": "Removal saved."}
+      ],
+      "expect": ["codex", "Removal saved."],
+      "absent": ["pty-gateway"],
+      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-check",

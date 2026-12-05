@@ -195,6 +195,23 @@ pub const Window = struct {
         }
     }
 
+    /// Replaces the resident page while preserving opened tool state.
+    pub fn beginReveal(self: *Window) void {
+        self.trim(self.count, 0);
+        self.low = null;
+        self.high = null;
+        self.at_start = false;
+        self.at_end = false;
+        self.forward_partial = false;
+    }
+
+    /// A reveal fills around its target, so both edges belong to the new page.
+    pub fn settleReveal(self: *Window, page: Settled, started_at_start: bool) void {
+        self.low = if (page.complete) page.low else if (self.count != 0) self.entries[0].key else null;
+        self.at_start = page.complete and started_at_start;
+        self.settle(.forward, false, page);
+    }
+
     pub fn prepend(self: *Window, entries: []const Entry) Error!void {
         try self.splice(0, 0, entries);
     }
@@ -802,6 +819,23 @@ pub const Window = struct {
         return null;
     }
 
+    /// Keep the exact row visible when it belongs to a folded tool group.
+    pub fn openGroupContaining(self: *Window, key: Key) error{Full}!void {
+        const index = self.indexOf(key) orelse return;
+        const group = tool_fold.groupAround(self.foldRows(), index) orelse return;
+        const head = self.entries[group.first].key;
+        for (self.entries[group.first .. group.last + 1]) |entry| {
+            if (entry.key.order(head) != .eq and self.groupOpen(entry.key)) try self.toggleGroup(entry.key);
+        }
+        if (!self.groupOpen(head)) try self.toggleGroup(head);
+    }
+
+    pub fn groupOpenContaining(self: *const Window, key: Key) bool {
+        const index = self.indexOf(key) orelse return false;
+        const group = tool_fold.groupAround(self.foldRows(), index) orelse return false;
+        return self.groupOpen(self.entries[group.first].key);
+    }
+
     pub fn toggleGroup(self: *Window, key: Key) error{Full}!void {
         self.folds = try self.folds.update(.{ .toggle = key });
     }
@@ -1081,6 +1115,29 @@ test "SUI-238 a staged page moves only the edge it read, and an incomplete page 
         try testing.expectEqual(row.at_end, window.edges().end);
         try testing.expectEqual(row.forward_partial, window.forward_partial);
         try testing.expectEqualDeep(provisional, window.firstProvisional());
+    }
+}
+
+test "reveal replaces both page edges with the retained window" {
+    for ([_]bool{ false, true }) |complete| {
+        for ([_]bool{ false, true }) |started_at_start| {
+            for ([_]bool{ false, true }) |non_empty| {
+                var window: Window = .{};
+                try window.append(&.{testEntry(90, "old")});
+                window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 90 }, .high = .{ .position = 90 }, .at_start = true, .at_end = true });
+                window.beginReveal();
+                if (non_empty) try window.append(&.{ testEntry(20, "target"), testEntry(30, "next") });
+                window.settleReveal(.{ .complete = complete, .low = .{ .position = 10 }, .high = .{ .position = 40 }, .at_start = false, .at_end = true }, started_at_start);
+                const expected_low: ?Key = if (complete) .{ .position = 10 } else if (non_empty) .{ .position = 20 } else null;
+                const expected_high: ?Key = if (complete) .{ .position = 40 } else if (non_empty) .{ .position = 30 } else null;
+                try testing.expectEqualDeep(expected_low, window.low);
+                try testing.expectEqualDeep(expected_high, window.high);
+                try testing.expectEqual(complete and started_at_start, window.edges().start);
+                try testing.expectEqual(complete, window.edges().end);
+                try testing.expectEqual(!complete, window.forward_partial);
+                try testing.expect(window.indexOf(.{ .position = 90 }) == null);
+            }
+        }
     }
 }
 
@@ -2150,5 +2207,24 @@ test "content_links SUI-26 rendered links wrap, hit and leave with their content
         var row: [64]u8 = undefined;
         try testing.expectEqualStrings("tail", screen.row(0, &row));
         for (0..8) |column| try testing.expectEqualStrings("", screen.screen.readCell(@intCast(column), 0).?.link.uri);
+    }
+}
+
+test "an open Activity group follows its growing head without spending fold slots" {
+    var window: Window = .{};
+    const target: Key = .{ .position = 201 };
+    try window.append(&.{
+        .{ .key = .{ .position = 200 }, .text = .{ .bytes = "first\n" }, .joins_group = true },
+        .{ .key = target, .text = .{ .bytes = "target\n" }, .joins_group = true },
+    });
+    try window.openGroupContaining(target);
+    for (0..80) |i| {
+        const previous: Key = .{ .position = 200 - @as(u64, @intCast(i)) };
+        const head: Key = .{ .position = previous.position - 1 };
+        try window.prepend(&.{.{ .key = head, .text = .{ .bytes = "earlier\n" }, .joins_group = true }});
+        try window.openGroupContaining(target);
+        try testing.expect(window.groupOpenContaining(target));
+        try testing.expect(!window.groupOpen(previous));
+        try testing.expect(window.groupOpen(head));
     }
 }

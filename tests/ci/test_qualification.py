@@ -1,7 +1,8 @@
 """Qualification owns the matrix aliases consumed by red reproduction."""
 import unittest
 
-from qualification import isolated_lane, matrix_targets, pack_promotion_callers, pair_promotion_processes, shards
+from qualification import (ISOLATED_CLI_TARGETS, isolated_lane, matrix_targets, pack_promotion_callers,
+                           pair_promotion_clients, pair_promotion_processes, shards)
 
 
 class MatrixIdentityTest(unittest.TestCase):
@@ -71,10 +72,34 @@ class MatrixIdentityTest(unittest.TestCase):
                 (['host-status-integration', 'settings-integration', 'upgrade-integration'], None, None),
                 (['host-status-integration'], None, None),
                 (['settings-integration'], None, None),
+                (['human-cli-integration'], 'all', 'cli'),
+                (['ts-client'], 'all', 'typescript'),
+                (['ts-client', 'human-cli-integration'], None, None),
             ):
                 with self.subTest(part=part, targets=targets):
                     self.assertEqual(isolated_lane(dict(part=part, targets=targets)),
                                      lane if part == admitted_part else None)
+
+    def test_client_pair_preserves_the_exact_original_suite_and_provisioning(self):
+        for companions in ({'human-cli-integration'}, ISOLATED_CLI_TARGETS - {'test-logic', 'measurement-check'},
+                           ISOLATED_CLI_TARGETS):
+            for extra in ([], ['upgrade-integration']):
+                with self.subTest(companions=companions, extra=extra):
+                    targets = [*sorted(companions), 'ts-client', *extra]
+                    original = shards(targets, limit=1, mysql_suites={'human-cli-integration'})
+                    current = pair_promotion_clients(original)
+                    if extra:
+                        self.assertEqual(current, original)
+                        continue
+                    row, = current['include']
+                    initial, = original['include']
+                    self.assertEqual(row['name'], initial['name'])
+                    self.assertEqual(row['targets'], initial['targets'])
+                    self.assertTrue(row['live_mysql'])
+                    self.assertEqual(row['isolated'], 'clients')
+                    self.assertEqual([isolated_lane(group) for group in row['groups']], ['cli', 'typescript'])
+                    self.assertCountEqual([target for group in row['groups'] for target in group['targets']], targets)
+                    self.assertEqual(pack_promotion_callers(current), current)
 
     def test_promotion_pairs_only_the_proven_live_engine_and_process_lanes(self):
         targets = ["check-full", "host-status-integration", "settings-integration", "transport-h2-integration"]

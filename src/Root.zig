@@ -54,6 +54,7 @@ pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.
 
 overview: vxfw.Widget,
 overview_keys: ?Keys = null,
+search: ?*const @import("overview_search.zig").Search = null,
 session_focus: ?FocusOwner = null,
 settings_control: ?vxfw.Widget = null,
 settings_activate: ?Activate = null,
@@ -182,6 +183,14 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .open_settings);
 }
 
+pub fn closeSettingsReference(self: *Self) void {
+    self.settings_page.closeReference();
+}
+
+pub fn updateConnections(self: *Self, update: AppSettings.ConnectionUpdate) void {
+    self.settings_page.updateConnections(update);
+}
+
 pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import("connection.zig").Name) !void {
     try self.openSettings(ctx);
     self.settings_page.openStartupModel(provider);
@@ -213,22 +222,22 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     if (!self.input.layer.settingsOpen()) return .{ .session_open = session_open, .wide = self.size.width >= split_at, .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
     const page = &self.settings_page;
     return .{ .session_open = session_open, .settings = .{
-        .reference_open = page.reference_open,
+        .reference_open = page.reference_open and page.connection_editor == null,
         .choice_open = page.hasChoice(),
         .takes_key = if (key) |pressed| page.takesKey(pressed) else false,
         .takes_paste = page.takesPaste(),
-        .upgrade_takes_escape = page.upgradeTakesEscape(),
+        .upgrade_takes_escape = page.upgradeTakesEscape() or page.connection_editor != null,
     } };
 }
 
 fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, routed: ?vxfw.Event) !void {
     switch (effects.page) {
         .keep => {},
-        .close_reference => self.settings_page.reference_open = false,
+        .close_reference => self.closeSettingsReference(),
         .cancel_choice => self.settings_page.cancelChoice(),
         .reset => {
             self.closePresentations();
-            self.settings_page.reference_open = false;
+            self.closeSettingsReference();
         },
     }
     if (effects.field != null or effects.focus != null) if (self.session_focus) |owner| {
@@ -277,6 +286,10 @@ pub fn focusList(self: *Self, ctx: *vxfw.EventContext) !bool {
     return effect.focus == .list;
 }
 
+pub fn focusSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    try self.navigate(ctx, .focus_search);
+}
+
 pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
     self.closeMainPresentation();
     self.focus_frame = .{};
@@ -295,6 +308,21 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     if (routed == .key_press) {
         @import("widgets/Hover.zig").keyPressed();
         ctx.redraw = true;
+    }
+    if (self.input.layer == .main and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and routed.key_press.matchExact('s', .{ .alt = true })) {
+        if (self.overview_keys) |keys| {
+            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = false, .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
+            ctx.consumeEvent();
+            return;
+        }
+    }
+    const searching = if (self.search) |search| search.presentation() != null else false;
+    if (searching and self.input.layer == .main and !self.input.listFocused() and self.session != null and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and routed.key_press.matchExact(vaxis.Key.escape, .{})) {
+        if (self.overview_keys) |keys| {
+            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.pasting, .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
+            ctx.consumeEvent();
+            return;
+        }
     }
     if (routed == .mouse) if (try self.captureSelection(ctx, routed.mouse)) return;
     if (routed == .mouse and (routed.mouse.type == .press or routed.mouse.type == .motion)) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
