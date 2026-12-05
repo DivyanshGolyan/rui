@@ -8943,7 +8943,7 @@ const EmptySessionOwner = struct {
         const chat = self.frontend();
         const row = canonical(chat.session);
         try std.testing.expect(chat.reader.thread == null);
-        const session = &chat.inspection.sessions[if (chat.inspection.status) |shown| ~shown else 0];
+        const session = chat.info_page.taking().page;
         @import("status_page.zig").sample(session);
         session.revision = row.revision;
         try session.session.set(row.reference.slice());
