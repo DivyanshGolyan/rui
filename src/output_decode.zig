@@ -474,13 +474,20 @@ fn lineEnd(bytes: []const u8, start: usize) usize {
     return std.mem.indexOfAnyPos(u8, bytes, at, "\r\n") orelse bytes.len;
 }
 
-test "a line ends at the first CR or LF at every position" {
+test "a line ends where the byte-by-byte scan finds the next CR or LF, from every start" {
     var bytes: [200]u8 = undefined;
-    for ([_]u8{ '\r', '\n' }) |stop| {
-        for (0..bytes.len + 1) |at| {
-            for (&bytes, 0..) |*byte, index| byte.* = ([_]u8{ 'a', 0x0b, 0x0c, 0x0e, 0xff })[index % 5];
-            if (at < bytes.len) bytes[at] = stop;
-            for (0..@as(usize, @min(at, 3)) + 1) |start| try std.testing.expectEqual(at, lineEnd(&bytes, start));
+    const stops = [_]u8{ '\r', '\n' };
+    for ([_]usize{ 0, 5, 15, 16, 63, 64, 130, 190, 199 }) |first| {
+        for ([_]usize{ 1, 7, 16, 40, 70 }) |gap| {
+            for (stops) |one| for (stops) |two| {
+                for (&bytes, 0..) |*byte, index| byte.* = ([_]u8{ 'a', 0x0b, 0x0c, 0x0e, 0xff })[index % 5];
+                bytes[first] = one;
+                if (first + gap < bytes.len) bytes[first + gap] = two;
+                for (0..bytes.len + 1) |start| {
+                    const expected = std.mem.indexOfAnyPos(u8, &bytes, start, "\r\n") orelse bytes.len;
+                    try std.testing.expectEqual(expected, lineEnd(&bytes, start));
+                }
+            };
         }
     }
 }
