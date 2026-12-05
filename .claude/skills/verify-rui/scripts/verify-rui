@@ -2494,7 +2494,7 @@ def validate_scenario(data, sizes=None):
             elif action == "sleep":
                 require(duration(value), f"{name}: invalid sleep")
             elif action == "host":
-                require(value in ("pause", "start", "suspend", "resume", "restart", "serves"), f"{name}: invalid host action")
+                require(value in ("pause", "start", "suspend", "resume", "restart", "serves", "invalid_settings"), f"{name}: invalid host action")
                 require(value != "serves" or "serve" in step, f"{name}: serves requires the provider set")
                 require(value != "suspend" or not suspended, f"{name}: Host already suspended")
                 require(value != "resume" or suspended, f"{name}: Host is not suspended")
@@ -3100,6 +3100,10 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
                 frame_host_suspension(run, True)
         elif step["host"] == "pause":
             frame_command(run.rui_cmd("host", "pause", "--store", run.store), "pause Host")
+        elif step["host"] == "invalid_settings":
+            settings = run.store / "host.json"
+            settings.write_text("{")
+            settings.chmod(0o600)
         elif step["host"] == "serves":
             _, ready, body = host_status(run)
             served = served_providers(body)
