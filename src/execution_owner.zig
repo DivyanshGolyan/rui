@@ -25,18 +25,36 @@ pub const Execution = struct {
         scratch_used: *const std.atomic.Value(u64),
         store: ?*store_module.Store,
     ) void {
-        self.* = .{
-            .custody = execution.CustodyPool.initialize(records),
-            .relist = relist,
-            .lifecycle = lifecycle,
-            .scratch_used = scratch_used,
-        };
+        self.start(.initialize(records), relist, lifecycle, scratch_used, store);
+    }
+
+    /// The Host's execution: custody for up to `calls` running calls, holding memory only for the calls it has run at once.
+    pub fn initGrowing(
+        self: *Execution,
+        calls: usize,
+        relist: ?*server_mcp_relist.Relist,
+        lifecycle: *Lifecycle,
+        scratch_used: *const std.atomic.Value(u64),
+        store: ?*store_module.Store,
+    ) !void {
+        self.start(try .growing(calls), relist, lifecycle, scratch_used, store);
+    }
+
+    fn start(
+        self: *Execution,
+        custody: execution.CustodyPool,
+        relist: ?*server_mcp_relist.Relist,
+        lifecycle: *Lifecycle,
+        scratch_used: *const std.atomic.Value(u64),
+        store: ?*store_module.Store,
+    ) void {
+        self.* = .{ .custody = custody, .relist = relist, .lifecycle = lifecycle, .scratch_used = scratch_used };
         if (store) |open| open.modelTimingSource().* = self.custody.timingSource();
     }
 
     pub fn deinit(self: *Execution, store: *store_module.Store) void {
-        _ = self;
         store.modelTimingSource().* = .{};
+        self.custody.deinit();
     }
 
     pub fn facts(self: *const Execution) session_report.Execution {

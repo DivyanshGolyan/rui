@@ -1140,8 +1140,6 @@ fn serveOpened(
     defer allocator.destroy(environments);
     try environments.init(io, allocator);
     defer environments.deinit();
-    const custody_records = try pages.mapZeroed(execution.CustodyRecord, active_capacity);
-    defer pages.unmapZeroed(custody_records);
     const retention_capacity = @min(
         default_retention_entry_capacity,
         limits.retention_entry_capacity orelse default_retention_entry_capacity,
@@ -1171,7 +1169,7 @@ fn serveOpened(
     defer if (comptime test_pause.enabled) {
         if (pause_adapter) |adapter| adapter.stop();
     };
-    execution_state.init(custody_records, mcp_relist, &lifecycle, &scratch_used, storage);
+    try execution_state.initGrowing(active_capacity, mcp_relist, &lifecycle, &scratch_used, storage);
     defer execution_state.deinit(storage);
     try probes.openObservation();
     defer probes.closeObservation();
