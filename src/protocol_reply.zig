@@ -1046,7 +1046,7 @@ pub const Current = struct {
             action: Id,
             parent_operation: Id,
             call_ordinal: Count,
-            tool: JsonString(protocol.max_tool_name_bytes),
+            tool: JsonReportedTool,
             server: OmittableJson(JsonString(64)) = .{},
             permission_revision: Id,
             authorization: JsonEnum(enum { pending, bypass, allow_once, core }),
@@ -1081,7 +1081,7 @@ pub const Current = struct {
         background: struct {
             presentation: JsonToolPresentation,
             action: Id,
-            tool: JsonString(protocol.max_tool_name_bytes),
+            tool: JsonReportedTool,
             server: OmittableJson(JsonString(64)) = .{},
             attempted_at: ?Id,
             background_at: Id,
@@ -1386,10 +1386,12 @@ fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: st
                 }
                 if ((tag == .resolved or tag == .rejected) and row.code.slice().len == 0) return error.InvalidObservation;
                 if (tag == .unresolved or tag == .background) {
-                    if (!protocol.validToolName(row.tool.slice())) return error.InvalidObservation;
-                    if (row.server.value) |server| {
-                        if (!protocol.validToolName(server.slice()) or std.meta.stringToEnum(protocol.BuiltInTool, row.tool.slice()) != null) return error.InvalidObservation;
-                    }
+                    if (row.tool.name()) |tool| {
+                        if (!protocol.validToolName(tool)) return error.InvalidObservation;
+                        if (row.server.value) |server| {
+                            if (!protocol.validToolName(server.slice()) or std.meta.stringToEnum(protocol.BuiltInTool, tool) != null) return error.InvalidObservation;
+                        }
+                    } else if (row.server.value != null) return error.InvalidObservation;
                 }
                 if (tag == .unresolved) {
                     const p = row.presentation.value;
@@ -2162,6 +2164,27 @@ pub const JsonContentValue = struct {
 };
 
 /// Decodes `protocol.AvailableContentJson`: message content a database team may have deleted (#2371).
+/// A listed Action's tool name, or `{"type":"unavailable"}` once a database team deleted it (#2371).
+pub const JsonReportedTool = struct {
+    value: ?JsonString(protocol.max_tool_name_bytes),
+
+    pub fn name(self: *const JsonReportedTool) ?[]const u8 {
+        return if (self.value) |*text| text.slice() else null;
+    }
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        if (try source.peekNextTokenType() == .string) return .{ .value = try JsonString(protocol.max_tool_name_bytes).jsonParse(allocator, source, options) };
+        const wire = try mutation_answer.AvailableWire.jsonParse(allocator, source, options);
+        if (try wire.available(protocol.max_sqlite_content_bytes) != .unavailable) return error.InvalidCharacter;
+        return .{ .value = null };
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        if (self.value) |text| return jw.write(text.slice());
+        try jw.print("{s}", .{protocol.AvailableContentJson.unavailable_shape[0]});
+    }
+};
+
 pub const JsonAvailableContent = struct {
     value: content_value.Available,
 
@@ -4504,6 +4527,30 @@ test "Current background actions decode their values and latest value and re-enc
     for (invalid) |bad| {
         try file.writePositionalAll(io, bad, 0);
         try std.testing.expectError(error.InvalidObservation, CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = bad.len } }));
+    }
+}
+
+test "a background Action's tool name a database team deleted travels as unavailable, without a server" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "current", .{ .read = true });
+    defer file.close(io);
+    const unavailable = "{\"action\":\"2003\",\"tool\":{\"type\":\"unavailable\"},\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}";
+    const valid = backgroundReport(unavailable);
+    try file.writePositionalAll(io, valid, 0);
+    const reply = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = valid.len } });
+    var rendered: [8192]u8 = undefined;
+    var json = std.Io.Writer.fixed(&rendered);
+    try reply.current.writeJson(io, file, &json);
+    try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"action\":\"2003\",\"tool\":{\"type\":\"unavailable\"},\"attempted_at\":null") != null);
+    for ([_][]const u8{
+        backgroundReport("{\"action\":\"2003\",\"tool\":{\"type\":\"unavailable\"},\"server\":\"docs\",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}"),
+        backgroundReport("{\"action\":\"2003\",\"tool\":" ++ background_reference ++ ",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}"),
+    }) |bad| {
+        try file.writePositionalAll(io, bad, 0);
+        try file.setLength(io, bad.len);
+        if (CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = bad.len } })) |_| return error.TestExpectedError else |_| {}
     }
 }
 

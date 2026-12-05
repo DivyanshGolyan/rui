@@ -66,6 +66,8 @@ Edit execution returns checked copyback, failure before mutation, or failure or 
 
 An **Attempt** is one admitted physical try of an Operation, identified by that Operation and a fresh ordinal; its admission records that execution may happen, not that it did.
 **Execution Evidence** is what the local owner reports at terminal delivery: transient, not a saved Resolution, with no durable per-try history.
+A ready call whose arguments a database team deleted (#2371) is never attempted, whatever its runner: it settles before launch as `spawn_failed` with a fixed text saying its arguments are gone, so the model reads why next to the `{}` it is shown, and no tool runs on arguments that were not the call's or that a person did not approve.
+A private arguments row is damage, not a deletion, and fences when the runner reads it.
 
 ### Launching once and retaining cleanup ownership
 

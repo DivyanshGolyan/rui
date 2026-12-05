@@ -52,7 +52,7 @@ test "a Session with message_agent keeps it through its list row and report, as 
         pub fn visit(self: *@This(), attention: protocol_reply.Current.Attention) !void {
             switch (attention) {
                 .unresolved => |row| {
-                    try std.testing.expectEqualStrings("message_agent", row.tool.slice());
+                    try std.testing.expectEqualStrings("message_agent", row.tool.name().?);
                     try std.testing.expect(row.authorization.value == .core);
                     self.core_calls += 1;
                 },

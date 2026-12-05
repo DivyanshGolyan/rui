@@ -400,7 +400,7 @@ test "a call field or rejection text a database team deleted reads as unavailabl
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private_page, private_report };
         /// A refused call's fields and text, and a call still awaiting permission's fields, whose Action the report lists.
-        const Target = enum { refused_name, refused_call_id, refused_arguments, refused_rejection, pending_call_id, pending_arguments };
+        const Target = enum { refused_name, refused_call_id, refused_arguments, refused_rejection, pending_name, pending_call_id, pending_arguments };
 
         fn run(case: *store_testing.Case) !void {
             for (std.enums.values(Damage)) |damage| for (std.enums.values(Target)) |target| damaged(case, damage, target) catch |err| {
@@ -411,7 +411,7 @@ test "a call field or rejection text a database team deleted reads as unavailabl
 
         fn ordinal(target: Target) u64 {
             return switch (target) {
-                .pending_call_id, .pending_arguments => 0,
+                .pending_name, .pending_call_id, .pending_arguments => 0,
                 else => 1,
             };
         }
@@ -419,7 +419,7 @@ test "a call field or rejection text a database team deleted reads as unavailabl
         /// The call's field index, or null for the rejection text, which no call row carries.
         fn field(target: Target) ?usize {
             return switch (target) {
-                .refused_name => 0,
+                .refused_name, .pending_name => 0,
                 .refused_call_id, .pending_call_id => 1,
                 .refused_arguments, .pending_arguments => 2,
                 .refused_rejection => null,
@@ -429,6 +429,7 @@ test "a call field or rejection text a database team deleted reads as unavailabl
         fn column(target: Target) []const u8 {
             return switch (target) {
                 .refused_name => "name",
+                .pending_name => "tool",
                 .refused_call_id, .pending_call_id => "call_id",
                 .refused_arguments, .pending_arguments => "arguments",
                 .refused_rejection => "result",
@@ -470,9 +471,11 @@ test "a call field or rejection text a database team deleted reads as unavailabl
                         if (expected.value == .call and expected.value.call.call_ordinal == ordinal(target)) if (field(target)) |index| {
                             expected.value.call.fields[index] = null;
                             // The saved tool is the name's text, so it goes with the name.
-                            if (target == .refused_name) expected.value.call.tool = null;
+                            if (index == 0) expected.value.call.tool = null;
                         };
                         if (expected.value == .tool_result and target == .refused_rejection) expected.value.tool_result.content = .unavailable;
+                        // A deleted name keeps the approval's line, but not the name's text.
+                        if (expected.value == .approval_requested and expected.value.approval_requested.call_ordinal == ordinal(target) and field(target) == @as(?usize, 0)) expected.value.approval_requested.tool = null;
                         try std.testing.expectEqualDeep(expected, now.*);
                         const opened = storage.openActivityContent(&.{ .session = request.session, .position = now.position, .ordinal = now.ordinal });
                         const arguments_gone = field(target) == @as(?usize, 2) and switch (now.value) {
