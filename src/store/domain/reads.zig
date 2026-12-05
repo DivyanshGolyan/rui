@@ -553,7 +553,7 @@ const PublicContentRead = struct {
     content: PublicContent = undefined,
     missing: missing_assistant_entry.Result = null,
     metadata: content_domain.content_field.Result = null,
-    outcome: ToolOutcomeCheck = .{ .deleted_result = .unavailable },
+    outcome: ToolOutcomeCheck = .{},
     count: RowCount = .{},
     values: bool = false,
 
@@ -1173,7 +1173,7 @@ const CallRows = struct {
     args: CallArgs,
     operations: [max_operations]u64 = undefined,
     operation_count: usize = 0,
-    check: ToolOutcomeCheck = .{ .deleted_result = .unavailable },
+    check: ToolOutcomeCheck = .{},
     presentations: [@typeInfo(@FieldType(activity_facts.CallActivity, "entries")).array.len]PresentationRead = undefined,
 
     const max_operations = 32;
@@ -1987,7 +1987,7 @@ pub const proposal_columns = "item.operation_id,op.turn_id,tool_call.call_ordina
     "CASE WHEN op.session_ref=item.session_ref AND t.session_ref=item.session_ref AND " ++
     store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " AND op.attempt_ordinal=item.attempt_ordinal AND " ++
     "((tool_call.rejection_code IS NOT NULL AND action.action_id IS NULL AND tool_call.acceptance_position IS NOT NULL AND " ++
-    "rejection.content_id IS NOT NULL AND rejection.private=0) OR " ++
+    "tool_call.rejection_content_id IS NOT NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR " ++
     "(tool_call.rejection_code IS NULL AND action.action_id IS NOT NULL AND action.session_ref=item.session_ref)) " ++
     "THEN 1 ELSE 0 END AS consistent,tool_call.field_metadata," ++
     "field0.byte_length AS length0,field0.digest AS digest0,field0.private AS private0," ++
@@ -2080,13 +2080,12 @@ pub fn ToolOutcome(comptime with: []const u8, comptime scope: []const u8, compti
     return rsql.Read(.{
         .sql = "WITH " ++ with ++ "scope AS (" ++ scope ++ ") " ++
             "SELECT scope.operation_id AS scope_operation,scope.expected,proposed.call_ordinal AS ordinal,item.item_kind," ++
-            "tool_call.acceptance_position AS call_acceptance,rejection.content_id IS NOT NULL AS rejection_present," ++
+            "tool_call.acceptance_position AS call_acceptance," ++
             "action.resolution_code IS NOT NULL AS action_resolved,action.resolution_content_id IS NOT NULL AS action_content," ++
-            "action.acceptance_position AS action_acceptance,result.content_id IS NOT NULL AS result_present," ++ proposal_columns ++ " " ++
+            "action.acceptance_position AS action_acceptance," ++ proposal_columns ++ " " ++
             "FROM scope LEFT JOIN model_tool_call proposed ON proposed.operation_id=scope.operation_id " ++
             "LEFT JOIN model_output_item item ON item.operation_id=proposed.operation_id AND item.item_ordinal=proposed.item_ordinal " ++
-            proposal_joins ++ "LEFT JOIN content result ON result.content_id=action.resolution_content_id " ++
-            "ORDER BY scope.operation_id,proposed.call_ordinal",
+            proposal_joins ++ "ORDER BY scope.operation_id,proposed.call_ordinal",
         .Args = Args,
         .Row = ToolOutcomeRow,
         .cardinality = .each,
@@ -2104,11 +2103,9 @@ pub const ToolOutcomeRow = struct {
     ordinal: ?u64,
     item_kind: ?u64,
     call_acceptance: ?rsql.Positive,
-    rejection_present: bool,
     action_resolved: bool,
     action_content: bool,
     action_acceptance: ?rsql.Positive,
-    result_present: bool,
     operation_id: ?rsql.Positive,
     turn_id: ?rsql.Positive,
     call_ordinal: ?u64,
@@ -2156,10 +2153,10 @@ pub fn certifyCall(row: anytype) error{CorruptStore}!void {
     _ = try certifiedFields(&try proposalOf(&kept));
 }
 
+/// Whether each Operation's calls are whole: each rejected with its text, resolved with its
+/// result, or still running. A result or rejection text a database team deleted (#2371) keeps
+/// its reference, so the call stays whole and readers show or send it as unavailable.
 pub const ToolOutcomeCheck = struct {
-    /// Whether a resolved Action's result row a database team deleted still fences (#2371).
-    /// The activity page shows it as unavailable; model history and Session inspection still fence until they move.
-    deleted_result: enum { fences, unavailable } = .fences,
     operation: u64 = 0,
     expected: u32 = 0,
     calls: u32 = 0,
@@ -2179,18 +2176,14 @@ pub const ToolOutcomeCheck = struct {
         const operation = row.scope_operation.get();
         if (operation != check.operation) {
             try check.close();
-            check.* = .{ .deleted_result = check.deleted_result, .operation = operation, .expected = std.math.cast(u32, row.expected) orelse return error.CorruptStore };
+            check.* = .{ .operation = operation, .expected = std.math.cast(u32, row.expected) orelse return error.CorruptStore };
         }
         if (row.ordinal == null) return;
         if (check.calls == check.expected) return error.CorruptStore;
         check.calls += 1;
         try certifyCall(row);
-        const rejected = row.rejection_code != null and row.rejection_present and row.call_acceptance != null and row.action_id == null;
-        const result = switch (check.deleted_result) {
-            .fences => row.result_present,
-            .unavailable => row.action_content,
-        };
-        const resolved = row.rejection_code == null and row.action_id != null and row.action_resolved and result and row.action_acceptance != null;
+        const rejected = row.rejection_code != null and row.call_acceptance != null and row.action_id == null;
+        const resolved = row.rejection_code == null and row.action_id != null and row.action_resolved and row.action_content and row.action_acceptance != null;
         const unresolved = row.rejection_code == null and row.action_id != null and !row.action_resolved and !row.action_content and row.action_acceptance == null;
         const fields = row.length0 != null and row.length1 != null and row.length2 != null;
         if (row.item_kind == 3 and fields and (rejected or resolved or unresolved)) check.valid += 1;

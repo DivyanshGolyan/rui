@@ -1015,6 +1015,39 @@ pub fn renderTestingEntry(view: *TestingPage, entry: HistoricalEntry, buffer: []
     return out.buffered();
 }
 
+/// The whole request a model attempt reads, as `instructions;entry;...`, a tool result group as `results[call_id=output,...]`.
+pub fn renderTestingRequest(storage: *Store, binding: AttemptBinding, buffer: []u8) ![]const u8 {
+    var view: TestingPage = undefined;
+    view.open(storage, binding);
+    defer view.close();
+    var settings: HistoricalSettings = undefined;
+    try view.settings(&settings);
+    while (!try view.validateOutputsStep()) {}
+    _ = try view.coverage();
+    var out = std.Io.Writer.fixed(buffer);
+    try readTestingContent(&view, settings.baseline_instructions, &out);
+    var cursor: TestingHistoryCursor = .{};
+    var entry_buffer: [512]u8 = undefined;
+    while (try cursor.next(&view)) |entry| {
+        try out.writeByte(';');
+        if (entry.kind != .tool_results) {
+            try out.writeAll(try renderTestingEntry(&view, entry, &entry_buffer));
+            continue;
+        }
+        try out.writeAll("results[");
+        var first = true;
+        while (try view.nextToolResult()) |result| {
+            if (!first) try out.writeByte(',');
+            first = false;
+            try readTestingContent(&view, result.call_id, &out);
+            try out.writeByte('=');
+            if (result.output) |output| try readTestingContent(&view, output, &out);
+        }
+        try out.writeByte(']');
+    }
+    return out.buffered();
+}
+
 pub const TestingHistoryCursor = struct {
     position: u64 = 0,
 

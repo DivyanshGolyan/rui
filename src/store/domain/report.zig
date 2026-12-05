@@ -367,11 +367,9 @@ test "Session Action counts reuse certified active calls across Operations and r
         .ordinal = 0,
         .item_kind = 3,
         .call_acceptance = null,
-        .rejection_present = false,
         .action_resolved = true,
         .action_content = true,
         .action_acceptance = .of(10),
-        .result_present = true,
         .operation_id = .of(1),
         .turn_id = .of(1),
         .call_ordinal = 0,
@@ -399,7 +397,6 @@ test "Session Action counts reuse certified active calls across Operations and r
     unresolved.action_resolved = false;
     unresolved.action_content = false;
     unresolved.action_acceptance = null;
-    unresolved.result_present = false;
     var later = resolved;
     later.scope_operation = .of(3);
     later.operation_id = .of(3);
@@ -421,7 +418,7 @@ test "Session Action counts reuse certified active calls across Operations and r
     try std.testing.expect(incomplete.visit(&missing));
     try std.testing.expect(!incomplete.visit(&unresolved));
     try std.testing.expectError(error.CorruptStore, incomplete.finish());
-    inline for (.{ "consistent", "result_present", "action_resolved" }) |field| {
+    inline for (.{ "consistent", "action_content", "action_resolved" }) |field| {
         var damaged = resolved;
         @field(damaged, field) = false;
         var rejected: ActiveToolCounts = .{};
@@ -431,17 +428,6 @@ test "Session Action counts reuse certified active calls across Operations and r
     var overflow: ActiveToolCounts = .{ .settled = std.math.maxInt(u64) };
     try std.testing.expect(!overflow.visit(&resolved));
     try std.testing.expectError(error.CorruptStore, overflow.finish());
-
-    // A result row a database team deleted fences the Session's counts, and reads as unavailable where the check allows it (#2371).
-    var deleted = resolved;
-    deleted.result_present = false;
-    for ([_]@FieldType(reads_domain.ToolOutcomeCheck, "deleted_result"){ .fences, .unavailable }) |policy| for ([_]bool{ true, false }) |referenced| {
-        var check: reads_domain.ToolOutcomeCheck = .{ .deleted_result = policy };
-        var row = deleted;
-        row.action_content = referenced;
-        try std.testing.expect(check.visit(&row));
-        if (policy == .unavailable and referenced) try check.finish() else try std.testing.expectError(error.CorruptStore, check.finish());
-    };
 }
 
 pub const SessionCounts = struct {

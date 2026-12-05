@@ -106,7 +106,8 @@ test "terminal call-result import and read failures preserve canonical authority
             const rejected_call = [_]TestingCall{.{ .item_id = "read-item", .name = "unknown", .encoded_call_id = "read-call", .decoded_call_id = "read-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
             try settleCallsForTesting(&read_store, &read_tmp, read_binding, "result-read-metadata", &rejected_call);
             const continuation = (try read_store.admitNextModelAttempt(.{})).?.permit.binding;
-            try store_testing.withoutForeignKeys(&read_store, "UPDATE model_tool_call SET rejection_content_id=9223372036854775807", .{});
+            // A rejection text a database team deleted reads as unavailable (#2371); a private one breaks the canonical read.
+            try store_testing.exec(&read_store, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_tool_call)", .{});
             var view: TestingPage = undefined;
             view.open(&read_store, continuation);
             defer view.close();

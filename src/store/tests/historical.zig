@@ -32,15 +32,15 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-test "missing canonical call outcome rows fence history and inspection" {
+test "missing call outcome rows and a private result fence history and inspection, and a deleted result reads whole" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const corruptions = [_]enum { action, call, result_content }{ .action, .call, .result_content };
-            const config_keys = [_][]const u8{ "missing-config-action", "missing-config-call", "missing-config-content" };
-            const message_keys = [_][]const u8{ "missing-message-action", "missing-message-call", "missing-message-content" };
-            const message_files = [_][]const u8{ "missing-file-action", "missing-file-call", "missing-file-content" };
-            const metadata_files = [_][]const u8{ "missing-metadata-action", "missing-metadata-call", "missing-metadata-content" };
-            const denial_keys = [_][]const u8{ "missing-denial-action", "missing-denial-call", "missing-denial-content" };
+            const corruptions = [_]enum { action, call, result_private, result_deleted }{ .action, .call, .result_private, .result_deleted };
+            const config_keys = [_][]const u8{ "missing-config-action", "missing-config-call", "missing-config-content", "deleted-config-content" };
+            const message_keys = [_][]const u8{ "missing-message-action", "missing-message-call", "missing-message-content", "deleted-message-content" };
+            const message_files = [_][]const u8{ "missing-file-action", "missing-file-call", "missing-file-content", "deleted-file-content" };
+            const metadata_files = [_][]const u8{ "missing-metadata-action", "missing-metadata-call", "missing-metadata-content", "deleted-metadata-content" };
+            const denial_keys = [_][]const u8{ "missing-denial-action", "missing-denial-call", "missing-denial-content", "deleted-denial-content" };
             for (corruptions, 0..) |corruption, index| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -84,7 +84,17 @@ test "missing canonical call outcome rows fence history and inspection" {
                 switch (corruption) {
                     .action => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{}),
                     .call => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation; DELETE FROM model_tool_call", .{}),
-                    .result_content => try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT resolution_content_id FROM action_operation LIMIT 1)", .{}),
+                    .result_private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM action_operation LIMIT 1)", .{}),
+                    // A database team may delete the result (#2371): the Session's report and next request read it as unavailable.
+                    .result_deleted => {
+                        try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT resolution_content_id FROM action_operation LIMIT 1)", .{});
+                        const report = try testingSessionReport(&storage, &tmp, session_ref, 1024 * 1024);
+                        std.testing.allocator.free(report);
+                        var rendered: [1024]u8 = undefined;
+                        try std.testing.expectEqualStrings(";call;function_call{\"id\":\"missing-item\"}|bash|missing-call|{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null};results[missing-call=]", try shared_fixtures.renderTestingRequest(&storage, continuation, &rendered));
+                        try std.testing.expect(!storage.isFenced());
+                        continue;
+                    },
                 }
 
                 if (corruption == .action) {
@@ -1297,6 +1307,92 @@ test "a Turn runs without the output text and bags a database team deleted, and 
 
         fn renderEach(view: *TestingPage, cursor: *TestingHistoryCursor, rendered: []u8) !void {
             while (try cursor.next(view)) |entry| _ = try renderTestingEntry(view, entry, rendered);
+        }
+    }.run);
+}
+
+test "a Session whose Message, answer, tool result, rejection or instructions a database team deleted admits its next request without them, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Target = enum { message, answer, result, rejection, instructions };
+        const Damage = enum { deleted, private };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Target)) |target| for (std.enums.values(Damage)) |damage| damaged(case, target, damage) catch |err| {
+                std.debug.print("{s} {s}\n", .{ @tagName(damage), @tagName(target) });
+                return err;
+            };
+        }
+
+        /// The next request, with the deleted content as its stand-in: "" here, since every target is text.
+        fn expected(target: Target) []const u8 {
+            const call = ";question;function_call{\"id\":\"gone-item\"}|";
+            const arguments = "|gone-id|{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            return switch (target) {
+                .message => ";;message{\"id\":\"m0\"}|content.output_text=answer;follow-up",
+                .answer => ";question;message{\"id\":\"m0\"}|content.output_text=;follow-up",
+                .result => call ++ "bash" ++ arguments ++ ";results[gone-id=]",
+                .rejection => call ++ "unknown" ++ arguments ++ ";results[gone-id=]",
+                .instructions => ";question",
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, target: Target, damage: Damage) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "gone-next", "bypass");
+            try submitTestMessage(&storage, &tmp, "gone-next-one", "gone-next-one", session.slice(), "question");
+            const content_id = switch (target) {
+                .instructions => try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session_revision WHERE session_ref=?1 AND revision=1", .{session.slice()}),
+                .message, .answer => id: {
+                    const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try settleItemsForTesting(&storage, &tmp, first, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+                    try submitTestMessage(&storage, &tmp, "gone-next-two", "gone-next-two", session.slice(), "follow-up");
+                    break :id if (target == .message)
+                        try store_testing.queryU64(&storage, "SELECT min(content_id) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{session.slice()})
+                    else
+                        try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE session_ref=?1", .{session.slice()});
+                },
+                .result, .rejection => id: {
+                    const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+                    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+                    defer std.testing.allocator.free(encoded);
+                    try settleCallsForTesting(&storage, &tmp, first, "gone-next-call", &.{.{
+                        .item_id = "gone-item",
+                        .name = if (target == .result) "bash" else "unknown",
+                        .encoded_call_id = "gone-id",
+                        .decoded_call_id = "gone-id",
+                        .encoded_arguments = encoded[1 .. encoded.len - 1],
+                        .decoded_arguments = arguments,
+                    }});
+                    if (target == .rejection) break :id try store_testing.queryU64(&storage, "SELECT rejection_content_id FROM model_tool_call", .{});
+                    const effect = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
+                    _ = try storage.settleActionAttempt(effect, .succeeded, "the tool's output", .{});
+                    break :id try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation", .{});
+                },
+            };
+            var rendered: [1024]u8 = undefined;
+            switch (damage) {
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try std.testing.expectEqualStrings(expected(target), try shared_fixtures.renderTestingRequest(&storage, next, &rendered));
+                    try std.testing.expect(!storage.isFenced());
+                },
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    try std.testing.expectError(error.CorruptStore, admitAndRender(&storage, &rendered));
+                    try std.testing.expect(storage.isFenced());
+                },
+            }
+        }
+
+        fn admitAndRender(storage: *Store, rendered: []u8) !void {
+            const next = (try storage.admitNextModelAttempt(.{})) orelse return error.NotAdmitted;
+            _ = try shared_fixtures.renderTestingRequest(storage, next.permit.binding, rendered);
         }
     }.run);
 }
