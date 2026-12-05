@@ -23,7 +23,7 @@ class InstallerBoundaryTest(unittest.TestCase):
             cases = list(module.installer_suite(publisher))
         self.assertEqual(len(cases), 46)
         self.assertEqual(sum(isinstance(case, module.ReleaseInstallerTest) for case in cases), 33)
-        self.assertEqual(sum(isinstance(case, module.SourceInstallerTest) for case in cases), 12)
+        self.assertEqual(sum(isinstance(case, module.SourceInstallerTest) for case in cases), 13)
         self.assertTrue(all(case.publisher == publisher for case in cases))
         self.assertTrue(all(not getattr(case, "__unittest_skip__", False) for case in cases))
 
