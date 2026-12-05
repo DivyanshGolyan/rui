@@ -244,6 +244,31 @@ test "after a clean survey, a survey validates the blocked tool calls of the Ses
     try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
 }
 
+test "a survey after more than eight Sessions were written still reads only those Sessions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var sessions: [12]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    var name: [32]u8 = undefined;
+    for (&sessions, 0..) |*session, index| {
+        session.* = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "many-config-{d}", .{index}));
+        const start = try std.fmt.bufPrint(&name, "many-start-{d}", .{index});
+        try submitTestMessage(&storage, &tmp, start, start, session.slice(), "start");
+        _ = (try storage.admitModelAttempt(.message, .{})).?;
+    }
+    _ = try storage.dispatchWork(false, survey_capacity);
+    try markContinuation(&storage, sessions[0].slice());
+    for (sessions[1..], 1..) |session, index| {
+        const more = try std.fmt.bufPrint(&name, "many-more-{d}", .{index});
+        try submitTestMessage(&storage, &tmp, more, more, session.slice(), "more");
+    }
+    _ = try storage.dispatchWork(false, survey_capacity);
+    try submitTestMessage(&storage, &tmp, "many-marked", "many-marked", sessions[0].slice(), "more");
+    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
+}
+
 test "tool continuation selection never visits a Turn waiting for its tool results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
