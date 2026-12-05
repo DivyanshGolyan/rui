@@ -2824,7 +2824,6 @@ pub fn handoverFailed(result: *HostLaunchResult, selected: @import("host_activat
         .failed => launchFailure(result, .setup, error.HostRestartFailed, null),
         .outcome => |outcome| if (outcome == .refused) {
             launchFailure(result, .child_refused, error.HostStartupFailed, null);
-            result.outcome.failed.cause.refusal_code = outcome.refused.failure.code;
         } else {
             const err: anyerror = if (@import("caller_exit.zig").selectedHandover(selected) == .unconfirmed) error.HostRestartUnconfirmed else error.HostRestartFailed;
             launchFailure(result, .setup, err, null);
@@ -2848,7 +2847,6 @@ test "SH-132 a failed Store entry reports its stage and cause as an ordinary fai
 fn launchRefusal(result: *HostLaunchResult, failure: start_report.Failure, selector: []const u8) void {
     launchFailure(result, if (failure.code == .store_schema_behind) .store_format else if (failure.code == .store_fenced) .store_identity else .child_refused, if (failure.code == .store_fenced) error.StoreIdentityMismatch else error.HostStartupFailed, selector);
     result.outcome.failed.detail = .{ .refusal = failure };
-    result.outcome.failed.cause.refusal_code = failure.code;
 }
 
 pub fn launchReady(result: *HostLaunchResult, ready: @import("protocol_reply.zig").HostInfoFacts, paths: *const platform.Paths, adopted: bool) void {
@@ -3145,7 +3143,6 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         _ = decodeStart(init, bytes, selected, settings, &reach_failure) catch |err| {
             launchFailure(result, .child_refused, err, null);
             result.outcome.failed.detail = .{ .refusal = reach_failure };
-            result.outcome.failed.cause.refusal_code = reach_failure.code;
             return;
         };
     }
@@ -3179,7 +3176,6 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         var canonical: [protocol.max_store_bytes]u8 = undefined;
         launchFailure(result, .child_refused, if (err == error.SettingsInvalid) error.HostStartupFailed else err, platform.canonicalStoreDestination(io, selected, &canonical) catch null);
         result.outcome.failed.detail = .{ .refusal = reach_failure };
-        result.outcome.failed.cause.refusal_code = reach_failure.code;
         return;
     };
     const frame_bytes = typed.frozen orelse frozen.?.bytes;

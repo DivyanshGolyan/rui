@@ -771,7 +771,7 @@ fn refuse(failure: *start_report.Failure, leaf_path: []const u8, reason: []const
     failure.code = .settings_invalid;
     var out = std.Io.Writer.fixed(&failure.message.bytes);
     const shown = utf8_validation.validPrefix(leaf_path[0..@min(leaf_path.len, failure.message.bytes.len / 2)]);
-    out.writeAll(if (leaf_path.len == 0) "$" else shown) catch unreachable;
+    out.writeAll(if (leaf_path.len == 0) "settings" else shown) catch unreachable;
     out.writeAll(": ") catch unreachable;
     out.writeAll(if (std.unicode.utf8ValidateSlice(reason)) reason else "invalid value") catch {};
     failure.message.len = utf8_validation.validPrefix(out.buffered()).len;

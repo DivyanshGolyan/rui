@@ -228,6 +228,8 @@ pub const Job = struct {
     phase: ReadPhase = .activity,
     cursor: protocol_reply.ActivityCursor = .{},
     opening: bool = false,
+    /// Which feed read this job makes, when its phase reads the feed.
+    feed_read: feed_reads.Read = .opening,
     feed_page: ?FeedPolicy.Page = null,
     reveal: ?Key = null,
     target: ?Target = null,

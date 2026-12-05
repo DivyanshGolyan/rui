@@ -199,9 +199,9 @@ pub noinline fn begin(stream: *Stream, codec: Codec, operation: codec_abi.Operat
     }
 }
 
-pub noinline fn normalize(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) void {
+pub noinline fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) void {
     switch (stream.*) {
-        inline else => |*state, tag| module(tag).normalize(state, data, out),
+        inline else => |*state, tag| module(tag).normalize(state, &@field(scratch, @tagName(tag)), data, out),
     }
 }
 

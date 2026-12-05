@@ -417,9 +417,8 @@ test "canonical historical read failure fences dispatch without a fabricated out
     var admitted_attempt = (try storage.admitNextModelAttempt(.{})).?;
     const binding = try admitted_attempt.permit.consume();
 
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session_revision SET instructions_content_id=9223372036854775807 WHERE session_ref=?1", .{created_session_0.slice()});
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+    // Instructions are never private, so a private row is corruption, unlike a deleted one.
+    try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)", .{created_session_0.slice()});
     var view: TestingPage = undefined;
     view.open(&storage, binding);
     defer view.close();
