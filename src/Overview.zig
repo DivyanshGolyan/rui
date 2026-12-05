@@ -2571,7 +2571,7 @@ fn firstLine(self: *Self, requests: client.Requests, session: []const u8, positi
 
 fn stopSession(self: *Self, requests: client.Requests, input: client.SessionStopInput, reply: *Reply) !void {
     const io = self.init.io;
-    var captured = client.captureSessionStop(io, input, .{ .generated = self.options.directory }) catch |err| {
+    var captured = requests.captureSessionStop(input, .{ .generated = self.options.directory }) catch |err| {
         reply.* = .refused(@errorName(err));
         return;
     };
@@ -2582,7 +2582,7 @@ fn stopSession(self: *Self, requests: client.Requests, input: client.SessionStop
 
 fn archiveSession(self: *Self, requests: client.Requests, input: client.SessionArchiveInput, reply: *Reply) !void {
     const io = self.init.io;
-    var captured = client.captureSessionArchive(io, input, .{ .generated = self.options.directory }) catch |err| {
+    var captured = requests.captureSessionArchive(input, .{ .generated = self.options.directory }) catch |err| {
         reply.* = .refused(@errorName(err));
         return;
     };
@@ -2598,7 +2598,7 @@ fn restartStore(self: *Self, requests: client.Requests) !Restarted {
 
 fn pinSession(self: *Self, requests: client.Requests, input: client.SessionPinInput, reply: *Reply) !void {
     const io = self.init.io;
-    var captured = client.captureSessionPin(io, input, .{ .generated = self.options.directory }) catch |err| {
+    var captured = requests.captureSessionPin(input, .{ .generated = self.options.directory }) catch |err| {
         reply.* = .refused(@errorName(err));
         return;
     };

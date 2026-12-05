@@ -100,6 +100,38 @@ pub const Requests = struct {
         return stepCapture(self, input, target, writeConfigureCapture);
     }
 
+    pub fn captureSessionStop(self: Requests, input: SessionStopInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .session_stop, input, target);
+    }
+
+    pub fn captureSessionArchive(self: Requests, input: SessionArchiveInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .session_archive, input, target);
+    }
+
+    pub fn captureSessionPin(self: Requests, input: SessionPinInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .session_pin, input, target);
+    }
+
+    pub fn captureSessionRetry(self: Requests, input: SessionRetryInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .session_retry, input, target);
+    }
+
+    pub fn captureModelInterruption(self: Requests, input: ModelInterruptionInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .model_interruption, input, target);
+    }
+
+    pub fn capturePermissionDecision(self: Requests, input: PermissionDecisionInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .permission_decision, input, target);
+    }
+
+    pub fn captureActionBackground(self: Requests, input: ActionBackgroundInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .action_background, input, target);
+    }
+
+    pub fn captureActionStop(self: Requests, input: ActionStopInput, target: CaptureTarget) !CapturedRecord {
+        return captureExisting(self, .action_stop, input, target);
+    }
+
     pub fn failRead(self: Requests, failure: protocol_reply.ReadFailure) error{ CanonicalStoreFailure, HostInvocationFailed } {
         if (self.read_failure) |slot| if (slot.* == null) {
             slot.* = failure;
@@ -1894,50 +1926,23 @@ pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
 }
 
 pub fn captureSessionStop(io: std.Io, input: SessionStopInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    return writeSessionStopCapture(io, &paths, input, location);
+    return (Requests{ .io = io }).captureSessionStop(input, target);
 }
 
 pub fn captureSessionArchive(io: std.Io, input: SessionArchiveInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    return runCapture(io, &paths, &location, input.session, .session_archive, null, Capture.writeRequest, .{ protocol.session_archive_request.all, .{ paths.store_identity.slice(), location.key, input.session, input.archived } });
+    return (Requests{ .io = io }).captureSessionArchive(input, target);
 }
 
 pub fn captureSessionPin(io: std.Io, input: SessionPinInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    return runCapture(io, &paths, &location, input.session, .session_pin, null, Capture.writeRequest, .{ protocol.session_pin_request.all, .{ paths.store_identity.slice(), location.key, input.session, input.pinned } });
+    return (Requests{ .io = io }).captureSessionPin(input, target);
 }
 
 pub fn captureSessionRetry(io: std.Io, input: SessionRetryInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    if (input.retry_offer == 0) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .session_retry, null, Capture.writeRequest, .{ protocol.session_retry_request, .{ paths.store_identity.slice(), location.key, input.session, input.retry_offer } });
+    return (Requests{ .io = io }).captureSessionRetry(input, target);
 }
 
 pub fn captureModelInterruption(io: std.Io, input: ModelInterruptionInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    if (input.turn_id == 0 or input.operation_id == 0) return error.InvalidTarget;
-    return writeModelInterruptionCapture(io, &paths, input, location);
+    return (Requests{ .io = io }).captureModelInterruption(input, target);
 }
 
 pub fn observeCommand(
@@ -2591,9 +2596,31 @@ pub fn captureConfigure(io: std.Io, input: ConfigureInput, target: CaptureTarget
 fn stepCapture(requests: Requests, input: anytype, target: CaptureTarget, comptime write: anytype) Stepped(CaptureError, CapturedRecord) {
     const paths = requests.pathsFor(input.store) catch |err| return .fail(.store, err);
     var input_failure: ?Step = null;
-    var record = write(requests.io, &paths, input, target, &input_failure) catch |err| return .fail(input_failure orelse .capture, err);
-    record.paths = paths;
+    const record = write(requests.io, &paths, input, target, &input_failure) catch |err| return .fail(input_failure orelse .capture, err);
     return .{ .done = record };
+}
+
+fn captureExisting(requests: Requests, comptime kind: protocol.CommandKind, input: anytype, target: CaptureTarget) !CapturedRecord {
+    const io = requests.io;
+    const paths = try requests.pathsFor(input.store);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var key_buffer: [36]u8 = undefined;
+    const location = try target.resolve(io, &path_buffer, &key_buffer);
+    try protocol_reply.validateIdentityInputs(location.key, input.session);
+    const store = paths.store_identity.slice();
+    return switch (kind) {
+        .session_stop => writeSessionStopCapture(io, &paths, input, location),
+        .session_archive => runCapture(io, &paths, &location, input.session, kind, null, Capture.writeRequest, .{ protocol.session_archive_request.all, .{ store, location.key, input.session, input.archived } }),
+        .session_pin => runCapture(io, &paths, &location, input.session, kind, null, Capture.writeRequest, .{ protocol.session_pin_request.all, .{ store, location.key, input.session, input.pinned } }),
+        .session_retry => if (input.retry_offer == 0) error.InvalidTarget else runCapture(io, &paths, &location, input.session, kind, null, Capture.writeRequest, .{ protocol.session_retry_request, .{ store, location.key, input.session, input.retry_offer } }),
+        .model_interruption => if (input.turn_id == 0 or input.operation_id == 0) error.InvalidTarget else writeModelInterruptionCapture(io, &paths, input, location),
+        .permission_decision => if (input.action_id == 0) error.InvalidTarget else runCapture(io, &paths, &location, input.session, kind, null, Capture.writePermissionDecision, .{ store, location.key, input }),
+        .action_background, .action_stop => if (input.action_id == 0 or input.action_id > std.math.maxInt(i64)) error.InvalidTarget else runCapture(io, &paths, &location, input.session, kind, null, Capture.writeRequest, .{
+            if (kind == .action_stop) protocol.action_stop_request else protocol.action_background_request,
+            .{ store, location.key, input.session, input.action_id },
+        }),
+        .message, .configure => comptime unreachable,
+    };
 }
 
 fn writeConfigureCapture(io: std.Io, paths: *const platform.Paths, input: ConfigureInput, target: CaptureTarget, input_failure: *?Step) !CapturedRecord {
@@ -2705,33 +2732,15 @@ fn writeModelInterruptionCapture(
 }
 
 pub fn capturePermissionDecision(io: std.Io, input: PermissionDecisionInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    if (input.action_id == 0) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .permission_decision, null, Capture.writePermissionDecision, .{ paths.store_identity.slice(), location.key, input });
+    return (Requests{ .io = io }).capturePermissionDecision(input, target);
 }
 
 pub fn captureActionBackground(io: std.Io, input: ActionBackgroundInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    if (input.action_id == 0 or input.action_id > std.math.maxInt(i64)) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .action_background, null, Capture.writeRequest, .{ protocol.action_background_request, .{ paths.store_identity.slice(), location.key, input.session, input.action_id } });
+    return (Requests{ .io = io }).captureActionBackground(input, target);
 }
 
 pub fn captureActionStop(io: std.Io, input: ActionStopInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    if (input.action_id == 0 or input.action_id > std.math.maxInt(i64)) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .action_stop, null, Capture.writeRequest, .{ protocol.action_stop_request, .{ paths.store_identity.slice(), location.key, input.session, input.action_id } });
+    return (Requests{ .io = io }).captureActionStop(input, target);
 }
 
 fn finishCapture(io: std.Io, capture: *Capture, location: *const CaptureTarget.Location, routing: CaptureRouting, store: []const u8, session: []const u8, kind: protocol.CommandKind) !CapturedRecord {
@@ -4566,18 +4575,7 @@ test "client capture rejects noncanonical Session references before publication"
     const target: CaptureTarget = .{ .explicit = .{ .record = path, .key = "key\x00雪" } };
     for ([_][]const u8{ "", "short", "1234567", "K7m2qx", "k7m2qi", "k7m2ql", "k7m2qo", "k7m2qu", "k7\x00qx", "雪雪", "old/name", "01234567-89ab-4cde-8012-3456789abcde" }) |session| {
         inline for (comptime std.meta.tags(protocol.CommandKind)) |kind| {
-            const result: anyerror!CapturedRecord = switch (kind) {
-                .configure => captureConfigure(io, .{ .store = root, .session = .{ .named = session } }, target).get(),
-                .message => captureMessage(io, .{ .store = root, .session = session, .text_path = "", .text = "input\x00雪" }, target).get(),
-                .session_stop => captureSessionStop(io, .{ .store = root, .session = session }, target),
-                .session_archive => captureSessionArchive(io, .{ .store = root, .session = session }, target),
-                .session_pin => captureSessionPin(io, .{ .store = root, .session = session, .pinned = true }, target),
-                .session_retry => captureSessionRetry(io, .{ .store = root, .session = session, .retry_offer = 19 }, target),
-                .model_interruption => captureModelInterruption(io, .{ .store = root, .session = session, .turn_id = 1, .operation_id = 1 }, target),
-                .permission_decision => capturePermissionDecision(io, .{ .store = root, .session = session, .action_id = 1 }, target),
-                .action_background => captureActionBackground(io, .{ .store = root, .session = session, .action_id = 1 }, target),
-                .action_stop => captureActionStop(io, .{ .store = root, .session = session, .action_id = 1 }, target),
-            };
+            const result = captureTestCommand(.{ .io = io }, kind, root, session, target);
             if (result) |record| {
                 var unexpected = record;
                 unexpected.close(io);
@@ -4586,6 +4584,51 @@ test "client capture rejects noncanonical Session references before publication"
             } else |err| try std.testing.expectEqual(error.InvalidSession, err);
             try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "invalid-record", .{}));
         }
+    }
+}
+
+fn captureTestCommand(requests: Requests, kind: protocol.CommandKind, store: []const u8, session: []const u8, target: CaptureTarget) !CapturedRecord {
+    return switch (kind) {
+        .configure => requests.captureConfigure(.{ .store = store, .session = .{ .named = session } }, target).get(),
+        .message => requests.captureMessage(.{ .store = store, .session = session, .text_path = "", .text = "input\x00雪" }, target).get(),
+        .session_stop => requests.captureSessionStop(.{ .store = store, .session = session }, target),
+        .session_archive => requests.captureSessionArchive(.{ .store = store, .session = session }, target),
+        .session_pin => requests.captureSessionPin(.{ .store = store, .session = session, .pinned = true }, target),
+        .session_retry => requests.captureSessionRetry(.{ .store = store, .session = session, .retry_offer = 19 }, target),
+        .model_interruption => requests.captureModelInterruption(.{ .store = store, .session = session, .turn_id = 1, .operation_id = 1 }, target),
+        .permission_decision => requests.capturePermissionDecision(.{ .store = store, .session = session, .action_id = 1 }, target),
+        .action_background => requests.captureActionBackground(.{ .store = store, .session = session, .action_id = 1 }, target),
+        .action_stop => requests.captureActionStop(.{ .store = store, .session = session, .action_id = 1 }, target),
+    };
+}
+
+test "Host recovery pins every command capture through Store and interface drift" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const store = tmp.root[0..tmp.root_len];
+    const proved = try resolveClientPaths(io, store);
+    var moved_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const moved = try std.fmt.bufPrint(&moved_buffer, "{s}/moved", .{store});
+    var door_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const door = try std.fmt.bufPrint(&door_buffer, "{s}/door", .{store});
+    try tmp.dir.createDir(io, "moved", .fromMode(0o700));
+    try tmp.dir.createDir(io, "door", .fromMode(0o700));
+    var document_buffer: [std.Io.Dir.max_path_bytes * 2]u8 = undefined;
+    var document = std.Io.Writer.fixed(&document_buffer);
+    try std.json.Stringify.value(.{ .store = .{ .sqlite = .{ .dir = moved } }, .interface = .{ .dir = door } }, .{}, &document);
+    try tmp.dir.writeFile(io, .{ .sub_path = "host.json", .data = document.buffered(), .flags = .{ .permissions = .fromMode(0o600) } });
+    const changed = try resolveClientPaths(io, store);
+    try std.testing.expectEqualStrings(moved, changed.store_identity.slice());
+    try std.testing.expect(!std.mem.eql(u8, proved.socket.slice(), changed.socket.slice()));
+    const requests: Requests = .{ .io = io, .placement = &proved };
+    for (std.meta.tags(protocol.CommandKind)) |kind| {
+        var captured = try captureTestCommand(requests, kind, store, "k7m2qx", .{ .generated = store });
+        defer captured.close(io);
+        try std.testing.expectEqual(kind, captured.identity().kind);
+        try std.testing.expectEqualStrings(proved.store_identity.slice(), captured.identity().store.slice());
+        try std.testing.expectEqualStrings(proved.socket.slice(), (try captured.resolvePaths(io)).socket.slice());
+        try std.testing.expectError(error.RequestBindingMismatch, captureTestCommand(requests, kind, moved, "k7m2qx", .{ .generated = store }));
     }
 }
 

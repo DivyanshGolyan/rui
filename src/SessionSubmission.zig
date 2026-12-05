@@ -551,17 +551,18 @@ fn closeCapture(self: *Self, io: std.Io) void {
 
 fn submit(raw: *anyopaque, task: *Task) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    try task.requests().check();
+    const requests = task.requests();
+    try requests.check();
     self.publication = original_state.capturing(self.publication);
     const intent = &self.intent.?;
     self.captured = switch (intent.*) {
-        .message, .message_then_deny => try self.captureDraft(task.requests(), intent.ticket().?, null),
-        .first_message => |*first| try self.captureDraft(task.requests(), first.ticket, first.creation.configuration(self.store)),
-        .session_retry => |offer| try client.captureSessionRetry(task.io, .{ .store = self.store, .session = self.sessionReference(), .retry_offer = offer }, self.target),
-        .decision => |decision| try client.capturePermissionDecision(task.io, .{ .store = self.store, .session = self.sessionReference(), .action_id = decision.action, .decision = decision.decision }, self.target),
+        .message, .message_then_deny => try self.captureDraft(requests, intent.ticket().?, null),
+        .first_message => |*first| try self.captureDraft(requests, first.ticket, first.creation.configuration(self.store)),
+        .session_retry => |offer| try requests.captureSessionRetry(.{ .store = self.store, .session = self.sessionReference(), .retry_offer = offer }, self.target),
+        .decision => |decision| try requests.capturePermissionDecision(.{ .store = self.store, .session = self.sessionReference(), .action_id = decision.action, .decision = decision.decision }, self.target),
     };
     self.markPublished();
-    self.reply = try task.requests().sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();
+    self.reply = try requests.sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();
 }
 
 pub fn markPublished(self: *Self) void {

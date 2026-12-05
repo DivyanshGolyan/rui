@@ -3283,7 +3283,7 @@ fn decodeInteractive(input: []u8, tokens: [][]const u8, split: bool) !usize {
 
 pub fn sessionRequests(init: std.process.Init, read: client.ReadContext, store: []const u8, session_ref: []const u8, out: *std.Io.Writer, picks: *session_reads.SavedRequests) anyerror!void {
     const requester = read.requests();
-    const canonical = try client.resolveClientPaths(init.io, store);
+    const canonical = try requester.pathsFor(store);
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory = try requestDirectory(init, &path);
     try out.writeAll("Rui: Local recovery handles (not Host work status):\n");
@@ -3305,7 +3305,7 @@ pub fn sessionRequests(init: std.process.Init, read: client.ReadContext, store: 
         if (!saved.store.eql(canonical.store_identity.slice())) continue;
         if ((saved.kind == .configure or saved.kind == .message) and saved.session.len == 0) {
             var reply: client.ObservationBuffer = .{};
-            const observed = try checkedObservation(init.io, requester.observeCommand(store, saved.key.slice(), null, &reply) catch |err| return readTransportFailure(init.io, store, err), saved.key.slice());
+            const observed = try checkedObservation(init.io, requester.observeCommandAt(&canonical, saved.key.slice(), null, &reply, null, null) catch |err| return readTransportFailureAt(init.io, &canonical, err), saved.key.slice());
             if (observed.status != .accepted or saved.kind != observed.kind.? or !observed.target.?.eql(session_ref)) continue;
         } else if (!saved.session.eql(session_ref)) continue;
         try out.writeAll("  ");
@@ -3320,7 +3320,7 @@ pub fn sessionRequests(init: std.process.Init, read: client.ReadContext, store: 
     }
 }
 
-test "local recovery enumeration observes cancellation before skipping invalid records" {
+test "Host recovery enumerates the confirmed Store local requests after placement drift" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3341,15 +3341,34 @@ test "local recovery enumeration observes cancellation before skipping invalid r
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &environment, .preopens = .empty };
     var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const store = try std.fmt.bufPrint(&store_buffer, "{s}/store", .{home});
+    const proved = try client.resolveClientPaths(io, store);
+    const standalone: client.Requests = .{ .io = io };
+    var record_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const target: client.CaptureTarget = .{ .generated = try requestDirectory(init, &record_path) };
+    const reference = "k7m2qx";
+    var original = try standalone.captureMessage(.{ .store = store, .session = reference, .text_path = "", .text = "original" }, target).get();
+    defer original.close(io);
+    try tmp.dir.createDir(io, "other", .fromMode(0o700));
+    var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buffer, "{s}/other", .{home});
+    var placement: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var document = std.Io.Writer.fixed(&placement);
+    try std.json.Stringify.value(.{ .store = .{ .sqlite = .{ .dir = other } } }, .{}, &document);
+    try store_directory.writeFile(io, .{ .sub_path = "host.json", .data = document.buffered(), .flags = .{ .permissions = .fromMode(0o600) } });
+    var moved = try standalone.captureMessage(.{ .store = store, .session = reference, .text_path = "", .text = "moved" }, target).get();
+    defer moved.close(io);
+    try std.testing.expect(!original.identity().store.eql(moved.identity().store.slice()));
     var token: client.Cancellation = .{};
     var origin: client.FailureOrigin = .local;
-    const requester: client.ReadContext = .{ .io = io, .cancellation = &token, .origin = &origin };
+    const read: client.ReadContext = .{ .io = io, .cancellation = &token, .origin = &origin, .placement = &proved };
     var buffer: [1024]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var picks: session_reads.SavedRequests = .{};
-    try sessionRequests(init, requester, store, "original/session", &out, &picks);
+    try sessionRequests(init, read, store, reference, &out, &picks);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), original.identity().key.slice()) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), moved.identity().key.slice()) == null);
     token.requestStop();
-    try std.testing.expectError(error.Cancelled, sessionRequests(init, requester, store, "original/session", &out, &picks));
+    try std.testing.expectError(error.Cancelled, sessionRequests(init, read, store, reference, &out, &picks));
 }
 
 fn stopSession(init: std.process.Init, parsed: *const cli_args.Parsed) !void {

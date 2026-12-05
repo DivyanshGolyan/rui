@@ -24,7 +24,7 @@ def main():
         sign_in = home / "sign-in.json"
         sign_in.write_text("{}")
         sign_in.chmod(0o600)
-        document = {"providers": {}, "connections": [connection("alpha")],
+        document = {"providers": {}, "connections": [connection("alpha")], "retiredConnections": ["historic"],
                     "store": {"sqlite": {"dir": str(data)}}, "interface": {"dir": str(interface)}}
         proven = json.dumps(document).encode()
         malformed = b'{"store":'
@@ -101,6 +101,7 @@ def main():
             reset = json.loads(settings.read_bytes())
             assert reset["store"] == document["store"] and reset["interface"] == document["interface"]
             assert "connections" not in reset
+            assert set(reset["retiredConnections"]) == {"historic", "alpha"}
             assert sign_in.read_text() == "{}"
             assert call("host", "status")["instance"] == ready["instance"]
             assert call("session", "inspect", "--session", prior)["session"]["model"] == "history-model"

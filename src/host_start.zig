@@ -3089,8 +3089,9 @@ const RecoveryEdit = struct {
 
     fn minimalDocument(ctx: *const @This(), sparse: []const u8) ![]const u8 {
         var failure: start_report.Failure = undefined;
-        const proved = try parse(ctx.gpa, sparse, &failure);
+        var proved = try parse(ctx.gpa, sparse, &failure);
         if (proved != .object) return error.SettingsInvalid;
+        try replaceConnectionList(ctx.gpa, &proved, null);
         var result: std.json.Value = .{ .object = .{} };
         for ([_][]const u8{ "store", "retiredConnections" }) |field| {
             if (proved.object.get(field)) |value| try result.object.put(ctx.gpa, field, value);
@@ -3909,6 +3910,17 @@ test "Host recovery saves proved placement and confirms one private backup acros
         .store = .{ .sqlite = .{ .dir = moved } },
         .interface = .{ .dir = interface },
         .providers = std.json.Value{ .object = .{} },
+        .connections = .{.{
+            .name = "current-route",
+            .label = "Current route",
+            .base_url = "http://127.0.0.1:1/v1",
+            .credential = .{ .kind = "none" },
+            .headers = [0]std.json.Value{},
+            .refusals = [0]std.json.Value{},
+            .formats = .{.{ .family = "responses", .dialect = "openai-responses/2", .web_search = false }},
+            .assign = [0]std.json.Value{},
+            .models = .{ .list = "openai" },
+        }},
         .retiredConnections = .{"former-route"},
     }, .{ .whitespace = .indent_2 });
     var settings = try gpa.create(hs.Settings);
@@ -3979,7 +3991,12 @@ test "Host recovery saves proved placement and confirms one private backup acros
     try std.testing.expectEqual(null, lookup(minimal, "providers"));
     try std.testing.expectEqualStrings(moved, lookup(minimal, "store.sqlite.dir").?.string);
     try std.testing.expectEqualStrings(interface, lookup(minimal, "interface.dir").?.string);
-    try std.testing.expectEqualStrings("former-route", lookup(minimal, "retiredConnections").?.array.items[0].string);
+    try std.testing.expectEqual(null, lookup(minimal, "connections"));
+    const add: ConnectionChange = .{ .add = .{ .label = "Replacement", .base_url = "http://127.0.0.1:2/v1", .credential = .keyless } };
+    for ([_][]const u8{ "former-route", "current-route" }) |name_| {
+        const outcome = try editSavedConnection(init, directory, served_connection.Name.parse(name_).?, add, &failure);
+        try std.testing.expectEqual(.reserved, std.meta.activeTag(outcome));
+    }
     try std.testing.expectEqualStrings(broken, (try credentials.readPrivate(backup, &buffer)).?);
     try std.testing.expectEqual(@as(u16, 0o600), (try std.Io.Dir.cwd().statFile(io, backup, .{})).permissions.toMode() & 0o777);
     try std.testing.expectEqualStrings("sign-in sentinel", (try credentials.readPrivate(sign_in, &buffer)).?);
