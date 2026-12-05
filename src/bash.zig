@@ -471,6 +471,22 @@ pub const Execution = struct {
         fault: ?anyerror,
     };
 
+    /// While its leader has not been seen to exit and its deadline lies ahead, a running command
+    /// changes only when one of these pipes turns readable or a child exits, so servicing it
+    /// before then reads nothing. Null when it must be serviced now.
+    pub fn quietPipes(self: *const Execution, now: std.Io.Clock.Timestamp) ?[2]?std.posix.fd_t {
+        const seen = self.lifecycle.view();
+        if (seen.phase != .running or !std.meta.eql(self.faults, Faults{})) return null;
+        if (deadline.reached(now, seen.deadline.?)) return null;
+        var descriptors: [2]?std.posix.fd_t = .{ null, null };
+        for (std.enums.values(BashLifecycle.Stream), 0..) |stream, index| {
+            if (seen.pipes.get(stream) == .closed) continue;
+            if (seen.pipes.get(stream) != .reading) return null;
+            descriptors[index] = self.pipes.get(stream).?.handle;
+        }
+        return descriptors;
+    }
+
     pub fn service(self: *Execution, scratch: Scratch, window: []u8) ServiceResult {
         return self.serviceWithTime(scratch, window, .{ .live = scratch.io }, .live);
     }
