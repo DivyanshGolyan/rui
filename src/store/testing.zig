@@ -686,9 +686,8 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
 
 pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.engine == .mysql) {
-        try mysql_testing.rawExec(storage, "SET foreign_key_checks=0");
-        defer mysql_testing.rawExec(storage, "SET foreign_key_checks=1") catch @panic("foreign keys stayed off");
-        return exec(storage, sql, args);
+        _ = fixtureText(sql);
+        return mysql_testing.execWithoutForeignKeys(storage, sql, args);
     }
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");
