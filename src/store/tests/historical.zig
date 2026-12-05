@@ -1194,3 +1194,56 @@ test "a tool whose description and schema a database team deleted is offered wit
         }
     }.run);
 }
+
+test "a Turn runs without a tool call's id, arguments and result a database team deleted" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "gone-call-config", "bypass");
+            try submitTestMessage(&storage, &tmp, "gone-call-input", "gone-call-input", session.slice(), "run");
+            const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+            defer std.testing.allocator.free(encoded);
+            try settleCallsForTesting(&storage, &tmp, source, "gone-call", &.{.{
+                .item_id = "gone-call-item",
+                .name = "bash",
+                .encoded_call_id = "gone-call-id",
+                .decoded_call_id = "gone-call-id",
+                .encoded_arguments = encoded[1 .. encoded.len - 1],
+                .decoded_arguments = arguments,
+            }});
+            const effect = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
+            _ = try storage.settleActionAttempt(effect, .succeeded, "the tool's output", .{});
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const call_id = try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
+            const call_arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
+            const output = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE parent_operation_id=?1", .{source.operation_id});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (?1,?2,?3)", .{ call_id, call_arguments, output });
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            try std.testing.expect(try view.validateOutputsStep());
+            _ = try view.coverage();
+            var cursor: TestingHistoryCursor = .{};
+            var rendered: [128]u8 = undefined;
+            try std.testing.expectEqualStrings("run", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            try std.testing.expectEqualStrings("function_call{\"id\":\"gone-call-item\"}|bash||{}", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            const results = (try cursor.next(&view)).?;
+            try std.testing.expectEqual(.tool_results, results.kind);
+            const result = (try view.nextToolResult()).?;
+            var out = std.Io.Writer.fixed(&rendered);
+            try readTestingContent(&view, result.call_id, &out);
+            try readTestingContent(&view, result.output.?, &out);
+            try std.testing.expectEqualStrings("", out.buffered());
+            try std.testing.expect((try view.nextToolResult()) == null);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}

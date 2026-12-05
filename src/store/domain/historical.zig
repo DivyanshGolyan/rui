@@ -226,6 +226,8 @@ pub const RequestPage = struct {
         digest: [32]u8,
         next: u64 = 0,
         check: content_domain.DigestCheck = .{},
+        // A database team deleted the text, so each of its ranges reads as empty.
+        unavailable: bool = false,
     };
 
     pub const Coverage = struct {
@@ -364,8 +366,8 @@ pub const RequestPage = struct {
         out.name = row.name;
         out.owner = row.owner;
         // A tool whose description or schema a database team deleted is offered without it.
-        out.description = toolText(self, content_domain.Field.of(row, "description") catch return self.corrupt(), "") catch return self.corrupt();
-        out.input_schema = toolText(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), "{\"type\":\"object\"}") catch return self.corrupt();
+        out.description = fieldContent(self, content_domain.Field.of(row, "description") catch return self.corrupt(), false, "") catch return self.corrupt();
+        out.input_schema = fieldContent(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), false, "{\"type\":\"object\"}") catch return self.corrupt();
         return true;
     }
 
@@ -476,7 +478,9 @@ pub const RequestPage = struct {
             const neutral = self.output_parts.?.replay == .neutral;
             const part = nextPart(self) catch return self.corrupt();
             const value = part orelse return null;
-            if (neutral and (value.kind == .opaque_block or (if (value.text) |text| text.length == 0 else false))) continue;
+            // An opaque block carries only its bag, so one whose bag a database team deleted is left out.
+            if (value.kind == .opaque_block and value.bag == null) continue;
+            if (neutral and (if (value.text) |text| text.length == 0 else false)) continue;
             return value;
         }
     }
@@ -1561,10 +1565,6 @@ fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_positio
     return if (view.entries_end == 0) null else &view.entries[0];
 }
 
-fn pageContentSql(comptime table: []const u8, comptime name: []const u8) []const u8 {
-    return table ++ ".byte_length AS " ++ name ++ "_length," ++ table ++ ".digest AS " ++ name ++ "_digest," ++ table ++ ".private AS " ++ name ++ "_private," ++
-        pageBytesSql(table, name ++ "_bytes");
-}
 
 fn pageBytesSql(comptime table: []const u8, comptime name: []const u8) []const u8 {
     return "CASE WHEN " ++ table ++ ".byte_length BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{Page.inline_bytes}) ++ " THEN @payload(" ++ table ++ ") END AS " ++ name;
@@ -1576,17 +1576,14 @@ fn servedItemSql(comptime floor: []const u8, comptime base: []const u8) []const 
 
 const page_items = rsql.Read(.{
     .sql = "SELECT item.session_position,item.operation_id,item.item_ordinal,item.item_kind,item.phase,item.replay_omits_reasoning_text,item.part_count," ++
-        "item.extras_content_id," ++ pageContentSql("bag", "bag") ++ ",item.message_content_id," ++ pageContentSql("message", "message") ++ "," ++
-        "tool_call.name_content_id," ++ pageContentSql("name", "name") ++ ",tool_call.call_id_content_id," ++ pageContentSql("call_id", "call_id") ++ "," ++
-        "tool_call.arguments_content_id," ++ pageContentSql("arguments", "arguments") ++ " " ++
+        content_domain.Field.columns("bag", "item.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ "," ++ content_domain.Field.columns("message", "item.message_content_id") ++ "," ++ pageBytesSql("message", "message_bytes") ++ "," ++
+        content_domain.Field.columns("name", "tool_call.name_content_id") ++ "," ++ pageBytesSql("name", "name_bytes") ++ "," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
+        content_domain.Field.columns("arguments", "tool_call.arguments_content_id") ++ "," ++ pageBytesSql("arguments", "arguments_bytes") ++ " " ++
         "FROM model_operation current JOIN model_output_item item ON item.session_ref=current.session_ref " ++
         "LEFT JOIN model_operation owner ON owner.operation_id=item.operation_id " ++
         "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=item.operation_id AND tool_call.item_ordinal=item.item_ordinal " ++
-        "LEFT JOIN content bag ON bag.content_id=item.extras_content_id " ++
-        "LEFT JOIN content message ON message.content_id=item.message_content_id " ++
-        "LEFT JOIN content name ON name.content_id=tool_call.name_content_id " ++
-        "LEFT JOIN content call_id ON call_id.content_id=tool_call.call_id_content_id " ++
-        "LEFT JOIN content arguments ON arguments.content_id=tool_call.arguments_content_id " ++
+        content_domain.Field.join("bag", "item.extras_content_id") ++ content_domain.Field.join("message", "item.message_content_id") ++ content_domain.Field.join("name", "tool_call.name_content_id") ++
+        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
         "WHERE current.operation_id=?1 AND item.session_position>?2 AND item.session_position<current.admission_position AND " ++
         servedItemSql("?3", "?4") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{RequestPage.entry_batch}),
     .Args = struct { operation: u64, after: u64, floor: u64, base: u64 },
@@ -1598,30 +1595,35 @@ const page_items = rsql.Read(.{
         phase: u8,
         replay_omits_reasoning_text: bool,
         part_count: u64,
-        extras_content_id: rsql.Positive,
+        bag_ref: rsql.Positive,
         bag_length: ?u64,
         bag_digest: ?[32]u8,
         bag_private: ?bool,
+        bag_form: ?u8,
         bag_bytes: ?Page.Bytes,
-        message_content_id: ?rsql.Positive,
+        message_ref: ?rsql.Positive,
         message_length: ?u64,
         message_digest: ?[32]u8,
         message_private: ?bool,
+        message_form: ?u8,
         message_bytes: ?Page.Bytes,
-        name_content_id: ?rsql.Positive,
+        name_ref: ?rsql.Positive,
         name_length: ?u64,
         name_digest: ?[32]u8,
         name_private: ?bool,
+        name_form: ?u8,
         name_bytes: ?Page.Bytes,
-        call_id_content_id: ?rsql.Positive,
+        call_id_ref: ?rsql.Positive,
         call_id_length: ?u64,
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
+        call_id_form: ?u8,
         call_id_bytes: ?Page.Bytes,
-        arguments_content_id: ?rsql.Positive,
+        arguments_ref: ?rsql.Positive,
         arguments_length: ?u64,
         arguments_digest: ?[32]u8,
         arguments_private: ?bool,
+        arguments_form: ?u8,
         arguments_bytes: ?Page.Bytes,
     },
     .cardinality = .each,
@@ -1633,11 +1635,10 @@ const page_parts = rsql.Read(.{
         "LEFT JOIN model_operation owner ON owner.operation_id=item.operation_id " ++
         "WHERE current.operation_id=?1 AND item.session_position>=?2 AND item.session_position<current.admission_position AND " ++
         servedItemSql("?4", "?5") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{RequestPage.entry_batch}) ++ ") " ++
-        "SELECT batch.session_position,part.part_ordinal,part.part_array,part.part_kind,part.text_length,part.text_content_id," ++
-        pageContentSql("own", "own") ++ ",part.extras_content_id," ++ pageContentSql("bag", "bag") ++ " " ++
+        "SELECT batch.session_position,part.part_ordinal,part.part_array,part.part_kind,part.text_length," ++
+        content_domain.Field.columns("own", "part.text_content_id") ++ "," ++ pageBytesSql("own", "own_bytes") ++ "," ++ content_domain.Field.columns("bag", "part.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ " " ++
         "FROM batch JOIN model_output_part part ON part.operation_id=batch.operation_id AND part.item_ordinal=batch.item_ordinal " ++
-        "LEFT JOIN content own ON own.content_id=part.text_content_id " ++
-        "LEFT JOIN content bag ON bag.content_id=part.extras_content_id " ++
+        content_domain.Field.join("own", "part.text_content_id") ++ content_domain.Field.join("bag", "part.extras_content_id") ++
         "WHERE batch.session_position>?2 OR part.part_ordinal>=?3 ORDER BY batch.session_position,part.part_ordinal " ++
         std.fmt.comptimePrint("LIMIT {d}", .{Page.part_batch}),
     .Args = struct { operation: u64, first: u64, part: u64, floor: u64, base: u64 },
@@ -1647,15 +1648,17 @@ const page_parts = rsql.Read(.{
         part_array: u8,
         part_kind: u8,
         text_length: ?u64,
-        text_content_id: ?rsql.Positive,
+        own_ref: ?rsql.Positive,
         own_length: ?u64,
         own_digest: ?[32]u8,
         own_private: ?bool,
+        own_form: ?u8,
         own_bytes: ?Page.Bytes,
-        extras_content_id: rsql.Positive,
+        bag_ref: rsql.Positive,
         bag_length: ?u64,
         bag_digest: ?[32]u8,
         bag_private: ?bool,
+        bag_form: ?u8,
         bag_bytes: ?Page.Bytes,
     },
     .cardinality = .each,
@@ -1750,26 +1753,31 @@ const Page = struct {
         phase: u8,
         replay_omits_reasoning_text: bool,
         part_count: u64,
-        extras_content_id: rsql.Positive,
+        bag_ref: rsql.Positive,
         bag_length: ?u64,
         bag_digest: ?[32]u8,
         bag_private: ?bool,
-        message_content_id: ?rsql.Positive,
+        bag_form: ?u8,
+        message_ref: ?rsql.Positive,
         message_length: ?u64,
         message_digest: ?[32]u8,
         message_private: ?bool,
-        name_content_id: ?rsql.Positive,
+        message_form: ?u8,
+        name_ref: ?rsql.Positive,
         name_length: ?u64,
         name_digest: ?[32]u8,
         name_private: ?bool,
-        call_id_content_id: ?rsql.Positive,
+        name_form: ?u8,
+        call_id_ref: ?rsql.Positive,
         call_id_length: ?u64,
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
-        arguments_content_id: ?rsql.Positive,
+        call_id_form: ?u8,
+        arguments_ref: ?rsql.Positive,
         arguments_length: ?u64,
         arguments_digest: ?[32]u8,
         arguments_private: ?bool,
+        arguments_form: ?u8,
     };
 
     const Part = struct {
@@ -1778,14 +1786,16 @@ const Page = struct {
         part_array: u8,
         part_kind: u8,
         text_length: ?u64,
-        text_content_id: ?rsql.Positive,
+        own_ref: ?rsql.Positive,
         own_length: ?u64,
         own_digest: ?[32]u8,
         own_private: ?bool,
-        extras_content_id: rsql.Positive,
+        own_form: ?u8,
+        bag_ref: rsql.Positive,
         bag_length: ?u64,
         bag_digest: ?[32]u8,
         bag_private: ?bool,
+        bag_form: ?u8,
     };
 
     const Tool = struct {
@@ -1806,11 +1816,12 @@ const Page = struct {
 
     const Result = struct {
         call_ordinal: u64,
-        call_id_content_id: ?rsql.Positive,
+        call_id_ref: ?rsql.Positive,
         call_id_length: ?u64,
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
-        output_content_id: ?rsql.Positive,
+        call_id_form: ?u8,
+        output_ref: ?rsql.Positive,
         output_length: ?u64,
         output_digest: ?[32]u8,
         output_private: ?bool,
@@ -1827,8 +1838,7 @@ const Page = struct {
         }
         inline for (kept.field_names) |name| @field(out, name) = @field(row, name);
         inline for (columns.field_names, columns.field_types) |name, Field| if (Field == ?Bytes) {
-            const prefix = name[0 .. name.len - "_bytes".len];
-            const id = comptime if (std.mem.eql(u8, name, "bag_bytes")) "extras_content_id" else if (std.mem.eql(u8, name, "own_bytes")) "text_content_id" else if (@hasField(@TypeOf(row.*), prefix ++ "_ref")) prefix ++ "_ref" else prefix ++ "_content_id";
+            const id = name[0 .. name.len - "_bytes".len] ++ "_ref";
             page.keep(side, @field(row, id), &@field(row, name));
         };
     }
@@ -2180,7 +2190,8 @@ const GroupRead = struct {
             if (group.last_item) |last| if (item <= last) return error.CorruptStore;
             try reads_domain.certifyCall(row);
             if ((row.operation_id orelse return error.CorruptStore).get() != source or row.call_ordinal != row.ordinal) return error.CorruptStore;
-            if (!row.outcome_consistent or (row.result_private orelse return error.CorruptStore)) return error.CorruptStore;
+            // A result a database team deleted has no privacy to check.
+            if (!row.outcome_consistent or (row.result_private orelse false)) return error.CorruptStore;
             group.position = @max(group.position, (row.accepted_position orelse return error.CorruptStore).get());
             group.last_item = item;
             group.seen += 1;
@@ -2268,14 +2279,6 @@ fn readNextHistoricalToolGroup(a: *ReadAccess, view: *RequestPage, after_positio
     return .{ .position = group.position, .source_operation_id = group.source };
 }
 
-fn pageMetadata(length: ?u64, digest: ?[32]u8, private: ?bool) error{CorruptStore}!content_metadata.Row {
-    return .{
-        .byte_length = length orelse return error.CorruptStore,
-        .digest = digest orelse return error.CorruptStore,
-        .private = private orelse return error.CorruptStore,
-    };
-}
-
 fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOutput {
     const page = view.page orelse return error.CorruptStore;
     const row = for (page.items[0..page.items_end]) |*item| {
@@ -2284,22 +2287,26 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
     const kind = std.enums.fromInt(OutputItemKind, row.item_kind) orelse return error.CorruptStore;
     const phase = std.enums.fromInt(output_format.NeutralPhase, row.phase) orelse return error.CorruptStore;
     if (row.part_count != 0 and kind != .reasoning and kind != .message) return error.CorruptStore;
-    const has_call = row.name_content_id != null;
-    if (has_call != (kind == .function_call)) return error.CorruptStore;
-    if ((row.message_content_id != null) != (kind == .message)) return error.CorruptStore;
+    const name = try content_domain.Field.maybe(row, "name");
+    if ((name != null) != (kind == .function_call)) return error.CorruptStore;
+    const message = try content_domain.Field.maybe(row, "message");
+    if ((message != null) != (kind == .message)) return error.CorruptStore;
     var text: ?RequestPage.MessageText = null;
-    if (row.message_content_id) |id| {
-        const content = try viewContent(view, id.get(), &try pageMetadata(row.message_length, row.message_digest, row.message_private), false);
-        if (content.length == 0 and !std.mem.eql(u8, &content.digest, &content_string.digest(""))) return error.CorruptStore;
-        text = .{ .content_id = content.content_id, .length = content.length, .digest = content.digest };
-    }
-    var call: ?[3]HistoricalContent = null;
-    if (has_call) call = .{
-        try viewContent(view, row.name_content_id.?.get(), &try pageMetadata(row.name_length, row.name_digest, row.name_private), false),
-        try viewContent(view, (row.call_id_content_id orelse return error.CorruptStore).get(), &try pageMetadata(row.call_id_length, row.call_id_digest, row.call_id_private), false),
-        try viewContent(view, (row.arguments_content_id orelse return error.CorruptStore).get(), &try pageMetadata(row.arguments_length, row.arguments_digest, row.arguments_private), false),
+    if (message) |field| text = switch (field) {
+        .present => |found| whole: {
+            const content = try viewContent(view, found.content_id, &found.metadata, false);
+            if (content.length == 0 and !std.mem.eql(u8, &content.digest, &content_string.digest(""))) return error.CorruptStore;
+            break :whole .{ .content_id = content.content_id, .length = content.length, .digest = content.digest };
+        },
+        .unavailable => .{ .content_id = 0, .length = 0, .digest = content_string.digest(""), .unavailable = true },
     };
-    const bag = try viewBag(view, row.extras_content_id.get(), &try pageMetadata(row.bag_length, row.bag_digest, row.bag_private));
+    var call: ?[3]HistoricalContent = null;
+    if (name) |field| call = .{
+        try fieldContent(view, field, false, ""),
+        try fieldContent(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, ""),
+        try fieldContent(view, try content_domain.Field.maybe(row, "arguments") orelse return error.CorruptStore, false, "{}"),
+    };
+    const bag = try fieldBag(view, row);
     view.output_parts = .{ .position = position, .operation_id = row.operation_id.get(), .item_ordinal = row.item_ordinal, .kind = kind, .count = row.part_count, .text = text };
     return .{
         .kind = kind,
@@ -2364,7 +2371,7 @@ fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
         &page.parts[page.parts_next]
     else {
         if (cursor.next != cursor.count) return error.CorruptStore;
-        if (cursor.text) |text| if (text.next != text.length) return error.CorruptStore;
+        if (cursor.text) |text| if (!text.unavailable and text.next != text.length) return error.CorruptStore;
         view.output_parts = null;
         return null;
     };
@@ -2373,24 +2380,27 @@ fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
     const kind = std.enums.fromInt(output_format.PartKind, row.part_kind) orelse return error.CorruptStore;
     if (!partFits(cursor.kind, array, kind)) return error.CorruptStore;
     const text: ?HistoricalContent = switch (kind) {
-        .opaque_block => if (row.text_length != null or row.text_content_id != null) return error.CorruptStore else null,
+        .opaque_block => if (row.text_length != null or row.own_ref != null) return error.CorruptStore else null,
         .output_text, .refusal => ranged: {
             const length = row.text_length orelse return error.CorruptStore;
             const whole = &cursor.text.?;
-            if (row.text_content_id != null or length > whole.length - whole.next) return error.CorruptStore;
+            if (row.own_ref != null) return error.CorruptStore;
+            if (whole.unavailable) break :ranged unavailableContent(view, "");
+            if (length > whole.length - whole.next) return error.CorruptStore;
             defer whole.next += length;
             break :ranged .{ .view = view, .content_id = whole.content_id, .length = length, .digest = whole.digest, .text_start = whole.next };
         },
-        .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try viewContent(
+        .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try fieldContent(
             view,
-            (row.text_content_id orelse return error.CorruptStore).get(),
-            &try pageMetadata(row.own_length, row.own_digest, row.own_private),
+            try content_domain.Field.maybe(row, "own") orelse return error.CorruptStore,
             true,
+            "",
         ),
     };
     const neutral = cursor.replay == .neutral;
-    const bag = if (neutral) null else try viewBag(view, row.extras_content_id.get(), &try pageMetadata(row.bag_length, row.bag_digest, row.bag_private));
-    if (kind == .opaque_block and bag == null and !neutral) return error.CorruptStore;
+    const bag_field = try content_domain.Field.of(row, "bag");
+    const bag = if (neutral) null else try fieldBag(view, row);
+    if (kind == .opaque_block and bag == null and !neutral and bag_field == .present) return error.CorruptStore;
     if (array != cursor.array) {
         if (cursor.closed[@backingInt(array) - 1]) return error.CorruptStore;
         if (cursor.array != .none) cursor.closed[@backingInt(cursor.array) - 1] = true;
@@ -2413,8 +2423,12 @@ fn partFits(item: OutputItemKind, array: output_format.PartArray, kind: output_f
     };
 }
 
-fn viewBag(view: *RequestPage, content_id: u64, row: *const content_metadata.Row) !?HistoricalContent {
-    const bag = try viewContent(view, content_id, row, true);
+// A bag a database team deleted reads as none, like an empty one.
+fn fieldBag(view: *RequestPage, row: anytype) error{CorruptStore}!?HistoricalContent {
+    const bag = switch (try content_domain.Field.of(row, "bag")) {
+        .present => |found| try viewContent(view, found.content_id, &found.metadata, true),
+        .unavailable => return null,
+    };
     return if (bag.length == 0) null else bag;
 }
 
@@ -2436,29 +2450,29 @@ fn readHistoricalToolResultHeld(
     return entry.finish(Ordinary.none, nextGroupResult(&access, view));
 }
 
+const output_reference = rules.render(tool_fulfillment.content("tool_call", "action"));
+
 const group_results = rsql.Read(.{
-    .sql = "SELECT tool_call.call_ordinal,tool_call.call_id_content_id,call_id.byte_length AS call_id_length,call_id.digest AS call_id_digest," ++
-        "call_id.private AS call_id_private," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
-        "output.content_id AS output_content_id,output.byte_length AS output_length,output.digest AS output_digest," ++
-        "output.private AS output_private,output.form AS output_form," ++ pageBytesSql("output", "output_bytes") ++ " " ++
+    .sql = "SELECT tool_call.call_ordinal," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
+        content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ " " ++
         "FROM model_operation current " ++
         "CROSS JOIN model_operation source ON source.operation_id=?2 AND source.session_ref=current.session_ref " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=source.operation_id LEFT JOIN action_operation action " ++
         "ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-        "LEFT JOIN content call_id ON call_id.content_id=tool_call.call_id_content_id " ++
-        "LEFT JOIN content output ON output.content_id=" ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " " ++
+        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("output", output_reference) ++
         "WHERE current.operation_id=?1 AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
         "AND " ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ "<current.admission_position " ++
         "AND tool_call.call_ordinal>=?3 ORDER BY tool_call.call_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{Page.result_batch}),
     .Args = struct { operation: u64, source: u64, from: u64 },
     .Row = struct {
         call_ordinal: u64,
-        call_id_content_id: ?rsql.Positive,
+        call_id_ref: ?rsql.Positive,
         call_id_length: ?u64,
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
+        call_id_form: ?u8,
         call_id_bytes: ?Page.Bytes,
-        output_content_id: ?rsql.Positive,
+        output_ref: ?rsql.Positive,
         output_length: ?u64,
         output_digest: ?[32]u8,
         output_private: ?bool,
@@ -2486,14 +2500,17 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     const row = &page.results[page.results_next];
     if (row.call_ordinal != view.active_tool_group_count or view.active_tool_group_count >= view.active_tool_group_expected)
         return error.CorruptStore;
-    const call_id = try viewContent(view, (row.call_id_content_id orelse return error.CorruptStore).get(), &try pageMetadata(row.call_id_length, row.call_id_digest, row.call_id_private), false);
-    const output_id = (row.output_content_id orelse return error.CorruptStore).get();
-    var output_metadata = try pageMetadata(row.output_length, row.output_digest, row.output_private);
-    output_metadata.form = row.output_form orelse return error.CorruptStore;
-    if (output_metadata.private) return error.CorruptStore;
-    const value = try content_domain.Value.of(output_id, output_metadata.form, output_metadata.byte_length, output_metadata.digest);
-    const input: ?HistoricalInput = if (value.reference == .parts) .{ .view = view, .value = value } else null;
-    const output = if (input == null) try viewContent(view, output_id, &output_metadata, false) else null;
+    const call_id = try fieldContent(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, "");
+    var input: ?HistoricalInput = null;
+    var output: ?HistoricalContent = null;
+    switch (try content_domain.Field.maybe(row, "output") orelse return error.CorruptStore) {
+        .present => |found| {
+            if (found.metadata.private) return error.CorruptStore;
+            const value = try found.value();
+            if (value.reference == .parts) input = .{ .view = view, .value = value } else output = try viewContent(view, found.content_id, &found.metadata, false);
+        },
+        .unavailable => output = unavailableContent(view, ""),
+    }
     page.results_next += 1;
     view.active_tool_group_count += 1;
     return .{ .call_id = call_id, .output = output, .input = input };
@@ -2508,9 +2525,9 @@ fn unavailableContent(view: *RequestPage, comptime stand_in: []const u8) Histori
     }, .verified = true, .stand_in = stand_in };
 }
 
-fn toolText(view: *RequestPage, field: content_domain.Field, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
+fn fieldContent(view: *RequestPage, field: content_domain.Field, private: bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
     return switch (field) {
-        .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+        .present => |found| try viewContent(view, found.content_id, &found.metadata, private),
         .unavailable => unavailableContent(view, stand_in),
     };
 }
