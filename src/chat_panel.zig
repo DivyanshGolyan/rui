@@ -105,3 +105,50 @@ test "a read watches the page while the panel is open, a footer choice shows it,
     _ = panel.update(.{ .save = .{ .edit_done = .saved } });
     try std.testing.expect(panel.watched(false));
 }
+
+test "every panel event, from every save with the panel open or closed, owes, polls and steps the save as its rule says" {
+    const events = [_]Panel.Event{
+        .open,                                       .close,
+        .ask,                                        .served,
+        .command_started,                            .message_sent,
+        .stored,                                     .{ .save = .{ .started = .edit } },
+        .{ .save = .{ .edit_done = .saved } },       .{ .save = .{ .edit_done = .failed } },
+        .{ .save = .{ .edit_done = .unconfirmed } }, .{ .save = .receipt_observed },
+        .{ .save = .copy_failed },                   .{ .save = .{ .archive_answered = .requested } },
+    };
+    for ([_]bool{ false, true }) |open| for (std.enums.values(info_save.Effect)) |save| for ([_]bool{ false, true }) |owed| for (events) |event| {
+        errdefer std.debug.print("open={} save={s} owed={} event={s}\n", .{ open, @tagName(save), owed, @tagName(event) });
+        var panel: Panel = .{ .open = open, .save = save };
+        panel.status.owed = owed;
+        const waiting = info_save.awaitingCurrent(save);
+        const effect = panel.update(event);
+        const want_save: info_save.Effect = switch (event) {
+            .save => |step| info_save.step(save, step),
+            .served => info_save.step(save, .status_refreshed),
+            else => save,
+        };
+        const asks = switch (event) {
+            .open, .ask => true,
+            .save => |step| switch (step) {
+                .edit_done => info_save.awaitingCurrent(want_save),
+                .receipt_observed => true,
+                else => false,
+            },
+            else => false,
+        };
+        const want_owed = asks or switch (event) {
+            .served => false,
+            .command_started => owed and (open or waiting),
+            .message_sent => owed and waiting,
+            else => owed,
+        };
+        try std.testing.expectEqual(want_save, panel.save);
+        try std.testing.expectEqual(want_owed, panel.status.owed);
+        try std.testing.expectEqual(if (asks) Panel.Effect.poll_now else .none, effect);
+        try std.testing.expectEqual(switch (event) {
+            .open => true,
+            .close => false,
+            else => open,
+        }, panel.open);
+    };
+}
