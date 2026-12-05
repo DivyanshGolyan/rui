@@ -8,10 +8,12 @@ import re
 import select
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
 
+import os_semantics
 import terminal_process as terminal_process_module
 from terminal_process import answers_to
 
@@ -174,6 +176,22 @@ def dialog_content(row):
     return row[edges[0] + inset:edges[-1]].rstrip()
 
 
+def terminal_stall_evidence(master):
+    """Where the program in the terminal's foreground is waiting, for a frame that never came."""
+    try:
+        pid = os.tcgetpgrp(master)
+    except OSError as error:
+        return f"terminal stall: no foreground process ({error})"
+    if pid <= 0:
+        return "terminal stall: no foreground process"
+    try:
+        result = subprocess.run(os_semantics.thread_waits_command(pid), capture_output=True, text=True, timeout=30)
+        report = result.stdout + result.stderr
+    except (OSError, subprocess.SubprocessError) as error:
+        report = repr(error)
+    return f"terminal stall: foreground process {pid}\n{report[-20000:]}"
+
+
 def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     capture = terminal_capture(master)
     found = []
@@ -194,8 +212,11 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
         deadline = time.monotonic() + timeout
         while not found:
             remaining = deadline - time.monotonic()
-            assert remaining > 0 and select.select([master], [], [], remaining)[0], (
-                "keyed frame", keys, chat, capture.completed)
+            silent = remaining > 0 and not select.select([master], [], [], remaining)[0]
+            if silent:
+                print(terminal_stall_evidence(master), file=sys.stderr, flush=True)
+            if remaining <= 0 or silent:
+                raise AssertionError(("keyed frame", keys, chat, capture.completed))
             chunk = os.read(master, 65536)
             assert chunk, ("terminal closed before keyed frame", keys)
             capture.feed(chunk)
