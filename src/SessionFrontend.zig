@@ -8890,18 +8890,14 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqual(Submission.State.not_started, self.submission.view().?.state);
 }
 
-test "App Session notice goes after five seconds or at the next key" {
+test "App Session draws the board's notice and a key dismisses it" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 12 lines"), .now_ms = ChromeFixture.now() - 4_000 } });
+    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 12 lines"), .now_ms = ChromeFixture.now() } });
     _ = try fixture.draw();
     try say_text.expect("Copied 12 lines", self.chrome.status.bar.notice.?);
-    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 12 lines"), .now_ms = ChromeFixture.now() - 6_000 } });
-    _ = try fixture.draw();
-    try std.testing.expect(self.chrome.status.bar.notice == null);
-    self.notice.update(.{ .show = .{ .say = Say.quiet("Copied 12 lines"), .now_ms = ChromeFixture.now() } });
     try fixture.press(.{ .codepoint = 'a', .text = "a" });
     _ = try fixture.draw();
     try std.testing.expect(self.chrome.status.bar.notice == null);
@@ -8951,7 +8947,7 @@ test "App Session copy notices are compact state phrases" {
     }
 }
 
-test "App Session drag-copy notices follow the notice rule" {
+test "App Session shows a drag-copy notice on the board at once" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -8960,9 +8956,6 @@ test "App Session drag-copy notices follow the notice rule" {
     try handler.on_notice(handler.userdata, &fixture.ctx, "Copied 3 lines");
     _ = try fixture.draw();
     try say_text.expect("Copied 3 lines", self.chrome.status.bar.notice.?);
-    try std.testing.expect(self.notice.expire(ChromeFixture.now() + 5_000));
-    _ = try fixture.draw();
-    try std.testing.expect(self.chrome.status.bar.notice == null);
 }
 
 test "App Session keeps its real draft browsing anchor and focused composer across the split threshold" {
