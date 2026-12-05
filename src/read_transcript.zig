@@ -254,7 +254,7 @@ fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8,
             try out.writeAll(": ");
             try std.json.Stringify.value(utf8_validation.wholePrefix(line) orelse "", .{}, out);
         }
-    }
+    } else if (item.body() == .unavailable) try out.writeAll(" content unavailable");
     if (note) |description| try out.print(": {s}", .{description});
     try out.writeByte('\n');
 }
@@ -355,7 +355,7 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             if (offset > total) return error.InvalidOffset;
             text = try arena.dupe(u8, joined[@intCast(offset)..][0..@min(window_bytes, joined.len - @as(usize, @intCast(offset)))]);
         },
-        .none => {
+        .none, .unavailable => {
             if (offset != 0) return error.InvalidOffset;
             return outline(store, arena, session, item, out);
         },
@@ -847,6 +847,38 @@ test "read_transcript reads a hosted call with nothing to open as its outline, n
             var late: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer late.deinit();
             try std.testing.expectError(error.InvalidOffset, full(&database, arena, session.slice(), item, 1, &late.writer));
+        }
+    }.check);
+}
+
+test "read_transcript reads a Message a database team deleted as its outline, marked content unavailable" {
+    try storage.testing.forEachEngine(struct {
+        fn check(case: *storage.testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var database: storage.Store = undefined;
+            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+            defer database.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const session = try storage.testing.configureTestSession(&database, "gone-transcript");
+            try storage.testingSubmitMessage(&database, &tmp, "gone-transcript-input", "gone-transcript-input", session.slice(), "deleted words");
+            try storage.testing.withoutForeignKeys(&database, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission)", .{});
+            const page = try arena.create(protocol.ActivityFacts);
+            try database.activityPage(&.{ .session = session, .kinds = .initOne(.admission) }, page);
+            try std.testing.expectEqual(@as(usize, 1), page.count);
+            const item = &page.items[0];
+            try std.testing.expect(item.body() == .unavailable);
+            var outlined: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer outlined.deinit();
+            try outline(&database, arena, session.slice(), item, &outlined.writer);
+            try std.testing.expect(std.mem.endsWith(u8, outlined.written(), " content unavailable\n"));
+            var opened: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer opened.deinit();
+            try full(&database, arena, session.slice(), item, 0, &opened.writer);
+            try std.testing.expectEqualStrings(outlined.written(), opened.written());
+            try std.testing.expect(!database.isFenced());
         }
     }.check);
 }

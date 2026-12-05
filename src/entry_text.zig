@@ -38,7 +38,7 @@ fn leaf(comptime Owner: type, comptime name: []const u8, comptime T: type) Leaf 
             .body
         else
             bad(Owner, name, T),
-        .@"union" => if (Base == content_value.Value) .body else bad(Owner, name, T),
+        .@"union" => if (Base == content_value.Value or Base == content_value.Available) .body else bad(Owner, name, T),
         else => bad(Owner, name, T),
     };
 }
@@ -207,7 +207,7 @@ test "INS-14 a peer origin prints neither its Session nor its label" {
         .key = try .from("k1"),
         .turn = null,
         .state = .queued,
-        .content = .{ .text = .{ .length = 3, .digest = @splat(0) } },
+        .content = .{ .value = .{ .text = .{ .length = 3, .digest = @splat(0) } } },
         .admitted_at = 1_000_000_000,
         .origin = .{ .peer = peer },
     };
@@ -225,7 +225,7 @@ test "INS-14 a message row prints its admission facts and keeps the origin to th
         .key = try .from("k1"),
         .turn = null,
         .state = .applied,
-        .content = .{ .text = .{ .length = 3, .digest = @splat(0) } },
+        .content = .{ .value = .{ .text = .{ .length = 3, .digest = @splat(0) } } },
         .admitted_at = 1_000_000_000,
         .origin = .{ .action = 4 },
     };

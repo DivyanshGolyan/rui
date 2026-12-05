@@ -58,7 +58,7 @@ pub const ActivityPage = struct {
         if (bytes.len > activity_reply.max_page_bytes) return error.InvalidActivityPage;
         const Ref = JsonContentValue;
         const Fact = protocol.ActivityItem;
-        const Message = struct { admission: JsonString(20), key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), state: JsonEnum(@FieldType(Fact.Message, "state")), admitted_at: JsonString(20), origin: JsonOrigin, content: Ref };
+        const Message = struct { admission: JsonString(20), key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), state: JsonEnum(@FieldType(Fact.Message, "state")), admitted_at: JsonString(20), origin: JsonOrigin, content: JsonAvailableContent };
         const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]Ref, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?Ref, report: ?JsonFailureReport };
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
@@ -2143,6 +2143,16 @@ pub const JsonContentValue = struct {
     }
 };
 
+/// Decodes `protocol.AvailableContentJson`: message content a database team may have deleted (#2371).
+pub const JsonAvailableContent = struct {
+    value: content_value.Available,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        const wire = try mutation_answer.AvailableWire.jsonParse(allocator, source, options);
+        return .{ .value = try wire.available(protocol.max_sqlite_content_bytes) };
+    }
+};
+
 pub const ArchivedRowRead = struct {
     reference: JsonString(protocol.max_session_bytes),
     archive_seq: u64,
@@ -2767,7 +2777,7 @@ test "a turn_ended row's ending agrees with its saved code, content and report, 
 
 test "an activity row carries its time, and a Message's rows carry its admission time" {
     const content: content_value.Value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } };
-    const message: protocol.ActivityItem.Message = .{ .admission = 1, .key = .{}, .turn = null, .state = .queued, .content = content, .admitted_at = 1792925000 };
+    const message: protocol.ActivityItem.Message = .{ .admission = 1, .key = .{}, .turn = null, .state = .queued, .content = .{ .value = content }, .admitted_at = 1792925000 };
     for ([_]struct { value: protocol.ActivityItem.Value, at: u64, failure: ?anyerror = null }{
         .{ .value = .{ .admission = message }, .at = 1792925000 },
         .{ .value = .{ .admission = message }, .at = 1792925001, .failure = error.InvalidActivityPage },
@@ -2796,6 +2806,24 @@ test "an activity row carries its time, and a Message's rows carry its admission
     try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(bytes, .{}));
 }
 
+test "an activity Message's content travels as its value or as unavailable on every Message row kind" {
+    const reference: content_value.Reference = .{ .length = 3, .digest = protocol.contentDigest("abc") };
+    const contents = [_]content_value.Available{ .{ .value = .{ .text = reference } }, .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .message = 1 } } } }, .unavailable };
+    for (contents) |content| for ([_]protocol.ActivityItem.Kind{ .admission, .user }) |kind| {
+        const message: protocol.ActivityItem.Message = .{ .admission = 1, .key = .{}, .turn = 1, .state = .applied, .content = content, .admitted_at = 7 };
+        var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
+        facts.items[0] = .{ .position = 1, .at = 7, .value = if (kind == .user) .{ .user = message } else .{ .admission = message } };
+        try facts.work.workspace.set("/w");
+        var buffer: [activity_reply.max_page_bytes]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try activity_reply.writePage(&writer, &facts);
+        try std.testing.expectEqual(content == .unavailable, std.mem.indexOf(u8, writer.buffered(), "\"content\":{\"type\":\"unavailable\"}") != null);
+        const page = try ActivityPage.parse(writer.buffered(), .{});
+        try std.testing.expectEqualDeep(facts.items[0].value, page.facts.items[0].value);
+        try std.testing.expectEqual(content == .unavailable, page.facts.items[0].body() == .unavailable);
+    };
+}
+
 test "an activity Message's origin travels as one value and its row kind must admit it" {
     const content: content_value.Value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } };
     var peer: protocol.NamedPeer = .{ .session = .{} };
@@ -2803,7 +2831,7 @@ test "an activity Message's origin travels as one value and its row kind must ad
     try peer.label.set("Review");
     const origins = [_]protocol.Origin{ .person, .{ .peer = peer }, .{ .action = std.math.maxInt(i64) }, .server_event };
     for (origins) |origin| for ([_]protocol.ActivityItem.Kind{ .admission, .user, .received }) |kind| {
-        var message: protocol.ActivityItem.Message = .{ .admission = 1, .key = .{}, .turn = null, .state = .queued, .content = content, .admitted_at = 7, .origin = origin };
+        var message: protocol.ActivityItem.Message = .{ .admission = 1, .key = .{}, .turn = null, .state = .queued, .content = .{ .value = content }, .admitted_at = 7, .origin = origin };
         if (kind == .user) {
             message.state = .applied;
             message.turn = 1;
@@ -4811,8 +4839,50 @@ test "WIR-4 a content value reads back only as text or as parts with one owner" 
         "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ digest[0..63] ++ "F\"}",
         "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ digest[0..62] ++ "\"}",
         std.fmt.comptimePrint("{{\"type\":\"text\",\"bytes\":\"{d}\",\"sha256\":\"" ++ digest ++ "\"}}", .{protocol.max_sqlite_content_bytes + 1}),
+        "{\"type\":\"unavailable\"}",
     }) |wire| {
         if (std.json.parseFromSliceLeaky(JsonContentValue, arena.allocator(), wire, .{})) |_| {
+            std.debug.print("accepted {s}\n", .{wire});
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}
+
+test "WIR-4 available content reads back as a content value or as unavailable, and nothing between" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const identity: content_value.Reference = .{ .length = 7, .digest = @splat(0x5a) };
+    for ([_]content_value.Available{
+        .unavailable,
+        .{ .value = .{ .text = identity } },
+        .{ .value = .{ .text = .{ .length = protocol.max_sqlite_content_bytes, .digest = identity.digest } } },
+        .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 1 } } } },
+        .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .action = std.math.maxInt(i64) } } } },
+    }) |value| {
+        var buffer: [protocol.AvailableContentJson.max_json_bytes]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        try (protocol.AvailableContentJson{ .value = value }).writeJson(&out);
+        if (value == .unavailable) try std.testing.expectEqualStrings("{\"type\":\"unavailable\"}", out.buffered());
+        try std.testing.expectEqualDeep(value, (try std.json.parseFromSliceLeaky(JsonAvailableContent, arena.allocator(), out.buffered(), .{})).value);
+    }
+    const head = "\"bytes\":\"7\",\"sha256\":\"" ++ digest ++ "\"";
+    for ([_][]const u8{
+        "{}",
+        "{\"type\":null}",
+        "{\"type\":\"Unavailable\"}",
+        "{\"type\":\"unavailable\"," ++ head ++ "}",
+        "{\"type\":\"unavailable\",\"bytes\":\"7\"}",
+        "{\"type\":\"unavailable\",\"sha256\":\"" ++ digest ++ "\"}",
+        "{\"type\":\"unavailable\",\"owner\":{\"message\":\"1\"}}",
+        "{\"type\":\"unavailable\",\"type\":\"unavailable\"}",
+        "{\"type\":\"text\"}",
+        "{\"type\":\"text\",\"bytes\":\"7\"}",
+        "{\"type\":\"text\",\"bytes\":null,\"sha256\":\"" ++ digest ++ "\"}",
+        "{\"type\":\"parts\"," ++ head ++ "}",
+        "{\"type\":\"textual\"," ++ head ++ "}",
+    }) |wire| {
+        if (std.json.parseFromSliceLeaky(JsonAvailableContent, arena.allocator(), wire, .{})) |_| {
             std.debug.print("accepted {s}\n", .{wire});
             return error.TestUnexpectedResult;
         } else |_| {}

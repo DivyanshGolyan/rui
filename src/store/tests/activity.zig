@@ -69,6 +69,59 @@ test "activity fixed admission prefix survives later application and stop" {
     }.run);
 }
 
+test "a Message whose content a database team deleted reads as unavailable on its activity rows, and its neighbour as before" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "gone-activity");
+            try submitTestMessage(&storage, &tmp, "gone-activity-a", "gone-activity-a", session.slice(), "deleted words");
+            try submitTestMessage(&storage, &tmp, "gone-activity-b", "gone-activity-b", session.slice(), "kept words");
+            var admitted = (try storage.admitNextModelAttempt(.{})).?;
+            _ = try admitted.permit.consume();
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(session.slice());
+            const before = try store_core.activityPageForTesting(&storage, request);
+            const gone = before.items[0].value.admission.admission;
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission WHERE admission_id=?1)", .{gone});
+            const after = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(before.count, after.count);
+            var unavailable: usize = 0;
+            for (before.items[0..before.count], after.items[0..after.count]) |was, *now| {
+                try std.testing.expectEqual(was.position, now.position);
+                try std.testing.expectEqual(was.at, now.at);
+                switch (now.value) {
+                    .admission, .user => |message| if (message.admission == gone) {
+                        try std.testing.expect(message.content == .unavailable);
+                        try std.testing.expect(now.body() == .unavailable);
+                        var expected = was;
+                        switch (expected.value) {
+                            inline .admission, .user => |*value| value.content = .unavailable,
+                            else => unreachable,
+                        }
+                        try std.testing.expectEqualDeep(expected, now.*);
+                        unavailable += 1;
+                        continue;
+                    },
+                    else => {},
+                }
+                try std.testing.expectEqualDeep(was, now.*);
+            }
+            try std.testing.expectEqual(@as(usize, 2), unavailable);
+            var kept = false;
+            for (after.items[0..after.count]) |item| if (item.value == .admission and item.value.admission.admission != gone) {
+                try std.testing.expectEqual(protocol.contentDigest("kept words"), item.value.admission.content.value.text.digest);
+                kept = true;
+            };
+            try std.testing.expect(kept);
+        }
+    }.run);
+}
+
 test "a page's rows share their rounds, so a full page takes as many as one row" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -129,7 +182,7 @@ test "an activity page reports the queued Messages at its end, until applied or 
             const waiting = try store_core.activityPageForTesting(&storage, request);
             const first = waiting.items[0];
             const second = waiting.items[1];
-            try std.testing.expectEqual(@as(protocol.Queued, .{ .count = 2, .oldest_position = first.position, .newest_admission = second.value.admission.admission, .newest_position = second.position, .newest_content = second.value.admission.content }), waiting.aggregates.?.queued);
+            try std.testing.expectEqual(@as(protocol.Queued, .{ .count = 2, .oldest_position = first.position, .newest_admission = second.value.admission.admission, .newest_position = second.position, .newest_content = second.value.admission.content.value }), waiting.aggregates.?.queued);
             var admitted = (try storage.admitNextModelAttempt(.{})).?;
             _ = try admitted.permit.consume();
             try std.testing.expectEqual(@as(u64, 0), (try store_core.activityPageForTesting(&storage, request)).aggregates.?.queued.count);

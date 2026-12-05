@@ -460,9 +460,9 @@ pub fn publicEntryRead(comptime columns: []const u8, comptime also: []const u8, 
 }
 
 pub fn publicEntryColumns(comptime also: []const u8) []const u8 {
-    return "CASE WHEN " ++ also ++ "(c.content_id IS NOT NULL AND c.private=0 AND t.session_ref=e.session_ref AND " ++
-        "((e.entry_kind=1 AND m.session_ref=e.session_ref AND admitted.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
-        "(e.entry_kind=3 AND o.purpose=0 AND o.session_ref=e.session_ref AND o.turn_id=e.turn_id " ++
+    return "CASE WHEN " ++ also ++ "(t.session_ref=e.session_ref AND " ++
+        "((e.entry_kind=1 AND (c.content_id IS NULL OR c.private=0) AND m.session_ref=e.session_ref AND admitted.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
+        "(e.entry_kind=3 AND c.content_id IS NOT NULL AND c.private=0 AND o.purpose=0 AND o.session_ref=e.session_ref AND o.turn_id=e.turn_id " ++
         "AND item.item_kind=2 AND item.message_content_id=e.content_id AND item.session_ref=e.session_ref " ++
         "AND item.session_position=e.session_position AND item.attempt_ordinal=o.attempt_ordinal " ++
         "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ "))) THEN 1 ELSE 0 END AS consistent";
@@ -1024,7 +1024,7 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
             scratch.hit_count = 0;
             scratch.matcher.init(request.query.slice());
             switch (scratch.item.body()) {
-                .none => {},
+                .none, .unavailable => {},
                 .call => |call| {
                     try searchFields(a, scratch, &.{ fieldReference(call.name), fieldReference(call.arguments) }, &budget);
                     collectHits(scratch, null);
@@ -1597,7 +1597,7 @@ pub const ItemRead = struct {
     field: u8 = 0,
     state: union {
         first: struct { missing: missing_assistant_entry.Result, row: activity_item.Result },
-        message: struct { read: MessageRead, metadata: content_metadata.Row = undefined, label: LabelRead = undefined, entry: PublicContentRead },
+        message: struct { read: MessageRead, metadata: content_domain.content_field.Result = null, label: LabelRead = undefined, entry: PublicContentRead },
         content: struct { read: PublicContentRead, presentation: PresentationRead = undefined, answer: answer_entry.Result = null },
         call: struct { proposal: ProposalRead, resolved: call_details.Row = undefined, found: store_access.Found = undefined },
         hosted: HostedRead,
@@ -1625,12 +1625,11 @@ pub const ItemRead = struct {
                     message.read.queue(a, session, end);
                     if (kind == 2) message.entry.queue(a, session);
                 } else {
-                    a.read(content_metadata, .{ .content_id = message.read.content_id }, &message.metadata);
+                    a.read(content_domain.content_field, .{ .content_id = message.read.content_id }, &message.metadata);
                     if (message.read.message.origin == .peer) {
                         message.label = .{ .peer = &message.read.message.origin.peer };
                         message.label.queue(a);
                     }
-                    if (kind == 2) message.entry.queueMetadata(a);
                 }
             },
             3, 5, 16, 17, 18 => {
@@ -1702,16 +1701,19 @@ pub const ItemRead = struct {
                     if (kind == 2) try message.entry.found();
                     return;
                 }
-                message.read.message.content = try content_parts.publicValue(&message.metadata, .{ .message = message.read.message.admission });
+                const content = try content_parts.publicAvailable(.ofMetadata(message.read.content_id, message.metadata), .{ .message = message.read.message.admission });
+                message.read.message.content = content;
                 if (message.read.message.origin == .peer) try message.label.found();
                 item.at = message.read.message.admitted_at;
                 if (kind == 2) {
                     if (message.read.message.state != .applied) return error.CorruptStore;
-                    try message.entry.takeMetadata();
                     if (message.entry.content.id != message.read.content_id) return error.CorruptStore;
                     item.at = message.entry.content.at;
                 }
-                read.exposes(message.read.content_id, message.read.message.content);
+                switch (content) {
+                    .value => |value| read.exposes(message.read.content_id, value),
+                    .unavailable => {},
+                }
             },
             3, 5, 16, 17, 18 => {
                 const content = &read.state.content;

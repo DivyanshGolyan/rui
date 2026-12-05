@@ -109,6 +109,35 @@ pub const InputWire = struct {
     }
 };
 
+/// A ContentValue, or `{"type":"unavailable"}` for content a database team deleted (#2371).
+pub const AvailableWire = struct {
+    fields: Fields,
+
+    const Fields = struct {
+        type: JsonString(11),
+        bytes: OmittableJson(JsonString(20)) = .{},
+        sha256: OmittableJson(JsonString(64)) = .{},
+        owner: OmittableJson(JsonContentOwner) = .{},
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !AvailableWire {
+        var strict = options;
+        strict.duplicate_field_behavior = .@"error";
+        return .{ .fields = try std.json.innerParse(Fields, allocator, source, strict) };
+    }
+
+    pub fn available(self: AvailableWire, max_content_bytes: u64) error{InvalidCharacter}!content_value.Available {
+        const wire = self.fields;
+        if (wire.type.eql("unavailable")) {
+            if (wire.bytes.isPresent() or wire.sha256.isPresent() or wire.owner.isPresent()) return error.InvalidCharacter;
+            return .unavailable;
+        }
+        var value: InputWire = .{ .fields = .{ .type = .{}, .bytes = wire.bytes.value orelse return error.InvalidCharacter, .sha256 = wire.sha256.value orelse return error.InvalidCharacter, .owner = wire.owner } };
+        value.fields.type.value.set(wire.type.slice()) catch return error.InvalidCharacter;
+        return .{ .value = try value.contentValue(max_content_bytes) };
+    }
+};
+
 fn contentNumber(digits: JsonString(20), zero: bool) error{InvalidCharacter}!u64 {
     const value = decimalId(digits, zero) catch return error.InvalidCharacter;
     if (value > std.math.maxInt(i64)) return error.InvalidCharacter;

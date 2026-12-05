@@ -399,6 +399,14 @@ pub fn publicValue(row: *const content.content_metadata.Row, owner: ?content_val
     };
 }
 
+/// The public value of content a database team may have deleted, or that it is unavailable.
+pub fn publicAvailable(field: content.Field, owner: ?content_value.Owner) error{CorruptStore}!content_value.Available {
+    return switch (field) {
+        .present => |found| .{ .value = try publicValue(&found.metadata, owner) },
+        .unavailable => .unavailable,
+    };
+}
+
 test "INS-12 publicValue projects every form and owner without Store access" {
     const digest: [32]u8 = @splat(7);
     for ([_]bool{ false, true }) |private| for ([_]u8{ 0, 1, 2 }) |form| for ([_]?content_value.Owner{ null, .{ .message = 3 }, .{ .action = 4 } }) |owner| {

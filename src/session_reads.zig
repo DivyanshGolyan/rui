@@ -326,7 +326,11 @@ pub fn recall(raw: *anyopaque, task: *Task) !void {
         if (page.facts.count == 0) return;
         const row = page.facts.items[0];
         const at: Input.Recalled = .{ .position = row.position, .end = page.facts.end };
-        if (row.value.admission.content == .text) if (row.value.admission.content.text.length <= Input.capacity) if (try stageRecalled(requests, job, task.io, at, row.value.admission.content.text)) |found| {
+        const text: ?content_value.Reference = switch (row.value.admission.content) {
+            .value => |value| if (value == .text) value.text else null,
+            .unavailable => null,
+        };
+        if (text) |reference| if (reference.length <= Input.capacity) if (try stageRecalled(requests, job, task.io, at, reference)) |found| {
             job.result.recalled = found;
             return;
         };
@@ -1301,7 +1305,7 @@ const FakeHost = struct {
     }
 
     fn message(admission: u64) protocol.ActivityItem.Value {
-        return .{ .admission = .{ .admission = admission, .key = .{}, .turn = null, .state = .queued, .content = textValue(), .admitted_at = 1 } };
+        return .{ .admission = .{ .admission = admission, .key = .{}, .turn = null, .state = .queued, .content = .{ .value = textValue() }, .admitted_at = 1 } };
     }
 
     fn received(admission: u64, peer: protocol.NamedPeer) protocol.ActivityItem.Message {
@@ -1373,7 +1377,7 @@ const FakeHost = struct {
             aggregates.queued.count += 1;
             aggregates.queued.newest_admission = value.admission.admission;
             aggregates.queued.newest_position = at;
-            aggregates.queued.newest_content = value.admission.content;
+            aggregates.queued.newest_content = value.admission.content.value;
         }
         if (kinds.eql(.full)) facts.aggregates = aggregates;
         facts.work = .{ .work = if (self.work_state) |state| .{ .state = state, .turn = 1, .operation = 1 } else if (self.held) .{ .state = .{ .working = .{ .since = 1 } }, .turn = 1, .operation = 1 } else .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 };
@@ -1577,7 +1581,7 @@ test "SUI-49 Message placement preserves provenance across pages" {
                         texts[index] = try std.fmt.bufPrint(&words[index], "Message {d}", .{index + 1});
                         var value = FakeHost.message(index + 1).admission;
                         value.admitted_at = 1;
-                        value.content = .{ .text = .{ .length = texts[index].len, .digest = protocol.contentDigest(texts[index]) } };
+                        value.content = .{ .value = .{ .text = .{ .length = texts[index].len, .digest = protocol.contentDigest(texts[index]) } } };
                         tail[index] = .{ .value = .{ .admission = value } };
                         expected[index] = .{};
                     }
@@ -1887,8 +1891,8 @@ test "SUI-60 the queued strip reads a parts Message's first line through its own
     const parts = [_]content_value.Part{ value_reads.PartsHost.textPart(0, texts[0]), value_reads.PartsHost.imagePart(1, 2, 2, 70) };
     var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &texts, .served_owner = .{ .message = 1 } };
     var queued = FakeHost.message(1).admission;
-    queued.content = value_reads.PartsHost.value;
-    queued.content.parts.owner = .{ .message = queued.admission };
+    queued.content = .{ .value = value_reads.PartsHost.value };
+    queued.content.value.parts.owner = .{ .message = queued.admission };
     const tail = [_]FakeHost.Tail{.{ .value = .{ .admission = queued } }};
     var host: FakeHost = .{ .history = 20, .tail = &tail, .end = 21, .held = true, .parts = &parts_host };
     var job: Job = .{ .session = "k7m2qx", .opening = true, .line_read = .{ .revision = 1, .end = 21 } };
@@ -2142,10 +2146,11 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
     const content: content_value.Value = .{ .text = .{ .length = 3, .digest = @splat(0xab) } };
     const Kind = struct { value: protocol.ActivityItem.Value, line: []const u8, packed_: bool };
     const kinds = [_]Kind{
-        .{ .value = .{ .received = .{ .admission = 5, .key = .{}, .turn = 3, .state = .applied, .content = content, .admitted_at = std.math.maxInt(u64), .origin = .{ .peer = peer } } }, .line = "← Received message from 9f8e7d", .packed_ = true },
+        .{ .value = .{ .received = .{ .admission = 5, .key = .{}, .turn = 3, .state = .applied, .content = .{ .value = content }, .admitted_at = std.math.maxInt(u64), .origin = .{ .peer = peer } } }, .line = "← Received message from 9f8e7d", .packed_ = true },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = null }, .action = .{ .kind = .search } } }, .line = "✓ Search", .packed_ = true },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = find, .code = .failed, .sign = .failed, .publication_position = null }, .action = .{ .kind = .find_in_page } } }, .line = "× Find", .packed_ = false },
         .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 0, .completion = .completed } }, .line = "▪ Stopped", .packed_ = false },
+        .{ .value = .{ .user = .{ .admission = 6, .key = .{}, .turn = 3, .state = .applied, .content = .unavailable, .admitted_at = std.math.maxInt(u64) } }, .line = "content unavailable", .packed_ = false },
     };
     var documents: [kinds.len]Viewport.Sized(512, true) = undefined;
     var texts: [kinds.len]Text = undefined;
@@ -2557,7 +2562,7 @@ test "session_reads stopped collapsed Messages retain their exact ordered identi
         for (tail[0..count], 1..) |*row, position| {
             var message = FakeHost.message(position).admission;
             if (position == count) try message.key.set(&@as([36]u8, @splat('K')));
-            message.content = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } };
+            message.content = .{ .value = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } };
             row.* = .{ .value = .{ .admission = message }, .excluded_at = count + 1 };
         }
         tail[count] = .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = count, .completion = .completed } } };
@@ -2720,7 +2725,7 @@ test "SUI-16 session_reads recall passes over a Message the draft refuses in one
         for (&tail, texts, 1..) |*row, body, admission| {
             var value = FakeHost.message(admission);
             const reference: content_value.Reference = .{ .length = body.len, .digest = protocol.contentDigest(body) };
-            value.admission.content = if (refused == null and admission == bad + 1) .{ .parts = .{ .identity = reference, .owner = .{ .message = admission } } } else .{ .text = reference };
+            value.admission.content = .{ .value = if (refused == null and admission == bad + 1) .{ .parts = .{ .identity = reference, .owner = .{ .message = admission } } } else .{ .text = reference } };
             row.* = .{ .value = value };
         }
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &texts };
@@ -2761,7 +2766,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
     received.origin = .{ .peer = peer };
     const source = "  雪e\u{301}\n  body\n\nlast";
     var authored = FakeHost.message(1);
-    authored.admission.content = .{ .text = .{ .length = source.len, .digest = protocol.contentDigest(source) } };
+    authored.admission.content = .{ .value = .{ .text = .{ .length = source.len, .digest = protocol.contentDigest(source) } } };
     const Case = enum { person, peer, stopped };
     for (std.enums.values(Case)) |case| {
         const tail = [_]FakeHost.Tail{
@@ -2907,7 +2912,7 @@ test "session_reads queued summary ignores background Actions among person and p
     try peer.session.set("9f8e7d");
     const newest_text = "update the docs\nwith this example";
     var newest = FakeHost.message(2).admission;
-    newest.content = .{ .text = .{ .length = newest_text.len, .digest = protocol.contentDigest(newest_text) } };
+    newest.content = .{ .value = .{ .text = .{ .length = newest_text.len, .digest = protocol.contentDigest(newest_text) } } };
     var incoming = FakeHost.message(3).admission;
     incoming.origin = .{ .peer = peer };
     var background = FakeHost.message(4).admission;
@@ -2927,7 +2932,7 @@ test "session_reads queued summary ignores background Actions among person and p
             .oldest_position = 1,
             .newest_admission = 2,
             .newest_position = 2,
-            .newest_content = newest.content,
+            .newest_content = newest.content.value,
         }, job.result.queued);
         try std.testing.expectEqual(@as(u64, 2), job.result.queued_line.?.admission);
         try std.testing.expectEqualStrings("update the docs", job.result.queued_line.?.line.slice());

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { Follows } from "./follow.ts";
 import { RuiRequestError, RuiWaitTimeoutError, type RequestAnswer } from "./errors.ts";
 import { servedWork, listActivity, watchActivity, searchActivity, type ActivitySearchEntry, type SearchActivityOptions, readContent, readContentBytes, type ContentOptions, type FeedEntry, type ListActivityOptions, type WatchOptions } from "./feed.ts";
-import { readPartBytes, type ContentValue } from "./parts.ts";
+import { readPartBytes, type AvailableContent } from "./parts.ts";
 import { WIRE_VERSION, type ReplyLimits } from "./transport.ts";
 import type { components } from "./wire.ts";
 
@@ -281,8 +281,8 @@ export class Session {
 		return readContentBytes(this.#link, this.id, entry, options);
 	}
 
-	/** The exact bytes of one part of a parts entry; rejects with `TypeError` for an entry whose content is not parts. */
-	async readPart(entry: { content: ContentValue | null }, ordinal: number): Promise<Buffer> {
+	/** The exact bytes of one part of a parts entry; rejects with `TypeError` for an entry whose content is not parts, unavailable included. */
+	async readPart(entry: { content: AvailableContent | null }, ordinal: number): Promise<Buffer> {
 		if (entry.content?.type !== "parts") throw new TypeError("entry content is not parts");
 		return readPartBytes(this.#link, this.id, entry.content.owner, ordinal);
 	}

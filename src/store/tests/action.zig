@@ -1467,8 +1467,8 @@ test "background final input joins the next Turn boundary without changing an in
                 for (activity.items[0..activity.count]) |item| switch (item.value) {
                     .received, .user => |message| if (message.origin == .action) {
                         try std.testing.expectEqual(action, message.origin.action);
-                        try std.testing.expectEqual(@as(u64, text.len), message.content.text.length);
-                        try std.testing.expectEqualSlices(u8, &protocol.contentDigest(text), &message.content.text.digest);
+                        try std.testing.expectEqual(@as(u64, text.len), message.content.value.text.length);
+                        try std.testing.expectEqualSlices(u8, &protocol.contentDigest(text), &message.content.value.text.digest);
                         if (item.value == .received) received += 1;
                     },
                     else => {},
@@ -2540,7 +2540,7 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
                     try std.testing.expect(message.state == .queued);
                     if (message.origin == .peer) peer_queued = true;
                     if ((message.origin == .action and message.origin.action == action_id)) {
-                        if (std.mem.eql(u8, &message.content.identity().digest, &protocol.contentDigest("hidden value"))) {
+                        if (std.mem.eql(u8, &message.content.value.identity().digest, &protocol.contentDigest("hidden value"))) {
                             value_queued += 1;
                             if (value_at == null) value_at = .{ .position = item.position, .ordinal = item.ordinal };
                         } else final_queued = true;
@@ -2582,11 +2582,11 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
                             else => unreachable,
                         };
                         if (item.value == .user and value_user == null and (message.origin == .action and message.origin.action == action_id) and
-                            std.mem.eql(u8, &message.content.identity().digest, &protocol.contentDigest("hidden value"))) value_user = .{ .position = item.position, .ordinal = item.ordinal };
-                        if (std.mem.eql(u8, &message.content.identity().digest, &protocol.contentDigest("visible person"))) person_count += 1;
+                            std.mem.eql(u8, &message.content.value.identity().digest, &protocol.contentDigest("hidden value"))) value_user = .{ .position = item.position, .ordinal = item.ordinal };
+                        if (std.mem.eql(u8, &message.content.value.identity().digest, &protocol.contentDigest("visible person"))) person_count += 1;
                         if (message.origin == .peer) peer_count += 1;
                         if ((message.origin == .action and message.origin.action == action_id)) {
-                            if (std.mem.eql(u8, &message.content.identity().digest, &protocol.contentDigest("hidden value"))) value_count += 1 else final_count += 1;
+                            if (std.mem.eql(u8, &message.content.value.identity().digest, &protocol.contentDigest("hidden value"))) value_count += 1 else final_count += 1;
                         }
                     }
                     if (!page.more) break;

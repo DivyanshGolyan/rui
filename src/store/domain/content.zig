@@ -53,6 +53,11 @@ pub const Field = union(enum) {
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
     }
 
+    /// The content `content_id` names, from its `content_field` read.
+    pub fn ofMetadata(content_id: u64, metadata: content_field.Result) Field {
+        return if (metadata) |row| .{ .present = .{ .content_id = content_id, .metadata = row } } else .unavailable;
+    }
+
     /// A reference column that is never NULL.
     pub fn of(row: anytype, comptime alias: []const u8) error{CorruptStore}!Field {
         return decode(@field(row, alias ++ "_ref").get(), row, alias);
@@ -478,11 +483,21 @@ fn importRangeSlot(a: anytype, io: std.Io, range: content_custody.Range, slot: C
     return id;
 }
 
+const content_metadata_sql = "SELECT byte_length,digest,private,form FROM content WHERE content_id=?1";
+
 pub const content_metadata = rsql.Read(.{
-    .sql = "SELECT byte_length,digest,private,form FROM content WHERE content_id=?1",
+    .sql = content_metadata_sql,
     .Args = struct { content_id: u64 },
     .Row = struct { byte_length: u64, digest: [32]u8, private: bool, form: u8 = 0 },
     .cardinality = .one,
+});
+
+/// `content_metadata` by id for content a database team may have deleted; `Field.ofMetadata` reads it.
+pub const content_field = rsql.Read(.{
+    .sql = content_metadata_sql,
+    .Args = content_metadata.Args,
+    .Row = content_metadata.Row,
+    .cardinality = .optional,
 });
 
 pub fn HashedWindow(comptime window_bytes: usize) type {

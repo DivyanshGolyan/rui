@@ -2527,6 +2527,23 @@ pub const ContentValueJson = struct {
     }
 };
 
+/// Content a database team may have deleted (#2371): a ContentValue, or `{"type":"unavailable"}`.
+pub const AvailableContentJson = struct {
+    value: content_value.Available,
+
+    pub const openapi_name = "AvailableContent";
+    pub const unavailable_shape = .{"{\"type\":\"unavailable\"}"};
+    pub const openapi_shapes = ContentValueJson.openapi_shapes ++ .{unavailable_shape};
+    pub const max_json_bytes = maxShapeBytes(openapi_shapes);
+
+    pub fn writeJson(self: *const AvailableContentJson, out: *std.Io.Writer) !void {
+        switch (self.value) {
+            .value => |value| try (ContentValueJson{ .value = value }).writeJson(out),
+            .unavailable => try writeShape(out, unavailable_shape, .{}),
+        }
+    }
+};
+
 pub const MessageInputJson = struct {
     value: content_value.Value,
 

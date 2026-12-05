@@ -4,6 +4,8 @@ import type { components } from "./wire.ts";
 
 type Schemas = components["schemas"];
 export type ContentValue = Schemas["ContentValue"];
+/** A Message's content: a ContentValue, or `{ type: "unavailable" }` when a database team deleted it. */
+export type AvailableContent = Schemas["AvailableContent"];
 export type PartOwner = Schemas["PartOwner"];
 export type Part =
 	| { ordinal: number; type: "text"; bytes: string; sha256: string; text?: string; truncated?: boolean }

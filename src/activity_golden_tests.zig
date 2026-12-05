@@ -199,15 +199,15 @@ test "activity golden every kind" {
     try hosted_targets.append(content);
     try hosted_targets.append(.{ .length = 0, .digest = @splat(0x02) });
     const values = [_]protocol.ActivityItem.Value{
-        .{ .admission = .{ .admission = 1, .key = key, .turn = null, .state = .queued, .content = .{ .text = content }, .admitted_at = 100 } },
-        .{ .user = .{ .admission = 1, .key = key, .turn = 2, .state = .applied, .content = .{ .text = content }, .admitted_at = 100 } },
+        .{ .admission = .{ .admission = 1, .key = key, .turn = null, .state = .queued, .content = .{ .value = .{ .text = content } }, .admitted_at = 100 } },
+        .{ .user = .{ .admission = 1, .key = key, .turn = 2, .state = .applied, .content = .{ .value = .{ .text = content } }, .admitted_at = 100 } },
         .{ .assistant = .{ .content = content, .final = true } },
         .{ .call = .{ .position = 5, .operation = 3, .turn = 2, .call_ordinal = 1, .action = null, .rejection = .unknown_tool, .fields = .{ field, .{ .length = 0, .digest = @splat(0x02) }, field } } },
         .{ .tool_result = .{ .content = .{ .text = content }, .presentation = presentation } },
         .{ .hosted_call = .{ .presentation = .{ .line = null, .code = .succeeded, .sign = .finished, .publication_position = null }, .action = .{ .kind = .find_in_page, .targets = hosted_targets, .targets_total = 12, .pattern = content } } },
         .{ .turn_ended = .{ .session = session, .turn = 2, .operation = 3, .ending = .done, .code = code, .content = null } },
         .{ .stop = .{ .key = key, .turn = null, .cutoff = 9, .completion = .pending } },
-        .{ .received = .{ .admission = 5, .key = key, .turn = 3, .state = .excluded, .content = .{ .text = content }, .admitted_at = 102, .origin = .{ .peer = bare } } },
+        .{ .received = .{ .admission = 5, .key = key, .turn = 3, .state = .excluded, .content = .{ .value = .{ .text = content } }, .admitted_at = 102, .origin = .{ .peer = bare } } },
         .{ .approval_requested = .{ .session = session, .action = 7, .operation = 3, .call_ordinal = 0 } },
         .{ .session_changed = .{ .revision = 2, .field = .label } },
         .{ .compacted = .{ .operation = 8, .dropped = 0 } },
