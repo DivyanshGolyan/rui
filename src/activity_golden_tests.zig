@@ -201,7 +201,7 @@ test "activity golden every kind" {
     const values = [_]protocol.ActivityItem.Value{
         .{ .admission = .{ .admission = 1, .key = key, .turn = null, .state = .queued, .content = .{ .value = .{ .text = content } }, .admitted_at = 100 } },
         .{ .user = .{ .admission = 1, .key = key, .turn = 2, .state = .applied, .content = .{ .value = .{ .text = content } }, .admitted_at = 100 } },
-        .{ .assistant = .{ .content = content, .final = true } },
+        .{ .assistant = .{ .content = .{ .value = .{ .text = content } }, .final = true } },
         .{ .call = .{ .position = 5, .operation = 3, .turn = 2, .call_ordinal = 1, .action = null, .rejection = .unknown_tool, .fields = .{ field, .{ .length = 0, .digest = @splat(0x02) }, field } } },
         .{ .tool_result = .{ .content = .{ .text = content }, .presentation = presentation } },
         .{ .hosted_call = .{ .presentation = .{ .line = null, .code = .succeeded, .sign = .finished, .publication_position = null }, .action = .{ .kind = .find_in_page, .targets = hosted_targets, .targets_total = 12, .pattern = content } } },

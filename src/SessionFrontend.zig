@@ -7687,7 +7687,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
                 if (self.mode == .read_disconnect or self.mode == .command_disconnect) return;
                 var facts: protocol.ActivityFacts = .{ .end = 1, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
                 try facts.work.workspace.set("/");
-                facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .length = answer.len, .digest = protocol.contentDigest(answer) }, .final = true } } };
+                facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
                 facts.count = 1;
                 var bytes: [4096]u8 = undefined;
                 var body = std.Io.Writer.fixed(&bytes);
@@ -10144,7 +10144,7 @@ test "Session reader wake requests the next history page while draw is gated" {
         var facts: protocol.ActivityFacts = .{ .end = 115, .direction = .backward, .more = more, .count = if (more) page_items else 1, .work = .{ .revision = 1 } };
         facts.work.work.state = .{ .idle = .{ .since = 1 } };
         try facts.work.workspace.set("/");
-        facts.items[0] = .{ .position = position, .at = 1, .value = .{ .assistant = .{ .content = .{ .length = text.len, .digest = protocol.contentDigest(text) }, .final = true } } };
+        facts.items[0] = .{ .position = position, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } }, .final = true } } };
         // More requires a full wire page. Label changes advance the cursor without adding rows.
         for (facts.items[1..facts.count], 1..) |*item, index| {
             item.* = .{ .position = position - index, .at = 1, .value = .{ .session_changed = .{ .revision = position - index, .field = .label } } };
@@ -10215,7 +10215,7 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     const reference: content_value.Reference = .{ .length = source.len, .digest = hash.finalResult() };
     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     try facts.work.workspace.set("/");
-    facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = reference, .final = true } } };
+    facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = reference } }, .final = true } } };
     facts.count = 1;
     var page_buffer: [4096]u8 = undefined;
     var page = std.Io.Writer.fixed(&page_buffer);
@@ -10303,7 +10303,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     try facts.work.workspace.set("/");
     const tool: protocol.ActivityItem = .{ .position = 1, .ordinal = 1, .at = 1, .value = .{ .tool_result = .{ .content = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } }, .presentation = .{ .line = description, .code = .failed, .sign = .failed, .publication_position = 1 } } } };
-    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .length = answer.len, .digest = protocol.contentDigest(answer) }, .final = true } } };
+    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = .{ .length = answer.len, .digest = protocol.contentDigest(answer) } } }, .final = true } } };
     facts.items[1] = tool;
     facts.count = 2;
     var opening_buffer: [4096]u8 = undefined;
@@ -10818,7 +10818,7 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     const answer_reference: content_value.Reference = .{ .length = answer.len, .digest = protocol.contentDigest(answer) };
     var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .direction = .backward, .count = 2, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     try facts.work.workspace.set("/");
-    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = answer_reference, .final = true } } };
+    facts.items[0] = .{ .position = 2, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = answer_reference } }, .final = true } } };
     facts.items[1] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .user = .{ .admission = 1, .key = .{}, .turn = 1, .state = .applied, .content = .{ .value = person_reference }, .admitted_at = 1 } } };
     var buffer: [4096]u8 = undefined;
     var page = std.Io.Writer.fixed(&buffer);
