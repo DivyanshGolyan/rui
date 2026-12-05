@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 
 from docs_only import ChangeKind
-from qualification import pack_promotion_callers, shards, split_build
+from qualification import pack_promotion_callers, pair_promotion_processes, shards, split_build
 
 
 _UNSET = object()
@@ -111,7 +111,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
                 and not p.get('mysql_migration', False))
     linux_matrix = shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites'])
     if promotion:
-        linux_matrix = pack_promotion_callers(linux_matrix)
+        linux_matrix = pair_promotion_processes(pack_promotion_callers(linux_matrix))
     outputs = dict(
         pr_job=pr_job,
         pr_fused=pr_fused,
