@@ -40,7 +40,7 @@ pub const ItemJson = struct {
         pub const user = message;
         pub const received = message;
         pub const assistant = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"final\":", H.boolean, "}" };
-        pub const call = .{ "{\"operation\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"action\":", H.optional_id, ",\"rejection\":", H{ .optional_tag = protocol.ProposalRejection }, ",\"fields\":[", H{ .json = ContentValueJson }, ",", H{ .json = ContentValueJson }, ",", H{ .json = ContentValueJson }, "]" } ++ call_details ++ .{"}"};
+        pub const call = .{ "{\"operation\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"action\":", H.optional_id, ",\"rejection\":", H{ .optional_tag = protocol.ProposalRejection }, ",\"fields\":[", H{ .json = protocol.AvailableContentJson }, ",", H{ .json = protocol.AvailableContentJson }, ",", H{ .json = protocol.AvailableContentJson }, "]" } ++ call_details ++ .{"}"};
         pub const tool_result = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = ToolPresentationJson }, "}" };
         pub const hosted_call = .{ "{\"presentation\":", H{ .json = ToolPresentationJson }, ",\"action\":", H{ .json = protocol.HostedActionJson }, "}" };
         pub const turn_ended = .{ "{\"session\":", H{ .string = protocol.session_id_bytes }, ",\"turn\":\"", H.decimal, "\",\"operation\":\"", H.decimal, "\",\"ending\":\"", H{ .tag = protocol.TurnEnding }, "\",\"code\":", H{ .string = protocol.max_code_bytes }, ",\"content\":", H{ .optional_json = protocol.AvailableContentJson }, ",\"report\":", H{ .optional_json = protocol.FailureReportJson }, "}" };
@@ -88,8 +88,8 @@ pub const ItemJson = struct {
             .hosted_call => |hosted| try writeShape(out, value_shapes.hosted_call, .{ ToolPresentationJson{ .value = hosted.presentation }, protocol.HostedActionJson{ .value = hosted.action } }),
             .call => |call| {
                 comptime std.debug.assert(call.fields.len == 3);
-                var fields: [3]ContentValueJson = undefined;
-                for (call.fields, &fields) |field, *content| content.* = .text(.{ .length = field.length, .digest = field.digest });
+                var fields: [3]protocol.AvailableContentJson = undefined;
+                for (call.fields, &fields) |field, *content| content.* = .{ .value = if (field) |found| .{ .value = .{ .text = .{ .length = found.length, .digest = found.digest } } } else .unavailable };
                 try writeShape(out, value_shapes.call, .{ call.operation, call.turn, call.call_ordinal, call.action, call.rejection, fields[0], fields[1], fields[2], optionalText(&call.description), optionalText(&call.tool), optionalText(&call.server) });
             },
             .turn_ended => |ended| try writeShape(out, value_shapes.turn_ended, .{ ended.session.slice(), ended.turn, ended.operation, ended.ending, ended.code.slice(), if (ended.content) |content| protocol.AvailableContentJson{ .value = content } else null, protocol.FailureReportJson.optional(ended.report) }),

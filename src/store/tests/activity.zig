@@ -396,6 +396,114 @@ test "content a database team deleted reads as unavailable on its tool_result, i
     }.run);
 }
 
+test "a call field or rejection text a database team deleted reads as unavailable on the activity page and in the Session report, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { deleted, private_page, private_report };
+        /// A refused call's fields and text, and a call still awaiting permission's fields, whose Action the report lists.
+        const Target = enum { refused_name, refused_call_id, refused_arguments, refused_rejection, pending_call_id, pending_arguments };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Damage)) |damage| for (std.enums.values(Target)) |target| damaged(case, damage, target) catch |err| {
+                std.debug.print("{s} {s}\n", .{ @tagName(damage), @tagName(target) });
+                return err;
+            };
+        }
+
+        fn ordinal(target: Target) u64 {
+            return switch (target) {
+                .pending_call_id, .pending_arguments => 0,
+                else => 1,
+            };
+        }
+
+        /// The call's field index, or null for the rejection text, which no call row carries.
+        fn field(target: Target) ?usize {
+            return switch (target) {
+                .refused_name => 0,
+                .refused_call_id, .pending_call_id => 1,
+                .refused_arguments, .pending_arguments => 2,
+                .refused_rejection => null,
+            };
+        }
+
+        fn column(target: Target) []const u8 {
+            return switch (target) {
+                .refused_name => "name",
+                .refused_call_id, .pending_call_id => "call_id",
+                .refused_arguments, .pending_arguments => "arguments",
+                .refused_rejection => "result",
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, damage: Damage, target: Target) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "gone-fields-config");
+            try submitTestMessage(&storage, &tmp, "gone-fields-input", "gone-fields-input", session.slice(), "propose");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, binding, "gone-fields-calls", &.{
+                .{ .item_id = "gone-fields-item-0", .name = "bash", .encoded_call_id = "gone-fields-call-0", .decoded_call_id = "gone-fields-call-0", .encoded_arguments = "{\\\"description\\\":\\\"Run a gone command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run a gone command\",\"cmd\":\"true\",\"timeout_ms\":null}" },
+                .{ .item_id = "gone-fields-item-1", .name = "gone_fields_tool", .encoded_call_id = "gone-fields-call-1", .decoded_call_id = "gone-fields-call-1", .encoded_arguments = "{\\\"q\\\":\\\"refused\\\"}", .decoded_arguments = "{\"q\":\"refused\"}" },
+            });
+            const content_id = try store_testing.queryU64(&storage, "SELECT CASE ?2 WHEN 0 THEN name_content_id WHEN 1 THEN call_id_content_id WHEN 2 THEN arguments_content_id ELSE rejection_content_id END FROM model_tool_call WHERE call_ordinal=?1", .{ ordinal(target), @as(u64, field(target) orelse 3) });
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(session.slice());
+            const before = try store_core.activityPageForTesting(&storage, request);
+            switch (damage) {
+                .private_page, .private_report => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    if (damage == .private_page)
+                        try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request))
+                    else
+                        try std.testing.expectError(error.CorruptStore, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
+                    try std.testing.expect(storage.isFenced());
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    const after = try store_core.activityPageForTesting(&storage, request);
+                    try std.testing.expectEqual(before.count, after.count);
+                    for (before.items[0..before.count], after.items[0..after.count]) |was, *now| {
+                        var expected = was;
+                        if (expected.value == .call and expected.value.call.call_ordinal == ordinal(target)) if (field(target)) |index| {
+                            expected.value.call.fields[index] = null;
+                            // The saved tool is the name's text, so it goes with the name.
+                            if (target == .refused_name) expected.value.call.tool = null;
+                        };
+                        if (expected.value == .tool_result and target == .refused_rejection) expected.value.tool_result.content = .unavailable;
+                        try std.testing.expectEqualDeep(expected, now.*);
+                        const opened = storage.openActivityContent(&.{ .session = request.session, .position = now.position, .ordinal = now.ordinal });
+                        const arguments_gone = field(target) == @as(?usize, 2) and switch (now.value) {
+                            .call => |call| call.call_ordinal == ordinal(target),
+                            .approval_requested => |approval| approval.call_ordinal == ordinal(target),
+                            else => false,
+                        };
+                        if (arguments_gone) try std.testing.expectError(error.ContentNotFound, opened);
+                    }
+                    try std.testing.expect(!storage.isFenced());
+
+                    const current = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+                    defer std.testing.allocator.free(current);
+                    var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, current, .{});
+                    defer report.deinit();
+                    const row = if (ordinal(target) == 0)
+                        report.value.object.get("actions").?.object.get("unresolved").?.array.items
+                    else
+                        report.value.object.get("rejected_calls").?.object.get("items").?.array.items;
+                    try std.testing.expectEqual(@as(usize, 1), row.len);
+                    try std.testing.expectEqualStrings("unavailable", row[0].object.get(column(target)).?.object.get("type").?.string);
+                    const full = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+                    defer std.testing.allocator.free(full);
+                    try std.testing.expect(std.mem.indexOf(u8, full, "{\"type\":\"unavailable\"}") != null);
+                    try std.testing.expect(!storage.isFenced());
+                },
+            }
+        }
+    }.run);
+}
+
 test "a page's rows share their rounds, so a full page takes as many as one row" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

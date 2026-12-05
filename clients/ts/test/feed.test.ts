@@ -32,7 +32,7 @@ function narrowed(entry: FeedEntry): void {
 			const tool: string | null = entry.tool;
 			const server: string | null = entry.server;
 			void [description, tool, server];
-			const fields: [Schemas["ContentValue"], Schemas["ContentValue"], Schemas["ContentValue"]] = entry.fields;
+			const fields: [Schemas["AvailableContent"], Schemas["AvailableContent"], Schemas["AvailableContent"]] = entry.fields;
 			// @ts-expect-error Only top-level camelCase keys are exposed.
 			void entry.call_ordinal;
 			// @ts-expect-error Calls do not have the text-bearing row's extras.

@@ -118,10 +118,10 @@ pub fn Reply(comptime Capture: type) type {
                         ToolName{ .name = action.tool },
                         action.permission_revision,
                         action.authorization,
-                        reference(action.call_id),
+                        available(action.call_id),
                     });
                     if (action.server) |server| try appendShape(capture, CurrentJson.Unresolved.server, .{ToolName{ .name = server }});
-                    try appendShape(capture, CurrentJson.Unresolved.tail, .{ reference(action.arguments), presentation(action.presentation) });
+                    try appendShape(capture, CurrentJson.Unresolved.tail, .{ available(action.arguments), presentation(action.presentation) });
                 },
                 .resolved_actions => |action| try appendShape(capture, CurrentJson.Resolved.json_shape, .{
                     action.action,
@@ -129,7 +129,7 @@ pub fn Reply(comptime Capture: type) type {
                     action.call_ordinal,
                     action.code,
                     action.acceptance_position,
-                    Reference{ .value = action.result },
+                    available(action.result),
                     presentation(action.presentation),
                 }),
                 .rejected_calls => |call| try appendShape(capture, CurrentJson.Rejected.json_shape, .{
@@ -137,10 +137,10 @@ pub fn Reply(comptime Capture: type) type {
                     call.call_ordinal,
                     call.code,
                     call.acceptance_position,
-                    reference(call.result),
-                    reference(call.name),
-                    reference(call.call_id),
-                    reference(call.arguments),
+                    available(call.result),
+                    available(call.name),
+                    available(call.call_id),
+                    available(call.arguments),
                     presentation(call.presentation),
                 }),
                 .actionable_permissions => |action| try appendShape(capture, CurrentJson.Actionable.json_shape, .{ action.action, action.permission_revision }),
@@ -152,7 +152,7 @@ pub fn Reply(comptime Capture: type) type {
                         action.attempted_at,
                         action.background_at,
                         action.values,
-                        if (action.latest_value) |value| CurrentJson.BackgroundValue{ .ordinal = value.ordinal, .published_at = value.published_at, .text = reference(value.text), .line = value.line.slice() } else null,
+                        if (action.latest_value) |value| CurrentJson.BackgroundValue{ .ordinal = value.ordinal, .published_at = value.published_at, .text = available(value.text), .line = value.line.slice() } else null,
                     });
                 },
             }
@@ -280,10 +280,6 @@ fn writeText(capture: anytype, value: session_report.Text, text: anytype) !void 
     try capture.append(FullJson.Inline.tail);
 }
 
-fn writeOptionalText(capture: anytype, value: ?session_report.Text, text: anytype) !void {
-    if (value) |content| try writeText(capture, content, text) else try capture.append("null");
-}
-
 fn writeAvailableText(capture: anytype, value: ?session_report.AvailableText, text: anytype) !void {
     switch (value orelse return capture.append("null")) {
         .text => |content| try writeText(capture, content, text),
@@ -355,13 +351,13 @@ fn writeTurn(capture: anytype, turn: *const session_report.Turn) !void {
 fn writeCall(capture: anytype, call: *const session_report.Call, text: anytype) !void {
     const shape = FullJson.Call;
     try appendShape(capture, shape.head, .{ call.operation, call.call_ordinal, call.item_ordinal, call.rejection, call.acceptance_position });
-    try writeText(capture, call.name, text);
+    try writeAvailableText(capture, call.name, text);
     try capture.append(shape.call_id);
-    try writeText(capture, call.call_id, text);
+    try writeAvailableText(capture, call.call_id, text);
     try capture.append(shape.arguments);
-    try writeText(capture, call.arguments, text);
+    try writeAvailableText(capture, call.arguments, text);
     try capture.append(shape.rejection_result);
-    try writeOptionalText(capture, call.rejection_result, text);
+    try writeAvailableText(capture, call.rejection_result, text);
     try capture.append("}");
 }
 
@@ -375,7 +371,7 @@ fn writeAction(capture: anytype, action: *const session_report.Action, text: any
 fn writeResult(capture: anytype, result: *const session_report.Result, text: anytype) !void {
     const shape = FullJson.Result;
     try appendShape(capture, shape.head, .{ result.operation, result.call_ordinal, result.acceptance_position });
-    try writeText(capture, result.call_id, text);
+    try writeAvailableText(capture, result.call_id, text);
     try appendShape(capture, shape.code, .{result.code});
     try writeStored(capture, result.result, text);
     try capture.append("}");
@@ -385,10 +381,6 @@ const Status = enum { accepted, rejected };
 
 fn status(accepted: bool) Status {
     return if (accepted) .accepted else .rejected;
-}
-
-fn reference(content: session_report.Content) Reference {
-    return .text(.{ .length = content.length, .digest = content.digest });
 }
 
 fn available(content: content_value.Available) protocol.AvailableContentJson {
@@ -504,9 +496,9 @@ pub const CurrentJson = struct {
     pub const Unresolved = struct {
         pub const openapi_name = "domainreportCurrentJsonUnresolved";
         const head = .{ "{\"action\":\"", H.decimal, "\",\"parent_operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"tool\":" };
-        const authorization = .{ ",\"permission_revision\":\"", H.decimal, "\",\"authorization\":\"", H{ .tag = session_report.Authorization }, "\",\"call_id\":", H{ .json = Reference } };
+        const authorization = .{ ",\"permission_revision\":\"", H.decimal, "\",\"authorization\":\"", H{ .tag = session_report.Authorization }, "\",\"call_id\":", H{ .json = protocol.AvailableContentJson } };
         const server = .{ ",\"server\":", H{ .json = ToolName } };
-        const tail = .{ ",\"arguments\":", H{ .json = Reference }, ",\"presentation\":", H{ .json = protocol.ToolPresentationJson }, "}" };
+        const tail = .{ ",\"arguments\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = protocol.ToolPresentationJson }, "}" };
         pub const openapi_shapes = .{
             head ++ .{ "\"", H{ .tag = built_in_tool.BuiltInTool }, "\"" } ++ authorization ++ tail,
             head ++ .{H{ .json = ToolName }} ++ authorization ++ server ++ tail,
@@ -515,11 +507,11 @@ pub const CurrentJson = struct {
     pub const Resolved = struct {
         pub const openapi_name = "domainreportCurrentJsonResolved";
         const max_code_bytes = maxTagBytes(tool_presentation.ToolPresentation.Code);
-        pub const json_shape = .{ "{\"action\":\"", H.decimal, "\",\"parent_operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"code\":", H{ .string = max_code_bytes }, ",\"acceptance_position\":\"", H.decimal, "\",\"result\":", H{ .json = Reference }, ",\"presentation\":", H{ .json = protocol.ToolPresentationJson }, "}" };
+        pub const json_shape = .{ "{\"action\":\"", H.decimal, "\",\"parent_operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"code\":", H{ .string = max_code_bytes }, ",\"acceptance_position\":\"", H.decimal, "\",\"result\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = protocol.ToolPresentationJson }, "}" };
     };
     pub const Rejected = struct {
         pub const openapi_name = "domainreportCurrentJsonRejected";
-        pub const json_shape = .{ "{\"parent_operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"code\":", H{ .string = 32 }, ",\"acceptance_position\":\"", H.decimal, "\",\"result\":", H{ .json = Reference }, ",\"name\":", H{ .json = Reference }, ",\"call_id\":", H{ .json = Reference }, ",\"arguments\":", H{ .json = Reference }, ",\"presentation\":", H{ .json = protocol.ToolPresentationJson }, "}" };
+        pub const json_shape = .{ "{\"parent_operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"code\":", H{ .string = 32 }, ",\"acceptance_position\":\"", H.decimal, "\",\"result\":", H{ .json = protocol.AvailableContentJson }, ",\"name\":", H{ .json = protocol.AvailableContentJson }, ",\"call_id\":", H{ .json = protocol.AvailableContentJson }, ",\"arguments\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = protocol.ToolPresentationJson }, "}" };
     };
     pub const Actions = struct {
         pub const openapi_name = "domainreportCurrentJsonActions";
@@ -549,12 +541,12 @@ pub const CurrentJson = struct {
     pub const BackgroundValue = struct {
         ordinal: u64,
         published_at: u64,
-        text: Reference,
+        text: protocol.AvailableContentJson,
         /// The value's first line, cut, so a list names it without reading the value.
         line: []const u8,
 
         pub const openapi_name = "domainreportCurrentJsonBackgroundValue";
-        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"published_at\":\"", H.decimal, "\",\"text\":", H{ .json = Reference }, ",\"line\":", H{ .string = first_line.max_line_bytes }, "}" };
+        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"published_at\":\"", H.decimal, "\",\"text\":", H{ .json = protocol.AvailableContentJson }, ",\"line\":", H{ .string = first_line.max_line_bytes }, "}" };
         pub const max_json_bytes = protocol.shapeBytes(json_shape);
 
         pub fn writeJson(self: *const BackgroundValue, out: *std.Io.Writer) !void {
@@ -691,7 +683,7 @@ pub const FullJson = struct {
         const call_id = ",\"call_id\":";
         const arguments = ",\"arguments\":";
         const rejection_result = ",\"rejection_result\":";
-        pub const json_shape = head ++ .{ H{ .json = Inline }, call_id, H{ .json = Inline }, arguments, H{ .json = Inline }, rejection_result, H{ .optional_json = Inline }, "}" };
+        pub const json_shape = head ++ .{ H{ .json = AvailableInline }, call_id, H{ .json = AvailableInline }, arguments, H{ .json = AvailableInline }, rejection_result, H{ .optional_json = AvailableInline }, "}" };
     };
     pub const Action = struct {
         pub const openapi_name = "domainreport_full_shapeFullAction";
@@ -715,7 +707,7 @@ pub const FullJson = struct {
         pub const openapi_name = "domainreport_full_shapeFullResult";
         const head = .{ "{\"operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"acceptance_position\":\"", H.decimal, "\",\"call_id\":" };
         const code = .{ ",\"code\":", H{ .string = 32 }, ",\"result\":" };
-        pub const json_shape = head ++ .{H{ .json = Inline }} ++ code ++ .{ H{ .json = Stored }, "}" };
+        pub const json_shape = head ++ .{H{ .json = AvailableInline }} ++ code ++ .{ H{ .json = Stored }, "}" };
     };
 };
 

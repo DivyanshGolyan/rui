@@ -94,7 +94,7 @@ test "public proposal structural corruption fences the activity page" {
         try std.testing.expectEqual(binding.operation_id, call.operation);
         try std.testing.expectEqual(binding.turn_id, call.turn);
         try std.testing.expectEqual(@as(u64, 0), call.call_ordinal);
-        try std.testing.expectEqualSlices(u8, &protocol.contentDigest("unknown"), &call.fields[0].digest);
+        try std.testing.expectEqualSlices(u8, &protocol.contentDigest("unknown"), &call.fields[0].?.digest);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         try sqlite.exec(storage.sqliteDatabase(), fault);
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));

@@ -38,7 +38,8 @@ pub const Item = struct {
         value: content_value.Value,
         /// Content a database team deleted (#2371).
         unavailable,
-        call: struct { name: activity_read.ProposalFieldReference, arguments: activity_read.ProposalFieldReference },
+        /// Each null where a database team deleted it (#2371).
+        call: struct { name: ?activity_read.ProposalFieldReference, arguments: ?activity_read.ProposalFieldReference },
         hosted: HostedBody,
         /// A failed Turn's words are saved inline as its report, not as content.
         report: *const failure_report.Report,
