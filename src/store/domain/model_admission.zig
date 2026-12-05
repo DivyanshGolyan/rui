@@ -1057,7 +1057,7 @@ pub const CheckIdle = struct {
         switch (at) {
             .idle => {
                 if (try t.checks.settled()) return .{ .done = {} };
-                queueBlockedToolCalls(r, &t.outcomes);
+                queueBlockedToolCalls(r, &.all, &t.outcomes);
                 return .{ .round = .blocked_calls };
             },
             .blocked_calls => {
@@ -1447,7 +1447,7 @@ pub fn dispatchWork(reader: anytype, paused: bool, capacity: action_domain.Capac
     var survey: DispatchSurvey = .{};
     survey.queue(reader, paused, capacity, scope);
     try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
-    if (try survey.unsettled()) try validateBlockedToolCalls(reader);
+    if (try survey.unsettled()) try validateBlockedToolCalls(reader, &survey.idle.scope);
     return .{ .work = survey.found(), .clean = survey.idle.clean() };
 }
 
@@ -1580,8 +1580,12 @@ pub const AdmitRetry = struct {
     }
 };
 
-const blocked_operations_sql = "FROM turn active JOIN model_operation operation ON operation.operation_id=active.operation_id " ++
-    "WHERE active.outcome_code IS NULL AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
+fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
+    return "FROM turn active JOIN model_operation operation ON operation.operation_id=active.operation_id " ++
+        "WHERE " ++ filter ++ "active.outcome_code IS NULL AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
+}
+
+const blocked_operations_sql = blockedOperationsSql("");
 
 const blocked_operation = rsql.Read(.{
     .sql = "SELECT operation.operation_id " ++ blocked_operations_sql,
@@ -1593,17 +1597,26 @@ const blocked_operation = rsql.Read(.{
 const blocked_tool_calls = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blocked_operations_sql, struct {}, false);
 
-pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls, disagreeing_continuation_in };
+const blocked_tool_calls_in = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
+    reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blockedOperationsSql("active.session_ref=?1 AND "), struct { session: []const u8 }, false);
 
-fn validateBlockedToolCalls(reader: anytype) !void {
+pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls, disagreeing_continuation_in, blocked_tool_calls_in };
+
+/// Reads the blocked tool calls of the idle check's scope: a call's outcome rows change only in a commit that touches its Session.
+fn validateBlockedToolCalls(reader: anytype, scope: *const IdleScope) !void {
     var check: reads_domain.ToolOutcomeCheck = .{};
-    queueBlockedToolCalls(reader, &check);
+    queueBlockedToolCalls(reader, scope, &check);
     try store_access.runAs(reader, error.CallReadFailed);
     try check.finish();
 }
 
-fn queueBlockedToolCalls(reader: anytype, check: *reads_domain.ToolOutcomeCheck) void {
-    reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), check);
+/// `scope` must stay put until the reads run: they bind its Sessions.
+fn queueBlockedToolCalls(reader: anytype, scope: *const IdleScope, check: *reads_domain.ToolOutcomeCheck) void {
+    switch (scope.*) {
+        .all => reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), check),
+        .sessions => |*sessions| for (sessions.ids[0..sessions.len]) |*id|
+            reader.readEach(blocked_tool_calls_in, .{ .session = id }, std.math.maxInt(u64), check),
+    }
 }
 
 test "queued-input rules render the text the admission statements were built from" {
