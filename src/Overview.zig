@@ -422,6 +422,8 @@ line: ?line_client.Line = null,
 line_ticket: ?host_link.Ticket = null,
 /// The line broke while the shell wrote to it; the next tick tells host_link.
 line_lost: ?host_link.Ticket = null,
+/// The lent chat saw the Host gone; the next `service` tells host_link, whose probe reads it.
+host_lost: bool = false,
 upgrade_report: ?std.Io.Writer.Allocating = null,
 relaunch_build: ?[]const u8 = null,
 upgrade_guidance: bool = false,
@@ -2279,6 +2281,11 @@ fn service(raw: *anyopaque) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     errdefer self.lent_failed = true;
     if (self.state.upgrade.after == .blocked) return false;
+    if (self.host_lost) {
+        self.host_lost = false;
+        const next = try self.event(.{ .link = .lost });
+        std.debug.assert(next == null);
+    }
     const now_ms = self.realMs();
     if (self.state.wakeAt()) |at| if (now_ms >= at) {
         _ = try self.event(.{ .tick = now_ms });
@@ -2525,12 +2532,13 @@ fn hostHeld(raw: *anyopaque) bool {
     return self.host.observation.held();
 }
 
+/// The line says "Host paused" at once. host_link alone reads the Host after a loss, so the read
+/// that can show it stopped is the one that decides a restart: no `stopped` frame comes before the start.
+/// With nothing watched (the Overview is left) nothing reads or draws the Host, and the loss is dropped.
 fn hostLost(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.host.apply(.lost);
-    if (self.state.upgrading()) return;
-    if (self.worker.thread != null and self.job == .host) return;
-    self.queueHost(null);
+    self.host_lost = true;
 }
 
 /// Queues a Host read; one already queued (not yet started) folds this in and carries host_link's ticket.
@@ -5009,6 +5017,62 @@ test "only the Host read host_link asked for answers it; a facts read that says 
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
     try std.testing.expect(overview.commands.queued().len == 1 and std.meta.activeTag(overview.commands.queued()[0]) == .start_host);
+}
+
+test "a Host loss a chat reports is read by host_link's probe alone, so no stopped frame comes before the start" {
+    const Pair = struct {
+        var peer: std.posix.fd_t = -1;
+        fn dial(_: *Self, _: client.Requests, _: ?*const [16]u8) !Dialed {
+            var sockets: [2]std.posix.fd_t = undefined;
+            if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets) != 0) return error.TestUnexpectedResult;
+            peer = sockets[1];
+            return .{ .line = .{ .socket = sockets[0] } };
+        }
+        fn noStoppedFrame(rig: *Rig) !void {
+            try std.testing.expect(rig.overview.hostState() != .stopped);
+            var shown = try rig.shown(46, 26);
+            defer shown.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Host stopped") == null);
+        }
+    };
+    var ops = HostRecovery.operations();
+    ops.dial = Pair.dial;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    try std.testing.expect(try rig.settle() == null);
+    const line_ticket = overview.line_ticket orelse return error.TestUnexpectedResult;
+    try std.testing.expect(overview.line != null);
+
+    // The Host crashes unasked; a chat's read sees it before the line does.
+    HostRecovery.availability = .stopped;
+    HostRecovery.last_stop = .unasked;
+    hostLost(overview);
+    try std.testing.expectEqual(HostState.paused, overview.hostState());
+    try Pair.noStoppedFrame(rig);
+
+    // The next service tells host_link, which drops the line and sends the one Host read, now in flight.
+    _ = try service(overview);
+    try std.testing.expect(overview.worker.thread != null and overview.job == .host);
+    try Pair.noStoppedFrame(rig);
+
+    // The line's close arrives late, while that read is still out.
+    _ = std.c.close(Pair.peer);
+    try std.testing.expect(try overview.event(.{ .link = .{ .closed = line_ticket } }) == null);
+
+    // The read in flight says stopped: it is the one that starts the Host, so the frame says starting.
+    try rig.answered();
+    try std.testing.expect(try rig.next(try overview.complete()) == null);
+    try Pair.noStoppedFrame(rig);
+    try std.testing.expectEqual(HostState.starting, overview.hostState());
+    // host_link dropped the line on the loss, so the late close asked for no second read.
+    try std.testing.expect(overview.line == null);
+    for (overview.commands.queued()) |queued| try std.testing.expect(queued != .host);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
+    try Pair.noStoppedFrame(rig);
 }
 
 test "a Host that stopped unasked starts again once by itself; any other stop waits for a click" {
