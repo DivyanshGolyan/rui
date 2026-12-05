@@ -159,6 +159,8 @@ live: struct {
     queued_line: ?queued_line.Shown = null,
 } = .{},
 new_below: usize = 0,
+reveal_queued: ?feed_window.Key = null,
+reveal_asked: ?reader_policy.Asked = null,
 open_group: @import("activity_group.zig").OpenGroup = .{},
 expansion: struct {
     queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
@@ -373,6 +375,12 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
+}
+
+/// Queue an exact public Activity target after this Session opens.
+pub fn revealActivity(self: *Self, key: feed_window.Key) void {
+    self.dropMessageRequest();
+    self.reveal_queued = key;
 }
 
 pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts.Draft) void {
@@ -2946,7 +2954,13 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
     if (self.reader.thread == null and self.reading.prepared_action == null) {
-        if (self.expansion.queued == .ready) {
+        if (try self.takeReveal()) |key| {
+            const job = self.freeze(.fill);
+            self.reading.feed_read = .fill_below;
+            job.reveal = key;
+            try self.launch(job, reads.reveal);
+        }
+        if (self.reader.thread == null and self.expansion.queued == .ready) {
             const request = self.expansion.queued.ready;
             self.expansion.queued = .none;
             self.expansion.reading = request;
@@ -3400,6 +3414,7 @@ fn shownWork(self: *const Self) protocol.session_work.Kind {
 }
 
 fn scroll(self: *Self, down: bool, rows: usize) !void {
+    if (self.reveal_queued != null or self.reveal_asked != null) self.dropMessageRequest();
     const screen = self.screen;
     if (screen.view == .feed) {
         const amount: i32 = @intCast(@min(rows, std.math.maxInt(i32)));
@@ -3443,9 +3458,19 @@ fn pageAsked(self: *const Self) reader_policy.Asked {
     return .{ .place = self.pagePlace(), .sent = self.admission.sent, .generation = self.expansion.generation };
 }
 
+fn takeReveal(self: *Self) !?feed_window.Key {
+    const key = self.reveal_queued orelse return null;
+    if (self.reading.opening or self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null) return null;
+    if (self.screen.view != .feed) try self.screen.latest();
+    self.reveal_queued = null;
+    self.reveal_asked = self.pageAsked();
+    return key;
+}
+
 fn dropMessageRequest(self: *Self) void {
     self.expansion.generation += 1;
     self.expansion.queued = .none;
+    self.reveal_queued = null;
 }
 
 fn expand(self: *Self) !?[session_id.bytes]u8 {
@@ -3785,6 +3810,14 @@ fn settleReader(self: *Self) !void {
     }
     if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
     const inspection = self.readInspection();
+    if (self.job.reveal != null and phase == .fill) {
+        defer self.reveal_asked = null;
+        if (end == .complete and self.reveal_asked != null and reader_policy.messageShows(self.reveal_asked.?, self.pageAsked())) {
+            if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else try self.showStaged();
+        }
+        if (end.preparationFailure()) self.notice = Say.attention("Activity target unavailable.");
+        return;
+    }
     if (end == .complete) switch (reader_policy.shows(phase, inspection)) {
         .none => {},
         .tool => {
@@ -3847,14 +3880,20 @@ fn showStaged(self: *Self) !void {
     const window = &self.screen.feed;
     const provisional = window.firstProvisional();
     const edge = if (read == .fill_above) window.low else window.high;
-    if (!FeedPolicy.applies(read, page.started_from, page.replace_from, edge, provisional)) return;
+    if (self.job.reveal == null and !FeedPolicy.applies(read, page.started_from, page.replace_from, edge, provisional)) return;
     const result = &self.job.result;
+    const old_open_pin: ?feed_window.Key = if (self.screen.anchor.anchor == .at and window.groupOpenContaining(self.screen.anchor.anchor.at.key)) self.screen.anchor.anchor.at.key else null;
     if (read == .scan) {
         const scan = FeedPolicy.applyScan(window.high, page.started_from, page.replace_from, provisional, result.new_rows);
         if (!self.screen.anchor.following()) self.new_below += result.new_rows;
         if (scan.rows == .count_only) return;
     }
-    if (read == .opening) {
+    if (self.job.reveal) |key| {
+        window.beginReveal();
+        self.screen.anchor = .{};
+        self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+        self.reading.fills = .{};
+    } else if (read == .opening) {
         self.queue_horizon = .{};
         self.live.queued = .{};
         window.trim(window.count, 0);
@@ -3868,8 +3907,16 @@ fn showStaged(self: *Self) !void {
     const backward = page.direction == .backward;
     var complete = true;
     var inserted: usize = 0;
+    const target_index: ?usize = if (self.job.reveal) |key| blk: {
+        for (result.rows[0..result.row_count], 0..) |row, index| {
+            if (row.key.order(key) == .eq) break :blk index;
+        }
+        return error.ActivityTargetMissing;
+    } else null;
     for (0..result.row_count) |step| {
-        const row = &result.rows[if (backward) result.row_count - step - 1 else step];
+        const prepend = if (target_index) |index| step != 0 and step <= index else backward;
+        const index = if (target_index) |target| (if (step == 0) target else if (step <= target) target - step else step) else if (backward) result.row_count - step - 1 else step;
+        const row = &result.rows[index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
         var target_count: usize = 0;
@@ -3881,9 +3928,14 @@ fn showStaged(self: *Self) !void {
             }
         }
         const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group };
-        if (!self.insertFeed(entry, backward)) {
+        if (!self.insertFeed(entry, prepend)) {
             complete = false;
             break;
+        }
+        if (self.job.reveal orelse old_open_pin) |key| {
+            window.openGroupContaining(key) catch {
+                self.notice = Say.attention("Activity row could not be opened.");
+            };
         }
         if (row.excluded_key) |key| {
             if (self.submission.observe(.{ .excluded = key }).stopped) self.shown_notice.show(Say.attention("Stopped before it ran · send it again to run it"), self.nowMs());
@@ -3900,7 +3952,18 @@ fn showStaged(self: *Self) !void {
         inserted += 1;
     }
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
-    window.settle(if (backward) .backward else .forward, read == .opening, .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end });
+    const settled: feed_window.Window.Settled = .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end };
+    if (target_index != null) {
+        window.settleReveal(settled, page.started_from == null);
+    } else {
+        window.settle(if (backward) .backward else .forward, read == .opening, settled);
+    }
+    if (self.job.reveal orelse old_open_pin) |key| {
+        window.openGroupContaining(key) catch {
+            self.notice = Say.attention("Activity row could not be opened.");
+        };
+    }
+    if (self.job.reveal) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
     if (backward) {
         self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
@@ -3956,6 +4019,101 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
         }
         window.trim(trim.drop_front, trim.drop_back);
     }
+}
+
+test "Activity reveal pins the exact row and preserves the draft" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const page = try held.tmp.dir.createFile(std.testing.io, "reveal-page", .{ .read = true });
+    defer page.close(std.testing.io);
+    self.files.inspection = page;
+    _ = self.input.append("kept draft");
+    self.input.editors[self.input.active].setCursor(4);
+    try seedFeed(held.screen, "old");
+    try page.writePositionalAll(std.testing.io, "before\ntarget\nafter\n", 0);
+    self.job = .{ .reveal = .{ .position = 20, .ordinal = 2 }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } };
+    self.reading.feed_read = .fill_below;
+    self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = 7, .tight = false, .provisional = false };
+    self.job.result.rows[1] = .{ .key = .{ .position = 20, .ordinal = 2 }, .offset = 7, .length = 7, .tight = false, .provisional = false };
+    self.job.result.rows[2] = .{ .key = .{ .position = 30 }, .offset = 14, .length = 6, .tight = false, .provisional = false };
+    self.job.result.row_count = 3;
+    self.job.result.low = .{ .position = 10 };
+    self.job.result.high = .{ .position = 30 };
+    try self.showStaged();
+    try std.testing.expectEqualDeep(feed_window.Feed.Anchor{ .at = .{ .key = .{ .position = 20, .ordinal = 2 } } }, held.screen.anchor.anchor);
+    try std.testing.expect(held.screen.feed.indexOf(.{ .position = 20, .ordinal = 2 }) != null);
+    try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
+    try std.testing.expectEqual(@as(usize, 4), self.input.composition().cursor);
+    self.revealActivity(.{ .position = 10 });
+    try self.scroll(false, 1);
+    try std.testing.expect(self.reveal_queued == null);
+}
+
+test "Activity reveal retains the exact folded row while surrounding rows exceed the window" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const page = try held.tmp.dir.createFile(std.testing.io, "large-reveal-page", .{ .read = true });
+    defer page.close(std.testing.io);
+    self.files.inspection = page;
+    var block: [30_000]u8 = @splat('a');
+    block[block.len - 1] = '\n';
+    for (0..3) |i| try page.writePositionalAll(std.testing.io, &block, i * block.len);
+    const key: feed_window.Key = .{ .position = 20 };
+    self.job = .{ .reveal = key, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } };
+    self.reading.feed_read = .fill_below;
+    for (0..3) |i| self.job.result.rows[i] = .{
+        .key = .{ .position = 10 + @as(u64, @intCast(i)) * 10 },
+        .offset = i * block.len,
+        .length = block.len,
+        .tight = true,
+        .provisional = false,
+        .joins_group = true,
+    };
+    self.job.result.row_count = 3;
+    self.job.result.low = .{ .position = 10 };
+    self.job.result.high = .{ .position = 30 };
+    try self.showStaged();
+    try std.testing.expect(held.screen.feed.indexOf(key) != null);
+    try std.testing.expectEqualDeep(feed_window.Feed.Anchor{ .at = .{ .key = key } }, held.screen.anchor.anchor);
+}
+
+test "Activity reveal leaves other pages but waits for a held permission" {
+    const key: feed_window.Key = .{ .position = 20, .ordinal = 2 };
+    for ([_]Screen.ViewKind{ .feed, .message, .inspection, .details, .action }) |view| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        _ = held.self.input.append("kept draft");
+        held.self.input.editors[held.self.input.active].setCursor(4);
+        held.screen.view = view;
+        held.self.revealActivity(key);
+        try std.testing.expectEqualDeep(key, (try held.self.takeReveal()).?);
+        try std.testing.expectEqual(.feed, held.screen.view);
+        try std.testing.expect(reader_policy.messageShows(held.self.reveal_asked.?, held.self.pageAsked()));
+        try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
+        try std.testing.expectEqual(@as(usize, 4), held.self.input.composition().cursor);
+        held.self.dropMessageRequest();
+        try std.testing.expect(!reader_policy.messageShows(held.self.reveal_asked.?, held.self.pageAsked()));
+    }
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    _ = held.self.input.append("kept draft");
+    const file = try held.adopt(3);
+    defer file.close(std.testing.io);
+    held.self.app_consent.highlight = .deny;
+    held.self.revealActivity(key);
+    try std.testing.expectEqual(@as(?feed_window.Key, null), try held.self.takeReveal());
+    try std.testing.expectEqual(.action, held.screen.view);
+    try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
+    try std.testing.expectEqual(.deny, held.self.app_consent.highlight);
+    try std.testing.expect(held.screen.action_view != null);
+    held.self.app_consent.withdraw();
+    held.self.app_input.permission = null;
+    held.screen.withdrawAction();
+    try std.testing.expectEqualDeep(key, (try held.self.takeReveal()).?);
+    try std.testing.expectEqual(.feed, held.screen.view);
+    try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
 }
 
 fn seedFeed(screen: *Screen, bytes: []const u8) !void {

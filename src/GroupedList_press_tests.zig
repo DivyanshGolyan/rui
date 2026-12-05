@@ -14,6 +14,8 @@ const targets = [_]Target{
     .new_session,
     .sessions,
     .archived,
+    .search,
+    .{ .search_result = .{ .generation = 7, .target = .{ .session = "k7m2qx".*, .position = 12, .ordinal = 2 } } },
     .settings,
     .{ .update = .{ .available = null, .run = null } },
     .{ .update = .{ .available = .{ .schema = 42, .patch = 17 }, .run = null } },
