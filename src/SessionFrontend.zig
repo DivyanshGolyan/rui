@@ -12174,32 +12174,37 @@ test "a deferred footer choice opens when the footer settles it, and Escape canc
             return .{ .ready = self.ready, .revision = 1 };
         }
     };
-    for ([_]bool{ false, true }) |cancel| {
+    // Each run waits for one thing: the model list when chat info read the page first, else the page.
+    for ([_]bool{ false, true }) |read_first| for ([_]bool{ false, true }) |cancel| {
+        errdefer std.debug.print("read_first={} cancel={}\n", .{ read_first, cancel });
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
-        try captureInfo(held, "Chat");
+        if (read_first) try captureInfo(held, "Chat");
         try held.keys("draft\x1b[D");
         const cursor = self.input.composition().cursor;
-        var source: Source = .{};
+        var source: Source = .{ .ready = !read_first };
         self.lender = quiet_overview;
         self.lender.context = &source;
         self.lender.models = Source.snapshot;
         var ctx = held.context();
         try chromeClick(.{ .footer = .model })(self, &ctx);
+        try self.openFooterChoice(&ctx);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, .model), self.footer.pending);
         try std.testing.expect(self.panel.status.owed and !self.panel.open);
         try std.testing.expect(!self.app_info.standaloneOpen() and !self.app_info.model_choice.active);
         if (cancel) try held.keys("\x07");
+        if (!read_first) try captureInfo(held, "Chat");
         source.ready = true;
         try self.openFooterChoice(&ctx);
+        try std.testing.expect(held.left == null);
         try std.testing.expectEqual(!cancel, self.app_info.standaloneOpen());
         try std.testing.expectEqual(!cancel, self.app_info.model_choice.active);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
-    }
+    };
     const held = try HeldFrontend.create();
     defer held.destroy();
     try captureInfo(held, "Chat");
