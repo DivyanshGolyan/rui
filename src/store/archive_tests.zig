@@ -685,7 +685,7 @@ const WindowFirst = struct {
     admission: u64,
     admitted_at: u64,
     sender: ?@FieldType(session_list.FirstMessage, "sender"),
-    content: content_value.Value,
+    content: content_value.Available,
     has_prefix: bool,
     prefix_buf: [session_list.max_first_prefix_bytes]u8 = undefined,
     prefix_len: ?usize = null,
@@ -773,7 +773,7 @@ test "Archived window carries the first Message's position, admission and conten
                 const first = row.first orelse return error.TestUnexpectedResult;
                 try std.testing.expect(first.position != 0 and first.admission != 0 and first.admitted_at != 0);
                 const is_parts = std.mem.eql(u8, &row.reference, parts.slice()[0..6]);
-                switch (first.content) {
+                switch (first.content.value) {
                     .parts => |value| {
                         try std.testing.expect(is_parts);
                         try std.testing.expect(value.identity.length != 0);
@@ -1080,7 +1080,7 @@ test "SL-11: an Archived window row's first Message is its list row's first Mess
                     try std.testing.expectEqualDeep(want.content, got.content);
                     try std.testing.expectEqualDeep(want.sender, got.sender);
                     if (shapes[shape_at].mark == .peer) try std.testing.expect(got.sender != null);
-                    switch (got.content) {
+                    switch (got.content.value) {
                         .text => try std.testing.expect(got.has_prefix),
                         .parts => try std.testing.expect(!got.has_prefix),
                     }

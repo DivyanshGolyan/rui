@@ -4391,7 +4391,7 @@ test "deferred hint settles only for the first message still shown" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    const first: reads.Line.First = .{ .position = 3, .content = .{ .text = .{ .length = 1, .digest = @splat(1) } } };
+    const first: reads.Line.First = .{ .position = 3, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(1) } } } };
     for ([_]enum { same, absence, cancelled, position, content, missing, label, replaced }{ .same, .absence, .cancelled, .position, .content, .missing, .label, .replaced }) |case| {
         self.line = .{ .read = .{ .revision = 1, .end = 3 }, .first = first };
         self.hint = .unread;
@@ -4403,7 +4403,7 @@ test "deferred hint settles only for the first message still shown" {
             .same, .cancelled => {},
             .absence => self.job.result.hint = .absent,
             .position => self.line.first.?.position += 1,
-            .content => self.line.first.?.content.text.digest[0] += 1,
+            .content => self.line.first.?.content.value.text.digest[0] += 1,
             .missing => self.line.first = null,
             .label => self.line.label = .{},
             .replaced => self.hint = .absent,

@@ -253,9 +253,17 @@ pub const Listed = struct {
                 .position = message.position,
                 .admission = message.admission,
                 .sender = if (message.sender) |*sender| referenceOf(sender.session.slice()) else null,
-                .content = message.content,
+                .content = readable(message.content),
             } else null,
             .from_person_at = row.peers.from_person_at,
+        };
+    }
+
+    /// A first Message a database team deleted (#2371) has no line to read.
+    fn readable(content: content_value.Available) ?content_value.Value {
+        return switch (content) {
+            .value => |value| value,
+            .unavailable => null,
         };
     }
 
@@ -281,7 +289,7 @@ pub const Listed = struct {
                 .position = first.position,
                 .admission = first.admission,
                 .sender = if (first.sender) |*sender| referenceOf(sender.session.slice()) else null,
-                .content = first.content,
+                .content = readable(first.content),
                 .line = if (row.first_prefix) |*prefix| prefix.slice() else null,
             } else null,
         };

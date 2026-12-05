@@ -1270,7 +1270,7 @@ export interface components {
             admission: components["schemas"]["Decimal"];
             admitted_at: components["schemas"]["Decimal"];
             sender: components["schemas"]["Peer"] | null;
-            content: components["schemas"]["ContentValue"];
+            content: components["schemas"]["AvailableContent"];
         };
         HostInfoReply: {
             /** @constant */

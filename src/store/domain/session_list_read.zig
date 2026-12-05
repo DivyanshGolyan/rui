@@ -305,10 +305,11 @@ const ArchivedWindowRow = struct {
     first_position: ?rsql.Positive,
     first_admitted_at: ?rsql.Positive,
     first_sender: ?SessionText,
-    first_length: ?u64,
-    first_digest: ?[32]u8,
-    first_private: ?bool,
-    first_form: ?u8,
+    first_content_ref: ?rsql.Positive,
+    first_content_length: ?u64,
+    first_content_digest: ?[32]u8,
+    first_content_private: ?bool,
+    first_content_form: ?u8,
     first_prefix: ?rsql.Blob(session_list.max_first_prefix_bytes),
 };
 
@@ -741,10 +742,11 @@ const ListRow = struct {
     first_position: ?rsql.Positive,
     first_admitted_at: ?rsql.Positive,
     first_sender: ?SessionText,
-    first_length: ?u64,
-    first_digest: ?[32]u8,
-    first_private: ?bool,
-    first_form: ?u8,
+    first_content_ref: ?rsql.Positive,
+    first_content_length: ?u64,
+    first_content_digest: ?[32]u8,
+    first_content_private: ?bool,
+    first_content_form: ?u8,
 };
 
 const ListScratch = struct {

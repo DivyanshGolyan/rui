@@ -2085,7 +2085,7 @@ pub const JsonFirstMessage = struct {
     value: protocol.FirstMessage,
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        const Wire = struct { position: JsonString(20), admission: JsonString(20), admitted_at: JsonString(20), sender: ?JsonPeer, content: JsonContentValue };
+        const Wire = struct { position: JsonString(20), admission: JsonString(20), admitted_at: JsonString(20), sender: ?JsonPeer, content: JsonAvailableContent };
         const wire = try std.json.innerParse(Wire, allocator, source, options);
         return .{ .value = .{
             .position = ActivityPage.id(wire.position, false) catch return error.InvalidCharacter,
@@ -3682,7 +3682,7 @@ fn listValidationCase2() !void {
     try maximal.workspace.set(&workspace);
     try maximal.model.set(&model);
     try maximal.label.?.set(&text);
-    maximal.first_message = .{ .position = largest, .admission = largest, .admitted_at = largest, .sender = .{ .session = .{} }, .content = .{ .parts = .{ .identity = .{ .length = protocol.max_sqlite_content_bytes, .digest = @splat(0xff) }, .owner = .{ .message = largest } } } };
+    maximal.first_message = .{ .position = largest, .admission = largest, .admitted_at = largest, .sender = .{ .session = .{} }, .content = .{ .value = .{ .parts = .{ .identity = .{ .length = protocol.max_sqlite_content_bytes, .digest = @splat(0xff) }, .owner = .{ .message = largest } } } } };
     try maximal.first_message.?.sender.?.session.set("zzzzzz");
     const call_text = @as([protocol.max_tool_description_bytes]u8, @splat(1));
     var description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
@@ -5043,8 +5043,9 @@ test "Archived window wire: a slim row reads back with its first Message and raw
     const digest: [32]u8 = @splat(0x5a);
     const identity: content_value.Reference = .{ .length = 7, .digest = digest };
     const cases = [_]struct { label: ?[]const u8, first: ?protocol.FirstMessage, prefix: ?[]const u8 }{
-        .{ .label = "Review", .first = .{ .position = 1, .admission = 2, .admitted_at = 30, .sender = null, .content = .{ .text = identity } }, .prefix = "hello\n  and more" },
-        .{ .label = null, .first = .{ .position = 9, .admission = 8, .admitted_at = 31, .sender = .{ .session = protocol.Bounded(protocol.max_session_bytes).from("p3q4r5") catch unreachable }, .content = .{ .parts = .{ .identity = identity, .owner = .{ .message = 8 } } } }, .prefix = null },
+        .{ .label = "Review", .first = .{ .position = 1, .admission = 2, .admitted_at = 30, .sender = null, .content = .{ .value = .{ .text = identity } } }, .prefix = "hello\n  and more" },
+        .{ .label = null, .first = .{ .position = 9, .admission = 8, .admitted_at = 31, .sender = .{ .session = protocol.Bounded(protocol.max_session_bytes).from("p3q4r5") catch unreachable }, .content = .{ .value = .{ .parts = .{ .identity = identity, .owner = .{ .message = 8 } } } } }, .prefix = null },
+        .{ .label = null, .first = .{ .position = 4, .admission = 3, .admitted_at = 32, .sender = null, .content = .unavailable }, .prefix = null },
         .{ .label = null, .first = null, .prefix = null },
     };
     for (cases) |case| {

@@ -224,12 +224,11 @@ pub const first_admission_join = " LEFT JOIN message_admission first_pick ON fir
     "(SELECT m.admission_id FROM message_admission m @index(message_admission_session_id) " ++
     "WHERE m.session_ref=session.session_ref ORDER BY m.session_ref,m.admission_id LIMIT 1)";
 pub const first_pick_position_columns = "first_pick.admission_id AS first_admission,first_pick.admission_position AS first_position";
-pub const first_pick_content_columns = "first_content.byte_length AS first_length,first_content.digest AS first_digest," ++
-    "first_content.private AS first_private,first_content.form AS first_form";
+pub const first_pick_content_columns = content_domain.Field.columns("first_content", "first_pick.content_id");
 pub const first_pick_columns = first_pick_position_columns ++ ",first_work.admitted_at AS first_admitted_at," ++
     "first_pick.sender_session_ref AS first_sender," ++ first_pick_content_columns;
 pub const first_pick_content_join = " LEFT JOIN session_admission first_work ON first_work.admission_id=first_pick.admission_id" ++
-    " LEFT JOIN content first_content ON first_content.content_id=first_pick.content_id";
+    " " ++ content_domain.Field.join("first_content", "first_pick.content_id");
 
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
     return "SELECT a.admitted_at FROM message_admission m @index(message_admission_person) JOIN session_admission a ON a.admission_id=m.admission_id " ++
@@ -248,10 +247,11 @@ const FirstMessageColumns = struct {
     first_position: ?rsql.Positive,
     first_admitted_at: ?rsql.Positive,
     first_sender: ?SessionText,
-    first_length: ?u64,
-    first_digest: ?[32]u8,
-    first_private: ?bool,
-    first_form: ?u8,
+    first_content_ref: ?rsql.Positive,
+    first_content_length: ?u64,
+    first_content_digest: ?[32]u8,
+    first_content_private: ?bool,
+    first_content_form: ?u8,
 };
 
 pub const first_message = rsql.Read(.{
@@ -284,18 +284,13 @@ pub fn sortedToolNames(names: ?[]const u8, sorted: [][]const u8) ![]const []cons
 
 pub fn firstMessage(row: anytype) error{CorruptStore}!?session_list.FirstMessage {
     const admission = (row.first_admission orelse return null).get();
-    const metadata: content_domain.content_metadata.Row = .{
-        .byte_length = row.first_length orelse return error.CorruptStore,
-        .digest = row.first_digest orelse return error.CorruptStore,
-        .private = row.first_private orelse return error.CorruptStore,
-        .form = row.first_form orelse return error.CorruptStore,
-    };
+    const content = try content_domain.Field.maybe(row, "first_content") orelse return error.CorruptStore;
     return .{
         .position = (row.first_position orelse return error.CorruptStore).get(),
         .admission = admission,
         .admitted_at = (row.first_admitted_at orelse return error.CorruptStore).get(),
         .sender = row.first_sender,
-        .content = try @import("content_parts.zig").publicValue(&metadata, .{ .message = admission }),
+        .content = try @import("content_parts.zig").publicAvailable(content, .{ .message = admission }),
     };
 }
 

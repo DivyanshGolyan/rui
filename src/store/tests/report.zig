@@ -28,6 +28,7 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleCallsForTestingWithFaults = shared_fixtures.settleCallsForTestingWithFaults;
 const settleTwoActionsForTesting = shared_fixtures.settleTwoActionsForTesting;
 const testingCaptureSessionReport = shared_fixtures.testingCaptureSessionReport;
+const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWithProfile;
 
@@ -70,6 +71,42 @@ test "Current excludes history while Full exposes exact closed Session inventory
             const digest = protocol.contentDigest(text);
             try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), conversation_content.get("sha256").?.string);
             try std.testing.expect(conversation_content.get("text") == null);
+        }
+    }.run);
+}
+
+test "a first Message whose content a database team deleted reads as unavailable in the report and the list" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "gone-first");
+            try submitTestMessage(&storage, &tmp, "gone-first-a", "gone-first-a", session.slice(), "deleted words");
+            try submitTestMessage(&storage, &tmp, "gone-first-b", "gone-first-b", session.slice(), "kept words");
+            var used = std.atomic.Value(u64).init(0);
+            const report_before = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+            defer std.testing.allocator.free(report_before);
+            const list_before = try testingSessionList(&storage, &tmp, .{}, &used, 1);
+            defer std.testing.allocator.free(list_before);
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
+            const report_after = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+            defer std.testing.allocator.free(report_after);
+            const list_after = try testingSessionList(&storage, &tmp, .{}, &used, 2);
+            defer std.testing.allocator.free(list_after);
+            try std.testing.expect(!storage.isFenced());
+            const digest = std.fmt.bytesToHex(protocol.contentDigest("deleted words"), .lower);
+            const present = "\"content\":{\"type\":\"text\",\"bytes\":\"13\",\"sha256\":\"" ++ digest ++ "\"}}";
+            const unavailable = "\"content\":{\"type\":\"unavailable\"}}";
+            for ([_][2][]const u8{ .{ report_before, report_after }, .{ list_before, list_after } }) |pair| {
+                const first = std.mem.indexOf(u8, pair[0], "\"first_message\":{") orelse return error.TestUnexpectedResult;
+                const at = first + (std.mem.indexOf(u8, pair[0][first..], present) orelse return error.TestUnexpectedResult);
+                const expected = try std.mem.concat(std.testing.allocator, u8, &.{ pair[0][0..at], unavailable, pair[0][at + present.len ..] });
+                defer std.testing.allocator.free(expected);
+                try std.testing.expectEqualStrings(expected, pair[1]);
+            }
         }
     }.run);
 }
