@@ -502,11 +502,11 @@ test "every key Root hands the Session means one thing in each Session state" {
 
 test "while the first message saves, a key that names no action says busy, recover, close and leave act as usual, other actions do nothing, and details always act" {
     const inputs = [_]Input{
-        .{ .key = .text },                   .{ .key = .text, .pasted = true },  .{ .key = .enter },
-        .{ .key = .{ .named = .escape } },   .{ .key = .{ .named = .ctrl_g } },  .{ .key = .{ .named = .ctrl_c } },
-        .{ .key = .{ .named = .ctrl_d } },   .{ .key = .{ .named = .ctrl_r } },  .{ .key = .{ .named = .ctrl_x } },
-        .{ .key = .{ .named = .alt_a } },    .{ .key = .{ .named = .left } },    .{ .key = .{ .named = .tab } },
-        .{ .key = .host_start },             .{ .key = .info },                  .{ .key = .details },
+        .{ .key = .text },                        .{ .key = .text, .pasted = true }, .{ .key = .enter },
+        .{ .key = .{ .named = .escape } },        .{ .key = .{ .named = .ctrl_g } }, .{ .key = .{ .named = .ctrl_c } },
+        .{ .key = .{ .named = .ctrl_d } },        .{ .key = .{ .named = .ctrl_r } }, .{ .key = .{ .named = .ctrl_x } },
+        .{ .key = .{ .named = .alt_a } },         .{ .key = .{ .named = .left } },   .{ .key = .{ .named = .tab } },
+        .{ .key = .host_start },                  .{ .key = .info },                 .{ .key = .details },
         .{ .key = .paste_start, .pasted = true }, .{ .key = .paste_end },
     };
     for (inputs) |input| {
