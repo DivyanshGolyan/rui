@@ -371,7 +371,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .destination = if (session.len == 0) .prospective else .{ .existing = session }, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
-    self.app_input = .{ .composer = .{ .editor = &self.input.editors[self.input.active] } };
+    self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
@@ -1539,7 +1539,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or (self.line.read != null and self.line.folder != null)) "What shall we work on?" else "",
-        .editor = &self.input.editors[self.input.active],
+        .editor = self.input.editor(),
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
     });
     var palette: ?vxfw.Widget = null;
@@ -1698,7 +1698,7 @@ test "App Session retains the draft across a permission card arriving during pas
     }
     caps = .{ .depth = .none };
     _ = self.input.append("headTAIL");
-    self.input.editors[self.input.active].setCursor(4);
+    self.input.editor().setCursor(4);
     const pasted: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = true };
     const typed: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = false };
     root.input.pasting = true;
@@ -1738,7 +1738,7 @@ test "App Session approval keeps typed abc through Esc and Allow once with its c
         const self = &held.self;
         if (existing_draft) {
             _ = self.input.append("leftTAIL");
-            self.input.editors[self.input.active].setCursor(4);
+            self.input.editor().setCursor(4);
         }
         const file = try held.adopt(3);
         defer file.close(std.testing.io);
@@ -1816,7 +1816,7 @@ test "App Session approval pastes into the kept draft and draft arrows never mov
     defer held.destroy();
     const self = &held.self;
     _ = self.input.append("leftTAIL");
-    self.input.editors[self.input.active].setCursor(4);
+    self.input.editor().setCursor(4);
     const file = try held.adopt(3);
     defer file.close(std.testing.io);
     var ctx = held.context();
@@ -1862,7 +1862,7 @@ test "App Session approval routing gives the draft editor first refusal for sing
         _ = normal.appEvent(conversation_keys, .{ .key_press = .{ .codepoint = 0, .text = draft.text } }, true, true);
         _ = normal.appEvent(conversation_keys, .paste_end, false, true);
         try std.testing.expectEqualStrings(draft.text, normal.composition().bytes);
-        normal.editors[normal.active].setCursor(draft.cursor);
+        normal.editor().setCursor(draft.cursor);
         const outcome = normal.appEvent(conversation_keys, .{ .key_press = case.press }, false, true);
         const vertical = case.key == .up or case.key == .down;
         const falls_through = vertical and !draft.multiline;
@@ -1882,7 +1882,7 @@ test "App Session approval routing gives the draft editor first refusal for sing
         try held.keys(draft.text);
         try held.keys("\x1b[201~");
         try std.testing.expectEqualStrings(draft.text, self.input.composition().bytes);
-        self.input.editors[self.input.active].setCursor(draft.cursor);
+        self.input.editor().setCursor(draft.cursor);
         const file = try held.adopt(100);
         defer file.close(std.testing.io);
         if (row == .draft) try held.keys("x\x7f");
@@ -1962,7 +1962,7 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = self.input.append("kept");
-        self.input.editors[self.input.active].setCursor(0);
+        self.input.editor().setCursor(0);
         self.reading.prepared_action = 17;
         self.live.work.first_action = 17;
         try widget_.handleEvent(&ctx, .tick);
@@ -2558,7 +2558,7 @@ test "Enter, Esc and Ctrl-G read every draft as the grammar does, with and witho
                 defer _ = self.skills.reset();
                 try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
                 _ = self.input.append(case.text);
-                self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
+                self.input.editor().setCursor(case.caret orelse case.text.len);
                 if (drawn) _ = try held.draw();
                 const listed = drawn and case.list;
                 try std.testing.expectEqual(listed, self.menu.current(self.menuSource()) != null);
@@ -2985,7 +2985,7 @@ fn menuSource(self: *Self) slash_menu.Source {
 }
 
 fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?slash_menu.Accepted {
-    if (self.input.editors[self.input.active].rejected != null) return null;
+    if (self.input.editor().rejected != null) return null;
     return self.menu.accepting(source, how);
 }
 
@@ -3994,7 +3994,7 @@ test "Activity reveal pins the exact row and preserves the draft" {
     defer page.close(std.testing.io);
     self.files.inspection = page;
     _ = self.input.append("kept draft");
-    self.input.editors[self.input.active].setCursor(4);
+    self.input.editor().setCursor(4);
     try seedFeed(held.screen, "old");
     try page.writePositionalAll(std.testing.io, "before\ntarget\nafter\n", 0);
     self.job = .{ .reveal = .{ .position = 20, .ordinal = 2 }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } };
@@ -4050,7 +4050,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
         const held = try HeldFrontend.create();
         defer held.destroy();
         _ = held.self.input.append("kept draft");
-        held.self.input.editors[held.self.input.active].setCursor(4);
+        held.self.input.editor().setCursor(4);
         held.screen.view = view;
         held.self.revealActivity(key);
         try std.testing.expectEqualDeep(key, (try held.self.readerIdle()).reveal);
@@ -5062,7 +5062,7 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         else
             TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
         _ = held.self.input.append("leftRIGHT");
-        held.self.input.editors[held.self.input.active].setCursor(4);
+        held.self.input.editor().setCursor(4);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
         const start = screenTextPoint(frame, "abcdef", 0, 0) orelse return error.MissingDragText;
         const last_motion: ScreenPoint = .{ .row = start.row, .col = start.col + 2 };
@@ -5848,7 +5848,7 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
         const self = &held.self;
         errdefer std.debug.print("row acceptance: text={s} key={any}\n", .{ case.text, key });
         _ = self.input.append(case.text);
-        self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
+        self.input.editor().setCursor(case.caret orelse case.text.len);
         _ = try held.draw();
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
         if (case.down) {
@@ -5893,7 +5893,7 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         defer _ = self.skills.reset();
         try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
-        self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
+        self.input.editor().setCursor(case.caret orelse case.text.len);
         _ = try held.draw();
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
         if (case.down) {
@@ -5927,7 +5927,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
                 self.input.clear();
                 _ = self.input.append("please /re");
             },
-            .caret => self.input.editors[self.input.active].setCursor("please ".len),
+            .caret => self.input.editor().setCursor("please ".len),
             .source => _ = self.skills.reset(),
         }
         const draft = self.input.composition();
@@ -6015,7 +6015,7 @@ test "Tab outside a drawn slash row retains footer navigation and the draft" {
         _ = self.input.append(case.text);
         if (case.draw) _ = try held.draw();
         if (case.closed) self.menu.shown.?.close();
-        if (case.rejected) self.input.editors[self.input.active].rejected = .invalid;
+        if (case.rejected) self.input.editor().rejected = .invalid;
         try std.testing.expect(self.acceptingRow(self.menuSource(), .enter) == null);
         try held.keys("\t");
         try std.testing.expectEqualStrings(case.text, self.input.composition().bytes);
@@ -8628,7 +8628,7 @@ test "SessionFrontend submission presentation domain keeps Message notes separat
             try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
         }
         _ = self.input.append("next draft");
-        self.input.editors[self.input.active].setCursor(4);
+        self.input.editor().setCursor(4);
         const cursor = self.input.composition().cursor;
         const shown = try fixture.rowsAtWidth(width);
         const expected: ?[]const u8 = if (case.environment)
@@ -11963,7 +11963,7 @@ test "App Session rejected editor clicks retain Enter refusal effects" {
         const self = &held.self;
         _ = self.input.append("/eff");
         _ = try held.draw();
-        self.input.editors[self.input.active].rejected = case.reason;
+        self.input.editor().rejected = case.reason;
         if (pointer) {
             var ctx = held.context();
             try appSelectCommand(self, &ctx, self.menu.drawnPick().?);
@@ -12637,7 +12637,7 @@ test "App Session Left on an empty draft alone focuses the list while Esc leaves
         held.root.size = .{ .width = width, .height = 30 };
         _ = try held.draw();
         _ = held.self.input.append(draft.bytes);
-        held.self.input.editors[held.self.input.active].setCursor(draft.cursor);
+        held.self.input.editor().setCursor(draft.cursor);
         try held.keys(switch (key) {
             .left => "\x1b[D",
             .escape => "\x1b",
@@ -12884,7 +12884,7 @@ test "App Session Tab encodings preserve drafts except when accepting a drawn ro
         try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         const caret = case.caret orelse case.text.len;
-        self.input.editors[self.input.active].setCursor(caret);
+        self.input.editor().setCursor(caret);
         if (drawn) try held.frame();
         try held.keys(tab.bytes);
         const accepted = drawn and tab.accepts and case.row != null;
@@ -12906,14 +12906,14 @@ test "App Session bracketed paste keeps Tab literal with drawn command and skill
         held.size = .{ .width = width, .height = 30 };
         try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(draft);
-        self.input.editors[self.input.active].setCursor(caret);
+        self.input.editor().setCursor(caret);
         if (drawn) try held.frame();
         var bytes: [128]u8 = undefined;
         try held.keys(try std.fmt.bufPrint(&bytes, "\x1b[200~{s}\x1b[201~", .{paste}));
         var expected: [128]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{s}{s}{s}", .{ draft[0..caret], paste, draft[caret..] }), self.input.composition().bytes);
         try std.testing.expectEqual(caret + paste.len, self.input.composition().cursor);
-        try std.testing.expect(!held.root.input.pasting and !self.input.editors[self.input.active].pasting());
+        try std.testing.expect(!held.root.input.pasting and !self.input.editor().pasting());
         try std.testing.expect(self.submission.intent == null and self.input.submitted == null);
         try std.testing.expect(held.left == null);
     };
@@ -12945,14 +12945,14 @@ test "App Session paste completion preserves retained draft caret after empty ne
         held.root.size = .{ .width = width, .height = 30 };
         _ = try held.draw();
         _ = held.self.input.append("ab");
-        held.self.input.editors[held.self.input.active].setCursor(cursor);
+        held.self.input.editor().setCursor(cursor);
         held.root.input.area = if (list_focused) .list else .main;
         try held.keys("\x1b[200~");
-        try std.testing.expectEqual(!list_focused, held.self.input.editors[held.self.input.active].pasting());
+        try std.testing.expectEqual(!list_focused, held.self.input.editor().pasting());
         try held.keys(paste);
         try held.keys("\x1b[201~");
         try std.testing.expect(!held.root.input.pasting);
-        try std.testing.expect(!held.self.input.editors[held.self.input.active].pasting());
+        try std.testing.expect(!held.self.input.editor().pasting());
         try std.testing.expect(held.self.submission.intent == null and held.self.input.submitted == null);
         var pasted: [32]u8 = undefined;
         const accepted = if (list_focused) "" else paste;
@@ -13044,7 +13044,7 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
         try self.screen.feed.append(&.{.{ .key = .{ .position = 1 }, .text = feed_window.Text.fromDocument(&document) }});
         self.screen.anchor.follow();
         _ = self.input.append("leftRIGHT");
-        self.input.editors[self.input.active].setCursor(4);
+        self.input.editor().setCursor(4);
         const rows = try fixture.rows();
         const row = ChromeFixture.find(&rows, "quoted source").?;
         const frame = try fixture.draw();
@@ -13250,7 +13250,7 @@ pub fn sui4DraftHandoff() !void {
         held.size = .{ .width = width, .height = 30 };
         held.root.size = .{ .width = width, .height = 30 };
         try held.keys("draft");
-        held.self.input.editors[held.self.input.active].setCursor(2);
+        held.self.input.editor().setCursor(2);
         var ctx = held.context();
         try held.root.openSettings(&ctx);
         _ = try held.draw();

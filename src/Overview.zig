@@ -7776,7 +7776,7 @@ fn sidebarLateListing() !void {
     const frontend = overview.app_session.?.frontend.?;
     for ([_]bool{ false, true }) |unicode| for ([_][]const u8{ "", "one\ntwo\nthree" }) |draft| for ([_]bool{ false, true }) |panel| {
         overview.caps.unicode = unicode;
-        try std.testing.expect(frontend.input.editors[frontend.input.active].set(draft, draft.len) == null);
+        try std.testing.expect(frontend.input.editor().set(draft, draft.len) == null);
         frontend.panel.open = panel;
         for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| {
             var shown = try rig.shown(width, height);
@@ -7816,7 +7816,7 @@ fn sidebarLateListing() !void {
     try std.testing.expect(try rig.click(6, 29, 140, 30) == null);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     try std.testing.expect(try rig.press("\x1b") == null);
-    try std.testing.expect(frontend.input.editors[frontend.input.active].set("", 0) == null);
+    try std.testing.expect(frontend.input.editor().set("", 0) == null);
     for ([_]u16{ 46, 140 }) |width| for ([_]enum { idle, notice, unconfirmed, rejected, info }{ .idle, .notice, .unconfirmed, .rejected, .info }) |mode| {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
         frontend.notice.update(.dismiss);
@@ -9422,7 +9422,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     const first_command = ctx.cmds.items.len;
     ctx.redraw = false;
     _ = current.input.append("Retained draft");
-    current.input.editors[current.input.active].setCursor(4);
+    current.input.editor().setCursor(4);
     current.poll_at = std.math.maxInt(i96);
     current.job.phase = .permission;
     current.job.result.work.work.first_action = 17;
@@ -11208,7 +11208,7 @@ test "search opens exact Activity and preserves a prospective composer" {
         const draft = fixture.frontend();
         try std.testing.expect(draft.isDraft());
         _ = draft.input.append("unsent draft");
-        draft.input.editors[draft.input.active].setCursor(4);
+        draft.input.editor().setCursor(4);
         {
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
