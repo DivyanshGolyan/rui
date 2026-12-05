@@ -367,15 +367,15 @@ pub const CustodyPool = struct {
         return self.available.load(.acquire);
     }
 
-    /// Adds the next step of records when every existing one is taken; false when none can be added.
-    fn growFull(self: *CustodyPool) bool {
-        const region = if (self.region) |*region| region else return false;
+    /// Adds the next step of records when every existing one is taken, so the next reserve finds a free one.
+    pub fn growWhenFull(self: *CustodyPool) error{OutOfMemory}!void {
+        const region = if (self.region) |*region| region else return;
         const existing = self.available.load(.monotonic);
-        if (existing == self.records.len) return false;
+        const never_made = self.records.len - existing;
+        if (existing == self.records.len or self.count(.free) > never_made) return;
         const next = @min(existing + growth_step, self.records.len);
-        region.grow(next) catch return false;
+        try region.grow(next);
         self.available.store(next, .release);
-        return true;
     }
 
     fn moved(self: *CustodyPool, from: State, to: State) void {
@@ -387,10 +387,10 @@ pub const CustodyPool = struct {
         return self.counts.getPtrConst(state).load(.acquire);
     }
 
-    /// Takes the lowest free record, adding records when every existing one is taken. Only one thread reserves.
+    /// Takes the lowest free record that exists. Only one thread reserves; it calls growWhenFull first.
     pub fn reserve(self: *CustodyPool) ?CustodyToken {
         if (self.count(.free) == 0) return null;
-        return self.takeExisting() orelse if (self.growFull()) self.takeExisting() else null;
+        return self.takeExisting();
     }
 
     fn takeExisting(self: *CustodyPool) ?CustodyToken {
@@ -603,13 +603,16 @@ test "a growing pool adds records only when every existing one is taken, and nev
     try std.testing.expectEqual(@as(usize, 0), pool.grown());
     var tokens: [CustodyPool.growth_step + 1]CustodyToken = undefined;
     for (&tokens, 0..) |*token, index| {
+        try pool.growWhenFull();
         token.* = pool.reserve().?;
         try std.testing.expectEqual(index, token.index);
     }
     try std.testing.expectEqual(tokens.len, pool.grown());
+    try pool.growWhenFull();
     try std.testing.expect(pool.reserve() == null);
     const first: *CustodyRecord = &pool.records[0];
     try pool.releaseUnused(tokens[3]);
+    try pool.growWhenFull();
     const again = pool.reserve().?;
     try std.testing.expectEqual(@as(usize, 3), again.index);
     try std.testing.expectEqual(first, &pool.records[0]);

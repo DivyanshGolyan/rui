@@ -202,15 +202,15 @@ const CallRegions = struct {
     }
 };
 
-/// Gives the next record custody could add its call state before custody is reserved, so an admitted call always has a slot.
+/// Readies custody's next record and gives every record that exists its call state, so an admitted call always has a slot.
+/// Coverage is read from the arrays the run uses, so a step that failed is finished on the next try.
 fn coverNextCall(run: *Run) bool {
-    const capacity = run.calls.slots.items.len;
-    const wanted = @min(run.custody.grown() + 1, capacity);
-    if (wanted <= run.calls.slots.committed) return true;
-    const count = @min(wanted - 1 + execution.CustodyPool.growth_step, capacity);
-    run.calls.slots.grow(count) catch return false;
-    run.calls.bash_work.grow(count) catch return false;
-    run.calls.bash_places.grow(count) catch return false;
+    run.custody.growWhenFull() catch return false;
+    const wanted = run.custody.grown();
+    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len)) return true;
+    run.calls.slots.grow(wanted) catch return false;
+    run.calls.bash_work.grow(wanted) catch return false;
+    run.calls.bash_places.grow(wanted) catch return false;
     run.slots.extend(run.calls.slots.usable());
     run.bash_work = run.calls.bash_work.usable();
     run.bash_places = run.calls.bash_places.usable();
@@ -1665,13 +1665,16 @@ fn entryOf(slot: *const ExecutionSlot) []const SlotTable.Entry {
     return entry[0..1];
 }
 
-test "call state covers every token custody hands out as both grow" {
+test "call state covers every token custody hands out as both grow, after a partly failed growth too" {
     var custody = try execution.CustodyPool.growing(2 * execution.CustodyPool.growth_step + 1);
     defer custody.deinit();
     var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody };
     run.calls = try .reserve(custody.records.len);
     defer run.calls.release();
     run.slots = .init(run.calls.slots.usable());
+    // As if the Bash work region failed to grow after the slot region and custody had grown.
+    try custody.growWhenFull();
+    try run.calls.slots.grow(custody.grown());
     for (0..custody.records.len) |_| {
         try std.testing.expect(coverNextCall(&run));
         const token = custody.reserve().?;
@@ -4762,6 +4765,10 @@ test "compound admission preflight releases transient custody and cancels its re
         defer workspace.model_admission.deinit();
         var slots_entries: [1]SlotTable.Entry = undefined;
         run.slots = testSlots(&slots_entries, &.{.free});
+        var work: [1]BashWork = undefined;
+        run.bash_work = &work;
+        var places: [1]bash_paths.Places = undefined;
+        run.bash_places = &places;
         defer if (run.slots.at(0).* == .model_preparing) {
             workspace.model_preparation.cancel();
             finishCustodyNow(&run, run.slots.at(0));
@@ -4870,6 +4877,10 @@ test "no-work admission restores only its temporary custody reservation" {
             var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
             var slots_entries: [3]SlotTable.Entry = undefined;
             run.slots = testSlots(&slots_entries, &.{ .free, .free, .free });
+            var work: [3]BashWork = undefined;
+            run.bash_work = &work;
+            var places: [3]bash_paths.Places = undefined;
+            run.bash_places = &places;
             const sibling = if (with_sibling) execution_state.custody.reserve().? else null;
             if (sibling) |token| {
                 var permit = store_module.DispatchPermit{ .binding = .{
@@ -4987,6 +4998,10 @@ test "failed admission releases its reservation and fences the Store and dispatc
             host_parts.probes.hooks = .{ .failures = if (kind == .message) .initOne(.attempt_before_commit) else .empty };
             var slots_entries: [3]SlotTable.Entry = undefined;
             run.slots = testSlots(&slots_entries, &.{ .free, .free, .free });
+            var work: [3]BashWork = undefined;
+            run.bash_work = &work;
+            var places: [3]bash_paths.Places = undefined;
+            run.bash_places = &places;
             const sibling = if (with_sibling) execution_state.custody.reserve().? else null;
             if (sibling) |token| {
                 var permit = store_module.DispatchPermit{ .binding = .{
