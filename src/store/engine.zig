@@ -290,6 +290,14 @@ pub const Engine = union(Kind) {
         };
     }
 
+    /// What the server refused in the current transaction, for a failure log; SQLite keeps none.
+    pub fn lastError(e: *const Engine) Mysql.ServerErrorText {
+        return switch (e.*) {
+            .sqlite => .{},
+            .mysql => |*s| s.lastError(),
+        };
+    }
+
     pub inline fn totalChanges(e: *const Engine) i64 {
         return switch (e.*) {
             .sqlite => |*s| s.totalChanges(),
