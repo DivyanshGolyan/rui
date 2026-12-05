@@ -3438,8 +3438,6 @@
   "store_target.test.Store target resolution retains path semantics without an explicit runtime hint": 0,
   "submission_state.test./discard drops only a rejected original once its worker joined": 0,
   "submission_state.test.Ctrl-R resends any original not rejected, and only an unconfirmed plain Message with nothing in flight goes as a Message": 0,
-  "submission_state.test.a capture leaves an unsent original's publication unknown and keeps one an earlier capture reached": 1.8357999977069994e-05,
-  "submission_state.test.a failed Admission retries only an original whose capture may have been published": 0,
   "submission_state.test.an exit names the held original by how far it got, else the last accepted one": 2.5969000034820056e-05,
   "testing.host_settings.test.Host settings presets replace sets while CLI edits preserve retained siblings": 0.0012016959999812116,
   "testing.host_settings.test.Host settings real preset checker accepts specs and retains independent input storage": 0.0004320000000177515,
