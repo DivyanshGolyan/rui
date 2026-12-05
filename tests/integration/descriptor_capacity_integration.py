@@ -727,7 +727,8 @@ def main():
         execution = 5 + 10
         clients = 100 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
         fixed = fixed_host + clients + execution + 0 + 2 + LINE_DESCRIPTORS
-        minimum_required = fixed - clients + 10 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3 + 3
+        one_call = 5 + 5
+        minimum_required = fixed - execution + one_call + 3
         rejected_store = state / "rejected-store"
         rejected = subprocess.run(
             limited_host(
@@ -751,14 +752,15 @@ def main():
         fields = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", rejected.stderr)}
         assert fields["inherited"] in os_semantics.INHERITED_DESCRIPTORS, fields
         required = fixed + fields["inherited"]
-        expected = dict(active_capacity=2, required=required, soft_limit=minimum_required - 1,
-            inherited=fields["inherited"], fixed_host=fixed_host, clients=clients, execution=execution,
+        minimum = required - execution + one_call
+        expected = dict(active_capacity=2, required=minimum, soft_limit=minimum_required - 1,
+            inherited=fields["inherited"], fixed_host=fixed_host, clients=clients, execution=one_call,
             authentication=0, self_wake=2, lines=LINE_DESCRIPTORS)
         assert fields == expected, (fields, expected)
         assert not rejected_store.exists(), "descriptor rejection followed startup side effects"
         if fields["inherited"] != 3:
             rejected = subprocess.run(
-                limited_host(required - clients + 10 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3 - 1, "host", "serve", "--store", rejected_store,
+                limited_host(minimum - 1, "host", "serve", "--store", rejected_store,
                     "--set", 'execution.activeCapacity=2',
                         "--set", "providers={}",
                         "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
@@ -767,8 +769,25 @@ def main():
             assert rejected.returncode != 0 and "descriptor capacity insufficient" in rejected.stderr, rejected
             assert not rejected.stdout.startswith("ready "), rejected.stdout
             fields = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", rejected.stderr)}
-            assert fields == {**expected, "soft_limit": required - clients + 10 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3 - 1}, fields
+            assert fields == {**expected, "soft_limit": minimum - 1}, fields
             assert not rejected_store.exists(), "descriptor rejection followed startup side effects"
+
+        shrunk_store = state / "shrunk-store"
+        shrunk, _ = start_ready_process(
+            limited_host(
+                required - 1,
+                "host", "serve",
+                "--store",
+                shrunk_store,
+                "--set", 'execution.activeCapacity=2',
+                "--set", "providers={}",
+                    "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
+                    "--set", "providers.codex.unauthenticated=true",
+            ),
+            required_fields={"active_capacity": "1", "intake_capacity": str(DEFAULTS.intake_capacity),
+                             "descriptor_requirement": str(minimum)},
+        )
+        stop_process(shrunk)
 
         store = state / "adequate-store"
         host, ready = start_ready_process(
