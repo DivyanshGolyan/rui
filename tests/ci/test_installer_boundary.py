@@ -21,7 +21,7 @@ class InstallerBoundaryTest(unittest.TestCase):
             spec.loader.exec_module(module)
             publisher = Path("/explicit/compiled/production/rui")
             cases = list(module.installer_suite(publisher))
-        self.assertEqual(len(cases), 45)
+        self.assertEqual(len(cases), 46)
         self.assertEqual(sum(isinstance(case, module.ReleaseInstallerTest) for case in cases), 33)
         self.assertEqual(sum(isinstance(case, module.SourceInstallerTest) for case in cases), 12)
         self.assertTrue(all(case.publisher == publisher for case in cases))
