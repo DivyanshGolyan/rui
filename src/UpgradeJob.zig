@@ -682,6 +682,7 @@ test "a window outside the selected build still relaunches when the build was al
 
 /// Ends a run its test built by hand, as the lifecycle ends it after the worker joins.
 fn endForTest(job: *Self) void {
-    job.life.stage = .{ .finished = job.life.operation() };
+    const effect = job.life.step(.{ .joined = .{ .installs = false } });
+    std.debug.assert(effect == .finish);
     job.finish();
 }
