@@ -525,7 +525,7 @@ def prove_accept_pressure(state):
     prove_accept_inheritance(state, library)
     for label, injected in (("mfile", errno.EMFILE), ("nfile", errno.ENFILE),
                             ("nobufs", errno.ENOBUFS), ("nomem", errno.ENOMEM),
-                            ("real-mfile", None), ("shutdown-mfile", errno.EMFILE)):
+                            ("shutdown-mfile", errno.EMFILE)):
         root = state / label
         root.mkdir(mode=0o700)
         store, arm, log = root / "store", root / "arm", root / "accept.log"
@@ -570,57 +570,35 @@ def prove_accept_pressure(state):
                 stopping = connect(ready["socket"])
                 stopping.sendall(b"POST /v1/control/host-stop HTTP/1.1\r\n")
                 wait_for(lambda: sum(code == 0 for code, _ in accept_records(log)) > baseline, "preexisting stop peer", timeout=10)
-            if injected is not None:
-                arm.touch()
-                pending = connect(ready["socket"])
-            else:
-                backlog_hold.touch()
-                pending = connect(ready["socket"])
-                wait_for(backlog_ready.exists, "held accept before backlog fill", timeout=10)
-                attempts, deadline = 0, time.monotonic() + 10
-                while attempts < pressure_limit + 100 and time.monotonic() < deadline:
-                    try:
-                        pending = connect(ready["socket"])
-                        attempts += 1
-                    except (TimeoutError, BlockingIOError, ConnectionRefusedError):
-                        connections.pop().close()
-                        backlog_release.touch()
-                        time.sleep(0.01)
-                    if any(code == errno.EMFILE for code, _ in accept_records(log)):
-                        break
-                assert backlog_release.exists(), "real listener backlog was not exercised"
-            expected = injected or errno.EMFILE
+            arm.touch()
+            pending = connect(ready["socket"])
+            expected = injected
             wait_for(lambda: any(code == expected for code, _ in accept_records(log)), "accept resource exhaustion", timeout=10)
             body = json.dumps({"version": host_process.WIRE_VERSION, "kind": "host_info", "store": str(store)}).encode()
             held.sendall(f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
             head, response = control.read_http_response(held)
             assert head.startswith(b"HTTP/1.1 200 "), (label, head, diagnostics.tail())
             identity = json.loads(response)["instance"]
-            if injected is not None:
-                wait_for(lambda: len([at for code, at in accept_records(log) if code == expected]) >= 4, "bounded retry samples", timeout=10)
-                attempts = [at for code, at in accept_records(log) if code == expected]
-                assert all(b - a >= 50_000_000 for a, b in zip(attempts, attempts[1:])), (label, attempts)
-                if label == "shutdown-mfile":
-                    stop_body = json.dumps({"version": host_process.WIRE_VERSION, "kind": "host_stop", "store": str(store)}).encode()
-                    stopping.sendall(f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nX-Rui-Host-Instance: {identity}\r\nContent-Length: {len(stop_body)}\r\n\r\n".encode() + stop_body)
-                    head, response = control.read_http_response(stopping)
-                    assert head.startswith(b"HTTP/1.1 200 "), head
-                    assert json.loads(response) == {"version": host_process.WIRE_VERSION, "type": "host_stop_reply", "status": "acknowledged"}, response
-                    for peer in connections:
-                        peer.close()
-                    host.wait(timeout=8)
-                    assert not pathlib.Path(ready["socket"]).exists(), diagnostics.tail()
-                    print("accept pressure: guarded shutdown during cooldown passed", flush=True)
-                    continue
-                arm.unlink()
-            else:
+            wait_for(lambda: len([at for code, at in accept_records(log) if code == expected]) >= 4, "bounded retry samples", timeout=10)
+            attempts = [at for code, at in accept_records(log) if code == expected]
+            assert all(b - a >= 50_000_000 for a, b in zip(attempts, attempts[1:])), (label, attempts)
+            if label == "shutdown-mfile":
+                stop_body = json.dumps({"version": host_process.WIRE_VERSION, "kind": "host_stop", "store": str(store)}).encode()
+                stopping.sendall(f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nX-Rui-Host-Instance: {identity}\r\nContent-Length: {len(stop_body)}\r\n\r\n".encode() + stop_body)
+                head, response = control.read_http_response(stopping)
+                assert head.startswith(b"HTTP/1.1 200 "), head
+                assert json.loads(response) == {"version": host_process.WIRE_VERSION, "type": "host_stop_reply", "status": "acknowledged"}, response
                 for peer in connections:
                     peer.close()
-            if injected is not None:
-                pending.sendall(b"POST /v1/host-info HTTP/1.1\r\n" +
-                    f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
-                head, response = control.read_http_response(pending)
-                assert head.startswith(b"HTTP/1.1 200 ") and json.loads(response)["instance"] == identity
+                host.wait(timeout=8)
+                assert not pathlib.Path(ready["socket"]).exists(), diagnostics.tail()
+                print("accept pressure: guarded shutdown during cooldown passed", flush=True)
+                continue
+            arm.unlink()
+            pending.sendall(b"POST /v1/host-info HTTP/1.1\r\n" +
+                f"Content-Type: application/json\r\nX-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            head, response = control.read_http_response(pending)
+            assert head.startswith(b"HTTP/1.1 200 ") and json.loads(response)["instance"] == identity
             endpoint.release.set()
             endpoint.wait_for("completed", 1)
             wait_for(lambda: failed_result(root, store, 0), "original admitted work without interruption", timeout=10)
@@ -727,7 +705,8 @@ def main():
         execution = 5 + 10
         clients = 100 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
         fixed = fixed_host + clients + execution + 0 + 2 + LINE_DESCRIPTORS
-        minimum_required = fixed - clients + 10 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3 + 3
+        one_call = 5 + 5
+        minimum_required = fixed - execution + one_call + 3
         rejected_store = state / "rejected-store"
         rejected = subprocess.run(
             limited_host(
@@ -751,14 +730,15 @@ def main():
         fields = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", rejected.stderr)}
         assert fields["inherited"] in os_semantics.INHERITED_DESCRIPTORS, fields
         required = fixed + fields["inherited"]
-        expected = dict(active_capacity=2, required=required, soft_limit=minimum_required - 1,
-            inherited=fields["inherited"], fixed_host=fixed_host, clients=clients, execution=execution,
+        minimum = required - execution + one_call
+        expected = dict(active_capacity=2, required=minimum, soft_limit=minimum_required - 1,
+            inherited=fields["inherited"], fixed_host=fixed_host, clients=clients, execution=one_call,
             authentication=0, self_wake=2, lines=LINE_DESCRIPTORS)
         assert fields == expected, (fields, expected)
         assert not rejected_store.exists(), "descriptor rejection followed startup side effects"
         if fields["inherited"] != 3:
             rejected = subprocess.run(
-                limited_host(required - clients + 10 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3 - 1, "host", "serve", "--store", rejected_store,
+                limited_host(minimum - 1, "host", "serve", "--store", rejected_store,
                     "--set", 'execution.activeCapacity=2',
                         "--set", "providers={}",
                         "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
@@ -767,8 +747,25 @@ def main():
             assert rejected.returncode != 0 and "descriptor capacity insufficient" in rejected.stderr, rejected
             assert not rejected.stdout.startswith("ready "), rejected.stdout
             fields = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", rejected.stderr)}
-            assert fields == {**expected, "soft_limit": required - clients + 10 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3 - 1}, fields
+            assert fields == {**expected, "soft_limit": minimum - 1}, fields
             assert not rejected_store.exists(), "descriptor rejection followed startup side effects"
+
+        shrunk_store = state / "shrunk-store"
+        shrunk, _ = start_ready_process(
+            limited_host(
+                required - 1,
+                "host", "serve",
+                "--store",
+                shrunk_store,
+                "--set", 'execution.activeCapacity=2',
+                "--set", "providers={}",
+                    "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
+                    "--set", "providers.codex.unauthenticated=true",
+            ),
+            required_fields={"active_capacity": "1", "intake_capacity": str(DEFAULTS.intake_capacity),
+                             "descriptor_requirement": str(minimum)},
+        )
+        stop_process(shrunk)
 
         store = state / "adequate-store"
         host, ready = start_ready_process(

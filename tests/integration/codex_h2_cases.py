@@ -36,12 +36,12 @@ def assert_managed_descriptor_rejection(rejected, limit):
                     inherited=inherited, fixed_host=fixed_host, clients=DEFAULT_CLIENT_DESCRIPTORS,
                     execution=10, authentication=authentication, self_wake=2, lines=LINE_DESCRIPTORS)
     assert fields == expected, (fields, expected)
-    assert limit < required - ORDINARY_EXCHANGE_DESCRIPTORS * (100 - 10), "only below-minimum intake may be refused"
+    assert limit < required, "only a limit below one running call may be refused"
     print(f"managed descriptor rejection passed: {expected}", flush=True)
     return required
 
 
-def run(*, observed=False, intake=100):
+def run(*, observed=False):
     root = pathlib.Path(tempfile.mkdtemp(prefix="rui-codex-h2.")).resolve()
     private = root / "private"
     private.mkdir(mode=0o700)
@@ -65,7 +65,6 @@ def run(*, observed=False, intake=100):
     store = root / "store"
     try:
         default_required = 3 + os_semantics.HOST_FIXED_DESCRIPTORS + DEFAULT_CLIENT_DESCRIPTORS + 10 + os_semantics.AUTHENTICATION_DESCRIPTORS + 2 + LINE_DESCRIPTORS
-        minimum_required = default_required - ORDINARY_EXCHANGE_DESCRIPTORS * (100 - 10)
         serve = [fixture.RUI, "host", "serve", "--store", store, "--set", 'execution.activeCapacity=1',
                  "--set", f"providers.codex.endpoint=https://localhost:{endpoint.server_address[1]}/responses",
                  "--set", "network.caFile=" + str(root / "cert.pem"), "--test-phase-trace"]
@@ -73,18 +72,17 @@ def run(*, observed=False, intake=100):
             return ["sh", "-c", 'set -e; ulimit -Sn "$1"; ulimit -Hn "$1"; shift; exec "$@"',
                     "rui-managed-descriptors", str(limit), *serve]
 
-        rejected = subprocess.run(limited(minimum_required - 1), capture_output=True, text=True, timeout=15)
-        required = assert_managed_descriptor_rejection(rejected, minimum_required - 1)
+        rejected = subprocess.run(limited(default_required - 1), capture_output=True, text=True, timeout=15)
+        required = assert_managed_descriptor_rejection(rejected, default_required - 1)
         assert not store.exists(), "managed capacity rejection created Store files"
-        actual_minimum = required - ORDINARY_EXCHANGE_DESCRIPTORS * (100 - 10)
-        if actual_minimum != minimum_required:
-            rejected = subprocess.run(limited(actual_minimum - 1), capture_output=True, text=True, timeout=15)
-            assert assert_managed_descriptor_rejection(rejected, actual_minimum - 1) == required, rejected.stderr
+        if required != default_required:
+            rejected = subprocess.run(limited(required - 1), capture_output=True, text=True, timeout=15)
+            assert assert_managed_descriptor_rejection(rejected, required - 1) == required, rejected.stderr
             assert not store.exists(), "managed capacity rejection created Store files"
-        limit = required - ORDINARY_EXCHANGE_DESCRIPTORS * (100 - intake) + (2 if observed else 0)
+        limit = required + (2 if observed else 0)
         host, _ = start_ready_process(
             limited(limit), observations="managed" if observed else None,
-            required_fields={**READY_TRANSPORT, "intake_capacity": str(intake),
+            required_fields={**READY_TRANSPORT, "intake_capacity": "100",
                              "descriptor_requirement": str(limit), "descriptor_limit": str(limit)},
         )
         diagnostics = HostDiagnostics(host)
@@ -152,7 +150,7 @@ def run(*, observed=False, intake=100):
             assert len(observations) == 3, observations
             assert [row["new_connections"] for row in observations] == ["1", "0", "0"], observations
             assert [row["replays"] for row in observations] == ["0", "0", "0"], observations
-        print(f"codex synthetic TLS/H2 production transfers passed: intake_capacity={intake}, descriptor_limit={limit}, native_receipts={observed}, ALPN h2, one connection, three streams, conditional FedRAMP header")
+        print(f"codex synthetic TLS/H2 production transfers passed: descriptor_limit={limit}, native_receipts={observed}, ALPN h2, one connection, three streams, conditional FedRAMP header")
         complete = True
     finally:
         incoming_error = sys.exc_info()[1]

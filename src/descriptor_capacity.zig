@@ -1,15 +1,26 @@
 const std = @import("std");
-const default_intake = @import("product_defaults.zig").intake_capacity;
 
 pub const minimum_intake: usize = 10;
 pub const ordinary_exchange_descriptors: usize = @import("protocol.zig").max_request_contents + 2;
 
-pub fn fitIntake(default_requirement: usize, soft_limit: ?usize) !usize {
-    const limit = soft_limit orelse return default_intake;
-    if (limit >= default_requirement) return default_intake;
-    const reduction = std.math.divCeil(usize, default_requirement - limit, ordinary_exchange_descriptors) catch unreachable;
-    if (reduction > default_intake - minimum_intake) return error.DescriptorCapacityInsufficient;
-    return default_intake - reduction;
+/// The most running calls, up to `wanted`, whose descriptors fit under `soft_limit` beside `reserve`, the descriptors the Host holds whatever runs (Store, listener, every client at full intake, lines).
+pub fn fitCalls(wanted: usize, reserve: usize, soft_limit: ?usize) !usize {
+    if (wanted == 0) return 0;
+    const limit = soft_limit orelse return wanted;
+    const room = std.math.sub(usize, limit, reserve) catch return error.DescriptorCapacityInsufficient;
+    var fits: usize = 0;
+    var above = wanted + 1;
+    while (above - fits > 1) {
+        const middle = fits + (above - fits) / 2;
+        if (try callDescriptors(middle) <= room) fits = middle else above = middle;
+    }
+    if (fits == 0) return error.DescriptorCapacityInsufficient;
+    return fits;
+}
+
+/// The descriptors `calls` running calls may hold at once.
+pub fn callDescriptors(calls: usize) !usize {
+    return (try executionPopulation(calls)).maximum;
 }
 
 pub const Requirement = struct {
@@ -214,12 +225,22 @@ test "finite descriptor limits reject below and accept exact or above" {
     try validate(70, null);
 }
 
-test "intake fits the available limit without sacrificing its minimum" {
-    try std.testing.expectEqual(@as(usize, 100), try fitIntake(575, null));
-    try std.testing.expectEqual(@as(usize, 100), try fitIntake(575, 575));
-    try std.testing.expectEqual(@as(usize, 46), try fitIntake(575, 256));
-    try std.testing.expectEqual(@as(usize, 10), try fitIntake(575, 35));
-    try std.testing.expectError(error.DescriptorCapacityInsufficient, fitIntake(575, 34));
+test "running calls shrink to the most whose descriptors fit beside the reserve" {
+    try std.testing.expectEqual(@as(usize, 100), try fitCalls(100, 600, null));
+    try std.testing.expectEqual(@as(usize, 0), try fitCalls(0, 600, 300));
+    try std.testing.expectError(error.DescriptorCapacityInsufficient, fitCalls(100, 600, 300));
+    try std.testing.expectError(error.DescriptorCapacityInsufficient, fitCalls(100, 600, 600 + try callDescriptors(1) - 1));
+    for ([_]usize{ 1, 2, 7, 100 }) |wanted| {
+        for (0..2 * (try callDescriptors(wanted))) |room| {
+            const fitted = fitCalls(wanted, 600, 600 + room) catch {
+                try std.testing.expect(try callDescriptors(1) > room);
+                continue;
+            };
+            try std.testing.expect(fitted <= wanted);
+            try std.testing.expect(try callDescriptors(fitted) <= room);
+            if (fitted < wanted) try std.testing.expect(try callDescriptors(fitted + 1) > room);
+        }
+    }
 }
 
 test "catalog discovery reserves its sockets beyond model capacity including zero" {
@@ -240,5 +261,6 @@ test "catalog discovery reserves its sockets beyond model capacity including zer
 test "default managed Host budgets all creating-Message contents at a typical Linux limit" {
     const requirement = try calculate(3, 100, 32, 100, 3, .{ .listings = 0 }, true, .linux);
     try std.testing.expectEqual(@as(usize, 1160), requirement.total);
-    try std.testing.expectEqual(@as(usize, 77), try fitIntake(requirement.total, 1024));
+    const reserve = requirement.total - try callDescriptors(100);
+    try std.testing.expectEqual(@as(usize, 72), try fitCalls(100, reserve, 1024));
 }
