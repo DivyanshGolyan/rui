@@ -202,6 +202,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   const cacheAction = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
   assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.build-packages\.outputs\.present == 'true' \|\| steps\.packages-cache\.outputs\.cache-hit == 'true' \}\}/);
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
+  assert.match(setupAction, /- uses: actions\/cache\/restore@[0-9a-f]{40} # v6\.1\.0\n +if: \$\{\{ inputs\.cold == 'true' \}\}\n +continue-on-error: true\n +with:\n +path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-\n[\s\S]*?mv zig-pkg "\$root\/sources"\n +echo "RUI_PACKAGE_SOURCES=\$root\/sources" >> "\$GITHUB_ENV"/, 'cold fetches reuse main\'s verified package trees');
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
     const expression = guard.replace(/inputs\.(?:compiled|cold|packages-from-artifact)|steps\.caches\.outputs\.packages-hit/g, name => {

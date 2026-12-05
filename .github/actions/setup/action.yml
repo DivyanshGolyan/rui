@@ -132,6 +132,15 @@ runs:
       if: ${{ inputs.cold != 'true' && inputs.compiled != 'true' && inputs.publish-caches == 'true' && (inputs.check-part == 'compiled' || inputs.check-part == 'compiled-unit') && runner.os == 'Linux' && runner.arch == 'X64' }}
       shell: bash
       run: python3 -B tests/ci/cache_snapshot.py --mark
+    # A cold fetch reuses main's pinned package trees so releases do not
+    # depend on upstream hosts' uptime; zig fetch re-hashes every tree.
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: ${{ inputs.cold == 'true' }}
+      continue-on-error: true
+      with:
+        path: zig-pkg
+        key: rui-packages-v1-${{ hashFiles('build.zig.zon') }}
+        restore-keys: rui-packages-v1-
     - name: Select empty caches for scheduled acceptance
       if: ${{ inputs.cold == 'true' }}
       shell: bash
@@ -139,6 +148,10 @@ runs:
         set -euo pipefail
         root=$(mktemp -d "$RUNNER_TEMP/rui-cold.XXXXXX")
         mkdir -p "$root/local/tmp" "$root/global/tmp" "$root/packages"
+        if [[ -d zig-pkg ]]; then
+          mv zig-pkg "$root/sources"
+          echo "RUI_PACKAGE_SOURCES=$root/sources" >> "$GITHUB_ENV"
+        fi
         echo "ZIG_LOCAL_CACHE_DIR=$root/local" >> "$GITHUB_ENV"
         echo "ZIG_GLOBAL_CACHE_DIR=$root/global" >> "$GITHUB_ENV"
         echo "ZIG_LOCAL_PKG_DIR=$root/packages" >> "$GITHUB_ENV"
