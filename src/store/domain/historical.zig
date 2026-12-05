@@ -365,7 +365,7 @@ pub const RequestPage = struct {
         out.owner = row.owner;
         // A tool whose description or schema a database team deleted is offered without it.
         out.description = toolText(self, content_domain.Field.of(row, "description") catch return self.corrupt(), "") catch return self.corrupt();
-        out.input_schema = toolText(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), "{}") catch return self.corrupt();
+        out.input_schema = toolText(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), "{\"type\":\"object\"}") catch return self.corrupt();
         return true;
     }
 
@@ -2500,7 +2500,7 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
 }
 
 // The model reads content a database team deleted as `stand_in`: empty text, so a Turn runs
-// without it, or the least JSON where the request needs JSON.
+// without it, or the least valid JSON where the request needs JSON.
 fn unavailableContent(view: *RequestPage, comptime stand_in: []const u8) HistoricalContent {
     return .{ .view = view, .content_id = 0, .length = stand_in.len, .digest = comptime blk: {
         @setEvalBranchQuota(100_000);

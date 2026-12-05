@@ -1189,7 +1189,7 @@ test "a tool whose description and schema a database team deleted is offered wit
             var out = std.Io.Writer.fixed(&rendered);
             try readTestingContent(&view, tool.description, &out);
             try readTestingContent(&view, tool.input_schema, &out);
-            try std.testing.expectEqualStrings("{}", out.buffered());
+            try std.testing.expectEqualStrings("{\"type\":\"object\"}", out.buffered());
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
