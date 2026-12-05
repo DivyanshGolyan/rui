@@ -26,6 +26,10 @@ ISOLATED_MYSQL_TARGETS = frozenset((
     "host-status-integration", "login-signal-integration", "overview-integration", "settings-integration",
     "test-full", "transport-h2-integration",
 ))
+ISOLATED_CLI_TARGETS = frozenset((
+    "chatgpt-login-integration", "codex-credential-integration", "deep-modules", "human-cli-integration",
+    "measurement-check", "public-parts-integration", "skills-integration", "test-logic",
+))
 
 
 def matrix_name(target, part="all"):
@@ -98,7 +102,7 @@ def pack_promotion_callers(matrix):
     packed, separate = [], []
     for row in matrix["include"]:
         callers = row["part"] == "callers" or len(row["targets"]) > 1
-        if callers and not (row["resource"] or row["live_mysql"] or row["live_postgres"]):
+        if callers and not (row["resource"] or row["live_mysql"] or row["live_postgres"] or row.get("groups")):
             packed.append(row)
         else:
             separate.append(row)
@@ -117,8 +121,13 @@ def isolated_lane(group):
     part, targets = group["part"], group["targets"]
     if part == "execution" and targets == ["check-full"]:
         return "processes"
-    if part == "all" and {"host-status-integration", "settings-integration"} <= set(targets) <= ISOLATED_MYSQL_TARGETS:
-        return "settings"
+    if part == "all":
+        if {"host-status-integration", "settings-integration"} <= set(targets) <= ISOLATED_MYSQL_TARGETS:
+            return "settings"
+        if targets == ["ts-client"]:
+            return "typescript"
+        if "human-cli-integration" in targets and set(targets) <= ISOLATED_CLI_TARGETS:
+            return "cli"
     return None
 
 
@@ -131,10 +140,23 @@ def pair_promotion_processes(matrix):
         return matrix
     execution, mysql = processes[0], engine[0]
     paired = dict(mysql, name=f"{execution['name']}+{mysql['name']}",
-                  targets=sorted({*execution["targets"], *mysql["targets"]}), isolated=True,
+                  targets=sorted({*execution["targets"], *mysql["targets"]}), isolated="processes",
                   groups=[{"name": row["name"], "targets": row["targets"], "part": row["part"]}
                           for row in (execution, mysql)])
     return {"include": [paired if row is mysql else row for row in rows if row is not execution]}
+
+
+def pair_promotion_clients(matrix):
+    paired = []
+    for row in matrix["include"]:
+        if (row["part"] == "all" and "ts-client" in row["targets"] and not row["resource"] and not row["live_postgres"]
+                and not row["mysql_dialect"] and not row.get("groups")):
+            cli_targets = [target for target in row["targets"] if target != "ts-client"]
+            cli = dict(name="+".join(cli_targets), targets=cli_targets, part="all")
+            if isolated_lane(cli) == "cli":
+                row = dict(row, isolated="clients", groups=[cli, dict(name="ts-client", targets=["ts-client"], part="all")])
+        paired.append(row)
+    return {"include": paired}
 
 
 def qualification(suite, platform):
