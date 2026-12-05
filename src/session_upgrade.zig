@@ -128,15 +128,15 @@ pub const Chat = struct {
     }
 
     pub const Reader = enum { idle, running, done };
-    pub const Reread = enum { wait, settle, read };
+    pub const Reread = enum { none, settle, read };
 
-    /// While the chat reads itself again after an update: settle a finished read, start the owed one, or wait.
+    /// While the chat reads itself again after an update: settle a finished read, start the owed one, or neither.
     pub fn reread(self: Chat, upgrade: Upgrade, reader: Reader) Reread {
-        if (self.phase(upgrade) != .reobserving) return .wait;
+        if (self.phase(upgrade) != .reobserving) return .none;
         return switch (reader) {
             .done => .settle,
-            .running => .wait,
-            .idle => if (self.owes_read) .read else .wait,
+            .running => .none,
+            .idle => if (self.owes_read) .read else .none,
         };
     }
 };
@@ -228,14 +228,14 @@ test "after an update an addressed chat reads itself once, settling a finished r
         const upgrade: Upgrade = .{ .after = after, .run = if (going) .checking else null };
         const phase = chat.phase(upgrade);
         try std.testing.expectEqual(upgrade.phase(addressed), phase);
-        const want: Chat.Reread = if (phase != .reobserving) .wait else switch (reader) {
+        const want: Chat.Reread = if (phase != .reobserving) .none else switch (reader) {
             .done => .settle,
-            .running => .wait,
-            .idle => if (addressed) .read else .wait,
+            .running => .none,
+            .idle => if (addressed) .read else .none,
         };
         try std.testing.expectEqual(want, chat.reread(upgrade, reader));
         chat.update(.read_landed);
         try std.testing.expectEqual(upgrade.phase(false), chat.phase(upgrade));
-        if (reader == .idle) try std.testing.expectEqual(Chat.Reread.wait, chat.reread(upgrade, reader));
+        if (reader == .idle) try std.testing.expectEqual(Chat.Reread.none, chat.reread(upgrade, reader));
     };
 }
