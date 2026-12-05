@@ -1021,7 +1021,6 @@ const IdleChecks = struct {
     blocked: reads_domain.First(blocked_operation.Row) = .{},
     /// A scoped check also validates the scope's blocked tool calls, so a clean one can advance the checkpoint.
     outcomes: reads_domain.ToolOutcomeCheck = .{},
-    calls_validated: bool = false,
 
     /// `checks` must stay put until the reads run.
     fn queue(checks: *IdleChecks, reader: anytype, scope: IdleScope) void {
@@ -1037,9 +1036,11 @@ const IdleChecks = struct {
     }
 
     /// Whether the scope's checks all ran clean, so the next survey may read only Sessions written after this one:
-    /// no continuation marker disagrees, and either no Turn waits on tool calls or the scope's blocked calls were validated.
-    pub fn clean(checks: *const IdleChecks) bool {
-        return checks.markersAgree() and (checks.blocked.row == null or checks.calls_validated);
+    /// no continuation marker disagrees, and either no Turn waits on tool calls or the scope's blocked calls were validated:
+    /// a scoped check validates its own (`finish`), and a whole check only when the caller ran `validateBlockedToolCalls`.
+    pub fn clean(checks: *const IdleChecks, whole_validated: bool) bool {
+        const validated = checks.scope == .sessions or whole_validated;
+        return checks.markersAgree() and (checks.blocked.row == null or validated);
     }
 
     fn markersAgree(checks: *const IdleChecks) bool {
@@ -1048,10 +1049,7 @@ const IdleChecks = struct {
 
     /// Runs after the queued reads: a scoped check's tool calls are validated by then.
     fn finish(checks: *IdleChecks) error{CorruptStore}!void {
-        if (checks.scope == .sessions) {
-            try checks.outcomes.finish();
-            checks.calls_validated = true;
-        }
+        if (checks.scope == .sessions) try checks.outcomes.finish();
     }
 
     fn settled(checks: *const IdleChecks) error{CorruptStore}!bool {
@@ -1475,11 +1473,10 @@ pub fn dispatchWork(reader: anytype, paused: bool, capacity: action_domain.Capac
     var survey: DispatchSurvey = .{};
     survey.queue(reader, paused, capacity, scope);
     try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
-    if (try survey.unsettled() and !survey.idle.calls_validated) {
-        try validateBlockedToolCalls(reader, &survey.idle.scope);
-        survey.idle.calls_validated = true;
-    }
-    return .{ .work = survey.found(), .clean = survey.idle.clean() };
+    const unsettled = try survey.unsettled();
+    const whole_validated = unsettled and survey.idle.scope == .all;
+    if (whole_validated) try validateBlockedToolCalls(reader, &survey.idle.scope);
+    return .{ .work = survey.found(), .clean = survey.idle.clean(whole_validated) };
 }
 
 const retrying_attempt = rsql.Read(.{
@@ -1651,18 +1648,20 @@ fn queueBlockedToolCalls(reader: anytype, scope: *const IdleScope, check: *reads
 }
 
 test "an idle check is clean only when markers agree and any blocked tool calls were validated" {
-    const Case = struct { disagrees: bool, blocked: bool, validated: bool, clean: bool };
+    const Case = struct { scoped: bool, disagrees: bool, blocked: bool, whole_validated: bool, clean: bool };
     for ([_]Case{
-        .{ .disagrees = false, .blocked = false, .validated = false, .clean = true },
-        .{ .disagrees = false, .blocked = true, .validated = false, .clean = false },
-        .{ .disagrees = false, .blocked = true, .validated = true, .clean = true },
-        .{ .disagrees = true, .blocked = false, .validated = false, .clean = false },
-        .{ .disagrees = true, .blocked = true, .validated = true, .clean = false },
+        .{ .scoped = false, .disagrees = false, .blocked = false, .whole_validated = false, .clean = true },
+        .{ .scoped = false, .disagrees = false, .blocked = true, .whole_validated = false, .clean = false },
+        .{ .scoped = false, .disagrees = false, .blocked = true, .whole_validated = true, .clean = true },
+        .{ .scoped = false, .disagrees = true, .blocked = false, .whole_validated = false, .clean = false },
+        .{ .scoped = false, .disagrees = true, .blocked = true, .whole_validated = true, .clean = false },
+        .{ .scoped = true, .disagrees = false, .blocked = true, .whole_validated = false, .clean = true },
+        .{ .scoped = true, .disagrees = true, .blocked = true, .whole_validated = false, .clean = false },
     }) |case| {
-        var checks: IdleChecks = .{ .calls_validated = case.validated };
+        var checks: IdleChecks = .{ .scope = if (case.scoped) .{ .sessions = &.{} } else .all };
         if (case.disagrees) checks.whole = std.mem.zeroes(Disagrees);
         if (case.blocked) checks.blocked.row = .{ .operation_id = .of(1) };
-        try std.testing.expectEqual(case.clean, checks.clean());
+        try std.testing.expectEqual(case.clean, checks.clean(case.whole_validated));
     }
 }
 

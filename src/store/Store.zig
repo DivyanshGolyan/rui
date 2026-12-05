@@ -2422,7 +2422,7 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     };
-    if (survey.idle.clean()) self.identities().idle_checked = through;
+    if (survey.idle.clean(false)) self.identities().idle_checked = through;
     const found = work orelse return;
     kept.core = found.core;
     kept.mcp = found.mcp;
