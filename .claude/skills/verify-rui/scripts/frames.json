@@ -6589,27 +6589,6 @@
       ]
     },
     {
-      "name": "host-settings-invalid",
-      "note": "A start refused for invalid host.json gives the Host's reason on the Host line (short words when narrow) and offers retry",
-      "open": "overview",
-      "steps": [
-        {"wait": "Chats  Archived"},
-        {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["Esc"]},
-        {"gone": "What shall we work on?"},
-        {"host": "pause"},
-        {"wait": "Host stopped"},
-        {"host": "invalid_settings"},
-        {"mouse": {"at": "start", "do": "click"}},
-        {"wait": "settings"}
-      ],
-      "expect": ["Host stopped", "settings", "retry"],
-      "absent": ["What shall we work on?"],
-      "absent_sidebar_regex": [
-        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
-      ]
-    },
-    {
       "name": "host-stopped-chat",
       "note": "60b-host-down-conversation",
       "open": "Fix retry deadline",
@@ -8047,6 +8026,51 @@
       ],
       "absent": [
         "drop here"
+      ]
+    },
+    {
+      "name": "host-settings-restore",
+      "note": "Runs before host-settings-invalid and leaves the Store as it found it. A start refused for invalid host.json offers restore beside retry; restore puts back the applied settings and the Host starts",
+      "open": "overview",
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"host": "pause"},
+        {"wait": "Host stopped"},
+        {"host": "invalid_settings"},
+        {"mouse": {"at": "start", "do": "click"}},
+        {"wait": "restore"},
+        {"mouse": {"at": "restore", "do": "click"}},
+        {"gone": "Host stopped"},
+        {"gone": "Host starting"}
+      ],
+      "expect": ["Chats  Archived"],
+      "absent": ["What shall we work on?", "Host stopped", "Host starting", "restore"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "host-settings-invalid",
+      "note": "Keep last: it leaves host.json invalid for any state after it. A start refused for invalid host.json gives the Host's reason on the Host line (short words when narrow) and offers retry",
+      "open": "overview",
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"host": "pause"},
+        {"wait": "Host stopped"},
+        {"host": "invalid_settings"},
+        {"mouse": {"at": "start", "do": "click"}},
+        {"wait": "· retry"}
+      ],
+      "expect": ["Host stopped", "retry", "restore"],
+      "absent": ["What shall we work on?"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     }
   ]

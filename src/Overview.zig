@@ -146,7 +146,13 @@ pub const Operations = struct {
     dial: *const fn (*Self, client.Requests, ?*const [16]u8) anyerror!Dialed = refuseLine,
     /// Restarts this Store's Host so it reads its saved settings. Test doubles keep the default, which has no Host to restart.
     restart: *const fn (*Self, client.Requests) anyerror!Restarted = unavailableRestart,
+    /// Puts back the settings that last started the Host, before a restore start. Test doubles keep the default, which has nothing to put back.
+    restore_settings: *const fn (*Self) anyerror!void = unavailableRestoreSettings,
 };
+
+fn unavailableRestoreSettings(_: *Self) anyerror!void {
+    return error.NoAppliedSettings;
+}
 
 pub const Restarted = host_restart_all.StoreRestart;
 
@@ -156,7 +162,7 @@ fn unavailableRestart(_: *Self, _: client.Requests) anyerror!Restarted {
 
 pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };
 
-pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore };
+pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore, .restore_settings = restoreSettings };
 
 pub const Left = struct {
     session: view.Reference,
@@ -274,7 +280,7 @@ const Prospect = struct {
 const Job = union(enum) {
     /// Reads the Host's status; a read host_link asked for carries its ticket.
     host: ?host_link.Ticket,
-    start_host,
+    start_host: struct { restore: bool = false },
     dial: struct { ticket: host_link.Ticket, instance: ?[16]u8 },
     list,
     archived: view.ArchivedRead,
@@ -1944,7 +1950,7 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
             _ = try self.deliver(err);
             return;
         }
-        if (next != .start_host) return err;
+        if (std.meta.activeTag(next) != .start_host) return err;
         self.host.apply(.{ .worker_failed = err });
     };
 }
@@ -1963,7 +1969,12 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             self.answer = .{ .dialed = .{ .refused = .other } };
             self.answer.dialed = try self.ops.dial(self, requests, if (dial.instance) |*id| id else null);
         },
-        .start_host => {
+        .start_host => |start| {
+            // A restore that failed says so instead of starting on the settings it could not replace.
+            if (start.restore) self.ops.restore_settings(self) catch |err| {
+                self.answer = .{ .start_host = .{ .launch = .{ .failed = .{ .kind = .restore_failed, .err = err } }, .read = self.ops.host(self) } };
+                return;
+            };
             const launch = self.ops.start_host(self);
             self.answer = .{ .start_host = .{ .launch = launch, .read = self.ops.host(self) } };
         },
@@ -2424,7 +2435,7 @@ fn runLink(self: *Self, effect: host_link.Effect) void {
             };
         },
         .close_line => self.closeLine(),
-        .start_host => self.queueHostStart(),
+        .start_host => self.queueHostStart(false),
         .reread, .read_host => unreachable,
     }
 }
@@ -2472,7 +2483,7 @@ fn refuseLine(_: *Self, _: client.Requests, _: ?*const [16]u8) !Dialed {
 }
 
 fn hostStarting(self: *const Self) bool {
-    if (self.worker.thread != null and self.job == .start_host) return true;
+    if (self.worker.thread != null and std.meta.activeTag(self.job) == .start_host) return true;
     return self.commands.holds(.start_host);
 }
 
@@ -2531,9 +2542,9 @@ fn hostNext(self: *const Self) ?HostLaunch.Next {
     return self.host.startable(self.state.holdsHost(), self.hostStarting());
 }
 
-fn queueHostStart(self: *Self) void {
+fn queueHostStart(self: *Self, restore: bool) void {
     self.host.apply(.start_asked);
-    self.queue(.start_host);
+    self.queue(.{ .start_host = .{ .restore = restore } });
 }
 
 fn hostStartable(raw: *anyopaque) bool {
@@ -2542,14 +2553,18 @@ fn hostStartable(raw: *anyopaque) bool {
 }
 
 fn requestHostStart(raw: *anyopaque, ctx: *vxfw.EventContext) !bool {
+    return requestStart(raw, ctx, false);
+}
+
+fn requestStart(raw: *anyopaque, ctx: *vxfw.EventContext, restore: bool) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.hostNext() == null) return false;
-    try self.requestedHostStart(ctx);
+    try self.requestedHostStart(ctx, restore);
     return true;
 }
 
-fn requestedHostStart(self: *Self, ctx: *vxfw.EventContext) !void {
-    self.queueHostStart();
+fn requestedHostStart(self: *Self, ctx: *vxfw.EventContext, restore: bool) !void {
+    self.queueHostStart(restore);
     try self.dispatch(if (self.root.session == null) .all else .lent);
     ctx.redraw = true;
 }
@@ -2567,8 +2582,9 @@ fn hostNoticeEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) 
     const self: *Self = @ptrCast(@alignCast(raw));
     try self.app_host_hover.handleEvent(ctx, input);
     if (input == .mouse and input.mouse.button == .left and input.mouse.type == .press) {
-        for (self.app_host_hover.targets) |target| if (target.contains(input.mouse.col, input.mouse.row)) {
-            _ = try requestHostStart(raw, ctx);
+        for (self.app_host_hover.targets, 0..) |target, index| if (target.contains(input.mouse.col, input.mouse.row)) {
+            // The restore tail is the second target.
+            _ = try requestStart(raw, ctx, index == 1);
             break;
         };
         ctx.consumeEvent();
@@ -2583,12 +2599,31 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
     const parts = .{ if (self.caps.unicode) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
-    const full = try hostNoticeLine(ctx.arena, parts, if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "");
-    // A Host reason that would push the key off a narrow line gives way to the failure's short words.
-    const short = detail != null and detail.?.* == .failed and @import("display_text.zig").width(full, .terminal) > ctx.max.width.?;
-    const words = if (short) try hostNoticeLine(ctx.arena, parts, detail.?.failed.words()) else full;
+    const display_text = @import("display_text.zig");
+    const max_width = ctx.max.width.?;
+    // Restore shows only beside a retry that can start, for a refusal the applied document can answer.
+    const restore = self.hostNext() != null and detail != null and detail.?.* == .failed and detail.?.failed.restore();
+    const tail: []const u8 = if (restore) " · restore" else "";
+    const reason = if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "";
+    const short_words = if (detail != null and detail.?.* == .failed) detail.?.failed.words() else reason;
+    // The widest line that fits: the Host's words give way first, then restore, so retry always stays.
+    const candidates = [_]struct { notice: []const u8, tail: []const u8 }{
+        .{ .notice = reason, .tail = tail },
+        .{ .notice = short_words, .tail = tail },
+        .{ .notice = "", .tail = tail },
+        .{ .notice = short_words, .tail = "" },
+        .{ .notice = "", .tail = "" },
+    };
+    var words: []const u8 = "";
+    var restore_shown = false;
+    // With no key to keep, the words stay and clip.
+    for (candidates[0..if (key.len == 0) 2 else candidates.len]) |candidate| {
+        words = try hostNoticeLine(ctx.arena, parts, candidate.notice, candidate.tail);
+        restore_shown = candidate.tail.len != 0;
+        if (display_text.width(words, .terminal) <= max_width) break;
+    }
     // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
-    const room = ctx.max.width.? -| @import("display_text.zig").width(words, .terminal);
+    const room = max_width -| display_text.width(words, .terminal);
     const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
     const text = try std.mem.concat(ctx.arena, u8, &.{ "   "[0..inset], words });
     const label: vxfw.Text = .{ .text = text, .softwrap = false, .style = @import("widget_style.zig").of(self.caps, .{ .colour = switch (mark.tone) {
@@ -2600,18 +2635,24 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     } }) };
     var surface = try label.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = @min(1, ctx.max.height.?) }));
     const start = @min(inset, surface.size.width);
-    const target: Hover.Rect = .{ .row = 0, .col = start, .width = surface.size.width - start, .height = surface.size.height };
-    self.app_host_hover.targets = if (self.hostNext() != null and target.width > 0 and surface.size.height > 0) try ctx.arena.dupe(Hover.Rect, &.{target}) else &.{};
-    if (self.app_host_hover.targets.len != 0 and self.app_host_hover.contains(target)) {
+    // Retry takes the line up to the restore tail, which is a target of its own.
+    const restore_col = if (restore_shown) start + display_text.width(words, .terminal) - display_text.width(tail, .terminal) else surface.size.width;
+    const retry: Hover.Rect = .{ .row = 0, .col = start, .width = restore_col -| start, .height = surface.size.height };
+    const restore_target: Hover.Rect = .{ .row = 0, .col = restore_col, .width = surface.size.width -| restore_col, .height = surface.size.height };
+    const live = self.hostNext() != null and retry.width > 0 and surface.size.height > 0;
+    const pair = [_]Hover.Rect{ retry, restore_target };
+    self.app_host_hover.targets = if (live) try ctx.arena.dupe(Hover.Rect, pair[0..if (restore_shown) 2 else 1]) else &.{};
+    for (self.app_host_hover.targets) |target| if (self.app_host_hover.contains(target)) {
         const hover = @import("widget_style.zig").of(self.caps, .{ .background = .hover });
-        for (surface.buffer[start..]) |*cell| cell.style = Hover.look(cell.style, hover);
-    }
+        const from: usize = @intCast(target.col);
+        for (surface.buffer[from..][0..target.width]) |*cell| cell.style = Hover.look(cell.style, hover);
+    };
     surface.widget = hostNotice(self).?;
     return surface;
 }
 
-fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else " · ", notice, parts[2], parts[3] });
+fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8, tail: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else " · ", notice, parts[2], parts[3], tail });
 }
 
 /// The failed start's words; a settings refusal shows the Host's own reason on one line.
@@ -2632,6 +2673,10 @@ fn hostNoticeWords(arena: std.mem.Allocator, launch: *const HostLaunch) std.mem.
 
 fn startHost(self: *Self) HostLaunch {
     return self.hooks.start_host(self.init, self.options.store);
+}
+
+fn restoreSettings(self: *Self) anyerror!void {
+    _ = try @import("host_start.zig").restoreApplied(self.init, self.options.store);
 }
 
 fn hostFacts(self: *Self) HostRead {
@@ -4137,6 +4182,9 @@ const HostRecovery = struct {
     var availability: Availability = .ready;
     var last_stop: platform.StoreLease.LastStop = .asked;
     var starts: usize = 0;
+    var restores: usize = 0;
+    var restore_fails: bool = false;
+    var starts_before_restore: usize = 0;
     var fail_start: bool = false;
     var forced_start: ?HostLaunch = null;
     var after_start: ?Availability = null;
@@ -4148,6 +4196,9 @@ const HostRecovery = struct {
         availability = .ready;
         last_stop = .asked;
         starts = 0;
+        restores = 0;
+        restore_fails = false;
+        starts_before_restore = 0;
         fail_start = false;
         forced_start = null;
         after_start = null;
@@ -4156,9 +4207,16 @@ const HostRecovery = struct {
         var ops = fake_operations;
         ops.host = host;
         ops.start_host = start;
+        ops.restore_settings = restoreStored;
         ops.open = openSession;
         ops.list = list;
         return ops;
+    }
+    fn restoreStored(overview: *Self) anyerror!void {
+        std.testing.expectEqualStrings("/store", overview.options.store) catch @panic("wrong restore Store");
+        restores += 1;
+        starts_before_restore = starts;
+        if (restore_fails) return error.InvalidCheckpoint;
     }
     /// The roster reads as the fake does while the Host is up, and fails while it is not.
     fn list(overview: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
@@ -4468,6 +4526,134 @@ test "Host recovery failed start waits for a retry click and the line also accep
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 3), HostRecovery.starts);
     try std.testing.expect(hostNotice(overview) == null);
+}
+
+test "Host line offers restore for invalid settings with an applied document and restores before the start" {
+    const Find = struct {
+        fn restoreCell(rig: anytype) !struct { row: u16, col: u16 } {
+            var shown = try rig.shown(46, 26);
+            defer shown.deinit();
+            var row: u16 = 0;
+            while (row < shown.screen.height) : (row += 1) {
+                const line = try shown.line(row);
+                const at = std.mem.indexOf(u8, line, "restore") orelse continue;
+                return .{ .row = row, .col = @import("display_text.zig").width(line[0..at], .terminal) };
+            }
+            return error.RestoreNotShown;
+        }
+    };
+    const refusal = @import("start_report.zig").Failure.init(.settings_invalid, "settings: must be\na JSON document");
+    const ops = HostRecovery.operations();
+    HostRecovery.availability = .stopped;
+    HostRecovery.forced_start = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal = refusal, .restorable = true } };
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expect(try rig.hostStart() == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
+    try std.testing.expectEqual(@as(?HostLaunch.Next, .retry), overview.hostNext());
+    {
+        var wide = try rig.shown(140, 26);
+        defer wide.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, try wide.text(), "settings: must be a JSON document · retry · restore") != null);
+    }
+    {
+        var narrow = try rig.shown(46, 26);
+        defer narrow.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, try narrow.text(), "× Host stopped · retry · restore") != null);
+    }
+    const retry_cell = try Find.restoreCell(rig);
+    // The retry target stops before the restore tail, so a click on the words starts without restoring.
+    try std.testing.expect(try rig.click(4, retry_cell.row, 46, 26) == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 2), HostRecovery.starts);
+    try std.testing.expectEqual(@as(usize, 0), HostRecovery.restores);
+    HostRecovery.forced_start = null;
+    const restore_cell = try Find.restoreCell(rig);
+    try std.testing.expect(try rig.click(restore_cell.col, restore_cell.row, 46, 26) == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 1), HostRecovery.restores);
+    try std.testing.expectEqual(@as(usize, 2), HostRecovery.starts_before_restore);
+    try std.testing.expectEqual(@as(usize, 3), HostRecovery.starts);
+    try std.testing.expect(hostNotice(overview) == null);
+}
+
+test "Host line drops restore when both keys do not fit, and a failed restore says so without starting" {
+    const ops = HostRecovery.operations();
+    HostRecovery.availability = .stopped;
+    HostRecovery.forced_start = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal = @import("start_report.zig").Failure.init(.settings_invalid, "settings: must be well-formed JSON"), .restorable = true } };
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expect(try rig.hostStart() == null);
+    try std.testing.expect(try rig.settle() == null);
+    {
+        var narrow = try rig.shown(30, 26);
+        defer narrow.deinit();
+        const text = try narrow.text();
+        try std.testing.expect(std.mem.indexOf(u8, text, "retry") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "restore") == null);
+        try std.testing.expectEqual(@as(usize, 1), overview.app_host_hover.targets.len);
+    }
+    HostRecovery.restore_fails = true;
+    var line_row: u16 = 0;
+    var restore_col: u16 = 0;
+    {
+        var wide = try rig.shown(140, 26);
+        defer wide.deinit();
+        while (line_row < wide.screen.height) : (line_row += 1) {
+            const line = try wide.line(line_row);
+            const at = std.mem.indexOf(u8, line, "restore") orelse continue;
+            restore_col = @import("display_text.zig").width(line[0..at], .terminal);
+            break;
+        }
+    }
+    try std.testing.expect(try rig.click(restore_col, line_row, 140, 26) == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 1), HostRecovery.restores);
+    try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
+    var after = try rig.shown(140, 26);
+    defer after.deinit();
+    const text = try after.text();
+    try std.testing.expect(std.mem.indexOf(u8, text, "× Host stopped · restore failed · retry") != null);
+}
+
+test "Host line hides restore unless a settings refusal has an applied document" {
+    const start_report = @import("start_report.zig");
+    const cases = [_]HostLaunch{
+        .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal = start_report.Failure.init(.settings_invalid, "settings: must be a JSON document") } },
+        .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal = start_report.Failure.init(.store_locked, "another Host owns this Store"), .restorable = true } },
+        .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .restorable = true } },
+    };
+    for (cases) |failure| {
+        const ops = HostRecovery.operations();
+        HostRecovery.availability = .stopped;
+        HostRecovery.forced_start = failure;
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = try overview.event(.{ .tick = test_now_s * 1000 });
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expect(try rig.hostStart() == null);
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
+        try std.testing.expectEqual(@as(?HostLaunch.Next, .retry), overview.hostNext());
+        for ([_]u16{ 140, 46 }) |width| {
+            var shown = try rig.shown(width, 26);
+            defer shown.deinit();
+            const text = try shown.text();
+            try std.testing.expect(std.mem.indexOf(u8, text, "· retry") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "restore") == null);
+        }
+    }
 }
 
 test "Host recovery paused shutting down and upgrading offer no start gesture" {
@@ -4787,7 +4973,7 @@ fn readHostOnce(rig: *Rig) !void {
     if (overview.host.observation == .ready) return;
     try walkSoon(overview);
     for (0..6) |_| {
-        if (overview.commands.queued().len == 0 or overview.commands.queued()[0] == .start_host) return;
+        if (overview.commands.queued().len == 0 or std.meta.activeTag(overview.commands.queued()[0]) == .start_host) return;
         try overview.dispatch(.all);
         try rig.answered();
         try std.testing.expect(try rig.next(try overview.complete()) == null);
@@ -4822,7 +5008,7 @@ test "only the Host read host_link asked for answers it; a facts read that says 
     try overview.dispatch(.all);
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
-    try std.testing.expect(overview.commands.queued().len == 1 and overview.commands.queued()[0] == .start_host);
+    try std.testing.expect(overview.commands.queued().len == 1 and std.meta.activeTag(overview.commands.queued()[0]) == .start_host);
 }
 
 test "a Host that stopped unasked starts again once by itself; any other stop waits for a click" {
@@ -4944,7 +5130,7 @@ test "Host recovery retains a worker failure in the same typed launch result" {
     defer rig.close();
     const overview = rig.overview;
     overview.host.observation = .{ .stopped = .asked };
-    overview.job = .start_host;
+    overview.job = .{ .start_host = .{} };
     try std.testing.expect(try overview.deliver(error.SystemResources) == null);
     try std.testing.expectEqual(HostLaunch.Failure.Kind.worker, overview.host.launch.?.failed.kind);
     try std.testing.expectEqual(error.SystemResources, overview.host.launch.?.failed.err);
@@ -8096,7 +8282,7 @@ test "Overview mouse Host line without a start or retry has no hover or click ac
         try std.testing.expect(try rig.settle() == null);
         switch (case) {
             .upgrading => overview.state.upgrade.after = .blocked,
-            .starting => overview.queue(.start_host),
+            .starting => overview.queue(.{ .start_host = .{} }),
             .incompatible => overview.host.launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } },
             .store_identity => overview.host.launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } },
             else => {},
