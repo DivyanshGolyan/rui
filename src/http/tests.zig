@@ -1070,16 +1070,21 @@ const BlackHole = struct {
 };
 
 fn launchRacing(harness: *Harness, stream: *http.Stream, sink: []u8, before_peer: []const Resolver.Address) !void {
+    var addresses: [Resolver.max_addresses]Resolver.Address = undefined;
+    @memcpy(addresses[0..before_peer.len], before_peer);
+    addresses[before_peer.len] = Resolver.Address.literal("127.0.0.1", harness.peer.port).?;
+    try launchAnswered(harness, stream, sink, addresses[0 .. before_peer.len + 1]);
+}
+
+/// Launches one request and answers its name lookup with `addresses`, so the test never asks the machine's resolver.
+fn launchAnswered(harness: *Harness, stream: *http.Stream, sink: []u8, addresses: []const Resolver.Address) !void {
     try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.client.drive(&harness.receiver);
     const engine = http.test_access.engineOf(&harness.client);
     try std.testing.expectEqual(Connection.State.resolving, engine.connections[0].state);
-    var addresses: [Resolver.max_addresses]Resolver.Address = undefined;
-    @memcpy(addresses[0..before_peer.len], before_peer);
-    addresses[before_peer.len] = Resolver.Address.literal("127.0.0.1", harness.peer.port).?;
     const origin = &engine.origins[0];
     origin.lookup.job.?.release();
-    origin.lookup.job = Resolver.answered(&engine.waker, addresses[0 .. before_peer.len + 1]) orelse return error.OutOfMemory;
+    origin.lookup.job = Resolver.answered(&engine.waker, addresses) orelse return error.OutOfMemory;
 }
 
 test "https by name: an address that never answers does not keep the next from connecting" {
@@ -1300,11 +1305,14 @@ test "EXR-122 a cancelled HTTP/1.1 exchange closes its connection" {
 }
 
 test "https: a name that does not resolve fails the setup" {
-    try expectSetupFailure(.{
-        .peer = .{ .tls = .h2 },
-        .url = "https://h2-test.invalid/v1/responses",
-        .connect_timeout_ns = 30 * std.time.ns_per_s,
-    }, .resolve_failed);
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2 }, .url = "https://h2-test.invalid/v1/responses" });
+    defer harness.destroy();
+    var stream: http.Stream = .idle;
+    var sink: [64]u8 = undefined;
+    try launchAnswered(harness, &stream, &sink, &.{});
+    try harness.runUntilFinished(1);
+    try std.testing.expectEqual(http.End{ .cause = .resolve_failed, .request_sent = false }, try harness.collect(&stream));
+    try std.testing.expectEqual(@as(usize, 0), harness.peer.streams.items.len);
 }
 
 test "every endpoint up to max_endpoints registers before the bounded refusal" {
@@ -1653,8 +1661,13 @@ test "exchange: loopback and NO_PROXY hosts connect directly" {
         defer peer.stop();
         try std.testing.expectEqual(@as(u16, 200), (try proxiedExchange(&peer, peer.peer.url(), url, "")).answered.status);
     }
-    const outcome = try proxiedExchange(null, "https://proxied.test/v1", url, "example.com, .test");
-    try std.testing.expectEqual(http.Cause.resolve_failed, outcome.failed.cause);
+    // The name goes to the runner's own resolver, which may answer "no such name" or not answer in time;
+    // either way the claim is that Rui never asked the proxy for a tunnel.
+    switch (try proxiedExchange(null, "https://proxied.test/v1", url, "example.com, .test")) {
+        .failed => |end| try std.testing.expectEqual(http.End{ .cause = .resolve_failed, .request_sent = false }, end),
+        .timed_out => |timed_out| try std.testing.expect(!timed_out.request_sent),
+        .answered => return error.TestUnexpectedResult,
+    }
     try std.testing.expectEqual(@as(?[]const u8, null), proxy.firstRequest());
 }
 
