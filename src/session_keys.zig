@@ -187,6 +187,8 @@ pub const Facts = struct {
     draft_empty: bool = true,
     host_startable: bool = false,
     shown_row: bool = false,
+    /// The chat's first message is still being saved, so only details, recover, close and leave act.
+    first_pending: bool = false,
     send: Send = .{},
 
     pub const Choice = enum {
@@ -233,6 +235,10 @@ pub const State = struct {
 
 pub const Take = union(enum) {
     taken,
+    /// The chat is busy saving its first message: say so.
+    busy,
+    /// The chat is busy saving its first message and the key does nothing.
+    ignored,
     close_choice,
     panel,
     cancel_panel_choice,
@@ -254,6 +260,10 @@ pub const Take = union(enum) {
 
 pub fn step(state: State, facts: Facts, input: Input) Take {
     const action = input.action();
+    if (facts.first_pending and input.key != .details) switch (action orelse return .busy) {
+        .recover, .close, .detach => {},
+        else => return .ignored,
+    };
     if (!facts.info_open and facts.choice != .closed and input.closes()) return .close_choice;
     if (facts.info_open or facts.choice == .shown) {
         if (facts.info_open and facts.details and !input.pasted and input.key == .details) return .panel_details;
@@ -488,6 +498,31 @@ test "every key Root hands the Session means one thing in each Session state" {
         try std.testing.expectEqual(@as(?session_chrome.FooterField, if (take == .open_choice) .model else null), footer_state.pending);
     };
     for (used) |hit| try std.testing.expect(hit);
+}
+
+test "while the first message saves, a key that names no action says busy, recover, close and leave act as usual, other actions do nothing, and details always act" {
+    const inputs = [_]Input{
+        .{ .key = .text },                        .{ .key = .text, .pasted = true }, .{ .key = .enter },
+        .{ .key = .{ .named = .escape } },        .{ .key = .{ .named = .ctrl_g } }, .{ .key = .{ .named = .ctrl_c } },
+        .{ .key = .{ .named = .ctrl_d } },        .{ .key = .{ .named = .ctrl_r } }, .{ .key = .{ .named = .ctrl_x } },
+        .{ .key = .{ .named = .alt_a } },         .{ .key = .{ .named = .left } },   .{ .key = .{ .named = .tab } },
+        .{ .key = .host_start },                  .{ .key = .info },                 .{ .key = .details },
+        .{ .key = .paste_start, .pasted = true }, .{ .key = .paste_end },
+    };
+    for (inputs) |input| {
+        errdefer std.debug.print("key={any}\n", .{input});
+        var owner: @import("app_input.zig").State = .{};
+        var focus: session_chrome.Footer = .{};
+        const take = step(.{ .footer = &focus, .focus = &owner }, .{ .first_pending = true, .send = .{ .submitting = true } }, input);
+        var plain_owner: @import("app_input.zig").State = .{};
+        var plain_focus: session_chrome.Footer = .{};
+        const plain = step(.{ .footer = &plain_focus, .focus = &plain_owner }, .{ .send = .{ .submitting = true } }, input);
+        const want: Take = if (input.key == .details) plain else if (input.action()) |name| switch (name) {
+            .recover, .close, .detach => plain,
+            else => .ignored,
+        } else .busy;
+        try std.testing.expectEqualDeep(want, take);
+    }
 }
 
 test "drawn slash Tab acceptance preserves modal consent paste and footer focus owners" {

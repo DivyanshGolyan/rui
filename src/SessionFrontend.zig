@@ -1160,18 +1160,6 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .pasted = delivery.pasted,
         .finishes_paste = event == .paste_end and self.input.isPasting(),
     };
-    if (self.firstPending() and input.key != .details) switch (input.action() orelse {
-        self.sayBusy(null, false);
-        ctx.consumeAndRedraw();
-        try self.afterInput(ctx);
-        return;
-    }) {
-        .recover, .close, .detach => {},
-        else => {
-            ctx.consumeEvent();
-            return;
-        },
-    };
     const tab = input.key == .named and input.key.named == .tab;
     const how: ?slash_menu.How = if (input.pasted)
         null
@@ -1195,9 +1183,20 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .draft_empty = self.input.draftEmpty(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
+        .first_pending = self.firstPending(),
         .send = self.sendFacts(),
     }, input);
     switch (take) {
+        .busy => {
+            self.sayBusy(null, false);
+            ctx.consumeAndRedraw();
+            try self.afterInput(ctx);
+            return;
+        },
+        .ignored => {
+            ctx.consumeEvent();
+            return;
+        },
         .taken => {},
         .close_choice => try self.closeStandaloneChoice(ctx),
         .panel => try self.app_info.widget().handleEvent(ctx, event),
