@@ -1,4 +1,4 @@
-name: Exercise the production paired Linux controller with verified released inputs
+name: Compare serial and isolated Linux shared-batch acceptance
 on: workflow_dispatch
 
 permissions:
@@ -8,28 +8,34 @@ permissions:
 jobs:
   pair:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [serial-first, parallel-first]
     env:
       ARCHIVE_SOURCE: 0c3a1a7392b9dc25012fc4d09d90165bb7869a9b
       ARCHIVE_RUN: '47439970544'
-      RUNTIME_ARTIFACT: '15897711111'
       RELEASE_ARTIFACT: '15897666213'
       RELEASE_VERSION: '0.106.3'
       COMPILED_REST: '15897716150'
       COMPILED_UNIT: '15897001475'
       COMPILE_TARGETS: '["admission-debug-integration","chatgpt-login-integration","chatgpt-plan-integration","check-full","cli-image-integration","codex-credential-integration","codex-h2-integration","current-facts-integration","deep-modules","dispatch-debug-integration","host-status-integration","human-cli-integration","installer-integration","login-signal-integration","measurement-check","mysql-wire-integration","overview-integration","public-parts-integration","server-delivery-integration","settings-integration","skills-integration","test-build-translator","test-full","test-logic","test-vaxis-clipboard","transport-h2-integration","ts-client","upgrade-integration"]'
-      PACKED_GROUPS: '[{"name":"full-execution","targets":["check-full"],"part":"execution"},{"name":"admission-debug-integration+cli-image-integration+current-facts-integration+host-status-integration+login-signal-integration+overview-integration+settings-integration+test-full+transport-h2-integration","targets":["admission-debug-integration","cli-image-integration","current-facts-integration","host-status-integration","login-signal-integration","overview-integration","settings-integration","test-full","transport-h2-integration"],"part":"all"}]'
-      QUARANTINE: promotion
-      CLOCK_WITNESSES: --parallel-clock-witnesses
       RUI_UPGRADE_OWNS_STARTUP: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.ARCHIVE_SOURCE }}
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: probe
+          sparse-checkout: tests/ci/linux_shared_batch_probe.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          targets: '["check-full"]'
+          targets: '["human-cli-integration","ts-client"]'
           compiled: 'true'
           publish-caches: 'false'
       - uses: ./.github/actions/linux-live-engines
@@ -48,8 +54,6 @@ jobs:
               .repository.full_name == $repo and .head_repository.full_name == $repo and
               .path == ".github/workflows/promote.yml"' >/dev/null
           export GITHUB_RUN_ID="$ARCHIVE_RUN"
-          python3 -B tests/ci/native_runtime.py restore "$RUNTIME_ARTIFACT" "$RELEASE_ARTIFACT" "$RELEASE_VERSION"
-          mv .zig-cache/o/ci-compiled "$RUNNER_TEMP/isolated-runtime"
           python3 -B tests/ci/build_artifact.py restore "$COMPILE_TARGETS" \
             --artifact-id "$COMPILED_REST" --artifact-id "$COMPILED_UNIT" \
             --release-artifact "$RELEASE_ARTIFACT" --release-version "$RELEASE_VERSION" | tee "$RUNNER_TEMP/receipt.log"
@@ -57,13 +61,11 @@ jobs:
           zig build --fetch=all
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 461163e5d811356b05b3a8954b78bb10a733ebf6
+          ref: add2aef1261927b6051e8bf62062a99e732a0977
           path: paired-controller
           sparse-checkout: |
             tests/ci/isolated_linux_suites.py
-            tests/ci/test_isolated_linux_suites.py
             tests/ci/qualification.py
-            tests/integration/store_rounds_cases.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Install the pinned Python dependencies
@@ -72,21 +74,17 @@ jobs:
           "$RUNNER_TEMP/pair-python/bin/python" -m pip install --disable-pip-version-check \
             -r tests/integration/requirements.txt -r tests/ci/requirements.txt
           echo "$RUNNER_TEMP/pair-python/bin" >> "$GITHUB_PATH"
-      - name: Execute both original partitions through the exact PR controller
+      - name: Execute the same target inventory in both schedules
         env:
-          RUNTIME_PLAN: ${{ runner.temp }}/isolated-runtime/native-runtime.json
-          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-pair-failures
+          ORDER: ${{ matrix.order }}
         run: |
           set -euo pipefail
-          cp paired-controller/tests/ci/{isolated_linux_suites,qualification,test_isolated_linux_suites}.py tests/ci/
-          cp paired-controller/tests/integration/store_rounds_cases.py tests/integration/
+          cp paired-controller/tests/ci/{isolated_linux_suites,qualification}.py tests/ci/
           python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started"
-          python3 -B -m unittest discover -s tests/ci -p test_isolated_linux_suites.py -v
-          /usr/bin/time -p python3 -B tests/ci/isolated_linux_suites.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ failure() }}
+          python3 -B probe/tests/ci/linux_shared_batch_probe.py "$RUNNER_TEMP/shared-batch" "$ORDER"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.1
+        if: ${{ !cancelled() }}
         with:
-          name: paired-linux-failure-evidence
-          path: ${{ runner.temp }}/rui-pair-failures
-          retention-days: 3
-          if-no-files-found: ignore
+          name: shared-batch-${{ matrix.order }}
+          path: ${{ runner.temp }}/shared-batch
+          if-no-files-found: warn
