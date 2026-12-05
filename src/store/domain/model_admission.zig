@@ -629,18 +629,18 @@ const pressure_pending_bound = rsql.Read(.{
     .cardinality = .one,
 });
 
-const PressurePart = struct { position: u64, content_id: ?u64, form: ?u8, byte_length: ?u64, digest: ?[32]u8, eligible: bool };
+const PressurePart = struct { position: u64, c_ref: ?rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8, eligible: bool };
 const pressure_pending = rsql.Read(.{
-    .sql = "SELECT m.admission_id AS position,c.content_id,c.form,c.byte_length,c.digest,(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
-        "FROM session_admission m @index(session_admission_session_pending) JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref LEFT JOIN content c ON c.content_id=input.content_id " ++
+    .sql = "SELECT m.admission_id AS position," ++ content_domain.Field.columns("c", "input.content_id") ++ ",(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
+        "FROM session_admission m @index(session_admission_session_pending) JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref " ++ content_domain.Field.join("c", "input.content_id") ++
         "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>?2 AND m.admission_id<=?3 ORDER BY m.admission_id LIMIT 16",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = PressurePart,
     .cardinality = .{ .at_most = 16 },
 });
 const pressure_history = rsql.Read(.{
-    .sql = "SELECT e.session_position AS position,c.content_id,c.form,c.byte_length,c.digest,(e.entry_kind=1 AND e.source_admission_id<=?3) AS eligible " ++
-        "FROM conversation_entry e @index(conversation_entry_history) LEFT JOIN content c ON c.content_id=e.content_id " ++
+    .sql = "SELECT e.session_position AS position," ++ content_domain.Field.columns("c", "e.content_id") ++ ",(e.entry_kind=1 AND e.source_admission_id<=?3) AS eligible " ++
+        "FROM conversation_entry e @index(conversation_entry_history) " ++ content_domain.Field.join("c", "e.content_id") ++
         "WHERE e.session_ref=?1 AND e.session_position>?2 AND e.session_position<?4 ORDER BY e.session_position LIMIT 16",
     .Args = struct { session: []const u8, after: u64, cutoff: u64, boundary: u64 },
     .Row = PressurePart,
@@ -648,11 +648,11 @@ const pressure_history = rsql.Read(.{
 });
 
 const pressure_results = rsql.Read(.{
-    .sql = "SELECT a.acceptance_position AS position,c.content_id,c.form,c.byte_length,c.digest,1 AS eligible " ++
-        "FROM action_operation a @index(action_operation_acceptance) JOIN content c ON c.content_id=a.resolution_content_id " ++
+    .sql = "SELECT a.acceptance_position AS position," ++ content_domain.Field.columns("c", "a.resolution_content_id") ++ ",1 AS eligible " ++
+        "FROM action_operation a @index(action_operation_acceptance) " ++ content_domain.Field.join("c", "a.resolution_content_id") ++
         "WHERE a.session_ref=?1 AND a.acceptance_position>?2 AND a.acceptance_position<?3 AND a.background_position IS NULL UNION ALL " ++
-        "SELECT a.background_position,c.content_id,c.form,c.byte_length,c.digest,1 " ++
-        "FROM action_operation a @index(action_operation_background) JOIN content c ON c.content_id=a.background_content_id " ++
+        "SELECT a.background_position," ++ content_domain.Field.columns("c", "a.background_content_id") ++ ",1 " ++
+        "FROM action_operation a @index(action_operation_background) " ++ content_domain.Field.join("c", "a.background_content_id") ++
         "WHERE a.session_ref=?1 AND a.background_position>?2 AND a.background_position<?3 ORDER BY 1 LIMIT 16",
     .Args = struct { session: []const u8, after: u64, boundary: u64 },
     .Row = PressurePart,
@@ -757,12 +757,17 @@ pub const PartsPressure = struct {
                 return self.ready;
             }
             const row = &self.rows.items[self.row];
-            if (!row.eligible or row.form == 0) {
+            // Only parts content is weighed; a Turn runs without content a database team deleted.
+            const found = if (row.eligible) switch (try content_domain.Field.maybe(row, "c") orelse return error.CorruptStore) {
+                .present => |found| found,
+                .unavailable => null,
+            } else null;
+            if (found == null or found.?.metadata.form == 0) {
                 self.finishRow(row.position);
                 return self.ready;
             }
             if (self.cursor == null) {
-                const value = try content_domain.Value.of(row.content_id orelse return error.CorruptStore, row.form orelse return error.CorruptStore, row.byte_length orelse return error.CorruptStore, row.digest orelse return error.CorruptStore);
+                const value = try found.?.value();
                 const mapped = try @import("../../os/pages.zig").Mapped(content_parts.Cursor).map();
                 mapped.value.init(value);
                 mapped.value.weight.rule = self.rule;
@@ -775,7 +780,7 @@ pub const PartsPressure = struct {
                 .part, .done => unreachable, // Stop after complete certification.
             }
             if (cursor.certified) {
-                self.total.manifest_bytes +|= row.byte_length.?;
+                self.total.manifest_bytes +|= found.?.metadata.byte_length;
                 self.total.text_bytes +|= cursor.weight.text_bytes;
                 self.total.unknown_images +|= cursor.weight.unknown_images;
                 self.total.astra_tokens +|= cursor.weight.astra_tokens;
