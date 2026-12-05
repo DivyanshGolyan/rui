@@ -12,6 +12,7 @@ The plan never selects it for a pull request, so `admission` requires it skipped
 Build-cache keys separate native tools, Apple SDK, architecture, dependency pins, scripts, source inputs and shard.
 The native-tool identity names only tools whose output Zig's own cache cannot see. On Linux that is the OS release, architecture, glibc version, make and perl (`src/build_transport.sh` runs perl Configure and make, compiling with `zig cc`), never Ubuntu package revisions, so runner images that GitHub rolls out side by side share snapshots; macOS also names Apple clang, Xcode and the SDK, which that script compiles with.
 Only `main` saves caches; PR jobs restore main's snapshots and save none, so PR caches never feed a privileged workflow or evict main's.
+Ordinary Linux PR checks with mixed build targets restore the pinned dependency baseline and the separately verified screen observer when selected. Linux unit-only PR checks use the compact unit producer snapshot. Promotion's compiler producers keep their own compilation snapshots.
 Setup restores caches and captures missing exact keys; an explicit `save-only` invocation of the same cache composite runs under `always()` after compilation, before long failure diagnostics.
 The cache owner's `save-keys.cjs` derives publication keys from the setup and bounded work outcomes; it never overwrites an exact hit.
 Only completed work is published under an exact key. The compiler download may save after later failure, but only after installation and version verification finish.

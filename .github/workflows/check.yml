@@ -598,9 +598,10 @@ jobs:
           # caller inventory, and can use the policy job's compiler-only setup.
           cold: ${{ needs.plan.outputs.linux_compile_targets == '[]' }}
           compiled: ${{ needs.plan.outputs.linux_compile_targets == '[]' }}
-          # A unit-only build restores main's unit producer. Other selections
-          # use the ordinary producer snapshot for their integration actors.
-          cache-part: ${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'compiled' }}
+          # Unit-only builds use the compact unit producer snapshot. Mixed
+          # selections share the pinned dependency cache with the main warmer.
+          cache-part: ${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'baseline' }}
+          reuse-screen-observer: 'true'
           # Trust only main's published caches here.
           publish-caches: 'false'
       - name: Log the CI host and compiled cache match
