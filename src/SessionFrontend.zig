@@ -8357,9 +8357,9 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         defer self.submission.disposeMessage();
         _ = self.input.append("next draft");
         self.reading.opening.owed = false;
-        try std.testing.expect(self.freeze(.activity).accepted == null);
+        try std.testing.expect(self.freeze(.activity).request.accepted == null);
         self.reading.opening.owed = true;
-        try std.testing.expectEqual(key, self.freeze(.activity).accepted.?.key);
+        try std.testing.expectEqual(key, self.freeze(.activity).request.accepted.?.key);
         try std.testing.expectEqualStrings("/canonical-store", self.job.request.accepted.?.store.slice());
         self.notice.update(.withdraw);
         self.settleAccepted(key, verdict);
@@ -13392,7 +13392,7 @@ test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows m
     try pasteClipboard(&held.self, &ctx, &pasted);
     try std.testing.expectEqual(@as(?u64, 9), held.self.tools.highlight);
     // Each read while the list is open takes the rows again.
-    try std.testing.expect(held.self.freeze(.activity).read_tools);
+    try std.testing.expect(held.self.freeze(.activity).request.read_tools);
     held.self.job = .{};
     // Esc closes the list and the draft returns unchanged.
     try held.keys("\x1b");
