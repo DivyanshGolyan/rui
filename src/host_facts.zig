@@ -65,7 +65,7 @@ pub const Launch = union(enum) {
         /// Set when the Host's last applied settings document can be put back.
         restorable: bool = false,
 
-        pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format };
+        pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format, restore_failed };
 
         pub fn words(self: Failure) []const u8 {
             if (self.handover_words) |words_for_handover| return words_for_handover;
@@ -83,6 +83,7 @@ pub const Launch = union(enum) {
                 .interrupted => "start interrupted",
                 .provider_unserved => "does not serve this provider",
                 .store_format => "needs a compatible Rui",
+                .restore_failed => "restore failed",
             };
         }
 

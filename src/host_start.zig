@@ -169,11 +169,7 @@ pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
     const gpa = memory.allocator();
-    const applied_path = try std.fs.path.join(gpa, &.{ host, checkpoint.filename });
-    const applied_buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
-    const bytes = (try private_file.read(init.io, applied_path, applied_buffer)) orelse return .no_checkpoint;
-    // A Host that last started with no host.json started from the empty document.
-    const document = (try checkpoint.inspect(bytes, host)).document orelse "{}";
+    const document = try appliedDocument(init.io, gpa, host) orelse return .no_checkpoint;
     const target = try savedPath(init, gpa, dir);
     const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
     const Restoring = struct {
@@ -194,18 +190,28 @@ pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
     return if (restoring.changed) .restored else .unchanged;
 }
 
-fn appliedCheckpointPresent(io: std.Io, directory: []const u8) bool {
-    var canonical: [protocol.max_store_bytes]u8 = undefined;
-    const host = platform.canonicalStoreDestination(io, directory, &canonical) catch return false;
-    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const applied = std.fmt.bufPrint(&path, "{s}/{s}", .{ host, checkpoint.filename }) catch return false;
-    _ = std.Io.Dir.cwd().statFile(io, applied, .{}) catch return false;
-    return true;
+/// The document that last started a Host in the canonical `host` directory; null when its checkpoint is missing or does not read back.
+fn appliedDocument(io: std.Io, gpa: std.mem.Allocator, host: []const u8) error{OutOfMemory}!?[]const u8 {
+    const path = try std.fs.path.join(gpa, &.{ host, checkpoint.filename });
+    const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
+    const bytes = (private_file.read(io, path, buffer) catch return null) orelse return null;
+    const snapshot = checkpoint.inspect(bytes, host) catch return null;
+    // A Host that last started with no host.json started from the empty document.
+    return snapshot.document orelse "{}";
 }
 
-fn setRefusal(io: std.Io, result: *HostLaunchResult, failure: start_report.Failure, directory: []const u8) void {
+fn restorable(init: std.process.Init, directory: []const u8) bool {
+    var canonical: [protocol.max_store_bytes]u8 = undefined;
+    const host = platform.canonicalStoreDestination(init.io, directory, &canonical) catch return false;
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    return (appliedDocument(init.io, memory.allocator(), host) catch return false) != null;
+}
+
+fn setRefusal(init: std.process.Init, result: *HostLaunchResult, failure: start_report.Failure, directory: []const u8) void {
     result.outcome.failed.detail = .{ .refusal = failure };
-    if (failure.code == .settings_invalid) result.outcome.failed.cause.restorable = appliedCheckpointPresent(io, directory);
+    if (failure.code == .settings_invalid) result.outcome.failed.cause.restorable = restorable(init, directory);
 }
 
 /// A move that failed after the document was published is not a move that changed nothing: a retry would move again.
@@ -2756,9 +2762,9 @@ test "SH-132 a failed Store entry reports its stage and cause as an ordinary fai
     try std.testing.expectEqualStrings("Host handover: failed at observation (OutOfMemory): could not confirm this Host; inspect with its owning client, then retry.\n", writer.buffered());
 }
 
-fn launchRefusal(io: std.Io, result: *HostLaunchResult, failure: start_report.Failure, selector: []const u8) void {
+fn launchRefusal(init: std.process.Init, result: *HostLaunchResult, failure: start_report.Failure, selector: []const u8) void {
     launchFailure(result, if (failure.code == .store_schema_behind) .store_format else if (failure.code == .store_fenced) .store_identity else .child_refused, if (failure.code == .store_fenced) error.StoreIdentityMismatch else error.HostStartupFailed, selector);
-    setRefusal(io, result, failure, selector);
+    setRefusal(init, result, failure, selector);
 }
 
 pub fn launchReady(result: *HostLaunchResult, ready: @import("protocol_reply.zig").HostInfoFacts, paths: *const platform.Paths, adopted: bool) void {
@@ -3054,7 +3060,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     if (typed.frozen) |bytes| {
         _ = decodeStart(init, bytes, selected, settings, &reach_failure) catch |err| {
             launchFailure(result, .child_refused, err, null);
-            setRefusal(io, result, reach_failure, selected);
+            setRefusal(init, result, reach_failure, selected);
             return;
         };
     }
@@ -3087,7 +3093,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     const request = admitted catch |err| {
         var canonical: [protocol.max_store_bytes]u8 = undefined;
         launchFailure(result, .child_refused, if (err == error.SettingsInvalid) error.HostStartupFailed else err, platform.canonicalStoreDestination(io, selected, &canonical) catch null);
-        setRefusal(io, result, reach_failure, selected);
+        setRefusal(init, result, reach_failure, selected);
         return;
     };
     const frame_bytes = typed.frozen orelse frozen.?.bytes;
@@ -3188,7 +3194,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         const full = result.startup_len == HostLaunchResult.max_startup_bytes or report_len == report_bytes.len;
         if ((!contended and (refusal != null or startup_closed)) or full) {
             if (observed != .ready) {
-                if (refusal) |failure| return launchRefusal(io, result, failure, paths.selector());
+                if (refusal) |failure| return launchRefusal(init, result, failure, paths.selector());
                 if (result.startup_len == HostLaunchResult.max_startup_bytes or report_len == report_bytes.len) return launchFailure(result, .startup_full, error.HostReadinessUnconfirmed, paths.selector());
                 if (std.mem.endsWith(u8, result.startup(), "[store_identity_mismatch]\n")) return launchFailure(result, .store_identity, error.StoreIdentityMismatch, paths.selector());
                 if (std.mem.endsWith(u8, result.startup(), "[store_format_unsupported]\n")) return launchFailure(result, .store_format, error.HostStartupFailed, paths.selector());
@@ -3236,7 +3242,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         if (delivery.input >= 0 and moved.progressed) continue;
         if (remaining > 0) ops.pause(ops.context, io, @intCast(@min(remaining, (if (delivery.input >= 0) @as(i128, 1) else 100) * std.time.ns_per_ms))) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
     }
-    if (refusal) |failure| return launchRefusal(io, result, failure, paths.selector());
+    if (refusal) |failure| return launchRefusal(init, result, failure, paths.selector());
     return launchFailure(result, .readiness_timeout, error.HostReadinessUnconfirmed, paths.selector());
 }
 

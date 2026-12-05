@@ -1950,8 +1950,11 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             self.answer.dialed = try self.ops.dial(self, requests, if (dial.instance) |*id| id else null);
         },
         .start_host => |start| {
-            // A failed restore still starts the Host with the settings it has.
-            if (start.restore) self.ops.restore_settings(self) catch {};
+            // A restore that failed says so instead of starting on the settings it could not replace.
+            if (start.restore) self.ops.restore_settings(self) catch |err| {
+                self.answer = .{ .start_host = .{ .launch = .{ .failed = .{ .kind = .restore_failed, .err = err } }, .read = self.ops.host(self) } };
+                return;
+            };
             const launch = self.ops.start_host(self);
             self.answer = .{ .start_host = .{ .launch = launch, .read = self.ops.host(self) } };
         },
@@ -2576,12 +2579,24 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     // Restore shows only beside a retry that can start, for a refusal the applied document can answer.
     const restore = self.hostNext() != null and detail != null and detail.?.* == .failed and detail.?.failed.restore();
     const tail: []const u8 = if (restore) " · restore" else "";
-    const full = try hostNoticeLine(ctx.arena, parts, if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "", tail);
-    // A Host reason that would push the key off a narrow line gives way to the failure's short words.
-    const short = detail != null and detail.?.* == .failed and display_text.width(full, .terminal) > max_width;
-    var words = if (short) try hostNoticeLine(ctx.arena, parts, detail.?.failed.words(), tail) else full;
-    // A restore that would not fit keeps the key and the tail, and drops the Host's words.
-    if (restore and display_text.width(words, .terminal) > max_width) words = try hostNoticeLine(ctx.arena, parts, "", tail);
+    const reason = if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "";
+    const short_words = if (detail != null and detail.?.* == .failed) detail.?.failed.words() else reason;
+    // The widest line that fits: the Host's words give way first, then restore, so retry always stays.
+    const candidates = [_]struct { notice: []const u8, tail: []const u8 }{
+        .{ .notice = reason, .tail = tail },
+        .{ .notice = short_words, .tail = tail },
+        .{ .notice = "", .tail = tail },
+        .{ .notice = short_words, .tail = "" },
+        .{ .notice = "", .tail = "" },
+    };
+    var words: []const u8 = "";
+    var restore_shown = false;
+    // With no key to keep, the words stay and clip.
+    for (candidates[0..if (key.len == 0) 2 else candidates.len]) |candidate| {
+        words = try hostNoticeLine(ctx.arena, parts, candidate.notice, candidate.tail);
+        restore_shown = candidate.tail.len != 0;
+        if (display_text.width(words, .terminal) <= max_width) break;
+    }
     // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
     const room = max_width -| display_text.width(words, .terminal);
     const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
@@ -2596,12 +2611,12 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     var surface = try label.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = @min(1, ctx.max.height.?) }));
     const start = @min(inset, surface.size.width);
     // Retry takes the line up to the restore tail, which is a target of its own.
-    const restore_col = surface.size.width -| display_text.width(tail, .terminal);
+    const restore_col = if (restore_shown) start + display_text.width(words, .terminal) - display_text.width(tail, .terminal) else surface.size.width;
     const retry: Hover.Rect = .{ .row = 0, .col = start, .width = restore_col -| start, .height = surface.size.height };
-    const restore_target: Hover.Rect = .{ .row = 0, .col = restore_col, .width = surface.size.width - restore_col, .height = surface.size.height };
+    const restore_target: Hover.Rect = .{ .row = 0, .col = restore_col, .width = surface.size.width -| restore_col, .height = surface.size.height };
     const live = self.hostNext() != null and retry.width > 0 and surface.size.height > 0;
     const pair = [_]Hover.Rect{ retry, restore_target };
-    self.app_host_hover.targets = if (live) try ctx.arena.dupe(Hover.Rect, pair[0..if (restore) 2 else 1]) else &.{};
+    self.app_host_hover.targets = if (live) try ctx.arena.dupe(Hover.Rect, pair[0..if (restore_shown) 2 else 1]) else &.{};
     for (self.app_host_hover.targets) |target| if (self.app_host_hover.contains(target)) {
         const hover = @import("widget_style.zig").of(self.caps, .{ .background = .hover });
         const from: usize = @intCast(target.col);
@@ -4143,6 +4158,7 @@ const HostRecovery = struct {
     var last_stop: platform.StoreLease.LastStop = .asked;
     var starts: usize = 0;
     var restores: usize = 0;
+    var restore_fails: bool = false;
     var starts_before_restore: usize = 0;
     var fail_start: bool = false;
     var forced_start: ?HostLaunch = null;
@@ -4156,6 +4172,7 @@ const HostRecovery = struct {
         last_stop = .asked;
         starts = 0;
         restores = 0;
+        restore_fails = false;
         starts_before_restore = 0;
         fail_start = false;
         forced_start = null;
@@ -4174,6 +4191,7 @@ const HostRecovery = struct {
         std.testing.expectEqualStrings("/store", overview.options.store) catch @panic("wrong restore Store");
         restores += 1;
         starts_before_restore = starts;
+        if (restore_fails) return error.InvalidCheckpoint;
     }
     /// The roster reads as the fake does while the Host is up, and fails while it is not.
     fn list(overview: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
@@ -4537,6 +4555,49 @@ test "Host line offers restore for invalid settings with an applied document and
     try std.testing.expectEqual(@as(usize, 2), HostRecovery.starts_before_restore);
     try std.testing.expectEqual(@as(usize, 3), HostRecovery.starts);
     try std.testing.expect(hostNotice(overview) == null);
+}
+
+test "Host line drops restore when both keys do not fit, and a failed restore says so without starting" {
+    const ops = HostRecovery.operations();
+    HostRecovery.availability = .stopped;
+    HostRecovery.forced_start = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal = @import("start_report.zig").Failure.init(.settings_invalid, "settings: must be well-formed JSON"), .restorable = true } };
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expect(try rig.hostStart() == null);
+    try std.testing.expect(try rig.settle() == null);
+    {
+        var narrow = try rig.shown(30, 26);
+        defer narrow.deinit();
+        const text = try narrow.text();
+        try std.testing.expect(std.mem.indexOf(u8, text, "retry") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "restore") == null);
+        try std.testing.expectEqual(@as(usize, 1), overview.app_host_hover.targets.len);
+    }
+    HostRecovery.restore_fails = true;
+    var line_row: u16 = 0;
+    var restore_col: u16 = 0;
+    {
+        var wide = try rig.shown(140, 26);
+        defer wide.deinit();
+        while (line_row < wide.screen.height) : (line_row += 1) {
+            const line = try wide.line(line_row);
+            const at = std.mem.indexOf(u8, line, "restore") orelse continue;
+            restore_col = @import("display_text.zig").width(line[0..at], .terminal);
+            break;
+        }
+    }
+    try std.testing.expect(try rig.click(restore_col, line_row, 140, 26) == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 1), HostRecovery.restores);
+    try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
+    var after = try rig.shown(140, 26);
+    defer after.deinit();
+    const text = try after.text();
+    try std.testing.expect(std.mem.indexOf(u8, text, "× Host stopped · restore failed · retry") != null);
 }
 
 test "Host line hides restore unless a settings refusal has an applied document" {
