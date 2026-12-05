@@ -592,7 +592,10 @@ test "a held quote takes only Escape, and the open tools list takes every key bu
         };
         try std.testing.expectEqualDeep(want, take);
         // Keys the quote or the list take leave the footer and focus as they were.
-        if (take == .quote_ended or take == .list) try std.testing.expectEqualDeep(@as(@import("app_input.zig").State, .{}), owner);
+        if (take == .quote_ended or take == .list) {
+            try std.testing.expectEqualDeep(@as(@import("app_input.zig").State, .{}), owner);
+            try std.testing.expectEqualDeep(session_chrome.Footer{}, footer_state);
+        }
     };
 }
 
