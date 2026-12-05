@@ -57,10 +57,11 @@ jobs:
           zig build --fetch=all
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: bafb40e4852bb3e4305f75eb1a316f01e33cd8f3
+          ref: 461163e5d811356b05b3a8954b78bb10a733ebf6
           path: paired-controller
           sparse-checkout: |
             tests/ci/isolated_linux_suites.py
+            tests/ci/test_isolated_linux_suites.py
             tests/ci/qualification.py
             tests/integration/store_rounds_cases.py
           sparse-checkout-cone-mode: false
@@ -77,9 +78,10 @@ jobs:
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-pair-failures
         run: |
           set -euo pipefail
-          cp paired-controller/tests/ci/{isolated_linux_suites,qualification}.py tests/ci/
+          cp paired-controller/tests/ci/{isolated_linux_suites,qualification,test_isolated_linux_suites}.py tests/ci/
           cp paired-controller/tests/integration/store_rounds_cases.py tests/integration/
           python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started"
+          python3 -B -m unittest discover -s tests/ci -p test_isolated_linux_suites.py -v
           /usr/bin/time -p python3 -B tests/ci/isolated_linux_suites.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ failure() }}
