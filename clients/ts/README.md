@@ -148,7 +148,7 @@ A late resolution can reveal this row inside a previously captured end (D219); f
 Only top-level field names become camelCase (for example `callOrdinal`); nested objects keep their wire spelling (for example `presentation.publication_position`).
 Text-bearing kinds add `text`, or `truncated: true` when the text exceeds 16 KiB; `contentBytes` gives its byte length.
 Use `session.readContent(entry)` or `readContentBytes(entry)` for the whole text.
-A Message, or a Turn answer on an `assistant` or `turn_ended` row, whose content a database team deleted keeps its row with `content: { type: "unavailable" }` and no `text`, `parts` or `contentBytes`.
+A Message, a Turn answer on an `assistant` or `turn_ended` row, a `tool_result`, or an `instruction`, `skill` or `agents_md` row whose content a database team deleted keeps its row with `content: { type: "unavailable" }` and no `text`, `parts` or `contentBytes`.
 
 A parts value has `entry.parts`, the certified ordered list, and no `entry.text`. Any entry that carries content can carry parts. Text parts have `text` inline, in order, while the entry's inline total stays within 16 KiB; a part past that has `truncated: true`. Image parts include their MIME type as the Host reports it, dimensions and optional name. `contentBytes` is the manifest length, not the sum of the parts. Read any part's exact bytes with `session.readPart(entry, part.ordinal)`. `readContent` and `readContentBytes` reject with `ContentIsPartsError` for a parts value, as the Host refuses it on its text route.
 

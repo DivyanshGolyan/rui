@@ -521,7 +521,7 @@ const public_tool_result = rsql.Read(.{
         "LEFT JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " " ++
         "WHERE linked.operation_id=op.operation_id AND CASE WHEN item.item_kind=3 AND item.session_ref=op.session_ref AND t.session_ref=op.session_ref " ++
         "AND item.attempt_ordinal=op.attempt_ordinal AND " ++
-        "((linked.rejection_code IS NOT NULL AND a.action_id IS NULL AND rejection.private=0) OR (linked.rejection_code IS NULL AND a.action_id IS NOT NULL AND a.session_ref=op.session_ref AND result.private=0)) THEN 0 ELSE 1 END=1) AS consistent,op.operation_id," ++
+        "((linked.rejection_code IS NOT NULL AND a.action_id IS NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR (linked.rejection_code IS NULL AND a.action_id IS NOT NULL AND a.session_ref=op.session_ref AND (result.content_id IS NULL OR result.private=0))) THEN 0 ELSE 1 END=1) AS consistent,op.operation_id," ++
         "(SELECT " ++ timeSql("a", "op") ++ " FROM model_tool_call c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
         "WHERE c.operation_id=op.operation_id ORDER BY " ++ rules.render(tool_fulfillment.position("c", "a")) ++ " DESC LIMIT 1) AS at," ++
         resolutionActionSql("tool_call", "action") ++ " AS resolution_action " ++
@@ -553,7 +553,7 @@ const PublicContentRead = struct {
     content: PublicContent = undefined,
     missing: missing_assistant_entry.Result = null,
     metadata: content_domain.content_field.Result = null,
-    outcome: ToolOutcomeCheck = .{},
+    outcome: ToolOutcomeCheck = .{ .deleted_result = .unavailable },
     count: RowCount = .{},
     values: bool = false,
 
@@ -1173,7 +1173,7 @@ const CallRows = struct {
     args: CallArgs,
     operations: [max_operations]u64 = undefined,
     operation_count: usize = 0,
-    check: ToolOutcomeCheck = .{},
+    check: ToolOutcomeCheck = .{ .deleted_result = .unavailable },
     presentations: [@typeInfo(@FieldType(activity_facts.CallActivity, "entries")).array.len]PresentationRead = undefined,
 
     const max_operations = 32;
@@ -1723,38 +1723,26 @@ pub const ItemRead = struct {
                         try content.read.takeMetadata();
                         const found = content.read.content;
                         item.at = found.at;
-                        if (read.kind == 3) {
-                            item.value = .{ .assistant = .{ .content = found.value, .final = content.answer != null } };
-                            switch (found.value) {
-                                .value => |value| read.exposes(@intCast(found.id), value),
-                                .unavailable => {},
-                            }
-                            read.done = true;
-                            return;
+                        // Every kind here shows content a database team deleted as unavailable (#2371).
+                        switch (found.value) {
+                            .value => |value| read.exposes(@intCast(found.id), value),
+                            .unavailable => {},
                         }
-                        // These kinds do not yet show content a database team deleted (#2371), so it still fences.
-                        const value = switch (found.value) {
-                            .value => |value| value,
-                            .unavailable => return error.CorruptStore,
-                        };
-                        if (read.kind == 16 or read.kind == 17 or read.kind == 18) {
-                            const text = switch (value) {
-                                .text => |reference| reference,
-                                .parts => return error.CorruptStore,
-                            };
-                            switch (read.kind) {
-                                17 => item.value.skill.content = text,
-                                18 => item.value = .{ .agents_md = .{ .turn = found.turn orelse return error.CorruptStore, .content = text } },
-                                else => item.value = .{ .instruction = .{ .turn = found.turn, .revision = found.revision, .content = text } },
-                            }
-                            read.exposes(@intCast(found.id), value);
-                            read.done = true;
-                            return;
+                        if (read.kind == 5) {
+                            if (found.tool_operation == null) return error.CorruptStore;
+                            item.value.tool_result.content = found.value;
+                            return content.presentation.checkCall();
                         }
-                        if (found.tool_operation == null) return error.CorruptStore;
-                        item.value.tool_result.content = value;
-                        read.exposes(@intCast(found.id), value);
-                        return content.presentation.checkCall();
+                        // Instructions, skills, AGENTS.md files and answers are text.
+                        if (found.value == .value and found.value.value != .text) return error.CorruptStore;
+                        switch (read.kind) {
+                            3 => item.value = .{ .assistant = .{ .content = found.value, .final = content.answer != null } },
+                            17 => item.value.skill.content = found.value,
+                            18 => item.value = .{ .agents_md = .{ .turn = found.turn orelse return error.CorruptStore, .content = found.value } },
+                            else => item.value = .{ .instruction = .{ .turn = found.turn, .revision = found.revision, .content = found.value } },
+                        }
+                        read.done = true;
+                        return;
                     },
                     else => try content.presentation.finish(),
                 }
@@ -2169,6 +2157,9 @@ pub fn certifyCall(row: anytype) error{CorruptStore}!void {
 }
 
 pub const ToolOutcomeCheck = struct {
+    /// Whether a resolved Action's result row a database team deleted still fences (#2371).
+    /// The activity page shows it as unavailable; model history and Session inspection still fence until they move.
+    deleted_result: enum { fences, unavailable } = .fences,
     operation: u64 = 0,
     expected: u32 = 0,
     calls: u32 = 0,
@@ -2188,14 +2179,18 @@ pub const ToolOutcomeCheck = struct {
         const operation = row.scope_operation.get();
         if (operation != check.operation) {
             try check.close();
-            check.* = .{ .operation = operation, .expected = std.math.cast(u32, row.expected) orelse return error.CorruptStore };
+            check.* = .{ .deleted_result = check.deleted_result, .operation = operation, .expected = std.math.cast(u32, row.expected) orelse return error.CorruptStore };
         }
         if (row.ordinal == null) return;
         if (check.calls == check.expected) return error.CorruptStore;
         check.calls += 1;
         try certifyCall(row);
         const rejected = row.rejection_code != null and row.rejection_present and row.call_acceptance != null and row.action_id == null;
-        const resolved = row.rejection_code == null and row.action_id != null and row.action_resolved and row.result_present and row.action_acceptance != null;
+        const result = switch (check.deleted_result) {
+            .fences => row.result_present,
+            .unavailable => row.action_content,
+        };
+        const resolved = row.rejection_code == null and row.action_id != null and row.action_resolved and result and row.action_acceptance != null;
         const unresolved = row.rejection_code == null and row.action_id != null and !row.action_resolved and !row.action_content and row.action_acceptance == null;
         const fields = row.length0 != null and row.length1 != null and row.length2 != null;
         if (row.item_kind == 3 and fields and (rejected or resolved or unresolved)) check.valid += 1;

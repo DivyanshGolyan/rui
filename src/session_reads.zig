@@ -2048,7 +2048,7 @@ test "SUI-126 closed tool headings defer missing, truncated and corrupt output u
 
         pub fn run(self: *@This(), host: *Host, _: std.Io.Dir, root: []const u8) !void {
             const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .tool_result = .{
-                .content = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } },
+                .content = .{ .value = .{ .text = .{ .length = saved.len, .digest = protocol.contentDigest(saved) } } },
                 .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 },
             } } };
             var buffer: [512]u8 = undefined;
@@ -2076,6 +2076,34 @@ test "SUI-126 closed tool headings defer missing, truncated and corrupt output u
         try fake_host.withHost(&host, &render);
         try std.testing.expectEqual(@as(usize, if (fold == .closed) 0 else 1), host.requests);
     };
+}
+
+test "a tool result a database team deleted keeps its row and opens to content unavailable without reading the Host" {
+    const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .tool_result = .{
+        .content = .unavailable,
+        .presentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 },
+    } } };
+    var output: tool_fold.Output = undefined;
+    for ([_]View.Fold{ .closed, .{ .open = &output }, .none }) |fold| {
+        errdefer std.debug.print("fold={s}\n", .{@tagName(fold)});
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        var sink: TestRowSink = .{ .out = &writer };
+        // No Host listens at this root, so any content read would fail the render.
+        _ = try View.render(.{ .io = std.testing.io }, "/nonexistent-rui-root", "k7m2qx", undefined, null, item, false, &sink, false, "", if (fold == .none) .terminal else .{ .viewport = .wcwidth }, fold);
+        const shown = row_text.visible(writer.buffered());
+        switch (fold) {
+            .closed => try std.testing.expectEqualStrings(tool_fold.heading_marker ++ "✓ Read file\n", shown),
+            .open => {
+                try std.testing.expect(std.mem.indexOf(u8, shown, "✓ Read file") != null);
+                try std.testing.expect(std.mem.indexOf(u8, shown, View.unavailable_words) != null);
+            },
+            .none => {
+                try std.testing.expect(std.mem.indexOf(u8, shown, "✓ Read file") != null);
+                try std.testing.expect(std.mem.indexOf(u8, shown, View.unavailable_words) == null);
+            },
+        }
+    }
 }
 
 test "Session Activity draws zero-byte assistant items without a row and still verifies their content" {
@@ -3083,7 +3111,7 @@ test "peer activity joins settled work through the feed scan" {
     const sent = try protocol.ToolLine.fromParts("Messaged ", peer, "");
     const search = try protocol.ToolLine.plain("Search");
     const tail = [_]FakeHost.Tail{
-        .{ .value = .{ .tool_result = .{ .content = FakeHost.textValue(), .presentation = .{ .line = sent, .code = .succeeded, .sign = .sent, .publication_position = 1 } } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = FakeHost.textValue() }, .presentation = .{ .line = sent, .code = .succeeded, .sign = .sent, .publication_position = 1 } } } },
         .{ .value = .{ .received = FakeHost.received(2, peer) } },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 3 }, .action = .{ .kind = .search } } } },
     };

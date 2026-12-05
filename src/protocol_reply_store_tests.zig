@@ -308,7 +308,7 @@ const PromotedAction = struct {
         try std.testing.expect(item.value == .tool_result);
         try std.testing.expectEqual(protocol.ToolPresentation.Code.background, item.value.tool_result.presentation.code);
         try std.testing.expectEqual(@as(?u64, self.receipt_position), item.value.tool_result.presentation.publication_position);
-        return item.value.tool_result.content;
+        return item.value.tool_result.content.value;
     }
 };
 

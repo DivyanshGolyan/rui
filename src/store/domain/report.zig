@@ -431,6 +431,17 @@ test "Session Action counts reuse certified active calls across Operations and r
     var overflow: ActiveToolCounts = .{ .settled = std.math.maxInt(u64) };
     try std.testing.expect(!overflow.visit(&resolved));
     try std.testing.expectError(error.CorruptStore, overflow.finish());
+
+    // A result row a database team deleted fences the Session's counts, and reads as unavailable where the check allows it (#2371).
+    var deleted = resolved;
+    deleted.result_present = false;
+    for ([_]@FieldType(reads_domain.ToolOutcomeCheck, "deleted_result"){ .fences, .unavailable }) |policy| for ([_]bool{ true, false }) |referenced| {
+        var check: reads_domain.ToolOutcomeCheck = .{ .deleted_result = policy };
+        var row = deleted;
+        row.action_content = referenced;
+        try std.testing.expect(check.visit(&row));
+        if (policy == .unavailable and referenced) try check.finish() else try std.testing.expectError(error.CorruptStore, check.finish());
+    };
 }
 
 pub const SessionCounts = struct {
