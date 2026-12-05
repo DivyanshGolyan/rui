@@ -558,6 +558,10 @@ test('cold release keeps project caches empty and verifies any restored library 
   const fetch = setup.indexOf('Fetch the existing pinned dependency graph');
   assert.ok(clear >= 0 && clear < restore && restore < fetch);
   assert.match(setup.slice(restore, fetch), /inputs\.cold == 'true' && inputs\.reuse-release-maker == 'true'/);
+  const restoreStockDriver = setup.slice(restore, fetch);
+  assert.match(restoreStockDriver, /inputs\.cold != 'true' && inputs\.compiled == 'true' && steps\.caches\.outputs\.runner-match != 'true'/);
+  assert.doesNotMatch(restoreStockDriver, /runner\.os|runner\.arch/);
+  assert.match(restoreStockDriver, /durable: \$\{\{ inputs\.publish-maker != 'true'/);
   assert.match(release, /cache-mode: read/);
   assert.match(release, /publish-caches: 'false'/);
   assert.match(release, /reuse-release-maker: 'true'/);

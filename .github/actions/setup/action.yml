@@ -144,11 +144,11 @@ runs:
         echo "ZIG_LOCAL_PKG_DIR=$root/packages" >> "$GITHUB_ENV"
     - uses: ./.github/actions/setup/caches/maker
       id: maker
-      if: ${{ runner.environment == 'github-hosted' && (inputs.publish-maker == 'true' || (inputs.cold == 'true' && inputs.reuse-release-maker == 'true') || (runner.os == 'Linux' && runner.arch == 'X64' && inputs.cold != 'true' && inputs.compiled == 'true' && steps.caches.outputs.runner-match != 'true')) }}
+      if: ${{ runner.environment == 'github-hosted' && (inputs.publish-maker == 'true' || (inputs.cold == 'true' && inputs.reuse-release-maker == 'true') || (inputs.cold != 'true' && inputs.compiled == 'true' && steps.caches.outputs.runner-match != 'true')) }}
       continue-on-error: true
       with:
         publish: ${{ inputs.publish-maker }}
-        durable: ${{ inputs.cold == 'true' && inputs.reuse-release-maker == 'true' }}
+        durable: ${{ inputs.publish-maker != 'true' || (inputs.cold == 'true' && inputs.reuse-release-maker == 'true') }}
     - name: Fetch the existing pinned dependency graph
       if: ${{ (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && (inputs.cold == 'true' || steps.caches.outputs.packages-hit != 'true') }}
       shell: bash
