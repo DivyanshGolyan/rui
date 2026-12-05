@@ -58,6 +58,31 @@ pub const HistoricalContent = struct {
     pub fn belongsTo(self: HistoricalContent, view: *RequestPage) bool {
         return self.view == view and view.active;
     }
+
+    // The model reads content a database team deleted as `stand_in`: empty text, so a Turn runs
+    // without it, or the least valid JSON where the request needs JSON.
+    fn unavailable(view: *RequestPage, comptime stand_in: []const u8) HistoricalContent {
+        return .{ .view = view, .content_id = 0, .length = stand_in.len, .digest = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            break :blk content_string.digest(stand_in);
+        }, .verified = true, .stand_in = stand_in };
+    }
+
+    fn of(view: *RequestPage, field: content_domain.Field, private: bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
+        return switch (field) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, private),
+            .unavailable => unavailable(view, stand_in),
+        };
+    }
+
+    // A bag a database team deleted reads as none, like an empty one.
+    fn bagOf(view: *RequestPage, row: anytype) error{CorruptStore}!?HistoricalContent {
+        const bag = switch (try content_domain.Field.of(row, "bag")) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, true),
+            .unavailable => return null,
+        };
+        return if (bag.length == 0) null else bag;
+    }
 };
 
 pub const ModelOperationKind = output_format.ModelOperationKind;
@@ -366,8 +391,8 @@ pub const RequestPage = struct {
         out.name = row.name;
         out.owner = row.owner;
         // A tool whose description or schema a database team deleted is offered without it.
-        out.description = fieldContent(self, content_domain.Field.of(row, "description") catch return self.corrupt(), false, "") catch return self.corrupt();
-        out.input_schema = fieldContent(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), false, "{\"type\":\"object\"}") catch return self.corrupt();
+        out.description = HistoricalContent.of(self, content_domain.Field.of(row, "description") catch return self.corrupt(), false, "") catch return self.corrupt();
+        out.input_schema = HistoricalContent.of(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), false, "{\"type\":\"object\"}") catch return self.corrupt();
         return true;
     }
 
@@ -930,7 +955,7 @@ pub const SettingsRead = struct {
         // A Turn runs without instructions or an output schema a database team deleted.
         out.baseline_instructions = switch (try content_domain.Field.of(row, "instructions")) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
-            .unavailable => unavailableContent(view, ""),
+            .unavailable => HistoricalContent.unavailable(view, ""),
         };
         out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
@@ -2007,7 +2032,7 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
     } else {
         if (row.consistent != true) return error.CorruptStore;
         switch (try content_domain.Field.maybe(row, "content") orelse return error.CorruptStore) {
-            .unavailable => content = unavailableContent(view, ""),
+            .unavailable => content = HistoricalContent.unavailable(view, ""),
             .present => |found| {
                 const metadata = found.metadata;
                 if (metadata.private) return error.CorruptStore;
@@ -2301,11 +2326,11 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
     };
     var call: ?[3]HistoricalContent = null;
     if (name) |field| call = .{
-        try fieldContent(view, field, false, ""),
-        try fieldContent(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, ""),
-        try fieldContent(view, try content_domain.Field.maybe(row, "arguments") orelse return error.CorruptStore, false, "{}"),
+        try HistoricalContent.of(view, field, false, ""),
+        try HistoricalContent.of(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, ""),
+        try HistoricalContent.of(view, try content_domain.Field.maybe(row, "arguments") orelse return error.CorruptStore, false, "{}"),
     };
-    const bag = try fieldBag(view, row);
+    const bag = try HistoricalContent.bagOf(view, row);
     view.output_parts = .{ .position = position, .operation_id = row.operation_id.get(), .item_ordinal = row.item_ordinal, .kind = kind, .count = row.part_count, .text = text };
     return .{
         .kind = kind,
@@ -2384,12 +2409,12 @@ fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
             const length = row.text_length orelse return error.CorruptStore;
             const whole = &cursor.text.?;
             if (row.own_ref != null) return error.CorruptStore;
-            if (whole.unavailable) break :ranged unavailableContent(view, "");
+            if (whole.unavailable) break :ranged HistoricalContent.unavailable(view, "");
             if (length > whole.length - whole.next) return error.CorruptStore;
             defer whole.next += length;
             break :ranged .{ .view = view, .content_id = whole.content_id, .length = length, .digest = whole.digest, .text_start = whole.next };
         },
-        .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try fieldContent(
+        .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try HistoricalContent.of(
             view,
             try content_domain.Field.maybe(row, "own") orelse return error.CorruptStore,
             true,
@@ -2398,7 +2423,7 @@ fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
     };
     const neutral = cursor.replay == .neutral;
     const bag_field = try content_domain.Field.of(row, "bag");
-    const bag = if (neutral) null else try fieldBag(view, row);
+    const bag = if (neutral) null else try HistoricalContent.bagOf(view, row);
     if (kind == .opaque_block and bag == null and !neutral and bag_field == .present) return error.CorruptStore;
     if (array != cursor.array) {
         if (cursor.closed[@backingInt(array) - 1]) return error.CorruptStore;
@@ -2420,15 +2445,6 @@ fn partFits(item: OutputItemKind, array: output_format.PartArray, kind: output_f
         },
         .function_call, .compaction, .web_search_call => false,
     };
-}
-
-// A bag a database team deleted reads as none, like an empty one.
-fn fieldBag(view: *RequestPage, row: anytype) error{CorruptStore}!?HistoricalContent {
-    const bag = switch (try content_domain.Field.of(row, "bag")) {
-        .present => |found| try viewContent(view, found.content_id, &found.metadata, true),
-        .unavailable => return null,
-    };
-    return if (bag.length == 0) null else bag;
 }
 
 fn readHistoricalToolResult(
@@ -2499,7 +2515,7 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     const row = &page.results[page.results_next];
     if (row.call_ordinal != view.active_tool_group_count or view.active_tool_group_count >= view.active_tool_group_expected)
         return error.CorruptStore;
-    const call_id = try fieldContent(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, "");
+    const call_id = try HistoricalContent.of(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, "");
     var input: ?HistoricalInput = null;
     var output: ?HistoricalContent = null;
     switch (try content_domain.Field.maybe(row, "output") orelse return error.CorruptStore) {
@@ -2508,27 +2524,11 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
             const value = try found.value();
             if (value.reference == .parts) input = .{ .view = view, .value = value } else output = try viewContent(view, found.content_id, &found.metadata, false);
         },
-        .unavailable => output = unavailableContent(view, ""),
+        .unavailable => output = HistoricalContent.unavailable(view, ""),
     }
     page.results_next += 1;
     view.active_tool_group_count += 1;
     return .{ .call_id = call_id, .output = output, .input = input };
-}
-
-// The model reads content a database team deleted as `stand_in`: empty text, so a Turn runs
-// without it, or the least valid JSON where the request needs JSON.
-fn unavailableContent(view: *RequestPage, comptime stand_in: []const u8) HistoricalContent {
-    return .{ .view = view, .content_id = 0, .length = stand_in.len, .digest = comptime blk: {
-        @setEvalBranchQuota(100_000);
-        break :blk content_string.digest(stand_in);
-    }, .verified = true, .stand_in = stand_in };
-}
-
-fn fieldContent(view: *RequestPage, field: content_domain.Field, private: bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
-    return switch (field) {
-        .present => |found| try viewContent(view, found.content_id, &found.metadata, private),
-        .unavailable => unavailableContent(view, stand_in),
-    };
 }
 
 fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: bool) error{CorruptStore}!HistoricalContent {
