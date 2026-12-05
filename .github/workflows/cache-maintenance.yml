@@ -150,13 +150,13 @@ jobs:
           path: ${{ runner.temp }}/actionlint
           key: ${{ steps.actionlint-cache.outputs.cache-primary-key }}
   compiled:
-    # Warm the fixture graph used by Promote. Its release actor comes from the
-    # platform archive. The unit part has no release actor dependency.
+    # Promote's required Linux producers publish these partitions. macOS can
+    # be on the release critical path, so it still prewarms on maintenance pushes.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15]
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","macos-15"]' || '["macos-15"]') }}
         part: [compiled, compiled-unit]
         # macOS builds every native gate in one producer part (check.yml macos_build).
         exclude:

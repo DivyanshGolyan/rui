@@ -532,7 +532,7 @@ test('cleanup follows every cache producer, including failed workflows with succ
   assert.match(workflow, /^  workflow_dispatch:$/m);
   assert.doesNotMatch(jobs.push, /'build\.zig\*?'/);
   for (const pin of ['build.zig.zon', 'screen-emulator/build.zig.zon', 'src/build_*']) {
-    assert.ok(jobs.push.includes(`'${pin}'`), `${pin} must trigger compilation warming`);
+    assert.ok(jobs.push.includes(`'${pin}'`), `${pin} must trigger pinned dependency warming`);
   }
   for (const file of readdirSync(directory).filter(file => file.endsWith('.yml') && file !== 'cache-maintenance.yml')) {
     const producer = readFileSync(`${directory}/${file}`, 'utf8');
@@ -641,11 +641,14 @@ function workflowSteps(source) {
   return source.split(/(?=^ {6}- )/m).slice(1);
 }
 
-test('maintenance warms the qualification fixtures and the separate Linux unit part', () => {
+test('qualification saves compiled snapshots and maintenance only prewarms Linux by dispatch', () => {
   const root = `${__dirname}/../..`;
   const jobs = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
   const consumers = workflowJobs(readFileSync(`${root}/.github/workflows/check.yml`, 'utf8'));
-  assert.match(jobs.compiled, /runner: \[ubuntu-24.04, macos-15\]/);
+  const slots = jobs.compiled.match(/^        runner: \$\{\{ fromJSON\(github\.event_name == 'workflow_dispatch' && '(.*)' \|\| '(.*)'\) \}\}$/m);
+  assert.ok(slots, 'pushes and explicit dispatches must choose different compiled warmers');
+  assert.deepEqual(JSON.parse(slots[1]), ['ubuntu-24.04', 'macos-15']);
+  assert.deepEqual(JSON.parse(slots[2]), ['macos-15']);
   assert.match(jobs.compiled, /part: \[compiled, compiled-unit\]/);
   assert.match(jobs.compiled, /check-part: \$\{\{ matrix.part \}\}/);
   assert.match(jobs.compiled, /matrix.part == 'compiled-unit' && 'unit' \|\| matrix.runner == 'macos-15' && 'all' \|\| 'rest'/);
@@ -665,6 +668,12 @@ test('maintenance warms the qualification fixtures and the separate Linux unit p
   assert.match(consumers.macos_build, /check-part: compiled\s/);
   assert.match(consumers.macos_build, /^    timeout-minutes: 90$/m);
   assert.equal(consumers.macos_build_unit, undefined);
+  for (const name of ['linux_build', 'linux_build_unit', 'macos_build']) {
+    const save = workflowSteps(consumers[name]).find(step => step.includes("save-only: 'true'"));
+    assert.ok(save, `${name} must publish its already compiled inputs`);
+    assert.match(save, /if: \$\{\{ always\(\) \}\}/);
+    assert.match(save, /work-outcome: \$\{\{ steps\.compile\.outcome \}\}/);
+  }
   assert.match(jobs.compiled, /\["check-full","test-logic","admission-debug-integration","deep-modules"\]/);
   assert.match(jobs.compiled, /\["check-full","test-logic","admission-debug-integration"\]/);
   assert.match(jobs.compiled, /^    timeout-minutes: 120$/m);
