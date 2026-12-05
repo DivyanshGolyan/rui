@@ -135,7 +135,7 @@ FIXTURES = {
                               (CALLER, "src/HostLifecycle.zig", "src/host_activation.zig", "src/server_host.zig")),
     "host-launch-integration": ((I + "host_launch_integration.py",), (),
                                 ("src/HostLifecycle.zig", "src/host_activation.zig", "src/descriptor_capacity.zig", "src/os/descriptor_limit.zig",
-                                 "src/serve_grammar.zig")),
+                                 "src/serve_grammar.zig", "src/host_launch.zig", "src/host_start.zig")),
     "descriptor-capacity-integration": ((I + "descriptor_capacity_integration.py",), (),
                                         ("src/descriptor_capacity.zig", "src/os/descriptor_limit.zig")),
     "host-allocator-integration": ((I + "host_allocator_test.py",), (), ("src/os/process.zig",)),
