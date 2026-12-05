@@ -4258,7 +4258,7 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
         var script: Script = .{ .reply = reply };
         try script.start();
         defer script.stop();
-        var server: server_mcp_settings.Server = .{};
+        var server: server_mcp_settings.Server = .{ .background_after_ms = null };
         try server.label.set("docs");
         @memcpy(server.transport.http.token.bytes[0..6], "secret");
         server.transport.http.token.len = 6;
@@ -4298,7 +4298,7 @@ test "Host startup projects MCP offers after a changed listing and restart" {
         var storage: store_module.Store = undefined;
         try testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
         defer storage.close() catch unreachable;
-        var server: server_mcp_settings.Server = .{};
+        var server: server_mcp_settings.Server = .{ .background_after_ms = null };
         try server.label.set("docs");
         @memcpy(server.transport.http.token.bytes[0..6], "secret");
         server.transport.http.token.len = 6;

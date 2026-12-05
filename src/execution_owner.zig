@@ -81,8 +81,9 @@ pub const Execution = struct {
         return count;
     }
 
-    pub fn attempts(self: *Execution, store: *store_module.Store, probes: *Probes) action_attempt.Parts {
-        return .{ .store = store, .lifecycle = self.lifecycle, .probes = probes, .custody = &self.custody };
+    /// `background_after_ms` is the Host's threshold, execution.backgroundAfterMs; an MCP call swaps in its server's.
+    pub fn attempts(self: *Execution, store: *store_module.Store, probes: *Probes, background_after_ms: ?u64) action_attempt.Parts {
+        return .{ .store = store, .lifecycle = self.lifecycle, .probes = probes, .custody = &self.custody, .background_after_ms = background_after_ms };
     }
 
     pub fn capacity(self: *const Execution) usize {
@@ -116,9 +117,9 @@ test "EXR-98 facts count held custody, not an in-flight admission reservation, b
 
 test "EXR-99 an MCP list ask wakes dispatch only when it asked a server" {
     const server_mcp_settings = @import("server_mcp_settings.zig");
-    var docs: server_mcp_settings.Server = .{};
+    var docs: server_mcp_settings.Server = .{ .background_after_ms = null };
     try docs.label.set("docs");
-    var notes: server_mcp_settings.Server = .{};
+    var notes: server_mcp_settings.Server = .{ .background_after_ms = null };
     try notes.label.set("notes");
     var servers = [_]server_mcp_settings.Server{ docs, notes };
     var relist = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
