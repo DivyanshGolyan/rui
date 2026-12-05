@@ -133,6 +133,21 @@ pub fn update(state: *State, rows: []const u64, event: Event) Effect {
     }
 }
 
+/// A key while the list is open: arrows move, Enter stops, Esc closes. Tab still moves the keyboard between controls,
+/// and any other key does nothing, so the hidden draft stays as it was. Null means the key is not the list's.
+pub const Key = enum { up, down, enter, escape, tab, other };
+
+pub fn press(state: *State, rows: []const u64, key: Key) ?Effect {
+    if (!state.open or key == .tab) return null;
+    return update(state, rows, switch (key) {
+        .up => .up,
+        .down => .down,
+        .enter => .stop,
+        .escape => .close,
+        .tab, .other => return .none,
+    });
+}
+
 fn close(state: *State) Effect {
     if (!state.open) return .none;
     state.open = false;
@@ -196,6 +211,20 @@ test "background list event table: opening, moving, stopping and closing over cl
         try std.testing.expectEqual(case.after_open, state.open);
         try std.testing.expectEqual(case.after_highlight, state.highlight);
     }
+}
+
+test "background list keys: the list takes every key but Tab while open, and none while closed" {
+    const rows = [_]u64{ 7, 9 };
+    var state: State = .{};
+    for (std.enums.values(Key)) |key| try std.testing.expectEqual(@as(?Effect, null), press(&state, &rows, key));
+    _ = update(&state, &rows, .open);
+    try std.testing.expectEqual(@as(?Effect, null), press(&state, &rows, .tab));
+    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, .other));
+    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, .down));
+    try std.testing.expectEqualDeep(@as(?Effect, .{ .stop = 9 }), press(&state, &rows, .enter));
+    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, .up));
+    try std.testing.expectEqualDeep(@as(?Effect, .restore_draft), press(&state, &rows, .escape));
+    try std.testing.expect(!state.open);
 }
 
 test "background list sends one stop per tool until the Host refuses it or the row leaves" {

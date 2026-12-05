@@ -21,7 +21,7 @@ pub const Layer = union(enum) {
     }
 };
 
-pub const Target = enum { list, settings_row, input, back, connection, model, effort, info, latest, details, needs, stop };
+pub const Target = enum { list, settings_row, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
 pub const Field = enum { input, model, effort };
 pub const FooterField = enum { connection, model, effort };
 pub const FooterFocus = Field;

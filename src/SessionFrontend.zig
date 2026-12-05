@@ -17,6 +17,8 @@ const Root = @import("Root.zig");
 const ActionConsent = @import("ActionConsent.zig");
 const PermissionCard = @import("PermissionCard.zig");
 const Palette = @import("Palette.zig");
+const background_list = @import("background_list.zig");
+const BackgroundTools = @import("BackgroundTools.zig");
 const SessionChrome = @import("SessionChrome.zig");
 const ActivityBlock = @import("ActivityBlock.zig");
 const viewport = @import("ConversationViewport.zig");
@@ -109,6 +111,10 @@ app_preview: DocumentView = undefined,
 app_consent: ActionConsent = .{},
 app_card: PermissionCard = undefined,
 app_palette: Palette = .{ .menu = undefined },
+/// The list of running background tools opened from `& N`, its rows as last read, and the widget that draws them.
+tools: background_list.State = .{},
+tool_rows: background_list.Rows = .{},
+app_tools: BackgroundTools = undefined,
 app_info: ChatInfo = undefined,
 info_edit: ?ChatInfo.Edit = null,
 info_bytes: [@max(status_page.max_label_bytes, status_page.max_model_bytes)]u8 = undefined,
@@ -209,6 +215,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     if (phase == .activity or phase == .permission) {
         job.open_status = self.panel.status.owed;
         job.watch_status = self.statusShown();
+        job.read_tools = self.tools.open;
         const taken = self.panel.status.taking();
         job.status_shown = self.panel.status.page();
         job.status_taken = taken.page;
@@ -469,6 +476,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
         .{ .target = .latest, .widget = self.chrome.focusWidget(.latest).?, .activate = @import("Chip.zig").activate },
         .{ .target = .details, .widget = self.chrome.focusWidget(.details).?, .activate = @import("Chip.zig").activate },
         .{ .target = .needs, .widget = self.chrome.focusWidget(.needs).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .tools, .widget = self.chrome.focusWidget(.tools).?, .activate = @import("Chip.zig").activate },
         .{ .target = .stop, .widget = self.chrome.focusWidget(.stop).?, .activate = @import("Chip.zig").activate },
     };
     @memcpy(items[0..candidates.len], &candidates);
@@ -489,7 +497,8 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
-    self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
+    self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows };
+    self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .tools = chromeClick(.tools), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
 }
 
@@ -796,6 +805,7 @@ const Click = union(enum) {
     footer_close,
     details,
     needs,
+    tools,
 };
 
 fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext) anyerror!void {
@@ -811,6 +821,10 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                 .footer_close => try self.closeStandaloneChoice(ctx),
                 .footer_pick => if (self.app_info.standaloneOpen()) {
                     try self.app_info.standaloneWidget().handleEvent(ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+                },
+                .tools => {
+                    self.toolsEvent(.open);
+                    try self.app_hooks.root.focusInput(ctx);
                 },
                 .details => {
                     try self.showSubmissionFailure();
@@ -1125,6 +1139,18 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         }
     }
     self.notice.update(.dismiss);
+    // While the list is open the draft is hidden, so nothing reaches it: the list takes the keys but Tab, and a paste goes nowhere.
+    if (self.tools.open) switch (event) {
+        .key_press => |key| if (background_list.press(&self.tools, self.tool_rows.listed(), toolsKey(key))) |effect| {
+            self.runToolsEffect(effect);
+            ctx.consumeAndRedraw();
+            return;
+        },
+        else => {
+            ctx.consumeEvent();
+            return;
+        },
+    };
     const input: session_keys.Input = .{
         .key = sessionKey(event),
         .pasted = delivery.pasted,
@@ -1264,6 +1290,8 @@ fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
 
 fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    // The draft is hidden under the open background list and comes back as it was.
+    if (self.tools.open) return;
     self.notice.update(.dismiss);
     self.notice.update(.withdraw);
     _ = self.app_content.cancelQuote();
@@ -1314,6 +1342,31 @@ fn attachImage(self: *Self, bytes: []u8) void {
         return;
     };
     self.input.setImage(attachment);
+}
+
+fn toolsKey(key: vaxis.Key) background_list.Key {
+    // Stopping a tool from the list arrives with the Host request that carries it; until then Enter does nothing here.
+    return switch (keypress.named(key) orelse return .other) {
+        .up => .up,
+        .down => .down,
+        .escape => .escape,
+        .tab => .tab,
+        else => .other,
+    };
+}
+
+fn toolsEvent(self: *Self, event: background_list.Event) void {
+    self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), event));
+}
+
+/// The draft swap needs nothing more: the composer draws the list while it is open and the draft again after.
+fn runToolsEffect(self: *Self, effect: background_list.Effect) void {
+    switch (effect) {
+        // Opening reads the rows again at once, so the list starts from the Host's newest values.
+        .take_keys => self.poll_at = 0,
+        .none, .restore_draft => {},
+        .stop => |action| _ = action,
+    }
 }
 
 fn sessionKey(event: vxfw.Event) session_keys.Key {
@@ -1550,6 +1603,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .{ .full = self.app_info.bodyWidget() }
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
+        else if (self.tools.open)
+            .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s) }
         else if (palette) |widget_|
             .{ .inline_panel = widget_ }
         else
@@ -4214,12 +4269,16 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             if (self.job.accepted) |probe| if (result.accepted) |verdict| self.settleAccepted(probe.key, verdict);
             if (result.status or self.job.open_status or self.job.watch_status) try self.applyStatus();
             if (result.line) |*line| self.line = line.*;
+            if (result.tools) |*rows| {
+                self.tool_rows = rows.*;
+                self.toolsEvent(.rows);
+            }
             self.live.view = result.live;
             const cursor = result.cursor;
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
             self.reading.opening.on(.{ .landed = read });
             self.upgrade_activity_stale = false;
-            self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed);
+            self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
         }
         if (phase == .permission) {
             self.reading.prepared_action = self.job.result.action;
@@ -13306,4 +13365,40 @@ test "SUI-19 message and composer layout" {
         uncertainAppliedHandoff,
     };
     for (cases) |case| try case();
+}
+
+test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows move it and Esc gives the draft back" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.size = .{ .width = 100, .height = 24 };
+    held.self.line = .{ .read = .{ .revision = 1, .end = 1 }, .model = try .from("model"), .background = 2 };
+    held.self.tool_rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = try .from("3 of 10 built"), .since = 1 });
+    held.self.tool_rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1 });
+    try held.keys("draft words");
+    var shown = try held.shown();
+    errdefer std.debug.print("{s}\n", .{shown});
+    try std.testing.expect(std.mem.indexOf(u8, shown, "& 2") != null and std.mem.indexOf(u8, shown, "draft words") != null);
+    // A click on `& 2`, or Enter while the keyboard is on it, opens the list over the draft.
+    var ctx = held.context();
+    try @import("Chip.zig").activate(&held.self.chrome.tools, &ctx);
+    try std.testing.expect(held.self.tools.open);
+    shown = try held.shown();
+    try std.testing.expect(std.mem.indexOf(u8, shown, "Watch the release · 3 of 10 built") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "Read the docs page") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") == null);
+    // Keys belong to the list: Down moves the highlight; typing and pasting leave the hidden draft alone.
+    try held.keys("\x1b[Bx\x1b[200~pasted\x1b[201~");
+    var pasted: vxfw.clipboard.Result = .{ .generation = 1, .outcome = .{ .text = "clipboard" } };
+    try pasteClipboard(&held.self, &ctx, &pasted);
+    try std.testing.expectEqual(@as(?u64, 9), held.self.tools.highlight);
+    // Each read while the list is open takes the rows again.
+    try std.testing.expect(held.self.freeze(.activity).read_tools);
+    held.self.job = .{};
+    // Esc closes the list and the draft returns unchanged.
+    try held.keys("\x1b");
+    try std.testing.expect(!held.self.tools.open);
+    shown = try held.shown();
+    try std.testing.expectEqualStrings("draft words", held.self.input.composition().bytes);
+    try std.testing.expect(held.self.input.image() == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") != null);
 }
