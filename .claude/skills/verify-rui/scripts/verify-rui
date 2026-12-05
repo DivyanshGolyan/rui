@@ -42,6 +42,7 @@ if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_scre
                                  composer_ready as composer_takes_typing, footer_text, overview_selected, split_pane_row,
                                  PANE_COLUMN)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
+FRAME_MODEL = "gpt-6.1-sol"
 
 
 def now_ns():
@@ -1096,6 +1097,11 @@ def cmd_new(args):
             wait_request(run, handle.group(1))
     (root / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
     run.meta = meta
+    if model := getattr(args, "default_model", None):
+        configured = run.rui_cmd("defaults", "configure", "--store", run.store, "--connection", "codex",
+                                 "--model", model, "--reasoning-effort", "low")
+        if configured.returncode != 0:
+            die(f"configure fixture defaults failed: {configured.stderr}")
     for index in range(args.seed):
         text = f"Seed history message {index + 1}: " + "lorem ipsum dolor sit amet " * 12
         result = run.rui_cmd("session", "send", "--store", run.store, "--session", run.sid("demo"), input=text)
@@ -2652,7 +2658,7 @@ def seed_cast(run, entries, *, ordered=False):
         sid = None
         for i, text in enumerate(entry["messages"]):
             if sid is None:
-                model = entry.get("model", "gpt-6.1-sol")
+                model = entry.get("model", FRAME_MODEL)
                 argv = ["session", "configure" if entry.get("sender") else "start", "--store", run.store, "--workspace", workspace, "--connection", "codex",
                         "--model", model, "--permission-mode", entry["mode"], "--label", entry["label"]]
                 if entry.get("effort"):
@@ -3695,6 +3701,7 @@ def run_frames(args):
     try:
         with contextlib.redirect_stdout(output):
             cmd_new(argparse.Namespace(sha=args.sha, seed=0, no_sessions=True, answers="realistic", label="frames",
+                                       default_model=FRAME_MODEL,
                                        active_capacity=scenario.get("active_capacity", 2), host_setenv=[],
                                        frame_env=fixture_env))
     except BaseException:

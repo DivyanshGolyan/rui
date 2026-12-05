@@ -7081,3 +7081,107 @@ test "Astra image patch limit is enforced for Message and Action inputs on the O
         try std.testing.expect(!setup.storage.isFenced());
     };
 }
+
+test "search_sessions delivers a continuation and an exact transcript address from its frozen offer" {
+    const Output = struct {
+        fn get(request: std.json.Value, id: []const u8) ![]const u8 {
+            var result: ?[]const u8 = null;
+            for (requestHistory(request)) |item| {
+                const kind = item.object.get("type") orelse continue;
+                if (!std.mem.eql(u8, kind.string, "function_call_output") or !std.mem.eql(u8, item.object.get("call_id").?.string, id)) continue;
+                try std.testing.expect(result == null);
+                result = item.object.get("output").?.string;
+            }
+            return result orelse error.MissingToolOutput;
+        }
+
+        fn call(allocator: std.mem.Allocator, id: []const u8, name: []const u8, args: anytype) ![]const u8 {
+            return std.json.Stringify.valueAlloc(allocator, .{
+                .type = "function_call",
+                .id = id,
+                .call_id = id,
+                .name = name,
+                .arguments = try std.json.Stringify.valueAlloc(allocator, args, .{}),
+            }, .{});
+        }
+    };
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source = try setup.configure("index-source");
+    try setup.submit("indexable", "indexable", source.slice(), "inspect the parser regression");
+    var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    try store.testing.settleItemsForTesting(&setup.storage, &setup.tmp, try admitted.permit.consume(), &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"parser regression fixed\"}]}"}, "parser regression fixed");
+    const caller = try setup.configure("index-caller");
+    var configure: wire_request.ConfigureCommand = .{ .session = caller };
+    try configure.key.set("offer-search");
+    configure.configuration.tools = try .of(&.{ "find_tools", "read_transcript", "search_sessions" });
+    try std.testing.expect(try setup.storage.configure(&configure, .{}) == .accepted);
+    try setup.submit("search-input", "search-input", caller.slice(), "find an earlier message");
+    admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const first = try admitted.permit.consume();
+    try settleItemsForTesting(&setup, first, "index-tool-calls", &.{
+        try Output.call(arena, "found", "search_sessions", .{ .query = "parser regression", .limit = @as(u8, 1) }),
+        try Output.call(arena, "mixed", "search_sessions", .{ .query = "parser", .cursor = "mixed" }),
+        try Output.call(arena, "invalid", "search_sessions", .{ .cursor = "invalid" }),
+    });
+    while (try setup.storage.catchUpCorpus()) {}
+    for (0..3) |_| {
+        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+        try std.testing.expect(action.tool == .search_sessions);
+        try @import("search_sessions_tool.zig").run(&setup.storage, arena, &action, .{});
+    }
+    admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const next = try admitted.permit.consume();
+    const memo = try prepareMemoForTesting(&setup, next, null, .{});
+    defer std.testing.allocator.free(memo.bytes);
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, memo.bytes, .{});
+    const page = (try std.json.parseFromSliceLeaky(std.json.Value, arena, try Output.get(request, "found"), .{})).object;
+    try std.testing.expectEqualStrings("ready", page.get("status").?.string);
+    try std.testing.expectEqual(@as(usize, 1), page.get("hits").?.array.items.len);
+    const hit = page.get("hits").?.array.items[0].object;
+    try std.testing.expectEqualStrings(source.slice(), hit.get("session").?.string);
+    try std.testing.expectEqualStrings("assistant", hit.get("kind").?.string);
+    try std.testing.expectEqualStrings("parser regression fixed", hit.get("snippet").?.string);
+    try std.testing.expectEqualStrings("Give a nonempty cursor alone to continue a search.", try Output.get(request, "mixed"));
+    try std.testing.expectEqualStrings("The cursor is invalid for this search.", try Output.get(request, "invalid"));
+
+    try configure.key.set("unload-search");
+    configure.configuration.loaded_tools = try .of(&.{"find_tools"});
+    try std.testing.expect(try setup.storage.configure(&configure, .{}) == .accepted);
+    const full = try std.fmt.allocPrint(arena, "{s}.{s}", .{ hit.get("position").?.string, hit.get("ordinal").?.string });
+    try settleItemsForTesting(&setup, next, "index-follow-up", &.{
+        try Output.call(arena, "older", "search_sessions", .{ .cursor = page.get("next").?.string }),
+        try Output.call(arena, "open", "read_transcript", .{ .id = hit.get("session").?.string, .full = full }),
+    });
+    for (0..2) |_| {
+        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+        switch (action.tool) {
+            .search_sessions => try @import("search_sessions_tool.zig").run(&setup.storage, arena, &action, .{}),
+            .read_transcript => try @import("read_transcript.zig").run(&setup.storage, arena, &action, .{}),
+            else => return error.UnexpectedCall,
+        }
+    }
+    admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const last = try admitted.permit.consume();
+    const final_memo = try prepareMemoForTesting(&setup, last, null, .{});
+    defer std.testing.allocator.free(final_memo.bytes);
+    const final_request = try std.json.parseFromSliceLeaky(std.json.Value, arena, final_memo.bytes, .{});
+    const older = (try std.json.parseFromSliceLeaky(std.json.Value, arena, try Output.get(final_request, "older"), .{})).object;
+    try std.testing.expectEqualStrings("ready", older.get("status").?.string);
+    try std.testing.expect(older.get("next").? == .null);
+    try std.testing.expectEqual(@as(usize, 1), older.get("hits").?.array.items.len);
+    const previous = older.get("hits").?.array.items[0].object;
+    try std.testing.expectEqualStrings(source.slice(), previous.get("session").?.string);
+    try std.testing.expectEqualStrings("user", previous.get("kind").?.string);
+    try std.testing.expectEqualStrings("inspect the parser regression", previous.get("snippet").?.string);
+    const opened = try std.fmt.allocPrint(arena, "Entry {s} assistant, bytes 0 to {d} of {d}:\n{s}", .{ full, "parser regression fixed".len, "parser regression fixed".len, "parser regression fixed" });
+    try std.testing.expectEqualStrings(opened, try Output.get(final_request, "open"));
+    try settleItemsForTesting(&setup, last, "index-unloaded-call", &.{"{\"type\":\"function_call\",\"id\":\"unloaded-item\",\"call_id\":\"unloaded\",\"name\":\"search_sessions\",\"arguments\":\"{}\"}"});
+    try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false }) == null);
+    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{last.operation_id}));
+}

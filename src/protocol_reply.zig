@@ -1772,6 +1772,7 @@ pub const CommandObservation = struct {
     code: ?protocol.Bounded(protocol.max_code_bytes) = null,
     revision: ?u64 = null,
     created: ?bool = null,
+    choice: ?@import("chat_choice.zig").Choice = null,
     input: ?content_value.Value = null,
     state: ?protocol.MessageRequestState = null,
     queue: ?struct { admission: u64, admitted_at: u64 } = null,
@@ -1821,6 +1822,7 @@ pub const CommandObservation = struct {
         }
         if (self.state) |state| try writer.print(",\"state\":\"{s}\"", .{@tagName(state)});
         if (self.revision) |revision| try writer.print(",\"revision\":\"{d}\",\"created\":{}", .{ revision, self.created.? });
+        if (self.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
         if (self.input) |input| {
             try writer.writeAll(",\"input\":");
             try (protocol.MessageInputJson{ .value = input }).writeJson(writer);
@@ -1941,6 +1943,7 @@ pub const CommandObservation = struct {
             @field(observed, name) = @field(facts, name);
         };
         if (comptime @hasField(Facts, "revision")) observed.revision = try decimalId(facts.revision, false);
+        if (comptime @hasField(Facts, "choice")) observed.choice = facts.choice.value;
         if (comptime @hasField(Facts, "retry_offer")) observed.retry_offer = try decimalId(facts.retry_offer, false);
         if (comptime @hasField(Facts, "input")) observed.input = facts.input.contentValue(protocol.max_sqlite_content_bytes) catch return error.InvalidObservation;
         if (comptime @hasField(Facts, "state")) observed.state = std.meta.stringToEnum(protocol.MessageRequestState, facts.state.slice()) orelse return error.InvalidObservation;
@@ -3808,6 +3811,7 @@ fn observationFieldSample() !CommandObservation {
     var sample = try CommandObservation.parse(.{ .status = 200, .body = body }, "k");
     sample.revision = 31;
     sample.created = true;
+    sample.choice = .{ .connection = @import("connection.zig").Name.parse("marlin").?, .model = try protocol.Bounded(protocol.max_model_bytes).from("example-model") };
     sample.binding = .{ .turn = 37, .operation = 41, .attempt = 0 };
     sample.result = .{ .status = .cancelled, .code = try protocol.Bounded(protocol.max_code_bytes).from("cancelled"), .text = null };
     sample.recovery = .{ .more = false };
@@ -4489,6 +4493,48 @@ test "approval and ending activity require a valid explicit child session" {
             defer std.testing.allocator.free(malformed);
             try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(malformed, .{}));
         }
+    }
+}
+
+test "Configure choice is a closed object on addressed acceptances only" {
+    const valid = "{\"connection\":\"marlin\",\"model\":\"example-model\",\"effort\":null}";
+    const direct = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\",\"answer\":{";
+    const direct_tail = "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
+    const observed = testing_observation_prefix ++ "{";
+    const observed_tail = "}}";
+    const accepted = "\"status\":\"accepted\",\"revision\":\"31\",\"created\":";
+    const direct_address = "\"session\":\"k7m2qx\",\"replayed\":false,";
+    const observed_address = "\"kind\":\"configure\",\"target\":\"k7m2qx\",";
+    const legacy_direct = try decodeMutationReply(.{ .status = 200, .body = direct ++ direct_address ++ accepted ++ "false" ++ direct_tail }, "k7m2qx", .configure).answer;
+    try std.testing.expectEqual(null, legacy_direct.result.accepted.configure.choice);
+    const legacy_observed = try CommandObservation.parse(.{ .status = 200, .body = observed ++ observed_address ++ accepted ++ "false" ++ observed_tail }, "k");
+    try std.testing.expectEqual(null, legacy_observed.choice);
+
+    inline for (.{
+        "null",
+        "{\"connection\":\"Marlin\",\"model\":\"example-model\",\"effort\":null}",
+        "{\"connection\":\"marlin\",\"model\":\"has space\",\"effort\":null}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\"}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\",\"effort\":\"unknown\"}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\",\"effort\":null,\"extra\":false}",
+        "{\"connection\":\"marlin\",\"model\":\"example-model\",\"model\":\"other\",\"effort\":null}",
+    }) |bad| {
+        const invalid_direct = direct ++ direct_address ++ accepted ++ "false,\"choice\":" ++ bad ++ direct_tail;
+        try std.testing.expectError(error.InvalidResponse, decodeMutationReply(.{ .status = 200, .body = invalid_direct }, "k7m2qx", .configure).answer);
+        const invalid_observed = observed ++ observed_address ++ accepted ++ "false,\"choice\":" ++ bad ++ observed_tail;
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = invalid_observed }, "k"));
+    }
+    const rejected = "\"status\":\"rejected\",\"code\":\"unknown_session\"";
+    const member = ",\"choice\":" ++ valid;
+    inline for (.{ accepted ++ "true", accepted ++ "false,\"skills\":\"reloaded\"", rejected }) |fields| {
+        const invalid = direct ++ direct_address ++ fields ++ member ++ direct_tail;
+        try std.testing.expectError(error.InvalidResponse, decodeMutationReply(.{ .status = 200, .body = invalid }, "k7m2qx", .configure).answer);
+    }
+    const conflict = direct ++ direct_address ++ "\"status\":\"conflict\",\"code\":\"idempotency_key_conflict\"" ++ member ++ direct_tail;
+    try std.testing.expectError(error.InvalidResponse, decodeMutationReply(.{ .status = 409, .body = conflict }, "k7m2qx", .configure).answer);
+    inline for (.{ accepted ++ "true", accepted ++ "false,\"code\":\"skills_reloaded\"", rejected }) |fields| {
+        const invalid = observed ++ observed_address ++ fields ++ member ++ observed_tail;
+        try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = invalid }, "k"));
     }
 }
 

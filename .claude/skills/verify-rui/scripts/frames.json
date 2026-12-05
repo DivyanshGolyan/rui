@@ -1656,7 +1656,7 @@
     },
     {
       "name": "appcmds-new",
-      "note": "Alias opens an empty chat, not a first Message",
+      "note": "The alias opens a prospective composer with no saved Session",
       "open": "New chat navigation",
       "steps": [
         {
@@ -1669,10 +1669,6 @@
         },
         {
           "wait": "What shall we work on?"
-        },
-        {
-          "wait": "○ New chat",
-          "min_columns": 140
         },
         {
           "gone": "Old chat remains."
@@ -1695,7 +1691,7 @@
     },
     {
       "name": "appcmds-clear",
-      "note": "Alias opens an empty chat, not a first Message",
+      "note": "The alias opens a prospective composer with no saved Session",
       "open": "New chat navigation",
       "steps": [
         {
@@ -1708,10 +1704,6 @@
         },
         {
           "wait": "What shall we work on?"
-        },
-        {
-          "wait": "○ New chat",
-          "min_columns": 140
         },
         {
           "gone": "Old chat remains."
@@ -2157,7 +2149,7 @@
     },
     {
       "name": "chat-empty",
-      "note": "01a-new-empty-chat: New Session opens the only input and its Session footer facts",
+      "note": "New chat opens a prospective composer with its selected model and effort",
       "open": "overview",
       "steps": [
         {
@@ -2183,10 +2175,6 @@
         },
         {
           "wait": "What shall we work on?"
-        },
-        {
-          "wait": "○ New chat",
-          "min_columns": 140
         }
       ],
       "expect": [
@@ -2196,6 +2184,7 @@
         "gpt-6.1-sol"
       ],
       "absent": [
+        "○ New chat",
         "enter start",
         "Configured.",
         "alt+i info"
@@ -2527,10 +2516,6 @@
           "wait": "What shall we work on?"
         },
         {
-          "wait": "\u25cb New chat",
-          "min_columns": 140
-        },
-        {
           "mouse": {
             "at": "gpt-6.1-sol",
             "do": "click"
@@ -2547,6 +2532,7 @@
         "What shall we work on?"
       ],
       "absent": [
+        "○ New chat",
         "Notifications",
         "Permissions",
         "Copy last answer",
@@ -2577,10 +2563,6 @@
           "wait": "What shall we work on?"
         },
         {
-          "wait": "\u25cb New chat",
-          "min_columns": 140
-        },
-        {
           "keys": [
             "Tab",
             "Tab",
@@ -2601,6 +2583,7 @@
         "What shall we work on?"
       ],
       "absent": [
+        "○ New chat",
         "Notifications",
         "Permissions",
         "Copy last answer",
@@ -2614,7 +2597,7 @@
     },
     {
       "name": "start-picked",
-      "note": "Picking xhigh in the empty-chat Effort choice saves this Session\u2019s effort and closes the choice. At 46x30 the footer cuts the model to gpt-6.1-s\u2026, so that size expects only xhigh; the wide-only footer wait is skipped there and the picker closing (Effort gone) syncs both sizes",
+      "note": "Picking xhigh in the empty-chat Effort choice sets effort for the prospective composer and closes the choice. At 46x30 the footer cuts the model to gpt-6.1-s\u2026, so that size expects only xhigh; the wide-only footer wait is skipped there and the picker closing (Effort gone) syncs both sizes",
       "open": "overview",
       "steps": [
         {"wait": "Chats  Archived"},
@@ -2629,10 +2612,6 @@
         },
         {
           "wait": "What shall we work on?"
-        },
-        {
-          "wait": "\u25cb New chat",
-          "min_columns": 140
         },
         {
           "keys": [
@@ -2670,6 +2649,7 @@
         }
       },
       "absent": [
+        "○ New chat",
         "gpt-6.1-sol \u00b7 high",
         "Effort",
         "\u2713 xhigh",
@@ -2682,7 +2662,7 @@
     },
     {
       "name": "empty-chat-left",
-      "note": "Creating and leaving without a Message keeps the Session stored but leaves no empty overview row",
+      "note": "Leaving the prospective composer before the first Message preserves the existing roster",
       "open": "overview",
       "cast": [
         {
@@ -2770,10 +2750,10 @@
           "wait": "Model"
         },
         {
-          "text": "ter"
+          "text": "6.1-terra"
         },
         {
-          "wait": "ter\n"
+          "wait": "│ 6.1-terra "
         },
         {
           "wait": "gpt-6.1-terra"
@@ -2805,6 +2785,7 @@
         "Existing conversation"
       ],
       "absent": [
+        "○ New chat",
         "enter open",
         "What shall we work on?",
         "enter start"
@@ -2820,7 +2801,7 @@
     },
     {
       "name": "empty-chat-two-left",
-      "note": "Two abandoned empty chats leave both existing conversations visible and no raw-ID rows",
+      "note": "Leaving two unsent composers preserves both existing conversations in the roster",
       "open": "overview",
       "cast": [
         {
@@ -6024,6 +6005,28 @@
       "absent": [
         "enter start"
       ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "first-message-admitted",
+      "note": "Enter sends the prospective draft and the same composer shows the first answer in the accepted chat",
+      "open": "overview",
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"keys": ["Home", "Enter"]},
+        {"wait": "What shall we work on?"},
+        {"text": "Check the composer transaction"},
+        {"wait": "Check the composer transaction"},
+        {"keys": ["Enter"]},
+        {"wait": "The deadline check now runs", "empty_composer": true}
+      ],
+      "expect": ["Check the composer transaction", "The deadline check now runs"],
+      "absent": ["What shall we work on?", "Not confirmed"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]

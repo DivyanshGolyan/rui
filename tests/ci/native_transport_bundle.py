@@ -2,21 +2,28 @@
 """Record and verify the Linux transport libraries used by a fresh product build."""
 
 import argparse
+from functools import partial
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import stat
 import tempfile
+import zipfile
 
 from build_artifact import digest
+import maintenance_artifact
 
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBRARIES = ("libcrypto.a", "libssl.a", "libnghttp2.a")
 HEADERS = {"openssl": ("ssl.h", "configuration.h"), "nghttp2": ("nghttp2.h", "nghttp2ver.h")}
 RECEIPT = "transport.json"
+PUBLISH_STEP = "Publish pinned Linux transport independently of Actions cache"
+MAX_ARCHIVE = 32 * 1024 * 1024
+MAX_CONTENTS = 128 * 1024 * 1024
 
 
 def identity(compiler, tools):
@@ -32,6 +39,15 @@ def identity(compiler, tools):
     return {"format": 1, "target": "x86_64-linux", "compiler": digest(compiler), "tools": digest(tools),
             "packages": pins, "recipe": {name: digest(ROOT / "src" / name)
                                           for name in ("build_transport.sh", "build_transport_common.sh")}}
+
+
+def key_digest(binding):
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+
+def bundle_names(binding):
+    key = f"rui-linux-transport-v1-{key_digest(binding)}"
+    return {"key": key, "artifact-name": f"ci-{key}"}
 
 
 def files(root):
@@ -86,26 +102,71 @@ def verify(bundle, binding):
         raise ValueError("Transport bundle contents differ from its receipt")
 
 
+def unpack(archive, expected_digest, destination, binding):
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Transport artifact destination already exists")
+    if expected_digest != "sha256:" + digest(archive):
+        raise ValueError("Transport artifact archive digest differs")
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix="rui-transport-inputs-") as directory:
+        staged = Path(directory)
+        with zipfile.ZipFile(archive) as bundle:
+            if sum(item.file_size for item in bundle.infolist()) > MAX_CONTENTS:
+                raise ValueError("Transport artifact exceeds its unpacked size limit")
+            for item in bundle.infolist():
+                name = item.filename
+                if item.is_dir() and name in ("include/", "include/openssl/", "include/nghttp2/", "lib/"):
+                    continue
+                path = PurePosixPath(name)
+                if (stat.S_ISLNK(item.external_attr >> 16)
+                        or not (name == RECEIPT or name in (f"lib/{lib}" for lib in LIBRARIES)
+                                or re.fullmatch(r"include/(?:openssl|nghttp2)/[A-Za-z0-9_.+-]+\.h", name))):
+                    raise ValueError("Unexpected path in transport artifact")
+                target = staged.joinpath(*path.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(item) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+        verify(staged, binding)
+        staged.rename(destination)
+
+
+def restore_artifact(destination, binding):
+    name = bundle_names(binding)["artifact-name"]
+    return maintenance_artifact.restore(name, destination, max_archive=MAX_ARCHIVE,
+                                        publisher_jobs=("baseline (ubuntu-24.04, x86_64)",), step_name=PUBLISH_STEP,
+                                        unpack=partial(unpack, binding=binding))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--tools", type=Path, required=True)
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("key")
+    subcommands.add_parser("names")
     producer = subcommands.add_parser("pack")
     producer.add_argument("source", type=Path)
     producer.add_argument("bundle", type=Path)
     consumer = subcommands.add_parser("verify")
     consumer.add_argument("bundle", type=Path)
+    fallback = subcommands.add_parser("restore-artifact")
+    fallback.add_argument("bundle", type=Path)
     arguments = parser.parse_args()
     try:
         binding = identity(arguments.compiler, arguments.tools)
         if arguments.command == "key":
-            print(hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest())
+            print(key_digest(binding))
+        elif arguments.command == "names":
+            for field, name in bundle_names(binding).items():
+                print(f"{field}={name}")
         elif arguments.command == "pack":
             pack(arguments.source, arguments.bundle, binding)
-        else:
+        elif arguments.command == "verify":
             verify(arguments.bundle, binding)
+        else:
+            try:
+                restore_artifact(arguments.bundle, binding)
+            except maintenance_artifact.RESTORE_ERRORS as error:
+                print(f"::warning::Pinned transport artifact lookup unavailable ({type(error).__name__}); use the cold build.")
     except (KeyError, OSError, ValueError) as error:
         raise SystemExit(f"Transport bundle: {error}") from error
 

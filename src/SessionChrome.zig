@@ -21,6 +21,7 @@ pub const Actions = struct {
     userdata: *anyopaque,
     close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     pick: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
+    connection: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     model: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     effort: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     details: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
@@ -75,6 +76,7 @@ facts: struct {
     fill: vaxis.Cell = .{},
     method: vaxis.gwidth.Method = .unicode,
     back: Chip,
+    connection: Chip,
     model: Chip,
     effort: Chip,
     focus: ?chrome.FooterFocus = null,
@@ -105,7 +107,7 @@ pub fn init(actions: Actions) Self {
     }.of;
     return .{
         .status = .{ .key = chip(actions.key, actions.userdata), .stop = chip(actions.stop, actions.userdata) },
-        .facts = .{ .back = chip(actions.back, actions.userdata), .model = chip(actions.model orelse actions.status_page, actions.userdata), .effort = chip(actions.effort orelse actions.status_page, actions.userdata) },
+        .facts = .{ .back = chip(actions.back, actions.userdata), .connection = chip(actions.connection orelse actions.status_page, actions.userdata), .model = chip(actions.model orelse actions.status_page, actions.userdata), .effort = chip(actions.effort orelse actions.status_page, actions.userdata) },
         .marker = .{ .label = "", .userdata = actions.userdata, .on_click = actions.latest },
         .info = chip(actions.status_page, actions.userdata),
         .pick = chip(actions.pick orelse actions.status_page, actions.userdata),
@@ -133,6 +135,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.marker.method = caps.width;
     self.activity.present(view.activity);
     self.facts.back.focused = view.focused == .back;
+    self.facts.connection.focused = view.focused == .connection;
     self.info.focused = view.focused == .info;
     self.marker.focused = view.focused == .latest;
     self.details.focused = view.focused == .details;
@@ -179,6 +182,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
 pub fn focusWidget(self: *Self, target: app_input.Target) ?vxfw.Widget {
     return switch (target) {
         .back => self.facts.back.widget(),
+        .connection => self.facts.connection.widget(),
         .model => self.facts.model.widget(),
         .effort => self.facts.effort.widget(),
         .info => self.info.widget(),
@@ -325,6 +329,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         const width = ctx.stringWidth(span.text);
         if (span.field) |field| {
             const chip, const focused = switch (field) {
+                .connection => .{ &self.facts.connection, self.facts.connection.focused },
                 .model => .{ &self.facts.model, self.facts.focus == .model },
                 .effort => .{ &self.facts.effort, self.facts.focus == .effort },
             };

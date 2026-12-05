@@ -50,7 +50,7 @@ Use these names when describing a change or a screenshot. Panels and notices cou
 - [tmux attached and detached](./tmux.md)
 - [Hardware input](./hardware-input.md)
 - [Overview and session list](./overview.md)
-- [New Session and empty chats](./new-chat.md)
+- [New chat and historical empty Sessions](./new-chat.md)
 - [App settings and Keys](./app-settings.md)
 - [Sign-in and first run](./sign-in.md)
 - [Slash commands and skills](./slash-commands.md)

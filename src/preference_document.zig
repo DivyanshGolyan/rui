@@ -4,7 +4,8 @@ const protocol = @import("protocol.zig");
 const connection = @import("connection.zig");
 const provider_selection = @import("provider_selection.zig");
 pub const Readinesses = provider_selection.Readinesses;
-pub const max_file_bytes = 1024;
+pub const max_file_bytes = 2048;
+const legacy_max_file_bytes = 1024;
 
 pub const Values = struct {
     store: protocol.Bounded(protocol.max_store_bytes) = .{},
@@ -13,6 +14,25 @@ pub const Values = struct {
     notifications: bool = true,
     reasoning_effort: ?model_capability.ReasoningEffort = null,
     permission_mode: ?@import("cli_value.zig").PermissionMode = null,
+    defaults_revision: u64 = 0,
+    last_chat: ?LastChat = null,
+
+    pub fn lastChat(self: *const Values, store: []const u8) ?LastChat {
+        const choice = self.last_chat orelse return null;
+        return if (choice.store.eql(store)) choice else null;
+    }
+};
+
+pub const LastChat = struct {
+    store: protocol.Bounded(protocol.max_store_bytes),
+    connection: connection.Name,
+    model: protocol.Bounded(protocol.max_model_bytes),
+    effort: ?model_capability.ReasoningEffort,
+
+    fn validate(self: *const LastChat) !void {
+        const store = self.store.slice();
+        if ((!validAbsoluteText(store) and !@import("store_id.zig").valid(store)) or !model_capability.validModelSyntax(self.model.slice())) return error.InvalidPreferences;
+    }
 };
 
 pub fn validAbsoluteText(path: []const u8) bool {
@@ -23,14 +43,29 @@ pub fn validAbsoluteText(path: []const u8) bool {
 
 pub const Change = union(enum) { keep, set: []const u8 };
 
+pub const EffortEdit = union(enum) {
+    keep,
+    set: model_capability.ReasoningEffort,
+    clear,
+
+    pub fn fromText(text: []const u8) ?EffortEdit {
+        if (std.mem.eql(u8, text, "default")) return .clear;
+        return .{ .set = std.meta.stringToEnum(model_capability.ReasoningEffort, text) orelse return null };
+    }
+};
+
 pub const Edit = struct {
     store: Change = .keep,
     provider: Change = .keep,
     model: union(enum) { keep, set: []const u8, clear } = .keep,
     notifications: ?bool = null,
-    reasoning_effort: union(enum) { keep, set: model_capability.ReasoningEffort, clear } = .keep,
+    reasoning_effort: EffortEdit = .keep,
     permission_mode: union(enum) { keep, set: PermissionMode, clear } = .keep,
 };
+
+pub fn changesChatDefaults(edit: Edit) bool {
+    return edit.store != .keep or edit.provider != .keep or edit.model != .keep or edit.reasoning_effort != .keep;
+}
 
 pub fn validate(values: *const Values) !void {
     if (values.store.len != 0 and !validAbsoluteText(values.store.slice())) return error.InvalidPreferenceStore;
@@ -54,17 +89,17 @@ const effort_key = "reasoning_effort=";
 const permission_key = "permission_mode=";
 const PermissionMode = @import("cli_value.zig").PermissionMode;
 
-const current_version = 4;
-
 pub fn decode(bytes: []const u8) !Values {
-    if (try version(bytes) != current_version) return error.UnsupportedPreferencesVersion;
-    return decodeLayout(bytes, current_version, "connection=");
+    const number = try version(bytes);
+    if (number < 4) return error.UnsupportedPreferencesVersion;
+    return decodeLayout(bytes, number, "connection=");
 }
 
 pub fn migrate(bytes: []const u8, buffer: *[max_file_bytes]u8) !?[]const u8 {
     const number = try version(bytes);
+    if (number == 5) return null;
     const values = decodeLayout(bytes, number, "provider=") catch |err| renamed: {
-        if (number == current_version) return null;
+        if (number == 4) return null;
         break :renamed decodeLayout(bytes, number, "connection=") catch return err;
     };
     return try encode(&values, buffer);
@@ -73,11 +108,20 @@ pub fn migrate(bytes: []const u8, buffer: *[max_file_bytes]u8) !?[]const u8 {
 fn version(bytes: []const u8) !usize {
     if (bytes.len > max_file_bytes) return error.InvalidPreferences;
     const line = bytes[0 .. std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len];
-    const known = [_][]const u8{ "version=1", "version=2", "version=3", "version=4" };
+    const known = [_][]const u8{ "version=1", "version=2", "version=3", "version=4", "version=5" };
     for (known, 1..) |name, number| {
-        if (std.mem.eql(u8, line, name)) return number;
+        if (!std.mem.eql(u8, line, name)) continue;
+        if (number < 5 and bytes.len > legacy_max_file_bytes) return error.InvalidPreferences;
+        return number;
     }
+    if (bytes.len > legacy_max_file_bytes) return error.InvalidPreferences;
     return error.UnsupportedPreferencesVersion;
+}
+
+fn valueLine(lines: *std.mem.SplitIterator(u8, .scalar), key: []const u8) ![]const u8 {
+    const line = lines.next() orelse return error.InvalidPreferences;
+    if (!std.mem.startsWith(u8, line, key)) return error.InvalidPreferences;
+    return line[key.len..];
 }
 
 fn decodeLayout(bytes: []const u8, number: usize, connection_key: []const u8) !Values {
@@ -105,6 +149,23 @@ fn decodeLayout(bytes: []const u8, number: usize, connection_key: []const u8) !V
         if (!std.mem.startsWith(u8, line, permission_key)) return error.InvalidPreferences;
         const text = line[permission_key.len..];
         if (text.len != 0) result.permission_mode = std.meta.stringToEnum(PermissionMode, text) orelse return error.InvalidPreferences;
+    }
+    if (number == 5) {
+        result.defaults_revision = std.fmt.parseInt(u64, try valueLine(&lines, "defaults_revision="), 10) catch return error.InvalidPreferences;
+        const store = try valueLine(&lines, "last_chat_store=");
+        if (store.len != 0) {
+            const name = connection.Name.parse(try valueLine(&lines, "last_chat_connection=")) orelse return error.InvalidPreferences;
+            const model = try valueLine(&lines, "last_chat_model=");
+            const effort = try valueLine(&lines, "last_chat_effort=");
+            const chat: LastChat = .{
+                .store = protocol.Bounded(protocol.max_store_bytes).from(store) catch return error.InvalidPreferences,
+                .connection = name,
+                .model = protocol.Bounded(protocol.max_model_bytes).from(model) catch return error.InvalidPreferences,
+                .effort = if (effort.len == 0) null else std.meta.stringToEnum(model_capability.ReasoningEffort, effort) orelse return error.InvalidPreferences,
+            };
+            try chat.validate();
+            result.last_chat = chat;
+        }
     }
     if (!std.mem.eql(u8, lines.next() orelse return error.InvalidPreferences, "") or lines.next() != null)
         return error.InvalidPreferences;
@@ -194,12 +255,28 @@ pub fn apply(saved: Values, edit: Edit, store: ?[]const u8, readiness: *const Re
 }
 
 pub fn encode(values: *const Values, buffer: *[max_file_bytes]u8) ![]const u8 {
-    const fields = .{ values.store.slice(), values.provider.slice(), values.model.slice() };
-    return std.fmt.bufPrint(buffer, "version=4\nstore={s}\nconnection={s}\nmodel={s}\nnotifications={s}\n" ++ effort_key ++ "{s}\n" ++ permission_key ++ "{s}\n", fields ++ .{
+    const extended = values.defaults_revision != 0 or values.last_chat != null;
+    var out: std.Io.Writer = .fixed(buffer);
+    out.print("version={d}\nstore={s}\nconnection={s}\nmodel={s}\nnotifications={s}\n" ++ effort_key ++ "{s}\n" ++ permission_key ++ "{s}\n", .{
+        if (extended) @as(u8, 5) else 4,
+        values.store.slice(),
+        values.provider.slice(),
+        values.model.slice(),
         if (values.notifications) "on" else "off",
         if (values.reasoning_effort) |effort| @tagName(effort) else "",
         if (values.permission_mode) |mode| @tagName(mode) else "",
     }) catch return error.InvalidPreferences;
+    if (extended) {
+        const chat = if (values.last_chat) |*choice| choice else null;
+        out.print("defaults_revision={d}\nlast_chat_store={s}\n", .{ values.defaults_revision, if (chat) |choice| choice.store.slice() else "" }) catch return error.InvalidPreferences;
+        if (chat) |choice| {
+            try choice.validate();
+            out.print("last_chat_connection={s}\nlast_chat_model={s}\nlast_chat_effort={s}\n", .{
+                choice.connection.slice(), choice.model.slice(), if (choice.effort) |effort| @tagName(effort) else "",
+            }) catch return error.InvalidPreferences;
+        }
+    }
+    return out.buffered();
 }
 
 test "CLI-22 a defaults file reads and writes only the current version 4 document" {

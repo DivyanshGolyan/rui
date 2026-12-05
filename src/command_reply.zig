@@ -25,6 +25,7 @@ pub const AcceptedConfiguration = struct {
     created: bool = false,
     configuration: ?*const CreationConfiguration = null,
     skills: ?mutation_answer.SkillsReloadStatus = null,
+    choice: ?@import("chat_choice.zig").Choice = null,
     session: Bounded(session_id.max_reference_bytes) = .{},
 };
 
@@ -71,7 +72,7 @@ pub const CommandObservation = struct {
     target: Bounded(session_id.max_reference_bytes) = .{},
     code: Bounded(outcome_code.max_bytes) = .{},
     kind: union(cli_value.CommandKind) {
-        configure: struct { revision: u64 = 0, created: bool = false },
+        configure: struct { revision: u64 = 0, created: bool = false, choice: ?@import("chat_choice.zig").Choice = null },
         message: ?MessageObservation,
         session_stop: ?SessionStopObservation,
         session_archive: ?mutation_answer.SessionArchiveObservation,

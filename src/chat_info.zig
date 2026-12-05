@@ -43,12 +43,11 @@ pub const Edit = union(enum) {
     permission: @FieldType(status.Session, "permission"),
     tools: @import("configuration_admission.zig").ToolEdit,
     model: []const u8,
-    connection: []const u8,
     label: []const u8,
 
     pub fn copiedInto(self: Edit, buffer: []u8) error{ValueTooLong}!Edit {
         switch (self) {
-            inline .label, .model, .connection => |text, tag| {
+            inline .label, .model => |text, tag| {
                 if (text.len > buffer.len) return error.ValueTooLong;
                 @memcpy(buffer[0..text.len], text);
                 return @unionInit(Edit, @tagName(tag), buffer[0..text.len]);
@@ -56,6 +55,19 @@ pub const Edit = union(enum) {
             else => return self,
         }
     }
+};
+
+pub const DraftEdit = union(enum) {
+    connection: connection.Name,
+    model: []const u8,
+    effort: ?catalog.ReasoningEffort,
+};
+
+pub const DraftChoice = struct {
+    connection: connection.Name,
+    model: []const u8,
+    effort: ?catalog.ReasoningEffort,
+    served: connection_names.NameSet,
 };
 
 pub const Backend = struct {
@@ -70,9 +82,23 @@ pub const Backend = struct {
     ask_models: *const fn (*anyopaque) void,
     caps: *const fn (*anyopaque) Caps,
     copied: *const fn (*anyopaque) bool,
+    draft: ?*const fn (*anyopaque) ?DraftChoice = null,
+    choose_draft: ?*const fn (*anyopaque, DraftEdit) anyerror!void = null,
 };
 
-pub const Row = enum { model, effort };
+pub const Row = enum {
+    connection,
+    model,
+    effort,
+
+    fn index(self: Row) usize {
+        return switch (self) {
+            .connection => account_row,
+            .model => model_row,
+            .effort => effort_row,
+        };
+    }
+};
 
 const Phase = enum { open, pending, failed, unconfirmed };
 const Standalone = struct { row: Row, phase: Phase = .open };
@@ -95,7 +121,7 @@ effort_count: usize = 0,
 tool_draft: ?tools.Selection = null,
 tool_checked: [std.enums.values(tools.BuiltInTool).len]bool = @splat(false),
 model_choice: ModelChoice = .{},
-accounts: connection_names.NameSet = .{},
+draft_connection: connection.Name = undefined,
 account_choices: connection_names.NameSet = .{},
 account_labels: [connection.max_served][]const u8 = undefined,
 renaming: bool = false,
@@ -137,7 +163,7 @@ pub fn openStandaloneChoice(self: *Self, ctx: *vxfw.EventContext, row: Row) !voi
     if (self.pending != null) return;
     self.closeStandaloneChoice();
     self.standalone = .{ .row = row };
-    const index: usize = if (row == .model) model_row else effort_row;
+    const index = row.index();
     self.bind();
     self.panel.select(index);
     try activate(self, ctx, index);
@@ -169,7 +195,7 @@ fn drawStandalone(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const self: *Self = @ptrCast(@alignCast(raw));
     self.bind();
     if (!self.standaloneOpen()) return .empty(self.standaloneWidget());
-    var surface = try self.panel.drawChoice(ctx, if (self.standalone.?.row == .model) model_row else effort_row);
+    var surface = try self.panel.drawChoice(ctx, self.standalone.?.row.index());
     surface.widget = self.standaloneWidget();
     return surface;
 }
@@ -228,17 +254,23 @@ fn title(self: *const Self) []const u8 {
     return if (self.ready and self.session.label.len > 0) self.session.label.slice() else "Chat";
 }
 
+fn draftChoice(self: *const Self) ?DraftChoice {
+    const read = self.backend.draft orelse return null;
+    return read(self.backend.context);
+}
+
 fn bind(self: *Self) void {
     const model_was_active = self.model_choice.active;
     if (!self.model_choice.validate() and model_was_active and self.standalone != null) self.closeStandaloneChoice();
-    self.collectAccounts();
+    const draft = self.draftChoice();
+    if (draft) |choice| self.draft_connection = choice.connection;
     self.fields = .{
-        .{ .label = "Effort", .value = if (!self.ready) "unavailable" else setting_words.effort(if (self.session.effort_override) self.session.effort else null), .tail = self.failures[0] },
+        .{ .label = "Effort", .value = if (draft) |choice| setting_words.effort(choice.effort) else if (!self.ready) "unavailable" else setting_words.effort(if (self.session.effort_override) self.session.effort else null), .tail = self.failures[0] },
         .{ .label = "Permissions", .value = if (!self.ready) "unavailable" else setting_words.permission(self.session.permission), .tail = self.failures[1] },
         .{ .label = "Allowed tools", .value = "", .tail = self.failures[2] },
         .{ .label = "Folder", .value = if (self.ready) self.session.workspace.slice() else "unavailable", .selectable = false },
-        .{ .label = "Model", .value = if (self.ready) self.session.model.slice() else "unavailable", .tail = self.failures[model_row] },
-        .{ .label = "Account", .value = if (self.ready) self.session.provider.slice() else "unavailable", .tail = self.failures[account_row], .visible = self.accounts.len > 0 },
+        .{ .label = "Model", .value = if (draft) |choice| choice.model else if (self.ready) self.session.model.slice() else "unavailable", .tail = self.failures[model_row] },
+        .{ .label = "Connection", .value = if (draft != null) self.draft_connection.slice() else "", .tail = self.failures[account_row], .visible = draft != null },
         .{ .label = "Context", .value = "", .selectable = false, .visible = self.ready and self.contextReading() != null },
     };
     if (self.pending) |row| if (row < self.fields.len) {
@@ -283,11 +315,15 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
     defer if (self.standalone) |*shown| {
         if (self.pending == null) shown.phase = if (self.failures[row] != null) .failed else .open;
     };
-    self.readSession();
-    if (self.read_failed) {
-        self.failures[row] = " · couldn't read chat";
-        ctx.redraw = true;
-        return;
+    const draft = self.draftChoice();
+    if (draft == null) {
+        if (row == account_row) return;
+        self.readSession();
+        if (self.read_failed) {
+            self.failures[row] = " · couldn't read chat";
+            ctx.redraw = true;
+            return;
+        }
     }
     self.failures[row] = null;
     self.unconfirmed_keys[row] = null;
@@ -295,10 +331,11 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         0 => {
             self.effort_labels[0] = setting_words.effort_default;
             self.effort_count = 1;
-            const shown = if (self.standalone != null or self.session.effort_override) self.session.effort else null;
+            const model = if (draft) |choice| choice.model else self.session.model.slice();
+            const shown = if (draft) |choice| choice.effort else if (self.standalone != null or self.session.effort_override) self.session.effort else null;
             var current: ?usize = if (shown == null) 0 else null;
             for (std.enums.values(catalog.ReasoningEffort)) |effort| {
-                if (!capability.supportsReasoningEffort(catalog.shipped, self.session.model.slice(), effort)) continue;
+                if (!capability.supportsReasoningEffort(catalog.shipped, model, effort)) continue;
                 if (shown == effort) current = self.effort_count;
                 self.effort_labels[self.effort_count] = setting_words.effort(effort);
                 self.effort_count += 1;
@@ -311,8 +348,8 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
             self.updateTools();
             self.panel.openChecklist(&tool_labels, &self.tool_checked);
         },
-        model_row => self.openModel(),
-        account_row => self.openAccounts(),
+        model_row => self.openModel(draft),
+        account_row => if (draft) |choice| self.openConnections(choice),
         rename_row => {
             self.rename_editor = .initLocked(&self.rename_bytes, .line_refusals_release);
             _ = self.rename_editor.append(self.session.label.slice());
@@ -338,28 +375,20 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
     ctx.redraw = true;
 }
 
-fn openModel(self: *Self) void {
+fn openModel(self: *Self, draft: ?DraftChoice) void {
     self.backend.ask_models(self.backend.context);
-    self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, self.session.provider, self.session.model.slice());
+    const provider = if (draft) |choice| choice.connection else self.session.provider;
+    const model = if (draft) |choice| choice.model else self.session.model.slice();
+    self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, provider, model);
     if (!self.model_choice.active) self.failures[model_row] = " · models unavailable";
 }
 
-fn openAccounts(self: *Self) void {
+fn openConnections(self: *Self, draft: DraftChoice) void {
     self.account_choices = .{};
-    self.account_choices.insert(self.session.provider) catch unreachable;
-    self.account_choices.unionWith(&self.accounts) catch {};
+    if (draft.served.contains(draft.connection)) self.account_choices.insert(draft.connection) catch unreachable;
+    self.account_choices.unionWith(&draft.served) catch unreachable;
     for (self.account_choices.slice(), 0..) |*name, at| self.account_labels[at] = name.slice();
-    self.panel.openChoice(self.account_labels[0..self.account_choices.len], 0);
-}
-
-fn collectAccounts(self: *Self) void {
-    self.accounts = .{};
-    if (!self.ready) return;
-    const menu = self.backend.models(self.backend.context).menu orelse return;
-    for (menu.entries) |entry| for (entry.providers.slice()) |name| {
-        if (name.eql(self.session.provider)) continue;
-        self.accounts.insert(name) catch return;
-    };
+    self.panel.openChoice(self.account_labels[0..self.account_choices.len], if (self.account_choices.contains(draft.connection)) 0 else null);
 }
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, model: []const u8) !void {
@@ -386,7 +415,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
     switch (row) {
         0 => try self.save(ctx, row, .{ .effort = if (choice == 0) null else std.meta.stringToEnum(catalog.ReasoningEffort, self.effort_labels[choice]).? }),
         1 => try self.save(ctx, row, .{ .permission = setting_words.permissionAt(choice) }),
-        account_row => if (choice != 0) try self.save(ctx, row, .{ .connection = self.account_choices.slice()[choice].slice() }),
+        account_row => self.saveDraft(ctx, row, .{ .connection = self.account_choices.slice()[choice] }),
         2 => {
             self.tool_draft.?.toggle(std.enums.values(tools.BuiltInTool)[choice]);
             self.updateTools();
@@ -400,6 +429,11 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
 fn save(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: Edit) !void {
     self.failures[row] = null;
     self.unconfirmed_keys[row] = null;
+    if (self.draftChoice() != null) return switch (edit) {
+        .model => |value| self.saveDraft(ctx, row, .{ .model = value }),
+        .effort => |value| self.saveDraft(ctx, row, .{ .effort = value }),
+        else => unreachable,
+    };
     self.backend.configure(self.backend.context, edit) catch {
         self.failures[row] = " · couldn't save";
         if (self.standalone) |*shown| shown.phase = .failed;
@@ -409,6 +443,18 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: Edit) !void {
     self.pending = row;
     if (self.standalone) |*shown| shown.phase = .pending;
     self.poll();
+    ctx.redraw = true;
+}
+
+fn saveDraft(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: DraftEdit) void {
+    self.failures[row] = null;
+    const choose = self.backend.choose_draft orelse return;
+    choose(self.backend.context, edit) catch {
+        self.failures[row] = " · choice no longer available";
+        ctx.redraw = true;
+        return;
+    };
+    self.closeStandaloneChoice();
     ctx.redraw = true;
 }
 
@@ -511,12 +557,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
     if (self.standalone) |shown| {
         if (shown.phase == .pending) return;
-        try self.panel.choiceEvent(ctx, input, if (shown.row == .model) model_row else effort_row);
+        try self.panel.choiceEvent(ctx, input, shown.row.index());
     } else {
         if (!self.hasChoice() and input == .key_press) {
             if (focusMove(input.key_press)) |move| {
                 const current: focus.Focus = @fromBackingInt(@intCast(self.panel.selected));
-                const next = focus.step(if (self.panel.props.stacked_actions) .stacked else .horizontal, self.accounts.len > 0, current, move);
+                const next = focus.step(if (self.panel.props.stacked_actions) .stacked else .horizontal, false, current, move);
                 self.panel.select(@backingInt(next));
                 ctx.consumeAndRedraw();
                 return;
@@ -1718,9 +1764,9 @@ test "Chat info Model asks the shared model read before it opens the choice" {
     fixture.init();
     var page: Self = .{ .backend = fixture.backend() };
     page.refresh();
-    page.openModel();
+    page.openModel(null);
     try std.testing.expectEqual(@as(usize, 1), fixture.model_asks);
-    page.openModel();
+    page.openModel(null);
     try std.testing.expectEqual(@as(usize, 2), fixture.model_asks);
 }
 
@@ -2475,48 +2521,18 @@ test "SUI-4 Chat info permission wording follows mode across tool sets" {
     };
 }
 
-test "SUI-181 Chat info shows the Account row only with a second account and switches by choice" {
-    const picker = @import("model_picker.zig");
-    const codex = connection.Name.parse("codex").?;
-    const work = connection.Name.parse("work").?;
-    const alone: picker.Menu = .{ .entries = &.{.{ .id = "m", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{codex}) }} };
-    const two: picker.Menu = .{ .entries = &.{.{ .id = "m", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ codex, work }) }} };
-    for ([_]?*const picker.Menu{ null, &alone, &two }, 0..) |menu, case| {
-        var fixture: Fixture = .{};
-        fixture.init();
-        fixture.menu = menu;
-        var page: Self = .{ .backend = fixture.backend() };
-        page.refresh();
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        const text = try dump(&page, arena.allocator(), 99, 20);
-        try std.testing.expectEqual(case == 2, std.mem.indexOf(u8, text, "Account") != null);
-        try std.testing.expectEqual(case == 2, page.fields[account_row].visible);
-        page.panel.selected = account_row;
-        try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expectEqual(case == 2, page.hasChoice());
-        if (case != 2) continue;
-        try std.testing.expectEqualStrings("codex", page.fields[account_row].value);
-        try std.testing.expectEqual(@as(usize, 2), page.panel.choice.?.labels.len);
-        try std.testing.expectEqualStrings("codex", page.panel.choice.?.labels[0]);
-        try std.testing.expectEqualStrings("work", page.panel.choice.?.labels[1]);
-        try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
-        try std.testing.expect(page.pending == null);
-        page.panel.selected = account_row;
-        try press(&page, &ctx, vaxis.Key.enter);
-        try press(&page, &ctx, vaxis.Key.down);
-        try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expectEqualStrings("work", fixture.edit.?.connection);
-        try std.testing.expectEqual(@as(?usize, account_row), page.pending);
-        fixture.state_value = .failed;
-        try page.widget().handleEvent(&ctx, .tick);
-        try std.testing.expectEqualStrings(" · couldn't save", page.failures[account_row].?);
-        page.panel.selected = model_row;
-        try press(&page, &ctx, vaxis.Key.down);
-        try std.testing.expectEqual(account_row, page.panel.selected);
-        try press(&page, &ctx, vaxis.Key.down);
-        try std.testing.expectEqual(rename_row, page.panel.selected);
-    }
+test "SUI-181 Chat info skips the connection choice for an admitted Session" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    var page: Self = .{ .backend = fixture.backend() };
+    page.refresh();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const text = try dump(&page, arena.allocator(), 99, 20);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Connection") == null);
+    page.panel.selected = model_row;
+    try press(&page, &ctx, vaxis.Key.down);
+    try std.testing.expectEqual(rename_row, page.panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
 }

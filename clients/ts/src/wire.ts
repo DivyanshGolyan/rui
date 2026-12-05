@@ -1018,6 +1018,12 @@ export interface components {
                 presentation: components["schemas"]["ToolPresentation"];
             }[];
         };
+        ChatChoice: {
+            connection: string;
+            model: string;
+            /** @enum {unknown} */
+            effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+        };
         Configuration: {
             workspace?: string;
             connection?: string;
@@ -1138,6 +1144,27 @@ export interface components {
                 created: false;
                 /** @enum {string} */
                 skills: "reloaded" | "unchanged";
+            };
+            execution: {
+                /** @constant */
+                status: "unavailable";
+                /** @constant */
+                reason: "direct_reply_does_not_wait_for_model_processing";
+            };
+        } | {
+            /** @constant */
+            version: "44";
+            /** @constant */
+            type: "configuration_reply";
+            answer: {
+                /** @constant */
+                status: "accepted";
+                replayed: boolean;
+                session: string;
+                revision: components["schemas"]["Decimal"];
+                /** @constant */
+                created: false;
+                choice: components["schemas"]["ChatChoice"];
             };
             execution: {
                 /** @constant */
@@ -2895,6 +2922,26 @@ export interface components {
             type: "command_observation";
             key: string;
             /** @constant */
+            delta: "full";
+            since: string | null;
+            observation: {
+                /** @constant */
+                status: "accepted";
+                /** @constant */
+                kind: "configure";
+                target: string;
+                revision: components["schemas"]["Decimal"];
+                /** @constant */
+                created: false;
+                choice: components["schemas"]["ChatChoice"];
+            };
+        } | {
+            /** @constant */
+            version: "44";
+            /** @constant */
+            type: "command_observation";
+            key: string;
+            /** @constant */
             delta: "not_modified";
             since: string;
         };
@@ -3663,7 +3710,7 @@ export interface components {
         domainreportCurrentJsonBackground: {
             action: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "find_tools" | "message_agent" | "read_image" | "read_transcript" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "find_tools" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
             presentation: components["schemas"]["ToolPresentation"];
             attempted_at: components["schemas"]["Decimal"] | null;
             background_at: components["schemas"]["Decimal"];
@@ -3751,7 +3798,7 @@ export interface components {
             parent_operation: components["schemas"]["Decimal"];
             call_ordinal: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "find_tools" | "message_agent" | "read_image" | "read_transcript" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "find_tools" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
             permission_revision: components["schemas"]["Decimal"];
             /** @enum {string} */
             authorization: "core" | "pending" | "bypass" | "allow_once";

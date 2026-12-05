@@ -168,7 +168,7 @@ pub fn send(status: ?Say, in_flight: bool) Send {
     return if (said.words.len == 0) .{} else if (in_flight) .{ .progress = said } else .{ .needs = said };
 }
 
-pub const facts_bytes = @import("model_capability.zig").max_model_bytes + session_line.ellipsis.len + session_line.max_effort_bytes + 2 * " · ".len + @import("session_archive.zig").State.longest_badge;
+pub const facts_bytes = @import("model_capability.zig").max_model_bytes + @import("connection.zig").max_name_bytes + session_line.ellipsis.len + session_line.max_effort_bytes + 3 * " · ".len + @import("session_archive.zig").State.longest_badge;
 
 pub const facts_right_bytes = @max(session_line.Context.footer_bytes, @import("protocol.zig").max_workspace_bytes + 1);
 
@@ -227,22 +227,23 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
     const separator = session_line.cells(session_line.separator, method);
     const tail = if (badge) |text| separator + session_line.cells(text, method) else 0;
     const room = width -| tail;
-    const parts: [2]?[]const u8 = if (facts) |value| .{
+    const parts: [3]?[]const u8 = if (facts) |value| .{
+        value.connection,
         value.model,
-        if (value.effort) |effort| @tagName(effort) else null,
+        if (value.effort) |effort| @tagName(effort) else if (value.show_default_effort) "default" else null,
     } else @splat(null);
-    var kept: [2]?[]const u8 = @splat(null);
+    var kept: [3]?[]const u8 = @splat(null);
     var used: usize = 0;
     var count: usize = 0;
     var model_buffer: [facts_bytes]u8 = undefined;
-    for ([_]usize{ 1, 0 }) |index| {
+    for ([_]usize{ 2, 0, 1 }) |index| {
         const text = parts[index] orelse continue;
         if (text.len == 0) continue;
         const join = if (count != 0) separator else 0;
         const available = room -| used -| join;
         var shown = text;
         if (session_line.cells(text, method) > available) {
-            if (index == 0) {
+            if (index == 1) {
                 const mark = session_line.cells(session_line.ellipsis, method);
                 if (available < mark) continue;
                 const prefix = text[0..session_line.fit(text, available - mark, method).len];
@@ -264,8 +265,9 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
         const start = out.end;
         out.writeAll(text) catch unreachable;
         result.append(buffer[start..out.end], switch (index) {
-            0 => .model,
-            1 => .effort,
+            0 => if (facts.?.choose_connection) .connection else null,
+            1 => if (facts.?.choose_settings) .model else null,
+            2 => if (facts.?.choose_settings) .effort else null,
             else => null,
         });
     };
@@ -529,6 +531,7 @@ test "footer spans identify only whole model and effort words across widths effo
             try std.testing.expectEqualStrings(fitted.text[offset..][0..span.text.len], span.text);
             offset += span.text.len;
             if (span.field) |field| switch (field) {
+                .connection => return error.UnexpectedConnectionControl,
                 .model => {
                     model_count += 1;
                     try std.testing.expectEqualStrings("model", span.text);
@@ -603,7 +606,7 @@ pub const StandaloneCases = struct {
     pub const all: [64]Case = blk: {
         var result: [64]Case = undefined;
         var index: usize = 0;
-        for (std.enums.values(Screen)) |screen| for (std.enums.values(FooterField)) |field| for (std.enums.values(Phase)) |phase| for (std.enums.values(Ending)) |ending| {
+        for (std.enums.values(Screen)) |screen| for ([_]FooterField{ .model, .effort }) |field| for (std.enums.values(Phase)) |phase| for (std.enums.values(Ending)) |ending| {
             result[index] = .{ .screen = screen, .field = field, .phase = phase, .ending = ending };
             index += 1;
         };
@@ -640,6 +643,7 @@ test "empty chat facts fit model and effort on the left; the folder moves to the
         var effort: usize = 0;
         for (shown.spans[0..shown.len]) |span| if (span.field) |field| {
             switch (field) {
+                .connection => return error.UnexpectedConnectionControl,
                 .model => model += 1,
                 .effort => effort += 1,
             }

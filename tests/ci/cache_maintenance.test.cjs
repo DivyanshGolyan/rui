@@ -145,7 +145,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.deepEqual(order, ['prefix-deps', 'prefix-part', 'prefix-seed']);
   const workflows = `${root}/.github/workflows`;
   const parts = new Set(['all']);
-  const prCacheChoice = "${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'compiled' }}";
+  const prCacheChoice = "${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'baseline' }}";
   for (const file of readdirSync(workflows).filter(file => file.endsWith('.yml'))) {
     for (const [, part] of readFileSync(`${workflows}/${file}`, 'utf8').matchAll(/^\s+(?:check|cache)-part: (.*?)\s*$/gm)) {
       if (part === '${{ matrix.part }}') {
@@ -158,7 +158,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
         continue;
       }
       if (file === 'check.yml' && part === prCacheChoice) {
-        parts.add('compiled');
+        parts.add('baseline');
         parts.add('compiled-unit');
         continue;
       }
@@ -176,6 +176,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(producer, /^ +check-part: compiled$/m);
   assert.match(producer, /^ +publish-caches: \$\{\{ github\.ref == 'refs\/heads\/main' && /m);
   assert.equal(prPart, prCacheChoice);
+  assert.match(prSetup, /^ +reuse-screen-observer: 'true'$/m);
   const policyOnly = "${{ needs.plan.outputs.linux_compile_targets == '[]' }}";
   for (const input of ['cold', 'compiled']) {
     assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
@@ -192,7 +193,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
       `${prefix}${part}.${'d'.repeat(64)}-`,
       `${prefix}${part}.`,
       `${v2}baseline.${'d'.repeat(64)}-`,
-    ], `linux PR can restore main's ${part} producer`);
+    ], `Linux can restore main's ${part} producer`);
   }
   assert.match(prSetup, /^ +publish-caches: 'false'$/m);
   const setupAction = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
@@ -531,7 +532,7 @@ test('cleanup follows every cache producer, including failed workflows with succ
   assert.match(workflow, /^  workflow_dispatch:$/m);
   assert.doesNotMatch(jobs.push, /'build\.zig\*?'/);
   for (const pin of ['build.zig.zon', 'screen-emulator/build.zig.zon', 'src/build_*']) {
-    assert.ok(jobs.push.includes(`'${pin}'`), `${pin} must trigger compilation warming`);
+    assert.ok(jobs.push.includes(`'${pin}'`), `${pin} must trigger pinned dependency warming`);
   }
   for (const file of readdirSync(directory).filter(file => file.endsWith('.yml') && file !== 'cache-maintenance.yml')) {
     const producer = readFileSync(`${directory}/${file}`, 'utf8');
@@ -566,6 +567,51 @@ test('cold release keeps project caches empty and verifies any restored library 
   assert.doesNotMatch(coldExecution, /reuse-release-maker|transport-cache/);
 });
 
+test('stock Zig driver routing keeps hosted cache fallbacks separate from fresh acceptance and publication', () => {
+  const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
+  const action = setup.split('    - uses: ./.github/actions/setup/caches/maker\n')[1].split('    - name:')[0];
+  const guard = action.match(/if: \$\{\{ (.*?) \}\}/)[1];
+  const durable = action.match(/durable: \$\{\{ (.*?) \}\}/)[1];
+  const evaluate = (expression, values) => {
+    const resolved = expression.replace(/\b(?:runner|inputs|steps)\.[\w.-]+/g, name => {
+      assert.ok(Object.hasOwn(values, name), `unknown maker routing input ${name}`);
+      return JSON.stringify(values[name]);
+    });
+    assert.match(resolved, /^[\s\w'"!=&|().-]+$/);
+    return Function(`return (${resolved})`)();
+  };
+  const defaults = {
+    'runner.environment': 'github-hosted',
+    'inputs.cold': 'false',
+    'inputs.compiled': 'true',
+    'inputs.publish-maker': 'false',
+    'inputs.reuse-release-maker': 'false',
+    'steps.caches.outputs.runner-match': 'false',
+  };
+  const cases = [
+    ['compiled runner miss', {}, true, true],
+    ['compiled runner cache absent', {'steps.caches.outputs.runner-match': ''}, true, true],
+    ['compiled runner hit', {'steps.caches.outputs.runner-match': 'true'}, false, false],
+    ['ordinary build', {'inputs.compiled': 'false'}, false, false],
+    ['cold acceptance', {'inputs.cold': 'true'}, false, false],
+    ['cold release', {'inputs.cold': 'true', 'inputs.compiled': 'false', 'inputs.reuse-release-maker': 'true'}, true, true],
+    ['noncold release flag', {'inputs.compiled': 'false', 'inputs.reuse-release-maker': 'true'}, false, false],
+    ['trusted publisher', {'inputs.compiled': 'false', 'inputs.publish-maker': 'true'}, true, false],
+    ['compiled publisher', {'inputs.publish-maker': 'true'}, true, false],
+    ['self-hosted compiled worker', {'runner.environment': 'self-hosted'}, false, false],
+    ['self-hosted publisher', {'runner.environment': 'self-hosted', 'inputs.publish-maker': 'true'}, false, false],
+    ['self-hosted cold release', {'runner.environment': 'self-hosted', 'inputs.cold': 'true', 'inputs.reuse-release-maker': 'true'}, false, false],
+  ];
+  for (const [os, arch] of [['Linux', 'X64'], ['Linux', 'ARM64'], ['macOS', 'ARM64']]) {
+    for (const [label, override, shouldRun, shouldFallback] of cases) {
+      const values = {...defaults, 'runner.os': os, 'runner.arch': arch, ...override};
+      const runs = evaluate(guard, values);
+      assert.equal(runs, shouldRun, `${os}/${arch} ${label}`);
+      assert.equal(runs && evaluate(durable, values), shouldFallback, `${os}/${arch} ${label} fallback`);
+    }
+  }
+});
+
 test('post-publication cleanup retains partial saves and reconciles later concurrent saves', async () => {
   for (const [ref, platform, part, limit] of [
     ['refs/heads/main', 'Linux-X64', 'baseline', 1],
@@ -595,11 +641,14 @@ function workflowSteps(source) {
   return source.split(/(?=^ {6}- )/m).slice(1);
 }
 
-test('maintenance warms the qualification fixtures and the separate Linux unit part', () => {
+test('qualification saves compiled snapshots and maintenance only prewarms Linux by dispatch', () => {
   const root = `${__dirname}/../..`;
   const jobs = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
   const consumers = workflowJobs(readFileSync(`${root}/.github/workflows/check.yml`, 'utf8'));
-  assert.match(jobs.compiled, /runner: \[ubuntu-24.04, macos-15\]/);
+  const slots = jobs.compiled.match(/^        runner: \$\{\{ fromJSON\(github\.event_name == 'workflow_dispatch' && '(.*)' \|\| '(.*)'\) \}\}$/m);
+  assert.ok(slots, 'pushes and explicit dispatches must choose different compiled warmers');
+  assert.deepEqual(JSON.parse(slots[1]), ['ubuntu-24.04', 'macos-15']);
+  assert.deepEqual(JSON.parse(slots[2]), ['macos-15']);
   assert.match(jobs.compiled, /part: \[compiled, compiled-unit\]/);
   assert.match(jobs.compiled, /check-part: \$\{\{ matrix.part \}\}/);
   assert.match(jobs.compiled, /matrix.part == 'compiled-unit' && 'unit' \|\| matrix.runner == 'macos-15' && 'all' \|\| 'rest'/);
@@ -619,6 +668,12 @@ test('maintenance warms the qualification fixtures and the separate Linux unit p
   assert.match(consumers.macos_build, /check-part: compiled\s/);
   assert.match(consumers.macos_build, /^    timeout-minutes: 90$/m);
   assert.equal(consumers.macos_build_unit, undefined);
+  for (const name of ['linux_build', 'linux_build_unit', 'macos_build']) {
+    const save = workflowSteps(consumers[name]).find(step => step.includes("save-only: 'true'"));
+    assert.ok(save, `${name} must publish its already compiled inputs`);
+    assert.match(save, /if: \$\{\{ always\(\) \}\}/);
+    assert.match(save, /work-outcome: \$\{\{ steps\.compile\.outcome \}\}/);
+  }
   assert.match(jobs.compiled, /\["check-full","test-logic","admission-debug-integration","deep-modules"\]/);
   assert.match(jobs.compiled, /\["check-full","test-logic","admission-debug-integration"\]/);
   assert.match(jobs.compiled, /^    timeout-minutes: 120$/m);

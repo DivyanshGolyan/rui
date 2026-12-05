@@ -25,6 +25,18 @@ pub const Entry = struct {
         try json.endObject();
     }
 };
+pub const Prospect = struct {
+    active: bool,
+    connection: []const u8,
+    model: []const u8,
+    effort: ?protocol.ReasoningEffort,
+    workspace: []const u8,
+    preferred_effort: ?protocol.ReasoningEffort,
+    permission: ?protocol.PermissionMode,
+    snapshot: Input.Snapshot,
+    image_base64: ?[]const u8 = null,
+};
+
 const image_encoded_limit = std.base64.standard.Encoder.calcSize(Input.max_image_bytes);
 pub const Payload = struct {
     v: u8,
@@ -33,6 +45,20 @@ pub const Payload = struct {
     overview: Input.Snapshot,
     drafts: []const Entry,
     line: []const u8,
+    prospect: ?Prospect = null,
+
+    pub fn jsonStringify(self: Payload, json: anytype) !void {
+        try json.beginObject();
+        inline for (.{ "v", "store", "open", "overview", "drafts", "line" }) |field| {
+            try json.objectField(field);
+            try json.write(@field(self, field));
+        }
+        if (self.prospect) |prospect| {
+            try json.objectField("prospect");
+            try json.write(prospect);
+        }
+        try json.endObject();
+    }
 };
 
 const directory_name = ".rui-relaunch";
@@ -66,7 +92,8 @@ fn parse(gpa: std.mem.Allocator, source: anytype, store: []const u8) !std.json.P
 }
 
 fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
-    if (payload.v != 1 and payload.v != 2) return error.UnsupportedHandoffVersion;
+    if (payload.v != 1 and payload.v != 2 and (payload.v != 3 or payload.prospect == null)) return error.UnsupportedHandoffVersion;
+    if (payload.prospect != null and payload.v != 3) return error.UnsupportedHandoffVersion;
     if (payload.store.len == 0 or payload.store.len > protocol.max_store_bytes or
         !std.mem.eql(u8, payload.store, store)) return error.HandoffStoreMismatch;
     if (payload.open) |id| if (!session_id.valid(id)) return error.InvalidHandoffSession;
@@ -79,10 +106,8 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
     var image_bytes: usize = 0;
     for (payload.drafts) |draft| {
         if (draft.image_base64) |encoded| {
-            if (payload.v != 2 or encoded.len > image_encoded_limit) return error.InvalidHandoffDraft;
-            const length = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.InvalidHandoffDraft;
-            if (length == 0 or length > Input.max_image_bytes or length > Input.image_budget - image_bytes) return error.InvalidHandoffDraft;
-            image_bytes += length;
+            if (payload.v < 2) return error.InvalidHandoffDraft;
+            try countImage(encoded, &image_bytes);
         }
         if (!session_id.valid(draft.id)) return error.InvalidHandoffSession;
         try validateSnapshot(draft.snapshot);
@@ -91,6 +116,22 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
         const entry = try seen.getOrPut(key);
         if (entry.found_existing) return error.DuplicateHandoffDraft;
     }
+    if (payload.prospect) |prospect| {
+        if (prospect.active and payload.open != null) return error.InvalidHandoffSession;
+        if (@import("connection.zig").Name.parse(prospect.connection) == null or
+            (prospect.model.len != 0 and !@import("model_capability.zig").validModelSyntax(prospect.model)) or
+            prospect.workspace.len > protocol.max_workspace_bytes or !std.fs.path.isAbsolute(prospect.workspace) or
+            !std.unicode.utf8ValidateSlice(prospect.workspace) or prospect.snapshot.anchor != null) return error.InvalidHandoffDraft;
+        try validateSnapshot(prospect.snapshot);
+        if (prospect.image_base64) |encoded| try countImage(encoded, &image_bytes);
+    }
+}
+
+fn countImage(encoded: []const u8, total: *usize) !void {
+    if (encoded.len > image_encoded_limit) return error.InvalidHandoffDraft;
+    const length = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.InvalidHandoffDraft;
+    if (length == 0 or length > Input.max_image_bytes or length > Input.image_budget - total.*) return error.InvalidHandoffDraft;
+    total.* += length;
 }
 
 fn validateSnapshot(snapshot: Input.Snapshot) !void {

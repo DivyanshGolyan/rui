@@ -28,6 +28,7 @@ pub const Session = struct {
         return selected;
     }
 
+    revision: u64 = 0,
     session: Bounded(max_session_bytes),
     label: Bounded(max_label_bytes),
     workspace: Bounded(max_path_bytes),

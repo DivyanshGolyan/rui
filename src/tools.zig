@@ -77,7 +77,7 @@ test "read_transcript descriptions stream IDs and never reject runtime arguments
     }) |case| {
         var name: Name = .{};
         var arguments: TestSource = .{ .bytes = case.arguments };
-        const offered = Offered{ .names = "read_transcript" };
+        const offered = Offered{ .rui = "read_transcript" };
         const facts = try inspectCall(&name, "read_transcript".len, &arguments, &offered);
         try std.testing.expectEqual(@as(?protocol.ProposalRejection, null), classifyCall(&facts));
         const line = (try tool_line.of(.{ .name = "read_transcript", .subject = facts.subject() })).?;
@@ -118,11 +118,30 @@ test "a call is checked against the offered records before its arguments" {
     }) |case| {
         var name: Source = .{ .bytes = case.name };
         var arguments: TestSource = .{ .bytes = case.arguments };
-        const offered: Offered = .{ .names = case.offered, .historical_digests = &.{@import("content_string.zig").digest(case.name)}, .withdrawn = &.{case.withdrawn} };
+        const offered: Offered = .{ .rui = case.offered, .historical_digests = &.{@import("content_string.zig").digest(case.name)}, .withdrawn = &.{case.withdrawn} };
         const facts = try inspectCall(&name, case.name.len, &arguments, &offered);
         try std.testing.expectEqual(case.expected, classifyCall(&facts));
         try std.testing.expectEqual(case.described, facts.bashArguments() != null);
         try std.testing.expectEqual(case.removed, facts.removed);
+    }
+}
+
+test "a frozen function keeps its owner when its public name becomes built in" {
+    for ([_][]const u8{ "read_transcript", "search_sessions", "bash", "web_search" }) |public_name| {
+        for ([_]Owner{ .mcp, .app }) |owner| {
+            const offer: Offered = switch (owner) {
+                .mcp => .{ .mcp = public_name },
+                .app => .{ .apps = public_name },
+                else => unreachable,
+            };
+            var name: TestSource = .{ .bytes = public_name };
+            var args: TestSource = .{ .bytes = "{}" };
+            const facts = try inspectCall(&name, name.bytes.len, &args, &offer);
+            try std.testing.expectEqual(@as(?protocol.ProposalRejection, null), classifyCall(&facts));
+            try std.testing.expectEqual(owner, facts.tool.?.owner);
+            try std.testing.expect(facts.label() == null);
+            try std.testing.expect(facts.bash == null and !facts.read_transcript);
+        }
     }
 }
 
@@ -314,7 +333,7 @@ test "MCP calls check only one JSON object and derive their runner" {
         }
     };
     const records = [_]Record{.{ .name = "fetch_page", .owner = .mcp, .server = "docs" }};
-    const offered: Offered = .{ .names = "bash,fetch_page" };
+    const offered: Offered = .{ .rui = "bash", .mcp = "fetch_page" };
     try std.testing.expectEqual(Runner.mcp, records[0].runner());
     try std.testing.expectEqual(Runner.bash, record(.bash).runner());
     const Case = struct { arguments: []const u8, valid: bool };
@@ -356,7 +375,7 @@ test "find_tools is a core tool and settlement defers its words check" {
     for ([_][]const u8{ "{}", "{", "[]", "{\"words\":false}", "{\"words\":\"bash\"}" }) |bytes| {
         var name: Name = .{};
         var arguments: core_tools.SliceSource = .{ .bytes = bytes };
-        const offered = Offered{ .names = "find_tools" };
+        const offered = Offered{ .rui = "find_tools" };
         const facts = try inspectCall(&name, "find_tools".len, &arguments, &offered);
         try std.testing.expectEqualStrings(find_tools_record.name, facts.tool.?.name);
         try std.testing.expectEqual(Runner.core, facts.tool.?.runner());
@@ -375,14 +394,14 @@ test "stop_action honors the offered core record and defers argument checks" {
     for ([_][]const u8{ "{\"action\":\"42\"}", "{\"session\":\"k7m2qx\"}", "not JSON" }) |text| {
         var name: TestSource = .{ .bytes = "stop_action" };
         var arguments: TestSource = .{ .bytes = text };
-        const offered: Offered = .{ .names = "stop_action" };
+        const offered: Offered = .{ .rui = "stop_action" };
         const facts = try inspectCall(&name, "stop_action".len, &arguments, &offered);
         try std.testing.expectEqual(@as(?protocol.ProposalRejection, null), classifyCall(&facts));
         try std.testing.expectEqual(Runner.core, facts.tool.?.runner());
         try std.testing.expect(facts.label() == null and facts.subject() == null);
         name = .{ .bytes = "stop_action" };
         arguments = .{ .bytes = text };
-        const excluded: Offered = .{ .names = "read_transcript" };
+        const excluded: Offered = .{ .rui = "read_transcript" };
         const refused = try inspectCall(&name, "stop_action".len, &arguments, &excluded);
         try std.testing.expectEqual(@as(?protocol.ProposalRejection, .unknown_tool), classifyCall(&refused));
     }
@@ -409,7 +428,7 @@ test "read_image classification uses offered built-in records and typed path arg
     }) |case| {
         var name: Name = .{};
         var arguments: TestSource = .{ .bytes = case.arguments };
-        const offered: Offered = .{ .names = if (case.offered) read_image_record.name else "" };
+        const offered: Offered = .{ .rui = if (case.offered) read_image_record.name else "" };
         const facts = try inspectCall(&name, read_image_record.name.len, &arguments, &offered);
         try std.testing.expectEqual(case.rejection, classifyCall(&facts));
         if (case.rejection == null) {
@@ -431,7 +450,7 @@ test "PRW-13 watcher classification honors the frozen offer and strict arguments
     }) |case| {
         var name: TestSource = .{ .bytes = name_text };
         var arguments: TestSource = .{ .bytes = case.text };
-        const offered: Offered = .{ .names = if (case.offered) name_text else "" };
+        const offered: Offered = .{ .rui = if (case.offered) name_text else "" };
         const facts = try inspectCall(&name, name_text.len, &arguments, &offered);
         try std.testing.expectEqual(case.rejected, classifyCall(&facts));
         if (case.rejected == null) {

@@ -1795,6 +1795,7 @@ def provider_line_cases():
 def main(selected="all"):
     import canonical_failure_cases
     import canonical_fixture
+    import composer_first_send_cases
     import fresh_tool_profile_cases
     import session_chrome_cases
     import session_retry_cases
@@ -1806,6 +1807,7 @@ def main(selected="all"):
     assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "session-retry", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
     if selected in ("all", "callers", "caller-core", "start-receipt"):
         start_receipt_cases.main()
+        composer_first_send_cases.main()
     if selected == "start-receipt":
         return
     if selected in ("all", "callers", "caller-core", "tool-intent"):
@@ -1943,7 +1945,8 @@ def main(selected="all"):
         defaults(preferences_home, "--store", alias,
             "--connection", "codex", "--model", "gpt-6-luna")
         saved = preferences_home / ".config/rui/preferences"
-        assert saved.read_text() == f"version=4\nstore={store.resolve()}\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=\npermission_mode=\n"
+        assert saved_fields(saved, "store", "connection", "model", "notifications", "reasoning_effort", "permission_mode") == (
+            str(store.resolve()), "codex", "gpt-6-luna", "on", "", "")
         preference_edits(preferences_home, store)
         original_preferences = saved.read_text()
         for invalid_saved in (
@@ -1974,7 +1977,7 @@ def main(selected="all"):
         (linked_home / ".config/rui").symlink_to(saved.parent, target_is_directory=True)
         defaults(linked_home, "--store", store,
             "--connection", "codex", "--model", "gpt-6-luna", success=False)
-        assert saved.read_text() == f"version=4\nstore={store.resolve()}\nconnection=codex\nmodel=gpt-6-luna\nnotifications=on\nreasoning_effort=\npermission_mode=\n"
+        assert saved.read_text() == original_preferences, "rejected symlink save changed preferences"
         backup = saved.parent / "saved-preferences"
         saved.rename(backup)
         os.mkfifo(saved, mode=0o600)
@@ -2321,9 +2324,9 @@ def main(selected="all"):
             blocked = spawn([str(fixture.RUI)], cwd=workspace,
                 env={**os.environ, "HOME": str(blocked_home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
             overview_frame(master, overview_title)
-            refused = overview_frame(master, lambda frame: "Not created: NotDir" in frame,
-                                     keys=b"\x1b[H\r", ready=False)
-            assert "What shall we work on?" not in refused, refused
+            keyed_frame(master, b"\x1b[H\r", lambda frame, x, y: "What shall we work on?" in frame)
+            keyed_frame(master, b"retain this draft\r", lambda frame, x, y:
+                        "Message could not be saved: NotDir" in frame and "retain this draft" in frame)
             os.write(master, b"\x03")
             output, errors = terminal_exit(blocked, master, timeout=20)
             assert blocked.returncode == 0 and errors.startswith(b"\nYour chats keep working while you are away.\n"), (output, errors)

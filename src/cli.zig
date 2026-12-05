@@ -798,11 +798,10 @@ fn planIssuer(init: std.process.Init, record: credential_location.Record, fixtur
 }
 
 fn effortEdit(text: []const u8) !@FieldType(preferences.Edit, "reasoning_effort") {
-    if (std.mem.eql(u8, text, "default")) return .clear;
-    return .{ .set = std.meta.stringToEnum(model_capability.ReasoningEffort, text) orelse {
+    return @import("preference_document.zig").EffortEdit.fromText(text) orelse {
         stderr.diagnostic("rui: --reasoning-effort is none, low, medium, high, xhigh, max or default; no preferences saved.\n", .{});
         return error.InvalidArguments;
-    } };
+    };
 }
 
 fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
@@ -1928,7 +1927,7 @@ fn openOverview(init: std.process.Init, options: Overview.Options) !void {
     defer init.gpa.destroy(directory_buffer);
     var with_directory = options;
     with_directory.directory = requestDirectory(init, directory_buffer) catch |err| return Overview.printFailure(err, options.store, options.open, null);
-    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .captured = captureGate, .activate = activateOverview, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
+    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .activate = activateOverview, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
         defer request.deinit(init.gpa);
         finishRelaunch(init, with_directory, request, .{});
     }
@@ -2077,10 +2076,6 @@ test "relaunch replacement failure retains departure and deletes the handoff wit
     try std.testing.expect(std.mem.endsWith(u8, text, "rui: The new Rui could not be started.\n"));
 }
 
-fn captureGate(io: std.Io) !void {
-    return testGate(io, "RUI_TEST_CAPTURE_GATE");
-}
-
 const OverviewEntry = struct {
     store: protocol.Bounded(protocol.max_store_bytes) = .{},
     workspace_buffer: [protocol.max_workspace_bytes]u8,
@@ -2108,7 +2103,9 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     const destination = try snapshot.destination(home, &fallback);
     try preflightNewSession(init.io, destination.path, destination.saved);
     const served = storeReadiness(init, destination.path, localReadiness(init)).readiness;
-    entry.binding = try snapshot.resolve(&served);
+    const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
+    const remembered = if (paths) |*selected| snapshot.rememberedBinding(selected.store_identity.slice()) else null;
+    entry.binding = remembered orelse try snapshot.resolve(&served);
     if (entry.binding == null) _ = try host_start.inspectConnection(init, destination.path);
     entry.login_at = null;
     try entry.store.set(destination.path);
@@ -2119,10 +2116,14 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
         var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer memory.deinit();
         const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
-        startSelectedOverviewHost(init, destination.path, binding, &served, assignments, ops, &entry.launch.?);
+        if (remembered != null and options.provider == null) {
+            startHost(init, destination.path, assignments, &served, ops, null, &entry.launch.?);
+        } else {
+            startSelectedOverviewHost(init, destination.path, binding, &served, assignments, ops, &entry.launch.?);
+        }
         if (entry.launch.?.outcome == .ready) {
             const connections = &entry.launch.?.outcome.ready.facts.capabilities.connections;
-            entry.binding = snapshot.startupBinding(binding, connections.route(binding.provider.slice()));
+            entry.binding = remembered orelse snapshot.startupBinding(binding, connections.route(binding.provider.slice()));
             var canonical: [protocol.max_store_bytes]u8 = undefined;
             const selection = platform.resolveClientSelection(destination.path);
             try entry.store.set(if (selection == .mysql) destination.path else try platform.canonicalStoreDestination(init.io, destination.path, &canonical));
@@ -2583,7 +2584,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     if (observed) |outcome| {
         const key: [36]u8 = saved.key.slice()[0..36].*;
         outcome.* = if (reply.answer) |answer| switch (answer.result) {
-            .accepted => .accepted,
+            .accepted => |admission| .{ .accepted = if (admission.configure.choice) |choice| .{ .store = saved.store, .choice = choice } else null },
             .rejected => .rejected,
             .conflict => .{ .unconfirmed = .{ .key = key, .store = saved.store } },
         } else |_| .{ .unconfirmed = .{ .key = key, .store = saved.store } };
@@ -2859,6 +2860,9 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     const home = init.environ_map.get("HOME");
     const binding: ?new_session_selection.Binding = blk: {
         const snapshot: new_session_selection.Snapshot = .{ .intent = selectors, .defaults = if (selectors.needsPreferences()) preferences.load(home orelse break :blk null) catch break :blk null else .{} };
+        if (platform.resolveClientPaths(init.io, destination)) |paths| {
+            if (snapshot.rememberedBinding(paths.store_identity.slice())) |remembered| break :blk remembered;
+        } else |_| {}
         var usable = selectableReadiness(init, destination);
         break :blk snapshot.resolveUnprompted(&usable) catch null;
     };
@@ -2875,29 +2879,27 @@ fn openExistingOverview(init: std.process.Init, destination: []const u8, open: ?
     });
 }
 
-pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Outcome {
-    const Outcome = @import("configure_outcome.zig").Outcome;
+pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !@import("configure_outcome.zig").Completion {
+    var completion: @import("configure_outcome.zig").Completion = .{};
     switch (attempt) {
         .edit => |edit| {
             var tools_buffer: InfoTools = undefined;
             const input = try infoConfiguration(destination, reference, &edit, &tools_buffer);
             const parsed: cli_args.Parsed = .{ .definition = cli_args.live_configure };
             var step: ?client.Step = .store;
-            var outcome: Outcome = .not_sent;
-            _ = configureCaptured(init, read.requests(), &parsed, .{ .store = destination, .session = reference }, input, &step, &outcome) catch |err| {
+            _ = configureCaptured(init, read.requests(), &parsed, .{ .store = destination, .session = reference }, input, &step, &completion.outcome) catch |err| {
                 if (err == error.CanonicalStoreFailure) return err;
                 stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
-                return outcome;
+                return completion;
             };
-            return outcome;
+            return completion;
         },
         .slash => |line| {
-            var outcome: Outcome = .not_sent;
-            sessionCommandWithOutcome(init, read, destination, reference, line, &outcome) catch |err| {
+            sessionCommandWithOutcome(init, read, destination, reference, line, &completion) catch |err| {
                 if (err == error.CanonicalStoreFailure) return err;
-                return outcome;
+                return completion;
             };
-            return outcome;
+            return completion;
         },
     }
 }
@@ -2930,17 +2932,16 @@ fn infoConfiguration(store: []const u8, session: []const u8, edit: *const ChatIn
             try admitModel(model);
             input.model = .{ .present = true, .value = model };
         },
-        .connection => |name| input.provider = .{ .present = true, .value = name },
         .label => |label| input.label = try labelArgument(label),
     }
     return input;
 }
 
-pub fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8) !void {
+fn sessionCommand(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8) !void {
     return sessionCommandWithOutcome(init, read, destination, reference, input_buffer, null);
 }
 
-fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*@import("configure_outcome.zig").Outcome) !void {
+fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, destination: []const u8, reference: []const u8, input_buffer: []u8, observed: ?*@import("configure_outcome.zig").Completion) !void {
     const requests_context = read.requests();
     const command = switch (slash_commands.parse(input_buffer)) {
         .command => |command| command,
@@ -2986,8 +2987,7 @@ fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, d
             var arguments: [live_capacity][]const u8 = undefined;
             const spelled = liveArguments(command.name, argument, &arguments) catch
                 return std.Io.File.stdout().writeStreamingAll(init.io, typed_usage);
-            const accepted = try liveConfigure(init, requests_context, live, spelled, typed_usage, observed);
-            if (accepted and command.name == .effort and spelled.len == 2) try saveEffortDefault(init, spelled[1]);
+            _ = try liveConfigure(init, requests_context, live, spelled, typed_usage, observed);
         },
         else => return error.UnknownArgument,
     }
@@ -3105,7 +3105,7 @@ test "the CLI refuses a line the table does not admit, which the frontend never 
 
 const live_stdin_notice = "Rui: Terminal stdin belongs to this Session. Set instructions separately with rui session configure --instructions -; redirect schema input from a file.\n";
 
-fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
+fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live: LiveAddress, arguments: []const []const u8, typed_usage: []const u8, observed: ?*@import("configure_outcome.zig").Completion) !bool {
     var nothing = std.heap.FixedBufferAllocator.init(&.{});
     var problem: cli_args.Refusal = undefined;
     const parsed = cli_args.live_configure.parse(arguments, nothing.allocator(), &problem) catch {
@@ -3121,7 +3121,10 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         try std.Io.File.stdout().writeStreamingAll(init.io, live_stdin_notice);
         return false;
     };
-    return configure(init, requests_context, &parsed, live, false, observed) catch |err| {
+    if (observed) |completion| if (parsed.get("reasoning-effort")) |text| {
+        completion.default_effort = try effortEdit(text);
+    };
+    return configure(init, requests_context, &parsed, live, false, if (observed) |completion| &completion.outcome else null) catch |err| {
         if (err == error.InvalidModel or err == error.InvalidLabel) return false;
         stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
         if (err == error.CanonicalStoreFailure) return err;
@@ -3168,28 +3171,6 @@ test "a live Session refuses a stdin schema or stdin instructions and applies no
         const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
         try std.testing.expectEqualStrings(live_stdin_notice, printed);
     }
-}
-
-fn saveEffortDefault(init: std.process.Init, level: []const u8) !void {
-    const edit: preferences.Edit = .{ .reasoning_effort = if (std.mem.eql(u8, level, "default")) .clear else .{
-        .set = std.meta.stringToEnum(model_capability.ReasoningEffort, level) orelse return,
-    } };
-    const home = init.environ_map.get("HOME") orelse {
-        stderr.diagnostic("rui: /effort changed this Session only; saving it for new Sessions needs an absolute HOME.\n", .{});
-        return;
-    };
-    const readiness: preferences.Readinesses = .initFill(.configured);
-    _ = preferences.update(home, edit, &readiness) catch |err| {
-        const said = preferences.failure(err);
-        if (said.saved) {
-            stderr.diagnostic("rui: /effort saved for new Sessions; {s}.\n", .{said.reason.?});
-        } else stderr.diagnostic("rui: /effort changed this Session only; not saved for new Sessions ({s}).\n", .{said.reason orelse @tagName(caller_error.of(preferenceFailure(err)))});
-        return;
-    };
-    try std.Io.File.stdout().writeStreamingAll(init.io, if (edit.reasoning_effort == .clear)
-        "Rui: New Sessions start at their model's default effort.\n"
-    else
-        "Rui: New Sessions start at this effort when their model offers it.\n");
 }
 
 const setup_capacity = cli_args.live_setup.tokenCapacity();
@@ -5755,9 +5736,6 @@ test "chat info edits produce sparse typed Session configuration without slash p
     const model = try infoConfiguration("/store", "k7m2qx", &.{ .model = "future-chat" }, &tools_buffer);
     try std.testing.expect(model.model.present and !model.provider.present);
     try std.testing.expectEqualStrings("future-chat", model.model.value);
-    const moved = try infoConfiguration("/store", "k7m2qx", &.{ .connection = "work" }, &tools_buffer);
-    try std.testing.expect(moved.provider.present and !moved.model.present and !moved.label.present);
-    try std.testing.expectEqualStrings("work", moved.provider.value);
     const label = try infoConfiguration("/store", "k7m2qx", &.{ .label = "lane \"four\"" }, &tools_buffer);
     try std.testing.expect(label.label.present);
     try std.testing.expectEqualStrings("lane \"four\"", label.label.value.?);

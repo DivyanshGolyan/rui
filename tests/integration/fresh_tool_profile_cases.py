@@ -92,15 +92,14 @@ def fresh_callers(world, engine):
                     screen.keys(b"\x1b[H\r")
                 screen.wait(lambda frame: "What shall we work on?" in frame and screen.capture.draft("", 0),
                             "fresh chat composer")
-                session, = references(w) - known
-                profile(w, session, allowed, loaded)
-                report = w.inspect(session)
-                assert report["recent_messages"] == [] and report["selected_message"] is None, report
-                assert requests_for(w, session) == []
+                assert references(w) == known, "opening the composer created a Session"
                 screen.keys(name)
                 screen.wait(lambda frame: screen.capture.draft(name, len(name)), "first task draft")
+                assert references(w) == known, "editing the draft created a Session"
                 screen.keys(b"\r")
                 screen.contains(name + " answered")
+                session, = references(w) - known
+                profile(w, session, allowed, loaded)
                 first_request(w, session, loaded)
     print(f"tool profiles ({engine}): fresh CLI configure/start and narrow/wide TUI creation save allowed/loaded sets and offer only loaded tools", flush=True)
 

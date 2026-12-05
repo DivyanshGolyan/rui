@@ -1,3 +1,4 @@
+import { searchSessions, type SessionSearchRequest, type SessionSearchPage } from "./session-search.ts";
 import { randomUUID } from "node:crypto";
 
 import type { Follows } from "./follow.ts";
@@ -505,6 +506,11 @@ export class Sessions {
 			await this.#link.exchange("/v1/configure", (store) => configureBody(store, options.idempotencyKey, "", spec)),
 		);
 		return new Session(this.#link, accepted(reply.answer).session);
+	}
+
+	/** Find one page of public Activity across this Store's Sessions. */
+	search(request: SessionSearchRequest, options?: { signal?: AbortSignal }): Promise<SessionSearchPage> {
+		return searchSessions(this.#link, request, options?.signal);
 	}
 
 	/** Configured Sessions, newest first; archived Sessions are hidden by default. */

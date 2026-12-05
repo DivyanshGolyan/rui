@@ -21,9 +21,9 @@ pub const Layer = union(enum) {
     }
 };
 
-pub const Target = enum { list, settings_row, input, back, model, effort, info, latest, details, needs, stop };
+pub const Target = enum { list, settings_row, input, back, connection, model, effort, info, latest, details, needs, stop };
 pub const Field = enum { input, model, effort };
-pub const FooterField = enum { model, effort };
+pub const FooterField = enum { connection, model, effort };
 pub const FooterFocus = Field;
 pub const FooterInput = union(enum) { enter, escape, text, click: ?FooterField, other };
 pub const FooterDecision = struct {
@@ -416,7 +416,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
 
     if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
         const target = facts.mouse_target.?;
-        const focus = focusFor(if (target == .model or target == .effort) .input else target, .{ .redraw = true });
+        const focus = focusFor(if (target == .connection or target == .model or target == .effort) .input else target, .{ .redraw = true });
         state.area = focus.area;
         return focus.effects;
     }

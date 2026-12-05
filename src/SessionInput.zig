@@ -73,7 +73,7 @@ images: [2]?Image = @splat(null),
 command_buffer: [capacity]u8 = undefined,
 command_length: ?usize = null,
 active: u1 = 0,
-submitted: ?struct { bank: u1, literal: bool, length: usize } = null,
+submitted: ?struct { bank: u1, literal: bool, length: usize, cursor: usize } = null,
 serial: u64 = 0,
 recall: Recall = .{},
 revision: u64 = 0,
@@ -241,7 +241,7 @@ pub fn submitText(self: *Self, text: []const u8) Ticket {
 
 fn seal(self: *Self, literal: bool, length: usize) Ticket {
     self.serial += 1;
-    self.submitted = .{ .bank = self.active, .literal = literal, .length = length };
+    self.submitted = .{ .bank = self.active, .literal = literal, .length = length, .cursor = if (literal) length else self.composition().cursor };
     self.editors[self.active] = self.empty(self.active);
     self.active ^= 1;
     self.clear();
@@ -355,6 +355,16 @@ pub fn release(self: *Self, ticket: Ticket) !void {
     if (self.images[submitted.bank]) |attachment| attachment.deinit();
     self.images[submitted.bank] = null;
     self.submitted = null;
+}
+
+/// Reclaim a submitted draft when its composer has held editing during admission.
+pub fn restoreSubmitted(self: *Self, ticket: Ticket) !void {
+    const submitted = try self.checked(ticket);
+    std.debug.assert(self.draftEmpty());
+    self.active = submitted.bank;
+    self.editors[self.active].restore(self.banks[self.active][0..submitted.length], submitted.cursor, null);
+    self.submitted = null;
+    self.changed();
 }
 
 fn checked(self: *const Self, ticket: Ticket) !@TypeOf(self.submitted.?) {

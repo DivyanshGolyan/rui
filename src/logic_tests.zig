@@ -26,6 +26,7 @@ const cores = .{
     .{ "caller_error.zig", @import("caller_error.zig") },
     .{ "caller_exit.zig", @import("caller_exit.zig") },
     .{ "change_ring.zig", @import("change_ring.zig") },
+    .{ "chat_choice.zig", @import("chat_choice.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },
     .{ "chatgpt_plan_wire.zig", @import("chatgpt_plan_wire.zig") },
