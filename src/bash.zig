@@ -1085,6 +1085,55 @@ fn runningWithDeadline(started: std.Io.Clock.Timestamp, timeout_ms: u64) Executi
     };
 }
 
+test "only a running command with no fault, its deadline ahead and every pipe reading or closed waits quietly" {
+    const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
+    const ahead = deadline.after(started, 50);
+    const reached = deadline.after(started, 100);
+    const Phase = enum { running, grace, reaping, checking_group, gone };
+    const Pipes = enum { reading, stdout_closed, closed, stdout_tail };
+    const Fault = enum { none, service, lifecycle };
+    for (std.enums.values(Phase)) |phase| for (std.enums.values(Pipes)) |pipes| for (std.enums.values(Fault)) |fault| for ([_]bool{ false, true }) |due| {
+        var lifecycle: BashLifecycle = switch (phase) {
+            .running, .grace => .start(started, 100),
+            .reaping => reapingLifecycle(started, .stopped),
+            .checking_group => checkingGroupLifecycle(started),
+            .gone => goneLifecycle(started),
+        };
+        if (phase == .grace) _ = lifecycle.apply(.{ .stop = .{ .reason = .stopped, .at = started } });
+        switch (pipes) {
+            .reading => {},
+            .stdout_closed => _ = lifecycle.apply(.{ .pipe = .{ .stream = .stdout, .read = .end, .at = started } }),
+            .closed => closePipes(&lifecycle, started),
+            .stdout_tail => _ = lifecycle.apply(.{ .begin_tail = .{ .stream = .stdout, .queued = 1 } }),
+        }
+        var execution: Execution = .{
+            .lifecycle = lifecycle,
+            .leader = 1,
+            .pgid = 1,
+            .pipes = .initFill(null),
+            .stdout_capture = undefined,
+            .stderr_capture = undefined,
+            .started = started,
+            .timeout_ms = 100,
+            .faults = switch (fault) {
+                .none => .{},
+                .service => .{ .service = true },
+                .lifecycle => .{ .lifecycle = .signal },
+            },
+        };
+        for (std.enums.values(BashLifecycle.Stream), [_]std.posix.fd_t{ 7, 8 }) |stream, fd| {
+            if (execution.lifecycle.view().pipes.get(stream) != .closed) execution.pipes.set(stream, .{ .handle = fd, .flags = .{ .nonblocking = false } });
+        }
+        const quiet = phase == .running and fault == .none and !due and pipes != .stdout_tail;
+        const result = execution.quietPipes(if (due) reached else ahead);
+        try std.testing.expectEqual(quiet, result != null);
+        if (result) |descriptors| {
+            try std.testing.expectEqual(@as(?std.posix.fd_t, if (pipes == .reading) 7 else null), descriptors[0]);
+            try std.testing.expectEqual(@as(?std.posix.fd_t, if (pipes == .closed) null else 8), descriptors[1]);
+        }
+    };
+}
+
 test "the group probe sees a lone exited leader and any member it left behind" {
     const Probe = struct {
         extern "c" fn pause() c_int;
