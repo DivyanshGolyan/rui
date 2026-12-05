@@ -118,7 +118,43 @@ pub const Reads = struct {
         return typed.len <= max_prefix_bytes and !self.failedFor(typed) and self.covering(typed) == null;
     }
 
-    pub fn ask(self: *Reads, typed: []const u8) ?Ask {
+    /// The next read to start for the caret's word, if any: one at a time, never while an update or a
+    /// lost Host holds the chat, and never for a name the held page answers or a read already failed.
+    pub fn next(self: *Reads, typed: ?[]const u8, held: bool) ?Ask {
+        if (held) return null;
+        return self.ask(typed orelse return null);
+    }
+
+    pub const Ended = union(enum) {
+        answered: skill_suggestions.Page,
+        /// `transport` says the Host's line failed under the read; `host_linked` says a Host link can be told.
+        failed: struct { cancelled: bool = false, transport: bool = false, host_linked: bool = false },
+    };
+
+    pub const Settled = union(enum) {
+        none,
+        /// A page no longer held; the shell frees it.
+        free: skill_suggestions.Page,
+        /// The Host's line dropped: tell the link, and the same name may be asked again once it is back.
+        host_lost,
+    };
+
+    /// How read `read` ended, with the caret's word as it is now.
+    pub fn end(self: *Reads, read: u64, ended: Ended, typed: ?[]const u8) Settled {
+        switch (ended) {
+            .answered => |page| return if (self.answer(read, page, typed)) |unheld| .{ .free = unheld } else .none,
+            .failed => |failed| {
+                if (!failed.cancelled and failed.transport and failed.host_linked) {
+                    self.retry(read);
+                    return .host_lost;
+                }
+                self.fail(read);
+                return .none;
+            },
+        }
+    }
+
+    fn ask(self: *Reads, typed: []const u8) ?Ask {
         if (typed.len > max_prefix_bytes or self.pending != null) return null;
         if (self.failedFor(typed) or self.covering(typed) != null) return null;
         self.last += 1;
@@ -126,7 +162,7 @@ pub const Reads = struct {
         return .{ .read = self.last, .prefix = self.pending.?.prefix.slice() };
     }
 
-    pub fn answer(self: *Reads, read: u64, page: skill_suggestions.Page, typed: ?[]const u8) ?skill_suggestions.Page {
+    fn answer(self: *Reads, read: u64, page: skill_suggestions.Page, typed: ?[]const u8) ?skill_suggestions.Page {
         const pending = self.pending orelse return page;
         if (pending.read != read) return page;
         self.pending = null;
@@ -139,14 +175,14 @@ pub const Reads = struct {
         return replaced;
     }
 
-    pub fn fail(self: *Reads, read: u64) void {
+    fn fail(self: *Reads, read: u64) void {
         const pending = self.pending orelse return;
         if (pending.read != read) return;
         self.failed = pending.prefix;
         self.pending = null;
     }
 
-    pub fn retry(self: *Reads, read: u64) void {
+    fn retry(self: *Reads, read: u64) void {
         const pending = self.pending orelse return;
         if (pending.read == read) self.pending = null;
     }
@@ -909,4 +945,23 @@ test "a transport-interrupted skills read is retryable without discarding the he
         reads.fail(next.read);
         try std.testing.expect(reads.ask("re") == null);
     }
+}
+
+test "a skill read that ends retries only when the Host's line dropped under it, and no read starts while the chat is held" {
+    for ([_]bool{ false, true }) |cancelled| for ([_]bool{ false, true }) |transport| for ([_]bool{ false, true }) |host_linked| {
+        errdefer std.debug.print("cancelled={} transport={} linked={}\n", .{ cancelled, transport, host_linked });
+        var reads: Reads = .{};
+        const first = reads.next("re", false).?;
+        const lost = !cancelled and transport and host_linked;
+        try std.testing.expectEqual(if (lost) Reads.Settled.host_lost else Reads.Settled.none, reads.end(first.read, .{ .failed = .{ .cancelled = cancelled, .transport = transport, .host_linked = host_linked } }, "re"));
+        try std.testing.expectEqual(lost, reads.next("re", false) != null);
+        try std.testing.expect(reads.failed == null or !lost);
+    };
+    var reads: Reads = .{};
+    try std.testing.expectEqual(@as(?Ask, null), reads.next("re", true));
+    try std.testing.expectEqual(@as(?Ask, null), reads.next(null, false));
+    const asked = reads.next("re", false).?;
+    try std.testing.expectEqual(Reads.Settled.none, reads.end(asked.read, .{ .answered = .{} }, "re"));
+    const broader = reads.next("r", false).?;
+    try std.testing.expect(reads.end(broader.read, .{ .answered = .{} }, "r") == .free);
 }
