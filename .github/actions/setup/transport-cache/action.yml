@@ -8,6 +8,9 @@ outputs:
   key:
     description: Exact identity of the build tools and transport inputs
     value: ${{ steps.identity.outputs.key }}
+  artifact-name:
+    description: Exact immutable artifact name for this transport bundle
+    value: ${{ steps.identity.outputs.artifact-name }}
   cache-hit:
     description: An exact bundle was restored
     value: ${{ steps.restore.outputs.cache-hit }}
@@ -23,9 +26,8 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        key=$(python3 -B tests/ci/native_transport_bundle.py \
-            --compiler "$RUNNER_TEMP/rui-zig/zig" --tools "$RUNNER_TEMP/rui-native-tools.txt" key)
-        echo "key=rui-linux-transport-v1-$key" >> "$GITHUB_OUTPUT"
+        python3 -B tests/ci/native_transport_bundle.py \
+            --compiler "$RUNNER_TEMP/rui-zig/zig" --tools "$RUNNER_TEMP/rui-native-tools.txt" names >> "$GITHUB_OUTPUT"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: restore
       if: ${{ steps.identity.outputs.key != '' }}

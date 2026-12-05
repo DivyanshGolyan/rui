@@ -36,7 +36,7 @@ class TransportBundleTest(unittest.TestCase):
             transport.verify(relocated, self.binding)
 
     def archive(self, extra=None):
-        archive = self.root / 'artifact.zip'
+        archive = self.root / (transport.bundle_names(self.binding)['artifact-name'] + '.zip')
         with zipfile.ZipFile(archive, 'w') as zipped:
             for path in self.bundle.rglob('*'):
                 if path.is_file():
@@ -47,6 +47,10 @@ class TransportBundleTest(unittest.TestCase):
 
     def test_a_durable_artifact_materializes_the_same_verified_transport(self):
         archive, digest = self.archive()
+        keys = transport.bundle_names(self.binding)
+        self.assertEqual(archive.stem, 'ci-' + keys['key'])
+        workflow = (transport.ROOT / '.github/workflows/cache-maintenance.yml').read_text()
+        self.assertIn('name: ${{ steps.transport.outputs.artifact-name }}', workflow)
         restored = self.root / 'restored'
         transport.unpack(archive, digest, restored, self.binding)
         transport.verify(restored, self.binding)

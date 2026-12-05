@@ -43,6 +43,15 @@ def identity(compiler, tools):
                                           for name in ("build_transport.sh", "build_transport_common.sh")}}
 
 
+def key_digest(binding):
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+
+def bundle_names(binding):
+    key = f"rui-linux-transport-v1-{key_digest(binding)}"
+    return {"key": key, "artifact-name": f"ci-{key}"}
+
+
 def files(root):
     names = [Path("lib", name) for name in LIBRARIES]
     for package, required in HEADERS.items():
@@ -130,8 +139,7 @@ def published_by_linux_baseline(jobs, created):
 
 
 def restore_artifact(destination, binding):
-    key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
-    name = f"ci-linux-transport-v1-{key}"
+    name = bundle_names(binding)["artifact-name"]
     repository = os.environ["GITHUB_REPOSITORY"]
     repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
     root = f"repos/{repository}/actions"
@@ -168,6 +176,7 @@ def main():
     parser.add_argument("--tools", type=Path, required=True)
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("key")
+    subcommands.add_parser("names")
     producer = subcommands.add_parser("pack")
     producer.add_argument("source", type=Path)
     producer.add_argument("bundle", type=Path)
@@ -179,7 +188,10 @@ def main():
     try:
         binding = identity(arguments.compiler, arguments.tools)
         if arguments.command == "key":
-            print(hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest())
+            print(key_digest(binding))
+        elif arguments.command == "names":
+            for field, name in bundle_names(binding).items():
+                print(f"{field}={name}")
         elif arguments.command == "pack":
             pack(arguments.source, arguments.bundle, binding)
         elif arguments.command == "verify":
