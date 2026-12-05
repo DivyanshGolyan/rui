@@ -283,6 +283,7 @@ fn writeStored(capture: anytype, value: session_report.Stored, text: anytype) !v
     switch (value) {
         .text => |content| try writeText(capture, content, text),
         .parts => |parts| try appendShape(capture, .{H{ .json = Reference }}, .{Reference{ .value = .{ .parts = parts } }}),
+        .unavailable => try appendShape(capture, protocol.AvailableContentJson.unavailable_shape, .{}),
     }
 }
 
@@ -327,7 +328,7 @@ fn writeConversation(capture: anytype, entry: *const session_report.Conversation
         entry.source_catalog_position,
         entry.source_skill_position,
         entry.source_operation,
-        Reference{ .value = entry.content },
+        protocol.AvailableContentJson{ .value = entry.content },
     });
 }
 
@@ -594,7 +595,7 @@ pub const FullJson = struct {
     };
     pub const Stored = struct {
         pub const openapi_name = "domainreport_full_shapeFullStored";
-        pub const openapi_shapes = .{ Inline.json_shape, protocol.ContentValueJson.parts_shape };
+        pub const openapi_shapes = .{ Inline.json_shape, protocol.ContentValueJson.parts_shape, protocol.AvailableContentJson.unavailable_shape };
     };
     pub const Revision = struct {
         pub const openapi_name = "domainreport_full_shapeFullRevision";
@@ -645,7 +646,7 @@ pub const FullJson = struct {
     };
     pub const Conversation = struct {
         pub const openapi_name = "domainreport_full_shapeFullConversation";
-        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"position\":\"", H.decimal, "\",\"kind\":\"", H{ .tag = session_report.EntryKind }, "\",\"turn\":", H.optional_id, ",\"source_admission\":", H.optional_id, ",\"source_revision\":", H.optional_id, ",\"source_catalog_position\":", H.optional_id, ",\"source_skill_position\":", H.optional_id, ",\"source_operation\":", H.optional_id, ",\"content\":", H{ .json = Reference }, "}" };
+        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"position\":\"", H.decimal, "\",\"kind\":\"", H{ .tag = session_report.EntryKind }, "\",\"turn\":", H.optional_id, ",\"source_admission\":", H.optional_id, ",\"source_revision\":", H.optional_id, ",\"source_catalog_position\":", H.optional_id, ",\"source_skill_position\":", H.optional_id, ",\"source_operation\":", H.optional_id, ",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
     };
     pub const Turn = struct {
         pub const openapi_name = "domainreport_full_shapeFullTurn";

@@ -4267,7 +4267,7 @@ test "feed reads wait for a measured viewport before the optional title" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    self.line = .{ .read = .{ .revision = 1, .end = 1 }, .first = .{ .position = 1, .content = .{ .text = .{ .length = 1, .digest = @splat(1) } } } };
+    self.line = .{ .read = .{ .revision = 1, .end = 1 }, .first = .{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(1) } } } } };
     try std.testing.expect(!self.feedState().geometry_ready);
     try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .allow_margin) == null);
     _ = try held.draw();
@@ -4286,7 +4286,7 @@ test "deferred hint settles only for the first message still shown" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    const first: reads.Line.First = .{ .position = 3, .content = .{ .text = .{ .length = 1, .digest = @splat(1) } } };
+    const first: reads.Line.First = .{ .position = 3, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(1) } } } };
     for ([_]enum { same, absence, cancelled, position, content, missing, label, replaced }{ .same, .absence, .cancelled, .position, .content, .missing, .label, .replaced }) |case| {
         self.line = .{ .read = .{ .revision = 1, .end = 3 }, .first = first };
         self.hint = .unread;
@@ -4298,7 +4298,7 @@ test "deferred hint settles only for the first message still shown" {
             .same, .cancelled => {},
             .absence => self.job.result.hint = .absent,
             .position => self.line.first.?.position += 1,
-            .content => self.line.first.?.content.text.digest[0] += 1,
+            .content => self.line.first.?.content.value.text.digest[0] += 1,
             .missing => self.line.first = null,
             .label => self.line.label = .{},
             .replaced => self.hint = .absent,
@@ -13008,7 +13008,7 @@ test "new and clear navigate without sending or changing the old chat and reject
         var drafts: session_drafts.Drafts = .{};
         const held = try HeldFrontend.createWithDrafts("k7m2qx", &drafts);
         defer held.destroy();
-        held.self.line = .{ .read = .{ .revision = 7, .end = 10 }, .effort = .high, .first = .{ .position = 1, .content = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } } };
+        held.self.line = .{ .read = .{ .revision = 7, .end = 10 }, .effort = .high, .first = .{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } } } };
         try held.self.line.model.set("gpt-5.5");
         try seedFeed(held.screen, "OLD ANSWER\n");
         const work = held.self.live.work;
@@ -13284,7 +13284,7 @@ test "SUI-44 empty chat welcome is centred until the first message" {
         held.self.submission.intent = .{ .message = ticket };
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), subtitle) == null);
         held.self.submission.intent = null;
-        held.self.line.first = .{ .position = 1, .content = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } };
+        held.self.line.first = .{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } } };
         held.self.line.folder = null;
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), subtitle) == null);
     };

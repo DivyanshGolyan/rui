@@ -1270,7 +1270,7 @@ export interface components {
             admission: components["schemas"]["Decimal"];
             admitted_at: components["schemas"]["Decimal"];
             sender: components["schemas"]["Peer"] | null;
-            content: components["schemas"]["ContentValue"];
+            content: components["schemas"]["AvailableContent"];
         };
         HostInfoReply: {
             /** @constant */
@@ -3897,7 +3897,7 @@ export interface components {
             source_catalog_position: components["schemas"]["Decimal"] | null;
             source_skill_position: components["schemas"]["Decimal"] | null;
             source_operation: components["schemas"]["Decimal"] | null;
-            content: components["schemas"]["ContentValue"];
+            content: components["schemas"]["AvailableContent"];
         };
         domainreport_full_shapeFullDecision: {
             command_key: string;
@@ -4026,6 +4026,9 @@ export interface components {
             bytes: components["schemas"]["Decimal"];
             sha256: string;
             owner: components["schemas"]["PartOwner"];
+        } | {
+            /** @constant */
+            type: "unavailable";
         };
         domainreport_full_shapeFullTurn: {
             turn: components["schemas"]["Decimal"];

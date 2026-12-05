@@ -435,11 +435,11 @@ test "the overview core reads session list pages as the client decodes them" {
     try page.rows[0].workspace.set("/home/d/code/rui");
     page.rows[0].label = .{};
     try page.rows[0].label.?.set("Review PR 412");
-    page.rows[0].first_message = .{ .position = 1, .admission = 4, .admitted_at = 1_792_925_001, .sender = null, .content = .{ .text = .{ .length = 5, .digest = @splat(0xaa) } } };
+    page.rows[0].first_message = .{ .position = 1, .admission = 4, .admitted_at = 1_792_925_001, .sender = null, .content = .{ .value = .{ .text = .{ .length = 5, .digest = @splat(0xaa) } } } };
     page.rows[1] = .{ .read_version = page.since, .work = .{ .state = .{ .stopped = .{ .since = 1_792_925_400, .cause = .stop } } } };
     try page.rows[1].reference.set("r4t9vw");
     try page.rows[1].workspace.set("/srv/work");
-    page.rows[1].first_message = .{ .position = 1, .admission = 9, .admitted_at = 1_792_925_002, .sender = .{ .session = .{} }, .content = .{ .text = .{ .length = 3, .digest = @splat(0xbb) } } };
+    page.rows[1].first_message = .{ .position = 1, .admission = 9, .admitted_at = 1_792_925_002, .sender = .{ .session = .{} }, .content = .unavailable };
     try page.rows[1].first_message.?.sender.?.session.set("k7m2qx");
 
     var traversal = protocol_reply.SessionTraversal.init(.{ .instance = @splat(7), .generation = 40 });
@@ -459,6 +459,7 @@ test "the overview core reads session list pages as the client decodes them" {
     const delegated = read.rows[1];
     try std.testing.expectEqual(@as(?[]const u8, null), delegated.label);
     try std.testing.expectEqualStrings("k7m2qx", &delegated.first.?.sender.?);
+    try std.testing.expectEqual(@as(?@import("content_value.zig").Value, null), delegated.first.?.content);
     try std.testing.expectEqual(@as(?u64, null), delegated.from_person_at);
 
     var state: overview_view.State = undefined;
