@@ -19,7 +19,7 @@ pub const Input = union(enum) {
 };
 
 /// `reset` is a new request or a withdrawal: the row returns to the selector whatever it held.
-pub const RowKey = enum { printable, paste, escape, enter, arrows, screen, other, reset };
+pub const RowKey = enum { printable, paste, paste_finish, escape, enter, arrows, screen, other, reset };
 pub const Route = enum { selector, draft, screen, blocked };
 pub const RowStep = struct { row: policy.Row, route: Route };
 
@@ -31,7 +31,9 @@ pub fn rowStep(row: policy.Row, key: RowKey) RowStep {
         else => .{ .row = .draft, .route = .draft },
     };
     return switch (key) {
-        .printable, .paste => .{ .row = .draft, .route = .draft },
+        .printable, .paste_finish => .{ .row = .draft, .route = .draft },
+        // Keep the selector focused until the terminal delivers the closing paste marker.
+        .paste => .{ .row = .selector, .route = .draft },
         .escape, .screen => .{ .row = .selector, .route = .screen },
         .enter, .arrows, .other => .{ .row = .selector, .route = .selector },
         .reset => unreachable,
@@ -157,7 +159,8 @@ test "SUI-202 the consent row moves by one table over every key, kept draft and 
     const Case = struct { key: RowKey, choice: RowStep, draft: RowStep };
     const cases = [_]Case{
         .{ .key = .printable, .choice = .{ .row = .draft, .route = .draft }, .draft = .{ .row = .draft, .route = .draft } },
-        .{ .key = .paste, .choice = .{ .row = .draft, .route = .draft }, .draft = .{ .row = .draft, .route = .draft } },
+        .{ .key = .paste, .choice = .{ .row = .selector, .route = .draft }, .draft = .{ .row = .draft, .route = .draft } },
+        .{ .key = .paste_finish, .choice = .{ .row = .draft, .route = .draft }, .draft = .{ .row = .draft, .route = .draft } },
         .{ .key = .escape, .choice = .{ .row = .selector, .route = .screen }, .draft = .{ .row = .selector, .route = .blocked } },
         .{ .key = .enter, .choice = .{ .row = .selector, .route = .selector }, .draft = .{ .row = .draft, .route = .blocked } },
         .{ .key = .arrows, .choice = .{ .row = .selector, .route = .selector }, .draft = .{ .row = .draft, .route = .draft } },
