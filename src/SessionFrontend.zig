@@ -446,7 +446,7 @@ fn focusChanged(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     _ = self.cancelSelections(.selection);
     self.footer.pending = null;
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
 }
 
 fn modalFocus(raw: *anyopaque) bool {
@@ -782,7 +782,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
         }
         fn copied(raw: *anyopaque) bool {
             const frontend = owner(raw);
-            return frontend.notice.shown.showsPanelCopy(frontend.nowMs());
+            return frontend.notice.showsPanelCopy(frontend.nowMs());
         }
         fn caps(raw: *anyopaque) Caps {
             return owner(raw).viewCaps();
@@ -830,7 +830,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
         fn run(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             const self: *Self = @ptrCast(@alignCast(raw));
             if (self.presence != .here) return;
-            self.notice.shown.dismiss();
+            self.notice.dismiss();
             switch (click) {
                 .action => |action| try self.perform(action),
                 .status => try self.openInfo(ctx),
@@ -957,7 +957,7 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
 
 fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.notice.shown.show(Say.quiet(text), self.nowMs());
+    self.notice.show(Say.quiet(text), self.nowMs());
     ctx.redraw = true;
 }
 
@@ -1042,7 +1042,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
     const tool = self.app_content.toolAt(at);
     const message = self.app_content.messageAt(at);
     if (tool == null and message == null) return;
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
     if (self.upgradeHeld()) {
         self.notice.post(session_upgrade.refusal(self.upgradePhase()));
     } else {
@@ -1056,7 +1056,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
 fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
     if (self.upgradeHeld()) {
         self.notice.post(session_upgrade.refusal(self.upgradePhase()));
     } else {
@@ -1078,7 +1078,7 @@ fn appGroup(raw: *anyopaque, ctx: *vxfw.EventContext, operation: u64) !void {
 fn appRetry(raw: *anyopaque, ctx: *vxfw.EventContext, offer: u64) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
     try self.retrySession(offer);
     ctx.redraw = true;
     try self.afterInput(ctx);
@@ -1151,7 +1151,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             return;
         }
     }
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
     const input: session_keys.Input = .{
         .key = sessionKey(event),
         .pasted = delivery.pasted,
@@ -1291,7 +1291,7 @@ fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
 
 fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
     self.notice.withdraw();
     _ = self.app_content.cancelQuote();
     switch (result.outcome) {
@@ -1371,7 +1371,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
                 ctx.redraw = true;
                 if (try self.expand()) |peer| try self.follow(ctx, &peer);
             }
-            if (self.notice.shown.expire(self.nowMs())) ctx.redraw = true;
+            if (self.notice.expire(self.nowMs())) ctx.redraw = true;
             try self.advanceViews(ctx, @intCast(@max(std.Io.Clock.awake.now(ctx.io).toMilliseconds(), 0)));
         },
         .key_press, .paste_start, .paste_end => return appKey(raw, ctx, event, .{ .under = .main, .pasted = false }),
@@ -1570,7 +1570,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .details = original_presentation.details,
         .repair_details = original_presentation.repair_details,
         .facts = .{ .current = self.footerFacts(), .archive = self.line.archive_state },
-        .notice = self.notice.shown.current(now_ms) orelse queued_note orelse said.notice,
+        .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice,
         .info_footer = if (self.info_open) self.app_info.footerWidget() else null,
 
         .overlay = if (self.info_open)
@@ -1728,7 +1728,7 @@ test "App Session approval keeps typed abc through Esc and Allow once with its c
         try held.keys("\r");
         try std.testing.expect(self.submission.intent == null);
         try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
-        try say_text.expect("Not sent: this Action needs a decision", self.notice.shown.current(self.nowMs()).?);
+        try say_text.expect("Not sent: this Action needs a decision", self.notice.current(self.nowMs()).?);
         try held.keys("\x1b");
         try std.testing.expectEqual(ConsentPolicy.Row.selector, self.app_consent.row);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Allow once") != null);
@@ -2009,7 +2009,7 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     }.on;
     _ = self.input.append("keep me");
     try click(&ctx, content, @intCast(self.app_content.drawn.pad), 25);
-    try say_text.expect("Esc returns to the overview once the draft is empty.", self.notice.posted.?);
+    try say_text.expect("Esc returns to the overview once the draft is empty.", self.notice.pending().?);
     try std.testing.expectEqual(@as(?[session_id.bytes]u8, null), Hooks.opened);
     try std.testing.expectEqual(departure.Presence.here, self.presence);
     try std.testing.expectEqualStrings("keep me", self.input.composition().bytes);
@@ -2235,7 +2235,7 @@ test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at 
             try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
             try std.testing.expectEqualStrings(if (captioned) "ab" else "", input.composition().bytes);
             try std.testing.expectEqual(attached, input.image() != null);
-            try std.testing.expect(held.self.notice.posted == null);
+            try std.testing.expect(held.self.notice.pending() == null);
         };
     }
 }
@@ -2384,7 +2384,7 @@ fn newChat(self: *Self) !void {
 }
 
 fn unknownCommand(self: *Self, text: []const u8) void {
-    self.notice.post(slash_commands_shared.unknown(self.notice.text[0..slash_commands_shared.unknown_bytes], text));
+    self.notice.post(slash_commands_shared.unknown(self.notice.scratch(slash_commands_shared.unknown_bytes), text));
 }
 
 test "frontend answers local and unknown commands in place and keeps Host commands for inspection" {
@@ -2425,10 +2425,10 @@ test "frontend answers local and unknown commands in place and keeps Host comman
         self.notice.withdraw();
         try self.slashCommand(case[0]);
         if (case[1].len != 0) {
-            try say_text.expect(case[1], self.notice.posted.?);
+            try say_text.expect(case[1], self.notice.pending().?);
             try std.testing.expect(self.input.queuedCommand() == null);
         } else {
-            try std.testing.expect(self.notice.posted == null);
+            try std.testing.expect(self.notice.pending() == null);
             try std.testing.expectEqualStrings(case[0], self.input.takeCommand().?);
         }
     }
@@ -2914,9 +2914,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 return .{ .phase = .retry, .changed = true };
             };
         },
-        .blocked => if (self.notice.posted == null) {
-            self.notice.post(session_upgrade.refusal(self.upgradePhase()));
-        },
+        .blocked => self.notice.offer(session_upgrade.refusal(self.upgradePhase())),
         .reobserving => {
             if (self.reader.thread != null and self.reader.completed()) {
                 changed = true;
@@ -3068,7 +3066,7 @@ fn settleAccepted(self: *Self, key: [36]u8, verdict: Submission.Verdict) void {
     switch (verdict) {
         .taken => self.notice.post(Say.quiet("Message sent earlier in the conversation")),
         .queued => self.notice.post(Say.quiet("Message accepted and still queued")),
-        .stopped => self.notice.shown.show(Say.attention("Stopped before it ran · send it again to run it"), self.nowMs()),
+        .stopped => self.notice.show(Say.attention("Stopped before it ran · send it again to run it"), self.nowMs()),
         .unverified => self.notice.post(Say.quiet("Message accepted; could not confirm it yet · Enter asks again")),
         .elsewhere => self.notice.post(Say.quiet("Message accepted on another Store; reopen that Store to settle it")),
     }
@@ -3934,7 +3932,7 @@ fn showStaged(self: *Self) !?Attached {
             };
         }
         if (row.excluded_key) |key| {
-            if (self.submission.observe(.{ .excluded = key }).stopped) self.notice.shown.show(Say.attention("Stopped before it ran · send it again to run it"), self.nowMs());
+            if (self.submission.observe(.{ .excluded = key }).stopped) self.notice.show(Say.attention("Stopped before it ran · send it again to run it"), self.nowMs());
         }
         if (entry.message_key) |key| {
             if (entry.text.bytes.len != 0) {
@@ -3996,7 +3994,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
         } else |_| {}
         const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (trim.drop_front == 0 and trim.drop_back == 0) {
-            self.notice.shown.show(Say.attention("Tool output does not fit this view; scroll and try again."), self.nowMs());
+            self.notice.show(Say.attention("Tool output does not fit this view; scroll and try again."), self.nowMs());
             break;
         }
         window.trim(trim.drop_front, trim.drop_back);
@@ -4206,7 +4204,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
         try std.testing.expectEqual(cause, settled.failure(.final_exit, cause).?);
     try self.presentReadDiagnostic();
     try std.testing.expect(self.reading.pending_diagnostic == null);
-    try say_text.expect("! Message unavailable. HTTP 503; type: busy; code: host_busy\\x1b\\n", self.notice.posted.?);
+    try say_text.expect("! Message unavailable. HTTP 503; type: busy; code: host_busy\\x1b\\n", self.notice.pending().?);
 }
 
 fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
@@ -4403,7 +4401,7 @@ fn showInspection(self: *Self) !void {
         }
         var bytes: [slash_commands_shared.short_result_bytes + 1]u8 = undefined;
         const read = try self.files.inspection.readPositionalAll(self.init.io, bytes[0..@intCast(@min(size, bytes.len))], 0);
-        if (slash_commands_shared.resultNotice(self.notice.text[0..slash_commands_shared.short_result_bytes], bytes[0..read])) |said| {
+        if (slash_commands_shared.resultNotice(self.notice.scratch(slash_commands_shared.short_result_bytes), bytes[0..read])) |said| {
             self.notice.post(said);
             return;
         }
@@ -4427,7 +4425,7 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
         .clipboard => |range| {
             try self.app_hooks.copy(self.app_hooks.context, self.files.scratch, range.start, range.length);
             self.notice.withdraw();
-            self.notice.shown.showCopy(self.nowMs(), answers);
+            self.notice.showCopy(self.nowMs(), answers);
             return;
         },
         .saved => saved: {
@@ -5489,7 +5487,7 @@ test "unbound chat input posts no notice and redraws" {
             const held = try HeldFrontend.create();
             defer held.destroy();
             try held.keys(draft);
-            if (notice_present) held.self.notice.shown.show(Say.quiet("existing"), held.self.nowMs());
+            if (notice_present) held.self.notice.show(Say.quiet("existing"), held.self.nowMs());
             var parser: vaxis.Parser = .{};
             const parsed = try parser.parse("\x1bx", null);
             var ctx = held.context();
@@ -5497,7 +5495,7 @@ test "unbound chat input posts no notice and redraws" {
             try held.deliver(&ctx, .{ .key_press = parsed.event.?.key_press });
             try std.testing.expect(ctx.redraw);
             try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
-            try std.testing.expect(held.self.notice.shown.current(held.self.nowMs()) == null);
+            try std.testing.expect(held.self.notice.current(held.self.nowMs()) == null);
         }
     }
 }
@@ -5599,7 +5597,7 @@ test "App Session draft handoff preserves valid overflow-rejected and malformed-
                 try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
                 try a.keys("\r");
                 try std.testing.expectEqual(@as(u64, if (case.rejected == null) 1 else 0), a.self.admission.sent);
-                if (case.rejected) |why| try say_text.expect(refusedNotice(why), a.self.notice.shown.current(a.self.nowMs()).?);
+                if (case.rejected) |why| try say_text.expect(refusedNotice(why), a.self.notice.current(a.self.nowMs()).?);
                 try std.testing.expectEqualStrings("", a.self.input.composition().bytes);
             }
             {
@@ -5748,7 +5746,7 @@ test "each source admits a slash command while another is active as it always di
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     for ([_][]const u8{ "/discard", "/archive", "/requests" }) |text| {
         self.notice.withdraw();
-        self.notice.shown.dismiss();
+        self.notice.dismiss();
         try sendKeys(self, text);
         try sendKeys(self, "\r");
         try std.testing.expectEqualStrings(text, self.input.composition().bytes);
@@ -5777,7 +5775,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
         self.submission.state = case[0];
         self.submission.publication = case[1];
         self.notice.withdraw();
-        self.notice.shown.dismiss();
+        self.notice.dismiss();
         self.presence = .here;
         try sendKeys(self, "\x07");
         if (case[2]) |why| {
@@ -6938,8 +6936,8 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
     try sendKeys(self, "not yet\r");
     try std.testing.expect(self.submission.view() == null);
     try std.testing.expectEqualStrings("not yet", self.input.composition().bytes);
-    try say_text.expect(session_upgrade.refusal(.reobserving), self.notice.shown.current(self.nowMs()).?);
-    self.notice.shown.dismiss();
+    try say_text.expect(session_upgrade.refusal(.reobserving), self.notice.current(self.nowMs()).?);
+    self.notice.dismiss();
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), session_upgrade.rereading) != null);
     armActivityRead(held);
     try startReader(held, RowWorkers.ok);
@@ -7243,7 +7241,7 @@ test "conversation slash archive archives a busy Session at once and consumes on
         held.self.live.work.actions.stop = true;
         const original = held.self.input.submitText("retained original");
         for (0..2) |attempt| {
-            errdefer std.debug.print("slash archive completion={} attempt={d} draft={s} notice={s}\n", .{ completion, attempt, held.self.input.composition().bytes, if (held.self.notice.posted) |said| said.words else "" });
+            errdefer std.debug.print("slash archive completion={} attempt={d} draft={s} notice={s}\n", .{ completion, attempt, held.self.input.composition().bytes, if (held.self.notice.pending()) |said| said.words else "" });
             try sendKeys(&held.self, if (completion) "/arch" else "/archive");
             if (completion) try held.settle();
             try sendKeys(&held.self, "\r");
@@ -7418,7 +7416,7 @@ test "upgrade holds classify every lender intent before forwarding and allow loc
         try held.self.converse(input);
         try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
         try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-        try say_text.expect(session_upgrade.refusal(held.self.upgradePhase()), held.self.notice.posted.?);
+        try say_text.expect(session_upgrade.refusal(held.self.upgradePhase()), held.self.notice.pending().?);
         try held.self.converse(.other);
         try std.testing.expectEqual(@as(usize, 0), overview.archives);
         try std.testing.expectEqual(@as(usize, 0), overview.stops);
@@ -7758,9 +7756,9 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         try std.testing.expectEqual(@as(u64, 19), self.live.scan.cursor.?.position);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         if (transport) {
-            try std.testing.expect(self.notice.posted == null);
+            try std.testing.expect(self.notice.pending() == null);
         } else {
-            try say_text.expect("! Copy unavailable.", self.notice.posted.?);
+            try say_text.expect("! Copy unavailable.", self.notice.pending().?);
             try self.afterInput(&fixture.ctx);
             const rows = try fixture.rows();
             for (rows) |line| {
@@ -8398,13 +8396,13 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
             .stopped => "! Stopped before it ran · send it again to run it",
         };
         if (verdict == .stopped) {
-            try say_text.expect(said, self.notice.shown.current(self.nowMs()).?);
-            self.notice.shown.dismiss();
-        } else try say_text.expect(said, self.notice.posted.?);
+            try say_text.expect(said, self.notice.current(self.nowMs()).?);
+            self.notice.dismiss();
+        } else try say_text.expect(said, self.notice.pending().?);
         try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
         self.notice.withdraw();
         self.settleAccepted(key, verdict);
-        try std.testing.expectEqual(released, self.notice.posted == null and self.notice.shown.current(self.nowMs()) == null);
+        try std.testing.expectEqual(released, self.notice.pending() == null and self.notice.current(self.nowMs()) == null);
         self.input.clear();
     }
 }
@@ -8478,7 +8476,7 @@ test "SessionFrontend Ctrl-X opening notice overrides progress until next key wi
         try std.testing.expect(self.submission.intent == null and self.submission.task.thread == null);
         const retained = try fixture.rowsAtWidth(width);
         try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&retained, "Session is opening. ─╯"));
-        try say_text.expect("Session is opening.", self.notice.shown.current(self.nowMs()).?);
+        try say_text.expect("Session is opening.", self.notice.current(self.nowMs()).?);
         try fixture.press(.{ .codepoint = 'a', .text = "a" });
         const resumed = try fixture.rowsAtWidth(width);
         try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&resumed, "Opening… ─╯"));
@@ -8491,7 +8489,7 @@ test "SessionFrontend Ctrl-X opening notice overrides progress until next key wi
         try std.testing.expect(!std.mem.endsWith(u8, std.mem.trimEnd(u8, idle[0 .. idle.len - "│".len], " "), "a"));
         try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, typing[0 .. typing.len - "│".len], " "), "a"));
         try std.testing.expectEqualStrings("a", self.input.composition().bytes);
-        try std.testing.expect(self.notice.shown.current(self.nowMs()) == null);
+        try std.testing.expect(self.notice.current(self.nowMs()) == null);
         try std.testing.expect(self.reading.opening.owed);
     }
 }
@@ -8516,7 +8514,7 @@ test "App Session's facts row ends with the archive badge while the Session is a
     try std.testing.expect(std.mem.indexOf(u8, archived, "/unarchive") == null);
     self.line.archive_state = .archiving;
     try std.testing.expect(std.mem.indexOf(u8, facts(&try fixture.rows()), "‹ Stopping and archiving") != null);
-    self.notice.shown.show(Say.quiet("Copied 3 lines"), ChromeFixture.now());
+    self.notice.show(Say.quiet("Copied 3 lines"), ChromeFixture.now());
     const shown = try fixture.rows();
     try std.testing.expect(std.mem.indexOf(u8, facts(&shown), "‹ Stopping and archiving") != null);
     try std.testing.expect(ChromeFixture.findEnding(&shown, "Copied 3 lines ─╯") != null);
@@ -8568,7 +8566,7 @@ test "App Session retains Permission Decision state past a key and five seconds"
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
     self.submission.state = .unconfirmed;
-    self.notice.shown.show(Say.quiet("Copied 3 lines"), ChromeFixture.now() - 6_000);
+    self.notice.show(Say.quiet("Copied 3 lines"), ChromeFixture.now() - 6_000);
     try fixture.press(.{ .codepoint = 'a', .text = "a" });
     const unconfirmed = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&unconfirmed, "! Decision not confirmed") != null);
@@ -8606,7 +8604,7 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     try code.set("message_too_long");
     try self.presentAdmission(.{ .rejected = .{ .kind = .message, .code = code } });
     try fixture.press(.{ .codepoint = 'a', .text = "a" });
-    self.notice.shown.show(Say.quiet("Copied 3 lines"), ChromeFixture.now() - 6_000);
+    self.notice.show(Say.quiet("Copied 3 lines"), ChromeFixture.now() - 6_000);
     const rejected = try fixture.rows();
     const note = ChromeFixture.find(&rejected, "! Input rejected: message_too_long");
     try std.testing.expect(note != null);
@@ -8896,13 +8894,13 @@ test "App Session notice goes after five seconds or at the next key" {
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.notice.shown.show(Say.quiet("Copied 12 lines"), ChromeFixture.now() - 4_000);
+    self.notice.show(Say.quiet("Copied 12 lines"), ChromeFixture.now() - 4_000);
     _ = try fixture.draw();
     try say_text.expect("Copied 12 lines", self.chrome.status.bar.notice.?);
-    self.notice.shown.show(Say.quiet("Copied 12 lines"), ChromeFixture.now() - 6_000);
+    self.notice.show(Say.quiet("Copied 12 lines"), ChromeFixture.now() - 6_000);
     _ = try fixture.draw();
     try std.testing.expect(self.chrome.status.bar.notice == null);
-    self.notice.shown.show(Say.quiet("Copied 12 lines"), ChromeFixture.now());
+    self.notice.show(Say.quiet("Copied 12 lines"), ChromeFixture.now());
     try fixture.press(.{ .codepoint = 'a', .text = "a" });
     _ = try fixture.draw();
     try std.testing.expect(self.chrome.status.bar.notice == null);
@@ -8948,7 +8946,7 @@ test "App Session copy notices are compact state phrases" {
     }) |case| {
         self.job.result.copied = case.result;
         try self.showCopy(.other);
-        try say_text.expect(case.words, self.notice.posted orelse self.notice.shown.current(self.nowMs()).?);
+        try say_text.expect(case.words, self.notice.pending() orelse self.notice.current(self.nowMs()).?);
     }
 }
 
@@ -8961,7 +8959,7 @@ test "App Session drag-copy notices follow the notice rule" {
     try handler.on_notice(handler.userdata, &fixture.ctx, "Copied 3 lines");
     _ = try fixture.draw();
     try say_text.expect("Copied 3 lines", self.chrome.status.bar.notice.?);
-    try std.testing.expect(self.notice.shown.expire(ChromeFixture.now() + 5_000));
+    try std.testing.expect(self.notice.expire(ChromeFixture.now() + 5_000));
     _ = try fixture.draw();
     try std.testing.expect(self.chrome.status.bar.notice == null);
 }
@@ -9079,7 +9077,7 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
         try std.testing.expectEqual(ReadPhase.fill, self.job.phase);
         try std.testing.expectEqualDeep(cycle, self.live.scan);
         try std.testing.expectEqualStrings(text, held.screen.feed.document.text());
-        try say_text.expect("! Messages unavailable; scroll to retry. HTTP 503; type: busy; code: feed_busy", self.notice.shown.current(self.nowMs()).?);
+        try say_text.expect("! Messages unavailable; scroll to retry. HTTP 503; type: busy; code: feed_busy", self.notice.current(self.nowMs()).?);
         try std.testing.expect(self.reading.fills.blocked != null);
         for (0..3) |_| {
             _ = try held.draw();
@@ -9675,12 +9673,12 @@ fn stoppedQueueHandoff() !void {
     try std.testing.expect(self.submission.messageHeld());
     try fixture.page(.scan, &.{.{ .key = 3, .text = "◌ not sent\nstopped original\n", .excluded_key = @splat('K') }}, true, true);
     try std.testing.expect(!self.submission.messageHeld());
-    try say_text.expect("! Stopped before it ran · send it again to run it", self.notice.shown.current(self.nowMs()).?);
+    try say_text.expect("! Stopped before it ran · send it again to run it", self.notice.current(self.nowMs()).?);
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "stopped original"));
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
     try fixture.page(.opening, &.{.{ .key = 3, .text = "◌ not sent\nstopped original\n", .excluded_key = @splat('K') }}, true, true);
-    try std.testing.expect(self.notice.shown.current(self.nowMs()) == null);
+    try std.testing.expect(self.notice.current(self.nowMs()) == null);
 }
 
 fn queuedAdmissionRecovery() !void {
@@ -11094,7 +11092,7 @@ test "Enter while the Host line or opening holds sending keeps the draft, names 
         try std.testing.expect(held.self.submission.intent == null);
         if (!accepted) try std.testing.expect(held.self.input.submitted == null);
         try std.testing.expectEqualStrings("sent right after a restart", held.self.input.composition().bytes);
-        try say_text.expect(if (stopped) session_notice.host_not_ready else session_notice.opening_not_ready, held.self.notice.shown.current(held.self.nowMs()).?);
+        try say_text.expect(if (stopped) session_notice.host_not_ready else session_notice.opening_not_ready, held.self.notice.current(held.self.nowMs()).?);
         try std.testing.expectEqual(@as(usize, @intFromBool(stopped)), host.reads);
     };
 }
@@ -11213,7 +11211,7 @@ test "SUI-136 a configuring slash line never overwrites a save that awaits Curre
         try self.runLine();
         try std.testing.expectEqual(effect, self.info_effect);
         try std.testing.expect(self.input.queuedCommand() == null);
-        try say_text.expect("! Busy; try again shortly.", self.notice.posted.?);
+        try say_text.expect("! Busy; try again shortly.", self.notice.pending().?);
     }
 }
 
@@ -11946,7 +11944,7 @@ test "App Session palette clicks follow Enter for command words options and valu
         try widget_.handleEvent(&events, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .type = .press, .mods = .{} } });
         try std.testing.expectEqualStrings(case.after, held.self.input.composition().bytes);
         if (case.queued) |expected| try std.testing.expectEqualStrings(expected, held.self.input.queuedCommand().?) else try std.testing.expectEqual(null, held.self.input.queuedCommand());
-        if (case.notice) |expected| try say_text.expect(expected, held.self.notice.shown.current(held.self.nowMs()).?);
+        if (case.notice) |expected| try say_text.expect(expected, held.self.notice.current(held.self.nowMs()).?);
         try std.testing.expect(held.self.submission.view() == null);
     }
 }
@@ -12650,14 +12648,14 @@ test "App Session copy button feedback follows only its own clipboard completion
     try Copies.run(self, .answer, .copy, clipboard);
     try std.testing.expectEqual(.saved, self.info_effect);
     try std.testing.expect(backend.copied(backend.context));
-    self.notice.shown.dismiss();
+    self.notice.dismiss();
     try std.testing.expect(!backend.copied(backend.context));
 
     for ([_]@TypeOf(self.info_effect){ .idle, .saved }) |before| {
         for ([_]reads.Copy{ .code, .answer }) |copy| {
             if (before == .saved) try Copies.run(self, .answer, .copy, clipboard);
             try Copies.run(self, copy, before, clipboard);
-            try say_text.expect("Sent to clipboard", self.notice.shown.current(self.nowMs()).?);
+            try say_text.expect("Sent to clipboard", self.notice.current(self.nowMs()).?);
             try std.testing.expectEqual(before, self.info_effect);
             try std.testing.expect(!backend.copied(backend.context));
         }

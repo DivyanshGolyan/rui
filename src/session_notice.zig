@@ -26,7 +26,9 @@ pub fn Hold(comptime capacity: usize) type {
         /// Where a failure's words are composed; the kept bar and page may point into it.
         text: [capacity]u8 = undefined,
 
+        /// Releases the kept failure, whose words may point into the buffer this composes over.
         pub fn compose(self: *Self) std.Io.Writer {
+            self.kept = null;
             return .fixed(&self.text);
         }
 
@@ -58,6 +60,9 @@ test "a held failure shows only while its submission stays in the state it faile
     try std.testing.expect(failures.current(other, .rejected) == null);
     try std.testing.expect(failures.current(failed, .not_started) == null);
     failures.release();
+    try std.testing.expect(failures.current(failed, .rejected) == null);
+    failures.hold(.{ .key = failed, .state = .rejected, .bar = .{ .say = .attention("static"), .key = .discard } });
+    _ = failures.compose();
     try std.testing.expect(failures.current(failed, .rejected) == null);
 }
 

@@ -6251,8 +6251,8 @@ test "a Session link that no longer opens returns to the Session it left with a 
     try std.testing.expect(!ctx.quit);
     const reopened = overview.app_session.?;
     try std.testing.expectEqualStrings("k7m2qx", &reopened.session);
-    const shown = &reopened.frontend.?.notice.shown;
-    try say_text.expect("That Session no longer exists.", shown.current(shown.shown_ms.?).?);
+    const now_ms: u64 = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0));
+    try say_text.expect("That Session no longer exists.", reopened.frontend.?.notice.current(now_ms).?);
     try std.testing.expectEqual(@as(?view.Reference, null), overview.follow.return_to);
     try std.testing.expectEqual(@as(?view.Reference, null), overview.follow.pending);
 }
@@ -6941,8 +6941,8 @@ test "App root navigation shows and focuses the main pane before every Session s
                         } else null;
                         if (kept) {
                             if (notice) |reason| {
-                                try say_text.expect(reason, frontend.?.notice.posted orelse return error.TestUnexpectedResult);
-                            } else try std.testing.expect(frontend.?.notice.posted == null);
+                                try say_text.expect(reason, frontend.?.notice.pending() orelse return error.TestUnexpectedResult);
+                            } else try std.testing.expect(frontend.?.notice.pending() == null);
                         }
                         const requested = try Nav.focus(&ctx);
                         try std.testing.expect(requested.eql(overview.root.session.?));
@@ -7635,10 +7635,10 @@ fn sidebarLateListing() !void {
     try std.testing.expect(frontend.input.editors[frontend.input.active].set("", 0) == null);
     for ([_]u16{ 46, 140 }) |width| for ([_]enum { idle, notice, unconfirmed, rejected, info }{ .idle, .notice, .unconfirmed, .rejected, .info }) |mode| {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
-        frontend.notice.shown.dismiss();
+        frontend.notice.dismiss();
         frontend.submission.intent = null;
         frontend.info_open = mode == .info;
-        if (mode == .notice) frontend.notice.shown.show(@import("marks.zig").Say.quiet("Copied 3 lines"), @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)));
+        if (mode == .notice) frontend.notice.show(@import("marks.zig").Say.quiet("Copied 3 lines"), @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)));
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
             frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
             frontend.submission.state = if (mode == .rejected) .rejected else .unconfirmed;
