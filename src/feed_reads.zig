@@ -175,41 +175,58 @@ pub fn Policy(comptime Cursor: type) type {
     };
 }
 
-pub const Jump = enum {
-    follow,
-    opening_keep_frame,
-};
+pub const Jump = enum { follow, keep_frame };
 
-pub fn jumpToEnd(at_end: bool) Jump {
-    return if (at_end) .follow else .opening_keep_frame;
-}
+/// Whether a chat owes an opening read, which replaces the feed with its newest page. The chat
+/// changes it only through these two functions.
+pub const Opening = struct {
+    owed: bool = true,
 
-/// What makes a chat owe an opening read, which replaces the feed with its newest page, or pays one.
-pub const OpeningEvent = union(enum) {
-    draft,
-    accepted_message,
-    created,
-    jumped: Jump,
-    landed: Read,
-};
-
-pub fn owesOpening(owed: bool, event: OpeningEvent) bool {
-    return switch (event) {
-        .draft => false,
-        .accepted_message, .created => true,
-        .jumped => |jump| owed or jump == .opening_keep_frame,
-        .landed => |read| owed and read != .opening,
+    pub const Event = union(enum) {
+        /// A new chat with no session yet has nothing to open.
+        draft,
+        accepted_message,
+        created,
+        landed: Read,
     };
-}
+
+    pub fn on(self: *Opening, event: Event) void {
+        self.owed = switch (event) {
+            .draft => false,
+            .accepted_message, .created => true,
+            .landed => |read| self.owed and read != .opening,
+        };
+    }
+
+    /// At the end the feed follows new rows; elsewhere it keeps its frame until an opening read replaces it.
+    pub fn jumpToEnd(self: *Opening, at_end: bool) Jump {
+        self.owed = self.owed or !at_end;
+        return if (at_end) .follow else .keep_frame;
+    }
+};
 
 test "feed_reads owes an opening read from acceptance, creation and a jump away from the end until one lands" {
     for ([_]bool{ false, true }) |owed| {
-        try std.testing.expect(!owesOpening(owed, .draft));
-        try std.testing.expect(owesOpening(owed, .accepted_message));
-        try std.testing.expect(owesOpening(owed, .created));
-        try std.testing.expectEqual(owed, owesOpening(owed, .{ .jumped = .follow }));
-        try std.testing.expect(owesOpening(owed, .{ .jumped = .opening_keep_frame }));
-        for (std.enums.values(Read)) |read| try std.testing.expectEqual(owed and read != .opening, owesOpening(owed, .{ .landed = read }));
+        const cases = [_]struct { event: Opening.Event, after: bool }{
+            .{ .event = .draft, .after = false },
+            .{ .event = .accepted_message, .after = true },
+            .{ .event = .created, .after = true },
+        };
+        for (cases) |case| {
+            var opening: Opening = .{ .owed = owed };
+            opening.on(case.event);
+            try std.testing.expectEqual(case.after, opening.owed);
+        }
+        for (std.enums.values(Read)) |read| {
+            var opening: Opening = .{ .owed = owed };
+            opening.on(.{ .landed = read });
+            try std.testing.expectEqual(owed and read != .opening, opening.owed);
+        }
+        for ([_]bool{ false, true }) |at_end| {
+            var opening: Opening = .{ .owed = owed };
+            try std.testing.expectEqual(@as(Jump, if (at_end) .follow else .keep_frame), opening.jumpToEnd(at_end));
+            try std.testing.expectEqual(owed or !at_end, opening.owed);
+        }
     }
 }
 
@@ -298,9 +315,9 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     }
     try std.testing.expect(P.applyScan(null, null, null, null, 0).rows == .append);
     try std.testing.expectEqual(@as(usize, 7), P.applyScan(null, high, null, null, 7).rows.count_only);
-    try std.testing.expectEqual(Jump.follow, jumpToEnd(true));
-    try std.testing.expectEqual(Jump.opening_keep_frame, jumpToEnd(false));
-    state.opening = jumpToEnd(false) == .opening_keep_frame;
+    var opening: Opening = .{ .owed = false };
+    _ = opening.jumpToEnd(false);
+    state.opening = opening.owed;
     try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
 
     const independent_scan = P.request(.scan, state).?;
