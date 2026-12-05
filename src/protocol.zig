@@ -925,135 +925,143 @@ fn ParserOf(comptime Custody: type) type {
             self.part_ordinal = 0;
             try self.expectByte('{');
             var members: Members = .{};
-            const store = header.store;
-            // Each arm is a literal written straight into `out`, then filled in
-            // place: @unionInit would build a whole Request on the stack first.
             switch (header.kind) {
+                inline else => |kind| try self.parseCommand(kind, &header.store, out, &members),
+            }
+            if (!self.source.atEnd()) {
+                return error.TrailingInput;
+            }
+        }
+
+        // Only the selected variant needs its initialization and parse temporaries.
+        noinline fn parseCommand(self: *Parser, comptime kind: Kind, address: *const Bounded(max_store_bytes), out: *Request, members: *Members) !void {
+            const store = address.*;
+            switch (kind) {
                 .host_info => {
                     out.* = .{ .host_info = .{ .store = store } };
-                    try self.endCommand(&members);
+                    try self.endCommand(members);
                 },
                 .host_stop => {
                     out.* = .{ .host_stop = .{ .store = store } };
-                    try self.parseHostStop(&out.host_stop, &members);
+                    try self.parseHostStop(&out.host_stop, members);
                 },
                 .host_pause => {
                     out.* = .{ .host_pause = .{ .store = store } };
-                    try self.parseHostPause(&out.host_pause, &members);
+                    try self.parseHostPause(&out.host_pause, members);
                 },
                 .model_list => {
                     out.* = .{ .model_list = .{ .store = store } };
-                    try self.parseModelList(&out.model_list, &members);
+                    try self.parseModelList(&out.model_list, members);
                 },
                 .tools_reload => {
                     out.* = .{ .tools_reload = .{ .store = store } };
-                    try self.parseToolsReload(&out.tools_reload, &members);
+                    try self.parseToolsReload(&out.tools_reload, members);
                 },
                 .tools_status => {
                     out.* = .{ .tools_status = .{ .store = store } };
-                    try self.endCommand(&members);
+                    try self.endCommand(members);
                 },
                 .configure => {
                     out.* = .{ .configure = .{ .store = store, .configuration = .{ .workspace = .{ .value = .{ .len = 0 } } } } };
-                    try self.parseConfigure(&out.configure, &members);
+                    try self.parseConfigure(&out.configure, members);
                 },
                 .message => {
                     out.* = .{ .message = .{ .store = store } };
-                    try self.parseMessage(&out.message, &members);
+                    try self.parseMessage(&out.message, members);
                 },
                 .session_stop => {
                     out.* = .{ .session_stop = .{ .store = store } };
-                    try self.parseSessionStop(&out.session_stop, &members);
+                    try self.parseSessionStop(&out.session_stop, members);
                 },
                 .session_archive => {
                     out.* = .{ .session_archive = .{ .store = store } };
-                    try self.parseSessionArchive(&out.session_archive, &members);
+                    try self.parseSessionArchive(&out.session_archive, members);
                 },
                 .session_pin => {
                     out.* = .{ .session_pin = .{ .store = store } };
-                    try self.parseSessionPin(&out.session_pin, &members);
+                    try self.parseSessionPin(&out.session_pin, members);
                 },
                 .session_retry => {
                     out.* = .{ .session_retry = .{ .store = store } };
-                    try self.parseSessionRetry(&out.session_retry, &members);
+                    try self.parseSessionRetry(&out.session_retry, members);
                 },
                 .model_interruption => {
                     out.* = .{ .model_interruption = .{ .store = store } };
-                    try self.parseModelInterruption(&out.model_interruption, &members);
+                    try self.parseModelInterruption(&out.model_interruption, members);
                 },
                 .permission_decision => {
                     out.* = .{ .permission_decision = .{ .store = store } };
-                    try self.parsePermissionDecision(&out.permission_decision, &members);
+                    try self.parsePermissionDecision(&out.permission_decision, members);
                 },
                 .action_background => {
                     out.* = .{ .action_background = .{ .store = store } };
-                    try self.parseActionBackground(&out.action_background, &members);
+                    try self.parseActionBackground(&out.action_background, members);
                 },
                 .action_stop => {
                     out.* = .{ .action_stop = .{ .store = store } };
-                    try self.parseActionStop(&out.action_stop, &members);
+                    try self.parseActionStop(&out.action_stop, members);
                 },
                 .action_publish => {
                     out.* = .{ .action_publish = .{ .store = store } };
-                    try self.parseActionPublish(&out.action_publish, &members);
+                    try self.parseActionPublish(&out.action_publish, members);
                 },
                 .read_action => {
                     out.* = .{ .read_action = .{ .store = store } };
-                    try self.parseReadAction(&out.read_action, &members);
+                    try self.parseReadAction(&out.read_action, members);
                 },
                 .observe_command => {
                     out.* = .{ .observe_command = .{ .store = store } };
-                    try self.parseObserveCommand(&out.observe_command, &members);
+                    try self.parseObserveCommand(&out.observe_command, members);
                 },
                 .read_result => {
                     out.* = .{ .read_result = .{ .store = store } };
-                    try self.parseKeyOnly(&out.read_result.key, &members);
+                    try self.parseKeyOnly(&out.read_result.key, members);
                 },
                 .read_action_call_id => {
                     out.* = .{ .read_action_call_id = .{ .store = store } };
-                    try self.parseReadActionArguments(&out.read_action_call_id, &members);
+                    try self.parseReadActionArguments(&out.read_action_call_id, members);
                 },
                 .read_action_arguments => {
                     out.* = .{ .read_action_arguments = .{ .store = store } };
-                    try self.parseReadActionArguments(&out.read_action_arguments, &members);
+                    try self.parseReadActionArguments(&out.read_action_arguments, members);
                 },
                 .inspect_session => {
                     out.* = .{ .inspect_session = .{ .store = store } };
-                    try self.parseInspect(&out.inspect_session, &members);
+                    try self.parseInspect(&out.inspect_session, members);
                 },
                 .list_sessions => {
                     out.* = .{ .list_sessions = .{ .store = store } };
-                    try self.parseListSessions(&out.list_sessions, &members);
+                    try self.parseListSessions(&out.list_sessions, members);
                 },
                 .session_search => {
                     out.* = .{ .session_search = .{ .store = store } };
-                    try self.parseSessionSearch(&out.session_search.request, &members);
+                    try self.parseSessionSearch(&out.session_search.request, members);
                 },
                 .activity_search => {
                     out.* = .{ .activity_search = .{ .store = store } };
-                    try self.parseActivitySearch(&out.activity_search, &members);
+                    try self.parseActivitySearch(&out.activity_search, members);
                 },
                 .activity_page => {
                     out.* = .{ .activity_page = .{ .store = store } };
-                    try self.parseActivityPage(&out.activity_page, &members);
+                    try self.parseActivityPage(&out.activity_page, members);
                 },
                 .activity_content => {
                     out.* = .{ .activity_content = .{ .store = store } };
-                    try self.parseActivityContent(&out.activity_content, &members);
+                    try self.parseActivityContent(&out.activity_content, members);
                 },
                 .public_parts => {
                     out.* = .{ .public_parts = .{ .store = store } };
-                    try self.parsePublicParts(&out.public_parts, &members);
+                    try self.parsePublicParts(&out.public_parts, members);
                 },
                 .public_part_content => {
                     out.* = .{ .public_part_content = .{ .store = store } };
-                    try self.parsePublicPartContent(&out.public_part_content, &members);
+                    try self.parsePublicPartContent(&out.public_part_content, members);
                 },
                 .skill_suggestions => {
                     out.* = .{ .skill_suggestions = .{ .store = store } };
                     const Field = enum { session, workspace, prefix };
                     var seen: std.enums.EnumSet(Field) = .empty;
-                    while (try self.nextCommandField(Field, &members, &seen)) |field| switch (field) {
+                    while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                         .session => {
                             out.skill_suggestions.session = .{};
                             try self.readSmallString(&out.skill_suggestions.session.?);
@@ -1068,9 +1076,6 @@ fn ParserOf(comptime Custody: type) type {
                     if (out.skill_suggestions.session) |session| if (!validSessionId(session.slice())) return error.InvalidSession;
                     if (out.skill_suggestions.workspace) |workspace| if (workspace.len == 0) return error.InvalidWorkspace;
                 },
-            }
-            if (!self.source.atEnd()) {
-                return error.TrailingInput;
             }
         }
 
