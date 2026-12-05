@@ -149,6 +149,8 @@ pub const Key = union(enum) {
     info,
     details,
     text,
+    /// Backspace with no modifier.
+    backspace,
     other,
     paste_start,
     paste_end,
@@ -189,6 +191,10 @@ pub const Facts = struct {
     shown_row: bool = false,
     /// The chat's first message is still being saved, so only details, recover, close and leave act.
     first_pending: bool = false,
+    /// What Backspace would erase: the draft has an image, the caret is at its start, and the draft takes input.
+    image_attached: bool = false,
+    caret_at_start: bool = false,
+    insertable: bool = false,
     send: Send = .{},
 
     pub const Choice = enum {
@@ -255,6 +261,8 @@ pub const Take = union(enum) {
     paste_image,
     take_row,
     back_to_list,
+    /// Backspace at the start of a draft with an image removes the image.
+    drop_image,
     edit: struct { send: bool },
 };
 
@@ -307,6 +315,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
     const draft_key: @import("app_input.zig").DraftKey = if (input.key == .named and input.key.named == .left and state.focus.field == .input) .left else .other;
     if (!input.pasted and @import("app_input.zig").draftKey(facts.draft_empty, draft_key) == .list) return .back_to_list;
     if (input.key == .enter and !input.pasted and facts.shown_row) return .take_row;
+    if (input.key == .backspace and !input.pasted and facts.image_attached and facts.caret_at_start and facts.insertable) return .drop_image;
     return .{ .edit = .{ .send = facts.send.allowed() } };
 }
 
@@ -319,7 +328,7 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
         .named => |name| if (name == .left or name == .right) .arrows else .other,
         .text, .host_start => .printable,
         .paste_start => .paste,
-        .info, .details, .other, .paste_end, .paste_image => .other,
+        .info, .details, .backspace, .other, .paste_end, .paste_image => .other,
     };
 }
 
@@ -523,6 +532,17 @@ test "while the first message saves, a key that names no action says busy, recov
         } else .busy;
         try std.testing.expectEqualDeep(want, take);
     }
+}
+
+test "Backspace at the start of a draft with an image removes the image only when the draft takes input and the key was typed" {
+    for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |image_attached| for ([_]bool{ false, true }) |caret_at_start| for ([_]bool{ false, true }) |insertable| {
+        errdefer std.debug.print("pasted={} image={} start={} insertable={}\n", .{ pasted, image_attached, caret_at_start, insertable });
+        var owner: @import("app_input.zig").State = .{};
+        var focus: session_chrome.Footer = .{};
+        const take = step(.{ .footer = &focus, .focus = &owner }, .{ .draft_empty = false, .image_attached = image_attached, .caret_at_start = caret_at_start, .insertable = insertable }, .{ .key = .backspace, .pasted = pasted });
+        const want: Take = if (!pasted and image_attached and caret_at_start and insertable) .drop_image else .{ .edit = .{ .send = true } };
+        try std.testing.expectEqualDeep(want, take);
+    };
 }
 
 test "drawn slash Tab acceptance preserves modal consent paste and footer focus owners" {
