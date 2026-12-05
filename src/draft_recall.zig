@@ -55,11 +55,11 @@ pub const Recall = struct {
 
     pub fn update(self: *Recall, event: Event) Effect {
         switch (event) {
-            .edited => {
-                self.shown = null;
-                self.invalidate();
+            .edited, .paste_started => {
+                if (event == .edited) self.shown = null;
+                self.pending = 0;
+                if (self.reader == .current) self.reader = .stale;
             },
-            .paste_started => self.invalidate(),
             .pressed => |key| {
                 if (key.typing or (self.shown == null and !key.draft_empty)) return .typed;
                 self.pending += if (key.older) -1 else 1;
@@ -92,11 +92,6 @@ pub const Recall = struct {
             .shows => |shown| self.shown = shown,
         }
         return .none;
-    }
-
-    fn invalidate(self: *Recall) void {
-        self.pending = 0;
-        if (self.reader == .current) self.reader = .stale;
     }
 };
 
