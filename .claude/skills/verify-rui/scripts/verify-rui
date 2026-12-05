@@ -2706,8 +2706,11 @@ def seed_cast(run, entries, *, ordered=False):
 
 
 def delete_message_content(run, sid, positions):
-    """Delete the content rows of a Session's Messages straight from the Store, as a database team would."""
+    """Delete the content rows of a Session's Messages straight from the Store, as a database team would.
+
+    The Host holds the SQLite file exclusively, so it is paused for the delete and started again."""
     import sqlite3
+    stop_host(run)
     with contextlib.closing(sqlite3.connect(run.store / "rui.sqlite3", timeout=10)) as database, database:
         contents = [row[0] for row in database.execute(
             "SELECT content_id FROM message_admission WHERE session_ref=? ORDER BY admission_id", (sid,))]
@@ -2715,6 +2718,8 @@ def delete_message_content(run, sid, positions):
             raise FrameFailure(f"Session {sid} has {len(contents)} admitted Messages; cannot delete content of {positions}")
         for n in positions:
             database.execute("DELETE FROM content WHERE content_id=?", (contents[n - 1],))
+    launch_host(run)
+    run.frame_served = None
     append_jsonl(run.evidence / "frames-deleted-content.jsonl",
                  {"session": sid, "positions": positions, "content_ids": [contents[n - 1] for n in positions]})
 
