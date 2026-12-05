@@ -11156,6 +11156,7 @@ test "confirmed model edits are remembered before any status frame with the effo
                 self.app_hooks.context = fixture;
                 self.app_hooks.configure = configure;
                 self.app_hooks.defaults_revision = revision;
+                self.lender = quiet_overview;
                 self.lender.context = fixture;
                 self.lender.step = step;
                 if (@hasField(@TypeOf(case), "edit")) {
