@@ -5889,7 +5889,7 @@ test "Host launch guided activation requires frozen pair and exact fresh identit
             try std.testing.expectEqual(case.pending, activation.launch.?.outcome.ready.adopted);
         } else {
             try std.testing.expect(activation.launch.?.outcome == .failed);
-            try std.testing.expectEqual(@as(host_launch.Summary.Failure.Kind, .provider_unserved), activation.launch.?.outcome.failed.cause.kind);
+            try std.testing.expectEqual(@as(host_launch.Result.Cause.Kind, .provider_unserved), activation.launch.?.outcome.failed.cause.kind);
             try std.testing.expectEqual(error.HostModelUnavailable, activation.launch.?.outcome.failed.cause.err);
         }
         try std.testing.expectEqual(@as(usize, if (case.scenario == .already_ready) 0 else 1), fixture.launches);
@@ -6140,7 +6140,7 @@ test "Host selection round trips every Store placement and interface through def
             try binding.model.set("test-model");
             var unserved: LaunchFixture = .{ .scenario = .already_ready, .openai = false, .store_identity = if (kind == .mysql) mysql_identity else null };
             startSelectedOverviewHost(init, dir, binding, &readiness, &.{}, unserved.ops(), result);
-            try std.testing.expectEqual(host_launch.Summary.Failure.Kind.provider_unserved, result.outcome.failed.cause.kind);
+            try std.testing.expectEqual(host_launch.Result.Cause.Kind.provider_unserved, result.outcome.failed.cause.kind);
             try std.testing.expectEqualStrings(dir, result.outcome.failed.store.slice());
         }
     };

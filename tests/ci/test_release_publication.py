@@ -24,7 +24,6 @@ ASSETS = {
     "rui-linux-arm64-0.48.3.tgz",
     "rui-darwin-arm64-0.48.3.tgz",
     "SHA256SUMS",
-    "SHA256SUMS.sig",
     "install.sh",
 }
 
@@ -254,7 +253,7 @@ class InventoryTest(unittest.TestCase):
 
     def test_exact_public_asset_contract(self):
         self.assertEqual(publication.expected_assets(VERSION), ASSETS)
-        self.assertEqual(len(ASSETS), 12)
+        self.assertEqual(len(ASSETS), 11)
 
 
 class PublicationTest(RepositoryTest):
@@ -649,7 +648,7 @@ class StableRepairTest(RepositoryTest):
 
         with (
             mock.patch.object(publication, "git", side_effect=advance_before_push),
-            self.assertRaises(subprocess.CalledProcessError),
+            self.assertRaisesRegex(subprocess.CalledProcessError, r"\[rejected\]"),
         ):
             publication.repair_stable(self.second)
         self.assertEqual(pushes, [("push", "origin", f"{self.second}:refs/heads/stable")])

@@ -162,10 +162,11 @@ pub fn linkPrActor(b: *std.Build, core: *std.Build.Step.Compile, name: []const u
 }
 
 pub fn addSplitReleaseRui(b: *std.Build, target: std.Build.ResolvedTarget, transport: PinnedTransport) *std.Build.Step.Compile {
+    const fast_backend = target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
     const actors: ActorLink = .{
-        .cli = addActorObject(b, target, transport, .split_cli, false),
-        .separate_host = .{ .object = addActorObject(b, target, transport, .split_host, false), .transport = transport },
-        .fast_backend = false,
+        .cli = addActorObject(b, target, transport, .split_cli, fast_backend),
+        .separate_host = .{ .object = addActorObject(b, target, transport, .split_host, fast_backend), .transport = transport },
+        .fast_backend = fast_backend,
     };
     return actors.link(b, "rui", buildIdentity(b));
 }

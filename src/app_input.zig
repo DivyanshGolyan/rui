@@ -187,6 +187,7 @@ pub const Input = union(enum) {
     colors,
     other,
     back_to_list,
+    focus_search,
     session_closed,
     focus_chat,
     focus_input,
@@ -300,6 +301,11 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         },
         .back_to_list => {
             if (!facts.wide or !facts.session_open or state.layer != .main) return .{};
+            state.area = .list;
+            return .{ .focus = .list, .redraw = true };
+        },
+        .focus_search => {
+            if (state.layer != .main) return .{};
             state.area = .list;
             return .{ .focus = .list, .redraw = true };
         },

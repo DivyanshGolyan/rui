@@ -6,61 +6,7 @@ const HostStartupWait = @import("HostStartupWait.zig");
 const TerminalText = @import("TerminalText.zig");
 const activation = @import("host_activation.zig");
 
-pub const Summary = union(enum) {
-    ready: void,
-    failed: Failure,
-
-    pub const Next = enum {
-        start,
-        retry,
-
-        pub fn label(self: Summary.Next) []const u8 {
-            return switch (self) {
-                .start => "r start",
-                .retry => "r retry",
-            };
-        }
-    };
-    pub const Failure = struct {
-        kind: Kind,
-        err: anyerror,
-        refusal_code: ?start_report.StartError = null,
-        handover_words: ?[]const u8 = null,
-
-        pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format };
-
-        pub fn words(self: Failure) []const u8 {
-            if (self.handover_words) |words_for_handover| return words_for_handover;
-            return switch (self.kind) {
-                .setup, .worker, .os_launch => "could not start",
-                .child_refused => "refused to start",
-                .child_closed => "quit on start",
-                .startup_full => "start unconfirmed",
-                .readiness_timeout => "start timed out",
-                .incompatible => "different Rui version",
-                .store_access => "can't read Store",
-                .store_identity => "not the same Store",
-                .mysql_unavailable => "can't start from here",
-                .interrupted => "start interrupted",
-                .provider_unserved => "does not serve this provider",
-                .store_format => "needs a compatible Rui",
-            };
-        }
-
-        pub fn next(self: Failure) ?Summary.Next {
-            return switch (self.kind) {
-                .incompatible, .store_identity, .mysql_unavailable, .provider_unserved, .store_format => null,
-                else => .retry,
-            };
-        }
-    };
-    pub fn words(self: Summary) []const u8 {
-        return switch (self) {
-            .ready => "",
-            .failed => |failure| failure.words(),
-        };
-    }
-};
+const Launch = @import("host_facts.zig").Launch;
 
 pub const Result = struct {
     outcome: union(enum) { ready: Ready, failed: Failure },
@@ -69,7 +15,7 @@ pub const Result = struct {
     wait: ?HostStartupWait = null,
 
     pub const max_startup_bytes = 8192;
-    pub const Cause = Summary.Failure;
+    pub const Cause = Launch.Failure;
     pub const Ready = struct {
         facts: protocol_reply.HostInfoFacts,
         selector: @import("host_settings.zig").OsBytes(protocol.max_store_bytes) = .{ .len = 0 },
@@ -104,7 +50,7 @@ pub const Result = struct {
         return .{ .outcome = .{ .failed = .{ .cause = .{ .kind = kind, .err = err }, .store = .{ .len = 0 } } } };
     }
 
-    pub fn summary(self: *const Result) Summary {
+    pub fn summary(self: *const Result) Launch {
         return switch (self.outcome) {
             .ready => .{ .ready = {} },
             .failed => |failure| failed: {
@@ -179,7 +125,7 @@ pub fn writeDiagnostics(result: *const Result, writer: *std.Io.Writer, shown: us
     }
 }
 
-pub fn writeSignIn(writer: *std.Io.Writer, summary: Summary, default_failed: bool, retry_hint: bool) !void {
+pub fn writeSignIn(writer: *std.Io.Writer, summary: Launch, default_failed: bool, retry_hint: bool) !void {
     try writer.writeAll("Sign-in saved");
     if (default_failed) try writer.writeAll("; default not saved");
     switch (summary) {
@@ -191,7 +137,7 @@ pub fn writeSignIn(writer: *std.Io.Writer, summary: Summary, default_failed: boo
     }
 }
 
-pub fn failureOf(err: anyerror) Summary.Failure {
+pub fn failureOf(err: anyerror) Launch.Failure {
     return .{ .err = err, .kind = switch (err) {
         error.HostModelUnavailable => .provider_unserved,
         error.HostReadinessUnconfirmed => .readiness_timeout,
