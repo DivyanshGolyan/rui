@@ -6314,6 +6314,7 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
 
 /// The tab row of an 80-column list: the tabs on the names' edge, the new-chat mark ending on the ages' edge.
 const tab_row_80 = "   Chats  Archived                                                         ⌕  +";
+const tab_row_80_ascii = "   Chats  Archived                                                         S  +";
 
 fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
     const text = try screenText(state, 80, 24, .{});
@@ -10439,7 +10440,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
                 const text = try screenText(&state, 80, 24, caps);
                 defer std.testing.allocator.free(text);
                 var lines = std.mem.splitScalar(u8, text, '\n');
-                try std.testing.expectEqualStrings(tab_row_80, lines.next().?);
+                try std.testing.expectEqualStrings(if (caps.unicode) tab_row_80 else tab_row_80_ascii, lines.next().?);
                 try std.testing.expectEqualStrings(expected, lines.next().?);
             }
             state.cursor.selected = .new_session;
