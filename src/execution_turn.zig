@@ -86,7 +86,7 @@ test "a retry outlook is none without retry work, unknown until a pass read it, 
     };
     for (cases) |case| {
         var state: State = .{};
-        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
+        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .pacing = 0, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
         if (case.read) state.idle_retry = key;
         state.next_retry_unix_ms = case.due;
         try std.testing.expectEqual(case.want, state.retryOutlook(case.now));
