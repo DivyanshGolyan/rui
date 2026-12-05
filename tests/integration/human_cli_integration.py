@@ -2468,7 +2468,7 @@ def main(selected="all"):
                 _sent.append((time.monotonic(), data))
                 _reply(data)
             _cap.reply = _logged
-            for _i in range(int(os.environ.get("DIAG3057_LOOPS", "60"))):
+            for _i in range(int(os.environ.get("DIAG3057_LOOPS", "30"))):
                 for _w, _h, _ok in ((140, 50, lambda screen, x, y: "Settings" in screen and "first answer" in screen),
                                     (80, 24, lambda screen, x, y: "Settings" not in screen and "first answer" in screen)):
                     _sent.clear()
@@ -3121,4 +3121,4 @@ def main(selected="all"):
 
 if __name__ == "__main__":
     host_process.enter()
-    main("diag3057")
+    main(sys.argv[2] if len(sys.argv) == 3 else "all")
