@@ -7635,10 +7635,10 @@ fn sidebarLateListing() !void {
     try std.testing.expect(frontend.input.editors[frontend.input.active].set("", 0) == null);
     for ([_]u16{ 46, 140 }) |width| for ([_]enum { idle, notice, unconfirmed, rejected, info }{ .idle, .notice, .unconfirmed, .rejected, .info }) |mode| {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
-        frontend.notice.dismiss();
+        frontend.notice.update(.dismiss);
         frontend.submission.intent = null;
         frontend.info_open = mode == .info;
-        if (mode == .notice) frontend.notice.show(@import("marks.zig").Say.quiet("Copied 3 lines"), @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)));
+        if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
             frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
             frontend.submission.state = if (mode == .rejected) .rejected else .unconfirmed;

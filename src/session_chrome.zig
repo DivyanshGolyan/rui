@@ -140,16 +140,32 @@ pub fn Board(comptime capacity: usize) type {
         text: [capacity]u8 = undefined,
         shown: Notice(capacity) = .{},
 
-        pub fn post(self: *Self, say: Say) void {
-            self.posted = say;
-        }
+        pub const Event = union(enum) {
+            /// Show this notice when the chat next presents, in place of any waiting.
+            post: Say,
+            /// Post this notice only when none waits.
+            offer: Say,
+            /// Take back the waiting notice.
+            withdraw,
+            /// Show this notice at once, in place of the one on show.
+            show: struct { say: Say, now_ms: u64 },
+            /// Say the copy reached the clipboard, and what the copy answers.
+            copied: struct { now_ms: u64, answers: NoticeAnswers },
+            /// The person's input takes the notice on show down.
+            dismiss,
+        };
 
-        pub fn offer(self: *Self, say: Say) void {
-            if (self.posted == null) self.posted = say;
-        }
-
-        pub fn withdraw(self: *Self) void {
-            self.posted = null;
+        pub fn update(self: *Self, event: Event) void {
+            switch (event) {
+                .post => |say| self.posted = say,
+                .offer => |say| if (self.posted == null) {
+                    self.posted = say;
+                },
+                .withdraw => self.posted = null,
+                .show => |shown| self.shown.show(shown.say, shown.now_ms),
+                .copied => |copied| self.shown.showCopy(copied.now_ms, copied.answers),
+                .dismiss => self.shown.dismiss(),
+            }
         }
 
         pub fn pending(self: *const Self) ?Say {
@@ -174,20 +190,8 @@ pub fn Board(comptime capacity: usize) type {
             return true;
         }
 
-        pub fn show(self: *Self, say: Say, now_ms: u64) void {
-            self.shown.show(say, now_ms);
-        }
-
-        pub fn showCopy(self: *Self, now_ms: u64, answers: NoticeAnswers) void {
-            self.shown.showCopy(now_ms, answers);
-        }
-
         pub fn showsPanelCopy(self: *const Self, now_ms: u64) bool {
             return self.shown.showsPanelCopy(now_ms);
-        }
-
-        pub fn dismiss(self: *Self) void {
-            self.shown.dismiss();
         }
 
         pub fn current(self: *const Self, now_ms: u64) ?Say {
@@ -222,11 +226,11 @@ test "which notice the chat bar shows across posts, offers, withdraws, immediate
         var board: Board(16) = .{};
         var now: u64 = 100;
         for (case.steps) |step| switch (step) {
-            .post => |words| board.post(Say.quiet(words)),
-            .offer => |words| board.offer(Say.quiet(words)),
-            .withdraw => board.withdraw(),
-            .show => |words| board.show(Say.quiet(words), now),
-            .dismiss => board.dismiss(),
+            .post => |words| board.update(.{ .post = Say.quiet(words) }),
+            .offer => |words| board.update(.{ .offer = Say.quiet(words) }),
+            .withdraw => board.update(.withdraw),
+            .show => |words| board.update(.{ .show = .{ .say = Say.quiet(words), .now_ms = now } }),
+            .dismiss => board.update(.dismiss),
             .present => _ = board.present(now),
             .wait => |ms| {
                 now += ms;
@@ -242,7 +246,7 @@ test "a composed notice is copied when it shows, so the buffer can compose the n
     var board: Board(64) = .{};
     var writer = board.compose();
     try writer.print("composed {d}", .{2});
-    board.post(Say.attention(writer.buffered()));
+    board.update(.{ .post = Say.attention(writer.buffered()) });
     try std.testing.expect(board.present(10));
     try std.testing.expect(!board.present(11));
     writer = board.compose();
