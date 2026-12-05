@@ -123,6 +123,7 @@ fn run(init: std.process.Init) !void {
     var facts: cli_invocation.Facts = .{ .args = args };
     while (true) switch (cli_invocation.next(facts, init.arena.allocator())) {
         .host_coordinator => return @import("host_coordinator.zig").run(init, allocator),
+        .host_check_connection => return @import("host_start.zig").runDraftConnectionCheck(init),
         .root_help => return std.Io.File.stdout().writeStreamingAll(init.io, usage_text),
         .version => return std.Io.File.stdout().writeStreamingAll(init.io, @import("build_identity.zig").versionLine()),
         .upgrade => |tail| return runUpgrade(init, tail),

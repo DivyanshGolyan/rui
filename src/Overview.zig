@@ -293,6 +293,7 @@ const Job = union(enum) {
     move: MoveRequest,
     saved_connections,
     connection_detail: AppSettings.DetailRequest,
+    connection_check: struct { ticket: u64, request: *connection_editor.Request },
     connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange) },
     restart,
 
@@ -305,6 +306,7 @@ const Job = union(enum) {
         switch (self) {
             .defaults => |edit| edit.deinit(gpa),
             .connection_edit => |edit| edit.request.destroy(gpa),
+            .connection_check => |check| check.request.destroy(gpa),
             else => {},
         }
     }
@@ -324,6 +326,7 @@ const Answer = union(enum) {
     moved: @import("host_start.zig").MoveResult,
     saved_connections: ?SavedConnections,
     connection_detail: AppSettings.DetailRead,
+    connection_check: AppSettings.DraftCheckOutcome,
     connection_edit: struct { result: connection_editor.Result, saved: ?SavedConnections },
     restarted: Restarted,
 
@@ -356,6 +359,7 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
     .restart = .{ .class = .mutation, .saves = true },
     .saved_connections = .{ .class = .read },
     .connection_detail = .{ .class = .read },
+    .connection_check = .{ .class = .read },
     .connection_edit = .{ .class = .mutation, .saves = true },
 });
 
@@ -1792,6 +1796,22 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
             overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
         }
+        fn checkDraftConnection(raw: *anyopaque, ticket: u64, name: ConnectionName, change: ConnectionChange) !void {
+            const overview = owner(raw);
+            if (overview.state.left or overview.commands.full()) return error.ConnectionSettingsBusy;
+            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
+            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = captured } });
+        }
+        fn cancelDraftConnectionCheck(raw: *anyopaque, ticket: u64) void {
+            const overview = owner(raw);
+            for (overview.commands.queued(), 0..) |job, index| {
+                if (job != .connection_check or job.connection_check.ticket != ticket) continue;
+                overview.commands.withdraw(index).deinit(overview.init.gpa);
+                return;
+            }
+            if (overview.worker.thread != null and overview.job == .connection_check and overview.job.connection_check.ticket == ticket)
+                overview.worker.cancel();
+        }
         fn checkConnection(raw: *anyopaque, name: @import("connection.zig").Name) void {
             view.checkConnection(&owner(raw).state, name);
         }
@@ -1820,7 +1840,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1926,7 +1946,7 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
-        if (next == .connection_edit or next == .connection_detail or next == .saved_connections) {
+        if (next == .connection_edit or next == .connection_detail or next == .saved_connections or next == .connection_check) {
             _ = try self.deliver(err);
             return;
         }
@@ -2009,6 +2029,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             const detail = @import("host_start.zig").inspectSavedConnection(self.init, self.options.store, request.target.name, self.init.gpa, &failure);
             self.answer = .{ .connection_detail = if (detail) |found| .{ .found = found } else |err| .{ .failed = .of(err, failure) } };
         },
+        .connection_check => |check| self.answer = .{ .connection_check = try check.request.check(self.init, self.options.store, context.cancellation.?) },
         .connection_edit => |edit| {
             const result = edit.request.execute(self.init, self.options.store);
             self.answer = .{ .connection_edit = .{ .result = result, .saved = self.readSavedConnections() } };
@@ -2130,6 +2151,10 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 .request = request,
                 .result = if (outcome) |_| answer.connection_detail else |err| .{ .failed = .{ .cause = err } },
             } });
+        },
+        .connection_check => |check| {
+            check.request.clear();
+            self.root.updateConnections(.{ .checked = .{ .ticket = check.ticket, .result = if (outcome) |_| answer.connection_check else |err| err } });
         },
         .connection_edit => |edit| {
             const result = if (outcome) |_| answer.connection_edit.result else |err| @as(connection_editor.Result, .{ .failed = .{ .cause = err } });
@@ -5975,6 +6000,38 @@ test "Settings' check of a connection runs the model refresh and reads back why 
     _ = try overview.complete();
     try std.testing.expectEqualDeep(Refresh.Check{ .done = .{ .failed = .unauthorized } }, backend.check_of.?(backend.context, checked));
     try std.testing.expectEqual(Refresh.Check.idle, backend.check_of.?(backend.context, other));
+}
+
+test "Draft Test checks on the command queue cancel by ticket and free what they withdraw" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const name = @import("connection.zig").Name.parse("work").?;
+    const backend = overview.settingsBackend();
+    const check = backend.edit_connections.?.check.?;
+    const Held = struct {
+        fn count(owner: *const Self, ticket: u64) usize {
+            var held: usize = 0;
+            for (owner.commands.queued()) |job| {
+                if (job == .connection_check and job.connection_check.ticket == ticket) held += 1;
+            }
+            return held;
+        }
+    };
+    // Queued before any dispatch, so no worker runs; each Request is owned by its queued Command.
+    const base = overview.commands.queued().len;
+    try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
+    try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
+    try std.testing.expectEqual(base + 2, overview.commands.queued().len);
+    check.cancel(backend.context, 1);
+    try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
+    try std.testing.expectEqual(@as(usize, 1), Held.count(overview, 2));
+    try std.testing.expectEqual(base + 1, overview.commands.queued().len);
+    // A stale ticket withdraws nothing.
+    check.cancel(backend.context, 99);
+    try std.testing.expectEqual(@as(usize, 1), Held.count(overview, 2));
+    try std.testing.expectEqual(base + 1, overview.commands.queued().len);
 }
 
 test "upgrade quiescence cancels read jobs rather than granting them mutation custody" {
