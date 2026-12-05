@@ -2,20 +2,19 @@
 """Record and verify the Linux transport libraries used by a fresh product build."""
 
 import argparse
+from functools import partial
 import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
 import stat
-import subprocess
 import tempfile
 import zipfile
 
-from build_artifact import api, digest, download_artifact
-from historical_upgrade_artifact import trusted_run
+from build_artifact import digest
+import maintenance_artifact
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,7 +24,6 @@ RECEIPT = "transport.json"
 PUBLISH_STEP = "Publish pinned Linux transport independently of Actions cache"
 MAX_ARCHIVE = 32 * 1024 * 1024
 MAX_CONTENTS = 128 * 1024 * 1024
-RESTORE_ERRORS = (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile)
 
 
 def identity(compiler, tools):
@@ -131,43 +129,11 @@ def unpack(archive, expected_digest, destination, binding):
         staged.rename(destination)
 
 
-def published_by_linux_baseline(jobs, created):
-    return any(job["name"] == "baseline (ubuntu-24.04, x86_64)" and job["conclusion"] == "success"
-               and any(step["name"] == PUBLISH_STEP and step["conclusion"] == "success"
-                       and step["started_at"] <= created <= step["completed_at"] for step in job["steps"])
-               for job in jobs)
-
-
 def restore_artifact(destination, binding):
     name = bundle_names(binding)["artifact-name"]
-    repository = os.environ["GITHUB_REPOSITORY"]
-    repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
-    root = f"repos/{repository}/actions"
-    artifacts = api(f"{root}/artifacts?name={name}&per_page=4", timeout=5)["artifacts"]
-    for artifact in artifacts:
-        workflow = artifact.get("workflow_run")
-        checksum = artifact.get("digest") or ""
-        if (artifact["name"] != name or artifact["expired"] or not 0 < artifact["size_in_bytes"] <= MAX_ARCHIVE
-                or not re.fullmatch(r"sha256:[0-9a-f]{64}", checksum) or not workflow
-                or workflow["head_branch"] != "main" or workflow["repository_id"] != repo_id
-                or workflow["head_repository_id"] != repo_id or workflow["id"] == int(os.environ["GITHUB_RUN_ID"])):
-            continue
-        run_id = workflow["id"]
-        run = api(f"{root}/runs/{run_id}", timeout=5)
-        if run["status"] != "completed" or not trusted_run(run, repo_id, workflow["head_sha"]):
-            continue
-        jobs = api(f"{root}/runs/{run_id}/jobs?per_page=100", timeout=5)["jobs"]
-        if not published_by_linux_baseline(jobs, artifact["created_at"]):
-            continue
-        try:
-            with tempfile.TemporaryDirectory(dir=destination.parent, prefix="rui-transport-download-") as directory:
-                archive = Path(directory) / "inputs.zip"
-                download_artifact(f"{root}/artifacts/{artifact['id']}/zip", archive, opportunistic=True)
-                unpack(archive, checksum, destination, binding)
-            print(f"Verified pinned transport artifact {artifact['id']} from main maintenance run {run_id}.")
-            return
-        except RESTORE_ERRORS as error:
-            print(f"::warning::Pinned transport artifact {artifact['id']} unavailable ({type(error).__name__}).")
+    return maintenance_artifact.restore(name, destination, max_archive=MAX_ARCHIVE,
+                                        publisher_jobs=("baseline (ubuntu-24.04, x86_64)",), step_name=PUBLISH_STEP,
+                                        unpack=partial(unpack, binding=binding))
 
 
 def main():
@@ -199,7 +165,7 @@ def main():
         else:
             try:
                 restore_artifact(arguments.bundle, binding)
-            except RESTORE_ERRORS as error:
+            except maintenance_artifact.RESTORE_ERRORS as error:
                 print(f"::warning::Pinned transport artifact lookup unavailable ({type(error).__name__}); use the cold build.")
     except (KeyError, OSError, ValueError) as error:
         raise SystemExit(f"Transport bundle: {error}") from error

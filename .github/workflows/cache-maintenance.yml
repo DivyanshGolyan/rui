@@ -219,6 +219,15 @@ jobs:
         with:
           compiled: 'true'
           publish-maker: 'true'
+      - name: Publish pinned stock Zig driver independently of Actions cache
+        if: ${{ steps.setup.outputs.maker-bundle != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-${{ steps.setup.outputs.maker-key }}
+          path: ${{ steps.setup.outputs.maker-bundle }}
+          if-no-files-found: error
+          retention-days: 30
       # Shards get packages from the producer artifact; this has none.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -254,11 +263,21 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup
+        id: setup
         with:
           targets: '[]'
           compiled: 'true'
           publish-caches: 'false'
           publish-maker: 'true'
+      - name: Publish pinned stock Zig driver independently of Actions cache
+        if: ${{ steps.setup.outputs.maker-bundle != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-${{ steps.setup.outputs.maker-key }}
+          path: ${{ steps.setup.outputs.maker-bundle }}
+          if-no-files-found: error
+          retention-days: 30
   previous_release:
     # Only trusted main publishes this historical fixture executable.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}

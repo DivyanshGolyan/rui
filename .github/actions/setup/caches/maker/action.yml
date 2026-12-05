@@ -4,6 +4,16 @@ inputs:
   publish:
     description: Allow trusted main maintenance to publish a missing compiler helper
     default: 'false'
+  durable:
+    description: Verify an exact maintenance artifact after a cache miss
+    default: 'false'
+outputs:
+  key:
+    description: Exact stock driver identity for publication
+    value: ${{ steps.record.outputs.key }}
+  bundle:
+    description: Verified stock driver directory for publication
+    value: ${{ steps.record.outputs.bundle }}
 runs:
   using: composite
   steps:
@@ -45,20 +55,50 @@ runs:
       with:
         path: ${{ runner.temp }}/rui-stock-maker
         key: ${{ steps.maker-key.outputs.key }}
+    - name: Restore exact stock compiler inputs independently of Actions cache
+      id: maker-artifact
+      if: ${{ inputs.durable == 'true' && steps.maker-key.outputs.key != '' && steps.maker-cache.outputs.cache-hit != 'true' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        MAKER_KEY: ${{ steps.maker-key.outputs.key }}
+      run: |
+        set -euo pipefail
+        target="$RUNNER_TEMP/rui-stock-maker-artifact"
+        python3 -B tests/ci/zig_maker_cache.py restore-artifact "$target" "$MAKER_KEY"
+        if [ -d "$target/o" ]; then echo "bundle=$target" >> "$GITHUB_OUTPUT"; fi
     - name: Seed the stock command driver from the pinned compiler alone
       id: seed-maker
-      if: ${{ steps.maker-key.outputs.key != '' && steps.maker-cache.outputs.cache-hit != 'true' && inputs.publish == 'true' && github.ref == 'refs/heads/main' }}
+      if: ${{ steps.maker-key.outputs.key != '' && steps.maker-cache.outputs.cache-hit != 'true' && steps.maker-artifact.outputs.bundle == '' && inputs.publish == 'true' && github.ref == 'refs/heads/main' }}
       continue-on-error: true
       shell: bash
       run: python3 -B tests/ci/zig_maker_cache.py seed "$RUNNER_TEMP/rui-stock-maker" "$RUNNER_TEMP/rui-zig/zig"
     - name: Restore only the stock compiler helper
-      if: ${{ steps.maker-cache.outputs.cache-hit == 'true' || steps.seed-maker.outcome == 'success' }}
+      id: install
+      if: ${{ steps.maker-cache.outputs.cache-hit == 'true' || steps.seed-maker.outcome == 'success' || steps.maker-artifact.outputs.bundle != '' }}
       continue-on-error: true
       shell: bash
-      run: python3 -B tests/ci/zig_maker_cache.py install "$RUNNER_TEMP/rui-stock-maker" "$ZIG_GLOBAL_CACHE_DIR"
+      env:
+        ARTIFACT_BUNDLE: ${{ steps.maker-artifact.outputs.bundle }}
+      run: python3 -B tests/ci/zig_maker_cache.py install "${ARTIFACT_BUNDLE:-$RUNNER_TEMP/rui-stock-maker}" "$ZIG_GLOBAL_CACHE_DIR"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: ${{ steps.seed-maker.outcome == 'success' }}
       continue-on-error: true
       with:
         path: ${{ runner.temp }}/rui-stock-maker
         key: ${{ steps.maker-key.outputs.key }}
+    - name: Record the verified stock helper inventory for publication
+      id: record
+      if: ${{ inputs.publish == 'true' && github.ref == 'refs/heads/main' && steps.install.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        MAKER_KEY: ${{ steps.maker-key.outputs.key }}
+        ARTIFACT_BUNDLE: ${{ steps.maker-artifact.outputs.bundle }}
+      run: |
+        set -euo pipefail
+        bundle="${ARTIFACT_BUNDLE:-$RUNNER_TEMP/rui-stock-maker}"
+        python3 -B tests/ci/zig_maker_cache.py record "$bundle" "$MAKER_KEY"
+        echo "key=$MAKER_KEY" >> "$GITHUB_OUTPUT"
+        echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
