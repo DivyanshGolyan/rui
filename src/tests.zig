@@ -140,6 +140,7 @@ test {
     _ = @import("activity_golden_tests.zig");
     _ = @import("activity_reply.zig");
     _ = @import("server.zig");
+    _ = @import("startup_lifetime.zig");
     _ = @import("server_reply.zig");
     _ = @import("server_replies.zig");
     _ = @import("line_intake.zig");

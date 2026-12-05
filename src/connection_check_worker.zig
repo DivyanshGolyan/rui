@@ -5,7 +5,6 @@ const secrets = @import("secret_value.zig");
 const settings = @import("host_settings.zig");
 const Result = @import("connection_check.zig").Result;
 
-const argument = @import("cli_invocation.zig").host_check_connection_argument;
 pub const max_document_bytes = settings.max_document_bytes;
 const magic = "RuiCheck1";
 const prefix_bytes = magic.len + 4 + 2;
@@ -84,7 +83,7 @@ pub fn launch(init: std.process.Init, candidate: Candidate, cancel: capture.Canc
 
     const exe = try @import("self_executable.zig").path(io);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ exe, argument },
+        .argv = &.{ exe, "--host-check-connection" },
         .cwd = .{ .path = "/" },
         .stdin = .pipe,
         .stdout = .pipe,
@@ -174,7 +173,7 @@ pub fn run(init: std.process.Init, probe: *const fn (std.process.Init, Candidate
     defer secrets.wipeAndFree(init.gpa, input, .of(u8), @returnAddress());
     reader.interface.readSliceAll(input) catch return report(io, .invalid);
 
-    var lifetime: @import("server.zig").StartupLifetime = undefined;
+    var lifetime: @import("startup_lifetime.zig").StartupLifetime = undefined;
     try lifetime.start(.stdin);
     defer lifetime.deinit();
     const cancel = lifetime.cancellation();
