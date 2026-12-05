@@ -21,6 +21,11 @@ LONG_GATES = frozenset(("check", "check-full", "test"))
 SHARDS_BESIDE_LONG_GATE = 3
 UNIT_TARGETS = frozenset(("test", "test-native", "test-store", "check", "check-full"))
 FULL_PARTS = ("execution", "callers")
+ISOLATED_MYSQL_TARGETS = frozenset((
+    "admission-debug-integration", "cli-image-integration", "current-facts-integration",
+    "host-status-integration", "login-signal-integration", "overview-integration", "settings-integration",
+    "test-full", "transport-h2-integration",
+))
 
 
 def matrix_name(target, part="all"):
@@ -106,6 +111,30 @@ def pack_promotion_callers(matrix):
         groups=[{"name": row["name"], "targets": row["targets"], "part": row["part"]} for row in packed],
     ))
     return {"include": separate}
+
+
+def isolated_lane(group):
+    part, targets = group["part"], group["targets"]
+    if part == "execution" and targets == ["check-full"]:
+        return "processes"
+    if part == "all" and {"host-status-integration", "settings-integration"} <= set(targets) <= ISOLATED_MYSQL_TARGETS:
+        return "settings"
+    return None
+
+
+def pair_promotion_processes(matrix):
+    rows = matrix["include"]
+    processes = [row for row in rows if isolated_lane(row) == "processes"]
+    engine = [row for row in rows if isolated_lane(row) == "settings" and row["live_mysql"] and not row["resource"]
+              and not row["live_postgres"] and not row["mysql_dialect"] and not row.get("groups")]
+    if len(processes) != 1 or len(engine) != 1:
+        return matrix
+    execution, mysql = processes[0], engine[0]
+    paired = dict(mysql, name=f"{execution['name']}+{mysql['name']}",
+                  targets=sorted({*execution["targets"], *mysql["targets"]}), isolated=True,
+                  groups=[{"name": row["name"], "targets": row["targets"], "part": row["part"]}
+                          for row in (execution, mysql)])
+    return {"include": [paired if row is mysql else row for row in rows if row is not execution]}
 
 
 def qualification(suite, platform):
