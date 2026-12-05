@@ -187,21 +187,75 @@ test "a reveal waits until nothing covers the feed and the reader is free, and s
     }
 }
 
-test "a reveal asked during a reveal's read waits for the reader, and the older read does not end it" {
-    var open: Open = .{};
-    _ = open.update(.{ .reveal = 1 });
-    _ = open.update(.{ .reader_idle = .{ .covered = false, .sent = 0 } });
-    _ = open.update(.{ .reveal = 2 });
-    try std.testing.expect(open.update(.{ .reveal_settled = open.asked(.feed, 0) }) == .none);
-    try std.testing.expectEqual(@as(u64, 2), open.update(.{ .reader_idle = .{ .covered = false, .sent = 0 } }).reveal);
-}
-
-test "a reveal goes ahead of a queued open, which launches once the reader is free again" {
-    var open: Open = .{};
-    _ = open.update(.{ .reveal = 3 });
-    const request: Open.Request = .{ .target = .{ .message = 5 }, .asked = open.asked(.feed, 0) };
-    _ = open.update(.{ .opened = request });
-    const idle: Open.Event = .{ .reader_idle = .{ .covered = false, .sent = 0 } };
-    try std.testing.expectEqual(@as(u64, 3), open.update(idle).reveal);
-    try std.testing.expectEqual(request, open.update(idle).launch);
+test "which read goes ahead when the reader is free, and what a scroll cancels" {
+    const Step = union(enum) {
+        event: Open.Event,
+        /// Ask to open a message under the page's current ask.
+        open,
+        idle: bool,
+        settled,
+    };
+    const Tag = std.meta.Tag(Open.Effect);
+    const Expect = struct { step: Step, effect: Tag };
+    const Case = struct { name: []const u8, steps: []const Expect };
+    const cases = [_]Case{
+        .{ .name = "an uncovered reveal goes ahead of a ready open, which launches next", .steps = &.{
+            .{ .step = .{ .event = .{ .reveal = 3 } }, .effect = .none },
+            .{ .step = .open, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .reveal },
+            .{ .step = .{ .idle = false }, .effect = .launch },
+            .{ .step = .settled, .effect = .show },
+        } },
+        .{ .name = "a covered reveal waits and a ready open launches past it", .steps = &.{
+            .{ .step = .{ .event = .{ .reveal = 3 } }, .effect = .none },
+            .{ .step = .open, .effect = .none },
+            .{ .step = .{ .idle = true }, .effect = .launch },
+            .{ .step = .{ .idle = true }, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .reveal },
+        } },
+        .{ .name = "a scroll with a queued reveal cancels it and a ready open", .steps = &.{
+            .{ .step = .{ .event = .{ .reveal = 3 } }, .effect = .none },
+            .{ .step = .open, .effect = .none },
+            .{ .step = .{ .event = .scrolled }, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .none },
+        } },
+        .{ .name = "a scroll with no reveal leaves a ready open", .steps = &.{
+            .{ .step = .open, .effect = .none },
+            .{ .step = .{ .event = .scrolled }, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .launch },
+            .{ .step = .settled, .effect = .show },
+        } },
+        .{ .name = "after the expand key supersedes a reveal's read, a scroll no longer cancels the open it queues", .steps = &.{
+            .{ .step = .{ .event = .{ .reveal = 3 } }, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .reveal },
+            .{ .step = .{ .event = .expand_key }, .effect = .none },
+            .{ .step = .{ .event = .frame_drawn }, .effect = .expand_in_view },
+            .{ .step = .open, .effect = .none },
+            .{ .step = .{ .event = .scrolled }, .effect = .none },
+            .{ .step = .{ .event = .{ .reveal_settled = null } }, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .launch },
+            .{ .step = .settled, .effect = .show },
+        } },
+        .{ .name = "a reveal asked during a reveal's read waits for the reader; the older read does not end it", .steps = &.{
+            .{ .step = .{ .event = .{ .reveal = 1 } }, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .reveal },
+            .{ .step = .{ .event = .{ .reveal = 2 } }, .effect = .none },
+            .{ .step = .{ .event = .{ .reveal_settled = .{ .place = .feed, .sent = 0, .generation = 2 } } }, .effect = .none },
+            .{ .step = .{ .idle = false }, .effect = .reveal },
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var open: Open = .{};
+        for (case.steps, 0..) |expect, at| {
+            errdefer std.debug.print("step {d}\n", .{at});
+            const effect = open.update(switch (expect.step) {
+                .event => |event| event,
+                .open => .{ .opened = .{ .target = .{ .message = 5 }, .asked = open.asked(.feed, 0) } },
+                .idle => |covered| .{ .reader_idle = .{ .covered = covered, .sent = 0 } },
+                .settled => .{ .read_settled = open.asked(.feed, 0) },
+            });
+            try std.testing.expectEqual(expect.effect, std.meta.activeTag(effect));
+        }
+    }
 }
