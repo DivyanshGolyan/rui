@@ -6,6 +6,7 @@ const Items = @import("Items.zig");
 const References = @import("References.zig");
 const Sources = @import("Sources.zig");
 const Types = @import("Types.zig");
+const syntax = @import("ItemSyntax.zig");
 const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 
@@ -100,7 +101,7 @@ fn isStateType(sources: *const Sources, items: *const Items.Items, field: ItemId
     const ast = &sources.files[@backingInt(item.file)].ast;
     var node = item.type_expr orelse return false;
     while (ast.nodeTag(node) == .optional_type) node = ast.nodeData(node).node;
-    if (isEnumOrUnion(ast, node)) return true;
+    if (syntax.isEnumOrUnion(ast, node)) return true;
     const t = Types.fieldType(items, sources, field);
     for (t.layers.slice()) |layer| {
         if (layer != .optional) return false;
@@ -109,18 +110,7 @@ fn isStateType(sources: *const Sources, items: *const Items.Items, field: ItemId
     if (container.kind != .type) return false;
     const container_ast = &sources.files[@backingInt(container.file)].ast;
     const decl = container_ast.fullVarDecl(container.decl) orelse return false;
-    return isEnumOrUnion(container_ast, decl.ast.init_node.unwrap() orelse return false);
-}
-
-fn isEnumOrUnion(ast: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
-    return switch (ast.nodeTag(node)) {
-        .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing, .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => true,
-        .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing => switch (ast.tokenTag(ast.nodeMainToken(node))) {
-            .keyword_enum, .keyword_union => true,
-            else => false,
-        },
-        else => false,
-    };
+    return syntax.isEnumOrUnion(container_ast, decl.ast.init_node.unwrap() orelse return false);
 }
 
 fn isFlag(items: *const Items.Items, field: ItemId) bool {

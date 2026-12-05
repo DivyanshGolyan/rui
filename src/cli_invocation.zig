@@ -151,8 +151,11 @@ pub const Refused = union(enum) {
     missing: struct { resource: cli_args.Resource, definition: cli_args.Definition, group: []const []const u8 },
 };
 
+pub const host_check_connection_argument = "--host-check-connection";
+
 pub const Route = union(enum) {
     host_coordinator,
+    host_check_connection,
     publish_install: []const []const u8,
     installation: enum { path, state, facts },
     upgrade: []const []const u8,
@@ -176,6 +179,7 @@ pub fn touchesNothing(route: Route) bool {
 pub fn next(facts: Facts, allocator: std.mem.Allocator) Route {
     const args = facts.args;
     if (args.len == 2 and std.mem.eql(u8, args[1], "--host-coordinator")) return .host_coordinator;
+    if (args.len == 2 and std.mem.eql(u8, args[1], host_check_connection_argument)) return .host_check_connection;
     if (args.len == 2 and (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h"))) return .root_help;
     if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) return .version;
     if (args.len >= 2 and std.mem.eql(u8, args[1], "upgrade")) return .{ .upgrade = args[2..] };

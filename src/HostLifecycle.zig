@@ -190,6 +190,120 @@ test "a Host is confirmed only by the same identity and start time, and a refusa
     }
 }
 
+const check_worker = @import("connection_check_worker.zig");
+pub const DraftCheckOutcome = check_worker.Outcome;
+
+pub fn checkDraftConnection(init: std.process.Init, directory: []const u8, name: @import("connection.zig").Name, change: host_start.ConnectionChange, cancellation: *const client.Cancellation, failure: *start_report.Failure) !DraftCheckOutcome {
+    try process.check(cancellation);
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const draft = try host_start.prepareDraftConnection(init, memory.allocator(), directory, name, change, failure);
+    const scope = try proveDraftCheckContext(init, directory, draft.credential_env_name, cancellation);
+    const outcome = try check_worker.launch(init, draft.input, &cancellation.stopped);
+    try process.check(cancellation);
+    if (!scope.stillSelected(init, directory)) return error.ConnectionCheckScopeChanged;
+    const current = host_start.prepareDraftConnection(init, memory.allocator(), directory, name, change, failure) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.ConnectionCheckScopeChanged,
+    };
+    if (!std.mem.eql(u8, draft.input.document, current.input.document)) return error.ConnectionCheckScopeChanged;
+    try process.check(cancellation);
+    return outcome;
+}
+
+const DraftCheckContext = union(enum) {
+    absent,
+    running: struct { host: client.HostControlObservation, started: u64 },
+
+    /// Recheck the selected scope before presenting evidence from the child.
+    fn stillSelected(self: DraftCheckContext, init: std.process.Init, dir: []const u8) bool {
+        return switch (self) {
+            .absent => client.hostStatus(init.io, dir) == .unavailable,
+            .running => |before| confirmation(before.host, client.observeLocalHostControl(init.io, dir), identity.generation(before.host.pid), before.started) == null,
+        };
+    }
+};
+
+fn proveDraftCheckContext(init: std.process.Init, dir: []const u8, env_name: ?[]const u8, cancel: *const client.Cancellation) !DraftCheckContext {
+    if (!std.fs.path.isAbsolute(dir) or platform.resolveClientSelection(dir) != .directory) return error.UnsupportedConnectionCheckScope;
+    const inherited_home = inherited("HOME") orelse return error.UnsupportedConnectionCheckScope;
+    if (!std.fs.path.isAbsolute(inherited_home)) return error.UnsupportedConnectionCheckScope;
+    var variables = init.environ_map.iterator();
+    while (variables.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_")) return error.UnsupportedConnectionCheckScope;
+    }
+    if (!try sameInherited(init, "HOME", init.environ_map.get("HOME"))) return error.UnsupportedConnectionCheckScope;
+    if (env_name) |name| {
+        if (!try sameInherited(init, name, init.environ_map.get(name))) return error.UnsupportedConnectionCheckScope;
+    }
+    switch (client.hostStatus(init.io, dir)) {
+        .unavailable => return .absent,
+        .ready => {},
+        else => return error.UnsupportedConnectionCheckScope,
+    }
+    try process.check(cancel);
+    const observed = client.observeLocalHostControl(init.io, dir) catch return error.UnsupportedConnectionCheckScope;
+    var snapshot = identity.snapshot(init.gpa, observed.pid) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.UnsupportedConnectionCheckScope,
+    };
+    defer snapshot.deinit(init.gpa);
+    if (!std.mem.eql(u8, snapshot.executable, try @import("self_executable.zig").path(init.io)) or !restartableEnvironment(snapshot.environment))
+        return error.UnsupportedConnectionCheckScope;
+    const sources = Sources.init(init.gpa, snapshot.argv) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.UnsupportedConnectionCheckScope,
+    };
+    defer sources.deinit(init.gpa);
+    const request = sources.request;
+    if (request.settings_file != null or request.assignments.len != 0) return error.UnsupportedConnectionCheckScope;
+    var directory_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const canonical = platform.canonicalStoreDestination(init.io, request.dir, &directory_buffer) catch return error.UnsupportedConnectionCheckScope;
+    if (!std.mem.eql(u8, canonical, observed.directory())) return error.UnsupportedConnectionCheckScope;
+    for (@import("transport_environment").all ++ [_][:0]const u8{ "HOME", "TMPDIR" }) |name| {
+        if (!try sameInherited(init, name, try launchValue(snapshot.environment, name))) return error.UnsupportedConnectionCheckScope;
+    }
+    if (env_name) |name| {
+        if (!try sameInherited(init, name, try launchValue(snapshot.environment, name))) return error.UnsupportedConnectionCheckScope;
+    }
+    const selected: DraftCheckContext = .{ .running = .{ .host = observed, .started = snapshot.started } };
+    if (!selected.stillSelected(init, dir)) return error.ConnectionCheckScopeChanged;
+    try process.check(cancel);
+    return selected;
+}
+
+fn sameInherited(init: std.process.Init, name: []const u8, expected: ?[]const u8) !bool {
+    const terminated = try init.gpa.dupeSentinel(u8, name, 0);
+    defer init.gpa.free(terminated);
+    const value = inherited(terminated) orelse return expected == null;
+    return expected != null and std.mem.eql(u8, value, expected.?);
+}
+
+fn inherited(name: [:0]const u8) ?[]const u8 {
+    return std.mem.span(std.c.getenv(name) orelse return null);
+}
+
+fn launchValue(environment: []const []const u8, name: []const u8) error{UnsupportedConnectionCheckScope}!?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (environment) |entry| {
+        const separator = std.mem.indexOfScalar(u8, entry, '=') orelse return error.UnsupportedConnectionCheckScope;
+        if (!std.mem.eql(u8, entry[0..separator], name)) continue;
+        if (found != null) return error.UnsupportedConnectionCheckScope;
+        found = entry[separator + 1 ..];
+    }
+    return found;
+}
+
+test "Draft connection scope treats absent, empty and ambiguous environment values distinctly" {
+    const environment = &.{ "KEY_SUFFIX=synthetic", "EMPTY=", "KEY=synthetic" };
+    try std.testing.expectEqual(@as(?[]const u8, null), try launchValue(environment, "OTHER"));
+    try std.testing.expectEqualStrings("", (try launchValue(environment, "EMPTY")).?);
+    try std.testing.expectEqualStrings("synthetic", (try launchValue(environment, "KEY")).?);
+    try std.testing.expectError(error.UnsupportedConnectionCheckScope, launchValue(&.{ "KEY=one", "KEY=two" }, "KEY"));
+}
+
 fn refused(cause: *[]const u8, err: anyerror) bool {
     cause.* = @errorName(err);
     return false;

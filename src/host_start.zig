@@ -558,7 +558,7 @@ fn connectionTransition(gpa: std.mem.Allocator, current: std.json.Value, setting
     }
 }
 
-fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settings: *const hs.Settings, intent: ConnectionIntent.Named, key_path: []const u8, failure: *start_report.Failure) !ConnectionPlan {
+fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settings: *const hs.Settings, intent: ConnectionIntent.Named, key_path: ?[]const u8, failure: *start_report.Failure) !ConnectionPlan {
     const name = intent.name.slice();
     const prior = lookup(document.*, "connections") orelse std.json.Value{ .array = .init(gpa) };
     const index = connection_order.indexOf(prior.array.items, name);
@@ -618,20 +618,110 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
             if (credential == .pasted_key) key = .{ .pasted = credential.pasted_key };
         }
         const next = try entryRevision(gpa, entry.*);
-        if (revision != null and std.mem.eql(u8, &next, &revision.?)) return .{ .settled = .unchanged };
+        if (key == null and revision != null and std.mem.eql(u8, &next, &revision.?)) return .{ .settled = .unchanged };
         check.expected = .{ .entry = next };
     }
     try replaceConnectionList(gpa, document, list);
     return .{ .write = .{ .document = document.*, .receipt = .{ .named = check }, .key = key } };
 }
 
-fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, key_path: []const u8, failure: *start_report.Failure) !std.json.Value {
+const check_worker = @import("connection_check_worker.zig");
+
+pub const DraftConnection = struct {
+    input: check_worker.Candidate,
+    credential_env_name: ?[]const u8,
+};
+
+/// Preview uses the same revision, reservation, sparse edit and validation as Save.
+/// Its detached document is owned by scratch. A pasted key remains borrowed from the edit.
+pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator, dir: []const u8, name: served_connection.Name, change: ConnectionChange, failure: *start_report.Failure) !DraftConnection {
+    if (change == .remove) return invalid(failure, "connections", "Remove has no draft to test");
+    if (!std.fs.path.isAbsolute(dir) or platform.resolveClientSelection(dir) != .directory) return error.UnsupportedHostConfiguration;
+    const settings = try scratch.create(hs.Settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const current = try saved(init, scratch, dir, settings, failure);
+    if (settings.store != .sqlite) return error.UnsupportedHostConfiguration;
+    var document: std.json.Value = .{ .object = try current.object.clone(scratch) };
+    const plan = try planNamedConnection(scratch, &document, settings, .{ .name = name, .action = .{ .change = change } }, null, failure);
+    const key = switch (plan) {
+        .settled => |settled| switch (settled) {
+            .unchanged => "",
+            .conflict => return error.ConnectionSuperseded,
+            .reserved => return invalid(failure, "connections", "that route ID is reserved"),
+            else => unreachable,
+        },
+        .write => |write| written: {
+            _ = try encodeSaved(init, scratch, write.document, settings, failure);
+            break :written if (write.key) |secret| secret.pasted else "";
+        },
+        .sync, .rewrite => unreachable,
+    };
+    try detachedPaths(settings, failure);
+    try hs.checkServedConnections(settings, failure);
+    const entry = for (settings.connections.entries) |*candidate| {
+        if (candidate.value.name.eql(name)) break candidate;
+    } else unreachable;
+    var candidate_entries: std.json.Array = .init(scratch);
+    try candidate_entries.append(.{ .object = entry.document });
+    var candidate: std.json.Value = .{ .object = .{} };
+    try put(scratch, &candidate, "connections", .{ .array = candidate_entries });
+    if (lookup(document, "network.caFile")) |ca| try put(scratch, &candidate, "network.caFile", ca);
+    const payload = try encoded(scratch, candidate);
+    const access = entry.value.access();
+    if (access == .sign_in) return error.UnsupportedHostConfiguration;
+    return .{
+        .input = .{ .document = payload, .pasted_key = key },
+        .credential_env_name = if (access == .key) switch (access.key) {
+            .env => |variable| try scratch.dupe(u8, variable),
+            .saved => if (key.len == 0) variable: {
+                var buffer: [credential_location.max_variable_bytes]u8 = undefined;
+                break :variable try scratch.dupe(u8, credential_location.connectionKeyVariable(name.slice(), &buffer).?);
+            } else null,
+            .file, .command => null,
+        } else null,
+    };
+}
+
+pub fn runDraftConnectionCheck(init: std.process.Init) !void {
+    return check_worker.run(init, evaluateDraftConnection);
+}
+
+fn evaluateDraftConnection(init: std.process.Init, payload: check_worker.Candidate, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) check_worker.Outcome {
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    const gpa = wiping.allocator();
+    const settings = gpa.create(hs.Settings) catch return .invalid;
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var failure: start_report.Failure = undefined;
+    hs.apply(settings, gpa, payload.document, .file, checks, &failure) catch return .invalid;
+    detachedPaths(settings, &failure) catch return .invalid;
+    hs.checkServedConnections(settings, &failure) catch return .invalid;
+    if (settings.connections.entries.len != 1) return .invalid;
+    const entry = &settings.connections.entries[0].value;
+    const access = entry.access();
+    if (access == .sign_in) return .invalid;
+    const pasted = if (payload.pasted_key.len == 0) null else payload.pasted_key;
+    if (pasted) |key| {
+        if (access != .key or access.key != .saved or !api_key.valid(key)) return .invalid;
+    }
+    var connected: providers.Connected = .{};
+    defer connected.wipe();
+    resolveConnection(init, settings, entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, pasted) catch return .credential_unavailable;
+    const served = connected.served(entry) orelse return .invalid;
+    const ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null;
+    const observed = @import("connection_check.zig").probe(init.gpa, init.io, &served, ca_file, deadline, cancel) catch return .credential_unavailable;
+    return .{ .observed = observed };
+}
+
+fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
     if (credential == .keyless) return jsonValue(gpa, .{ .kind = "none" }, failure);
     const source = switch (credential) {
         .keyless => unreachable,
         .pasted_key => |key| staged: {
             if (!api_key.valid(key)) return error.InvalidApiKey;
-            break :staged try jsonValue(gpa, .{ .kind = "file", .path = key_path }, failure);
+            break :staged if (key_path) |path| try jsonValue(gpa, .{ .kind = "file", .path = path }, failure) else try jsonValue(gpa, .{ .kind = "saved" }, failure);
         },
         .file => |path| try jsonValue(gpa, .{ .kind = "file", .path = path }, failure),
         .environment => |env| try jsonValue(gpa, .{ .kind = "env", .name = env }, failure),
@@ -1281,48 +1371,49 @@ pub const ConnectionResolution = union(enum) { admission, serving: struct { dead
 
 pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution) !void {
     connected.wipe();
-    for (settings.connections.entries) |*entry| {
-        const served = &entry.value;
-        const name = served.name.slice();
-        const access = served.access();
-        const field: []const u8 = switch (access) {
-            .sign_in, .none => "credential",
-            .key => "key",
-        };
-        var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-        const resolved = served_connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch |err| return connectionFailure(failure, name, field, err);
-        const fixture = hs.fixtureEndpoint(settings, resolved.url);
-        const presentation: providers.Connected.Presentation = .{
-            .label = served.label,
-            .codec = resolved.codec,
-            .web_search = if (served.endpointFor(.responses)) |endpoint| endpoint.web_search else false,
-            .list = switch (served.models.list) {
-                .openai => .openai,
-                .chatgpt_plan => .chatgpt_plan,
-                .catalog, .anthropic => null,
-            },
-        };
-        switch (access) {
-            .sign_in => |kind| {
-                var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                const path = credential_location.connectionCredentialFile(init.environ_map, name, &path_buffer) catch |err| return connectionFailure(failure, name, field, err);
-                connected.addSignIn(served.name, presentation, resolved.url, kind, path, fixture) catch |err| return connectionFailure(failure, name, field, err);
-                continue;
-            },
-            .none => {
-                connected.addKeyless(served.name, presentation, resolved.url, fixture) catch |err| return connectionFailure(failure, name, field, err);
-                continue;
-            },
-            .key => {},
-        }
-        var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
-        defer std.crypto.secureZero(u8, &key_buffer);
-        const bytes = if (access == .key and access.key == .command) switch (mode) {
-            .admission => "admission-placeholder",
-            .serving => |serving| @import("command_key.zig").load(init, access.key.command, &key_buffer, serving.deadline, serving.cancel) catch |err| return connectionFailure(failure, name, field, err),
-        } else loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
-        _ = connected.add(served.name, presentation, resolved.url, bytes, fixture) catch |err| return connectionFailure(failure, name, field, err);
+    for (settings.connections.entries) |*entry| try resolveConnection(init, settings, &entry.value, connected, failure, mode, null);
+}
+
+fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, served: *const served_connection.Connection, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution, pasted_key: ?[]const u8) !void {
+    const name = served.name.slice();
+    const access = served.access();
+    const field: []const u8 = switch (access) {
+        .sign_in, .none => "credential",
+        .key => "key",
+    };
+    var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
+    const resolved = served_connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch |err| return connectionFailure(failure, name, field, err);
+    const fixture = hs.fixtureEndpoint(settings, resolved.url);
+    const presentation: providers.Connected.Presentation = .{
+        .label = served.label,
+        .codec = resolved.codec,
+        .web_search = if (served.endpointFor(.responses)) |endpoint| endpoint.web_search else false,
+        .list = switch (served.models.list) {
+            .openai => .openai,
+            .chatgpt_plan => .chatgpt_plan,
+            .catalog, .anthropic => null,
+        },
+    };
+    switch (access) {
+        .sign_in => |kind| {
+            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = credential_location.connectionCredentialFile(init.environ_map, name, &path_buffer) catch |err| return connectionFailure(failure, name, field, err);
+            connected.add(served.name, presentation, resolved.url, .{ .sign_in = .{ .kind = kind, .path = path } }, fixture) catch |err| return connectionFailure(failure, name, field, err);
+            return;
+        },
+        .none => {
+            connected.add(served.name, presentation, resolved.url, .none, fixture) catch |err| return connectionFailure(failure, name, field, err);
+            return;
+        },
+        .key => {},
     }
+    var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key_buffer);
+    const bytes = pasted_key orelse if (access.key == .command) switch (mode) {
+        .admission => "admission-placeholder",
+        .serving => |serving| @import("command_key.zig").load(init, access.key.command, &key_buffer, serving.deadline, serving.cancel) catch |err| return connectionFailure(failure, name, field, err),
+    } else loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
+    connected.add(served.name, presentation, resolved.url, .{ .key = bytes }, fixture) catch |err| return connectionFailure(failure, name, field, err);
 }
 
 fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []const u8, err: anyerror) anyerror {
@@ -2213,6 +2304,53 @@ test "saved connection detail is safe to read offline and carries the entry revi
     try std.testing.expectEqual(.sign_in, managed_rows.slice()[0].credential);
     try std.testing.expectEqual(managed_rows.slice()[0].credential, managed_detail.credential);
     try std.testing.expect(managed_rows.isRetired(name));
+}
+
+test "Draft connection preview preserves saved fields and keeps a replacement key out of its document" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&memory, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const name = served_connection.Name.parse("gateway").?;
+    try savedEdit(init, dir, "connections",
+        \\[{"name":"gateway","label":"Gateway","base_url":"https://old.example/v1",
+        \\ "credential":{"kind":"key","placement":"bearer","source":{"kind":"saved"}},
+        \\ "formats":[{"family":"responses","dialect":"openai-responses/3","path":"/custom","web_search":false}],
+        \\ "headers":[{"name":"x-team","from":{"kind":"literal","value":"fixture"}}],
+        \\ "refusals":[],"assign":[],"models":{"list":"openai","allow":["fixture-model"]}}]
+    , &failure);
+    const rows = try inspectSavedConnections(init, dir, &failure);
+    const revision = rows.slice()[0].revision;
+    const key = "synthetic-draft-key";
+    const only_key = try prepareDraftConnection(init, scratch, dir, name, .{ .edit = .{
+        .expected = revision,
+        .patch = .{ .credential = .{ .pasted_key = key } },
+    } }, &failure);
+    try std.testing.expectEqualStrings(key, only_key.input.pasted_key);
+    try std.testing.expectEqual(null, std.mem.indexOf(u8, only_key.input.document, key));
+    const draft = try prepareDraftConnection(init, scratch, dir, name, .{ .edit = .{
+        .expected = revision,
+        .patch = .{ .base_url = "https://draft.example/v1" },
+    } }, &failure);
+    const candidate = (try parse(scratch, draft.input.document, &failure)).object.get("connections").?.array.items[0];
+    try std.testing.expectEqualStrings("https://draft.example/v1", candidate.object.get("base_url").?.string);
+    try std.testing.expectEqualStrings("/custom", candidate.object.get("formats").?.array.items[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("x-team", candidate.object.get("headers").?.array.items[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("fixture-model", candidate.object.get("models").?.object.get("allow").?.array.items[0].string);
+    const after = try inspectSavedConnections(init, dir, &failure);
+    try std.testing.expectEqual(revision, after.slice()[0].revision);
+    try std.testing.expectError(error.ConnectionSuperseded, prepareDraftConnection(init, scratch, dir, name, .{ .edit = .{
+        .expected = @splat(0),
+        .patch = .{},
+    } }, &failure));
 }
 
 test "named settings publication serializes simultaneous CLI and entry edits" {

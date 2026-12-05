@@ -1,5 +1,26 @@
 const std = @import("std");
 const core_boundary = @import("core_boundary.zig");
+const plain_value = @import("plain_value.zig");
+
+/// Client files that only decode input, run effects, draw and keep the clock and terminal. The
+/// deep-modules lints `shell-state` and `core-read` check them; a file joins once it passes.
+const shells = .{};
+
+/// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
+const per_client = .{};
+
+/// Values client cores exchange with their shells, which another client must be able to send and
+/// receive: each is plain and survives a JSON round trip (src/plain_value.zig).
+const plain = .{
+    @import("app_input.zig").Input,
+    @import("app_input.zig").Effects,
+    @import("command_queue.zig").Rule,
+    @import("host_link.zig").Event,
+    @import("host_link.zig").Effect,
+    @import("ticket_ledger.zig").Class,
+    @import("upgrade_lifecycle.zig").Effect,
+    @import("upgrade_lifecycle.zig").Lifecycle.Event,
+};
 
 const cores = .{
     .{ "action_control.zig", @import("action_control.zig") },
@@ -161,6 +182,7 @@ const cores = .{
     .{ "overview_view.zig", @import("overview_view.zig") },
     .{ "part_text.zig", @import("part_text.zig") },
     .{ "path_list.zig", @import("path_list.zig") },
+    .{ "plain_value.zig", @import("plain_value.zig") },
     .{ "preference_document.zig", @import("preference_document.zig") },
     .{ "preset_value.zig", @import("preset_value.zig") },
     .{ "process_memory.zig", @import("process_memory.zig") },
@@ -332,6 +354,10 @@ test "functional cores stay within the core boundary" {
             return error.CoreBoundaryViolation;
         }
     }
+}
+
+test "client core values are plain" {
+    inline for (plain) |T| try plain_value.expectRoundTrip(T);
 }
 
 fn importNames(comptime importer: []const u8) [cores.len][]const u8 {

@@ -23,6 +23,9 @@ test {
     _ = @import("WrappersTest.zig");
     _ = @import("Report.zig");
     _ = @import("Shallow.zig");
+    _ = @import("Shell.zig");
+    _ = @import("ShellTest.zig");
+    _ = @import("Roles.zig");
     _ = @import("Sources.zig");
     _ = @import("Tangle.zig");
     _ = @import("Types.zig");
