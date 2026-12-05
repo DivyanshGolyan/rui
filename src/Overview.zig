@@ -7593,7 +7593,7 @@ fn sidebarLateListing() !void {
     for ([_]bool{ false, true }) |unicode| for ([_][]const u8{ "", "one\ntwo\nthree" }) |draft| for ([_]bool{ false, true }) |panel| {
         overview.caps.unicode = unicode;
         try std.testing.expect(frontend.input.editors[frontend.input.active].set(draft, draft.len) == null);
-        frontend.info_open = panel;
+        frontend.panel.open = panel;
         for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| {
             var shown = try rig.shown(width, height);
             defer shown.deinit();
@@ -7625,7 +7625,7 @@ fn sidebarLateListing() !void {
             try std.testing.expectEqualStrings(draft, frontend.input.composition().bytes);
         };
     };
-    frontend.info_open = false;
+    frontend.panel.open = false;
     var focus_ctx = rig.context();
     defer focus_ctx.cmds.deinit(std.testing.allocator);
     try overview.root.focusChat(&focus_ctx);
@@ -7637,7 +7637,7 @@ fn sidebarLateListing() !void {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
         frontend.notice.update(.dismiss);
         frontend.submission.intent = null;
-        frontend.info_open = mode == .info;
+        frontend.panel.open = mode == .info;
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
             frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
@@ -7663,7 +7663,7 @@ fn sidebarLateListing() !void {
             try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Settings") != null);
         }
     };
-    frontend.info_open = false;
+    frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
         frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .decision = .allow_once } } else null;
         frontend.submission.state = .unconfirmed;
@@ -7682,7 +7682,7 @@ fn sidebarLateListing() !void {
         if (height >= 2) try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, height - 1).?.char.grapheme);
     };
     frontend.submission.intent = null;
-    frontend.info_open = false;
+    frontend.panel.open = false;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     _ = try overview.event(.{ .conversation = null });
@@ -8943,7 +8943,7 @@ const EmptySessionOwner = struct {
         const chat = self.frontend();
         const row = canonical(chat.session);
         try std.testing.expect(chat.reader.thread == null);
-        const session = chat.info_page.taking().page;
+        const session = chat.panel.status.taking().page;
         @import("status_page.zig").sample(session);
         session.revision = row.revision;
         try session.session.set(row.reference.slice());
