@@ -16771,7 +16771,7 @@
             ]
           },
           "content": {
-            "$ref": "#/components/schemas/ContentValue"
+            "$ref": "#/components/schemas/AvailableContent"
           }
         },
         "required": [
@@ -17452,6 +17452,18 @@
               "bytes",
               "sha256",
               "owner"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "type"
             ],
             "additionalProperties": false
           }

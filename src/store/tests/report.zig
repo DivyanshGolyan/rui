@@ -75,7 +75,7 @@ test "Current excludes history while Full exposes exact closed Session inventory
     }.run);
 }
 
-test "a first Message whose content a database team deleted reads as unavailable in the report and the list" {
+test "a first Message whose content a database team deleted reads as unavailable in the reports and the list" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -86,27 +86,52 @@ test "a first Message whose content a database team deleted reads as unavailable
             const session = try configureTestSession(&storage, "gone-first");
             try submitTestMessage(&storage, &tmp, "gone-first-a", "gone-first-a", session.slice(), "deleted words");
             try submitTestMessage(&storage, &tmp, "gone-first-b", "gone-first-b", session.slice(), "kept words");
-            var used = std.atomic.Value(u64).init(0);
-            const report_before = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
-            defer std.testing.allocator.free(report_before);
-            const list_before = try testingSessionList(&storage, &tmp, .{}, &used, 1);
-            defer std.testing.allocator.free(list_before);
+            _ = (try storage.admitNextModelAttempt(.{})).?;
+            var before: [3][]u8 = undefined;
+            try read(&storage, &tmp, session.slice(), &before, 1);
+            defer for (before) |bytes| std.testing.allocator.free(bytes);
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
-            const report_after = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
-            defer std.testing.allocator.free(report_after);
-            const list_after = try testingSessionList(&storage, &tmp, .{}, &used, 2);
-            defer std.testing.allocator.free(list_after);
+            var after: [3][]u8 = undefined;
+            try read(&storage, &tmp, session.slice(), &after, 2);
+            defer for (after) |bytes| std.testing.allocator.free(bytes);
             try std.testing.expect(!storage.isFenced());
             const digest = std.fmt.bytesToHex(protocol.contentDigest("deleted words"), .lower);
-            const present = "\"content\":{\"type\":\"text\",\"bytes\":\"13\",\"sha256\":\"" ++ digest ++ "\"}}";
-            const unavailable = "\"content\":{\"type\":\"unavailable\"}}";
-            for ([_][2][]const u8{ .{ report_before, report_after }, .{ list_before, list_after } }) |pair| {
-                const first = std.mem.indexOf(u8, pair[0], "\"first_message\":{") orelse return error.TestUnexpectedResult;
-                const at = first + (std.mem.indexOf(u8, pair[0][first..], present) orelse return error.TestUnexpectedResult);
-                const expected = try std.mem.concat(std.testing.allocator, u8, &.{ pair[0][0..at], unavailable, pair[0][at + present.len ..] });
+            const reference = "{\"type\":\"text\",\"bytes\":\"13\",\"sha256\":\"" ++ digest ++ "\"";
+            const unavailable = "{\"type\":\"unavailable\"}";
+            // The current report and the list name the deleted content once, as the first Message; the full
+            // report also names it as the Message's inline text and as its Conversation entry.
+            for (before, after, [_]usize{ 1, 1, 3 }) |was, now, count| {
+                // The estimate counts what the model reads, which no longer holds the deleted words.
+                const estimate = "\"context_estimate\":\"";
+                const estimated = if (std.mem.indexOf(u8, was, estimate) != null) re: {
+                    const old = quoted(was, estimate);
+                    const new = quoted(now, estimate);
+                    try std.testing.expect(try std.fmt.parseInt(u64, new[estimate.len..], 10) < try std.fmt.parseInt(u64, old[estimate.len..], 10));
+                    break :re try std.mem.replaceOwned(u8, std.testing.allocator, was, old, new);
+                } else try std.testing.allocator.dupe(u8, was);
+                defer std.testing.allocator.free(estimated);
+                const inline_text = try std.mem.replaceOwned(u8, std.testing.allocator, estimated, reference ++ ",\"text\":\"deleted words\"}", unavailable);
+                defer std.testing.allocator.free(inline_text);
+                const expected = try std.mem.replaceOwned(u8, std.testing.allocator, inline_text, reference ++ "}", unavailable);
                 defer std.testing.allocator.free(expected);
-                try std.testing.expectEqualStrings(expected, pair[1]);
+                try std.testing.expectEqual(count, std.mem.count(u8, expected, unavailable));
+                try std.testing.expectEqualStrings(expected, now);
             }
+        }
+
+        /// `key` and the quoted value after it.
+        fn quoted(json: []const u8, comptime key: []const u8) []const u8 {
+            const at = std.mem.indexOf(u8, json, key).?;
+            return json[at .. at + key.len + std.mem.indexOfScalar(u8, json[at + key.len ..], '"').?];
+        }
+
+        fn read(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, out: *[3][]u8, request: u64) !void {
+            var used = std.atomic.Value(u64).init(0);
+            out[0] = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            errdefer std.testing.allocator.free(out[0]);
+            out[1] = try testingSessionList(storage, tmp, .{}, &used, request);
+            errdefer std.testing.allocator.free(out[1]);
+            out[2] = try testingSessionReportWithProfile(storage, tmp, session, 1024 * 1024, .full);
         }
     }.run);
 }

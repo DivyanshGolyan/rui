@@ -134,7 +134,8 @@ pub const FullList = enum {
 
 pub const Text = struct { id: u64, length: u64, digest: [32]u8 };
 
-pub const Stored = union(enum) { text: Text, parts: @import("content_value.zig").Value.Parts };
+/// Content a row stores, or `unavailable` once a database team deleted it (#2371).
+pub const Stored = union(enum) { text: Text, parts: @import("content_value.zig").Value.Parts, unavailable };
 
 pub const RevisionField = enum { instructions, output_schema };
 
@@ -200,7 +201,7 @@ pub const Conversation = struct {
     source_catalog_position: ?u64,
     source_skill_position: ?u64,
     source_operation: ?u64,
-    content: @import("content_value.zig").Value,
+    content: @import("content_value.zig").Available,
 };
 
 pub const Turn = struct {
