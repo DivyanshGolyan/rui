@@ -1480,8 +1480,9 @@ pub const InterpretScratch = struct {
     }
 };
 
-pub fn normalize(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) void {
+pub fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) void {
     _ = stream;
+    _ = scratch;
     out.* = .{ .whole = true };
     out.copy(.{ .start = 0, .length = data.len });
 }
