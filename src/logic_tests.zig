@@ -95,6 +95,7 @@ const cores = .{
     .{ "display_text.zig", @import("display_text.zig") },
     .{ "download_policy.zig", @import("download_policy.zig") },
     .{ "draft_layout.zig", @import("draft_layout.zig") },
+    .{ "draft_recall.zig", @import("draft_recall.zig") },
     .{ "endpoint_value.zig", @import("endpoint_value.zig") },
     .{ "entry_text.zig", @import("entry_text.zig") },
     .{ "environment.zig", @import("environment.zig") },
