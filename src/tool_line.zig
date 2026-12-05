@@ -329,6 +329,7 @@ test "TPR-4 every tool decides over its whole domain whether a saved call serves
         .{ .name = "message_agent", .rule = .with_a_subject_or_no_rejection },
         .{ .name = "read_image", .rule = .unless_rejected },
         .{ .name = "read_transcript", .rule = .always },
+        .{ .name = "search_sessions", .rule = .always },
         .{ .name = "skill", .rule = .always },
         .{ .name = "start_agent", .rule = .unless_the_tool_was_unknown },
         .{ .name = "stop_action", .rule = .unless_the_tool_was_unknown },
