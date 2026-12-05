@@ -1031,7 +1031,10 @@ def consent_boundary_cases(state):
             human.action_ready(read_ready, master)
             before = set(records.glob("*.json"))
             if case == "paste":
-                human.keyed_frame(master, b"\x1b[200~pasted\r\ntext\x1b[201~",
+                interim = human.keyed_frame(master, b"\x1b[200~",
+                    lambda screen, x, y: "Write consent effect marker" in screen)
+                assert human.CHOICE in interim, interim
+                human.keyed_frame(master, b"pasted\r\ntext\x1b[201~",
                     lambda screen, x, y: composer_text(screen) == "pasted\ntext" and human.CHOICE not in screen)
                 assert set(records.glob("*.json")) == before, "paste at the choice captured a decision"
                 assert not (root / "effect").exists(), "paste at the choice ran Bash"
