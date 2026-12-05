@@ -237,6 +237,11 @@ test "fuzz mcp reply reading" {
                         },
                         .task => |handle| try std.testing.expect(within(handle.id, bytes) and handle.id.len <= reply.max_task_id_bytes),
                     } else |_| {}
+                    if (reply.readTask(result, "t")) |state| switch (state.status) {
+                        .completed => |final| try std.testing.expect(within(final.content, bytes) or std.mem.eql(u8, final.content, "[]")),
+                        .failed => |failure| try std.testing.expect(within(failure.message, bytes)),
+                        .working, .input_required, .cancelled => {},
+                    } else |_| {}
                 },
             }
         }
@@ -247,6 +252,7 @@ test "fuzz mcp reply reading" {
         seed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}", &.{}),
         seed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":1,\"progress\":1,\"total\":2,\"message\":\"m\"}}", &.{}),
         seed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":null,\"pollIntervalMs\":5}}", &.{1}),
+        seed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"completed\",\"ttlMs\":1,\"result\":{\"content\":[]}}}", &.{1}),
         seed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{},\"requestState\":\"s\"}}", &.{1}),
     } });
 }
