@@ -146,7 +146,7 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
             },
         };
         switch (message) {
-            .notification => unreachable,
+            .notification, .progress => unreachable,
             .rpc_error => return .unavailable,
             .result => |result| {
                 if (!try self.take(result)) return .listed;

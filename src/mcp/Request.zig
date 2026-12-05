@@ -116,9 +116,10 @@ fn take(self: *Request, bytes: []const u8) Error!?Outcome {
                     const step = self.stream.next(rest, &self.answer) catch return error.AnswerTooLarge;
                     rest = rest[step.used..];
                     if (!step.dispatched) break;
-                    const message = try reply.readMessage(self.answer.buffered(), self.id);
-                    if (message != .notification) return .{ .answered = message };
-                    self.answer.end = 0;
+                    switch (try reply.readMessage(self.answer.buffered(), self.id)) {
+                        .notification, .progress => self.answer.end = 0,
+                        else => |message| return .{ .answered = message },
+                    }
                 }
                 return null;
             },
@@ -132,9 +133,10 @@ fn ended(self: *Request) Error!Outcome {
         .failed => |status| .{ .failed = .{ .status = status, .body = self.answer.buffered() } },
         .body => |body| switch (body.kind) {
             .json => json: {
-                const message = try reply.readMessage(self.answer.buffered(), self.id);
-                if (message == .notification) return error.NoAnswer;
-                break :json .{ .answered = message };
+                break :json switch (try reply.readMessage(self.answer.buffered(), self.id)) {
+                    .notification, .progress => error.NoAnswer,
+                    else => |message| .{ .answered = message },
+                };
             },
             .event_stream => error.NoAnswer,
         },
