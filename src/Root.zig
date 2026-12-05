@@ -182,6 +182,14 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .open_settings);
 }
 
+pub fn closeSettingsReference(self: *Self) void {
+    self.settings_page.closeReference();
+}
+
+pub fn updateConnections(self: *Self, update: AppSettings.ConnectionUpdate) void {
+    self.settings_page.updateConnections(update);
+}
+
 pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import("connection.zig").Name) !void {
     try self.openSettings(ctx);
     self.settings_page.openStartupModel(provider);
@@ -224,11 +232,11 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
 fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, routed: ?vxfw.Event) !void {
     switch (effects.page) {
         .keep => {},
-        .close_reference => self.settings_page.closeReference(),
+        .close_reference => self.closeSettingsReference(),
         .cancel_choice => self.settings_page.cancelChoice(),
         .reset => {
             self.closePresentations();
-            self.settings_page.closeReference();
+            self.closeSettingsReference();
         },
     }
     if (effects.field != null or effects.focus != null) if (self.session_focus) |owner| {

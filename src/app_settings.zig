@@ -60,6 +60,11 @@ pub const Backend = struct {
 
 pub const DetailRequest = struct { ticket: u64, target: ConnectionEditor.Target };
 pub const DetailRead = union(enum) { found: ?host_settings.SavedConnectionDetail, failed: connection_edit_job.EditError };
+pub const ConnectionUpdate = union(enum) {
+    saved: ?host_settings.SavedConnections,
+    detail: struct { request: DetailRequest, result: DetailRead },
+    edited: struct { kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result },
+};
 
 pub const ConnectionBackend = struct {
     allocator: std.mem.Allocator,
@@ -557,18 +562,34 @@ fn sameSavedConnections(a: *const host_settings.SavedConnections, b: *const host
     return true;
 }
 
-pub fn showSavedConnections(self: *Self, saved: ?host_settings.SavedConnections) void {
-    const loaded = if (self.connection_facts) |*snapshot| snapshot.facts.slice() else &.{};
-    const changed = if (saved) |*next| if (self.saved_connections) |*prior| !sameSavedConnections(next, prior, loaded) else true else self.saved_connections != null;
-    if (changed or self.connection_list_unreadable != (saved == null)) self.connection_dirty = true;
-    self.saved_connections = saved;
-    self.connection_list_unreadable = saved == null;
+pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
+    const changed = switch (update) {
+        .saved => |saved| self.showSavedConnections(saved),
+        .detail => |detail| changed: {
+            if (self.connection_detail_pending != detail.request.ticket) break :changed false;
+            self.connection_detail_pending = null;
+            self.connectionDetail(detail.request, detail.result);
+            break :changed true;
+        },
+        .edited => |edit| changed: {
+            self.connectionEdited(edit.kind, edit.result);
+            break :changed true;
+        },
+    };
+    self.connection_dirty = self.connection_dirty or changed;
 }
 
-pub fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) void {
-    if (self.connection_detail_pending != request.ticket) return;
-    self.connection_detail_pending = null;
-    self.connection_dirty = true;
+fn showSavedConnections(self: *Self, saved: ?host_settings.SavedConnections) bool {
+    const loaded = if (self.connection_facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const changed = if (saved) |*next| if (self.saved_connections) |*prior| !sameSavedConnections(next, prior, loaded) else true else self.saved_connections != null;
+    const unreadable = saved == null;
+    const availability_changed = self.connection_list_unreadable != unreadable;
+    self.saved_connections = saved;
+    self.connection_list_unreadable = unreadable;
+    return changed or availability_changed;
+}
+
+fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) void {
     switch (result) {
         .failed => self.connection_notice = "Could not read the connection.",
         .found => |maybe| {
@@ -594,9 +615,8 @@ pub fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead)
     }
 }
 
-pub fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
+fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
     self.connection_edit_pending = false;
-    self.connection_dirty = true;
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
@@ -638,7 +658,7 @@ fn openConnectionEditor(self: *Self, screen: ConnectionEditor.Screen) void {
     self.connection_notice = null;
 }
 
-pub fn closeConnectionEditor(self: *Self) void {
+fn closeConnectionEditor(self: *Self) void {
     if (self.connection_editor) |editor| editor.destroy(self.backend.?.edit_connections.?.allocator);
     self.connection_editor = null;
     self.connection_editor_cancelled = false;
@@ -1974,14 +1994,21 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     const saved: host_settings.SavedConnection = .{ .name = connection.Name.parse("edge").?, .label = try .from("Gateway"), .revision = @splat(42), .credential = .keyless };
     var snapshot: host_settings.SavedConnections = .{ .len = 1 };
     snapshot.entries[0] = saved;
-    page.showSavedConnections(snapshot);
+    page.updateConnections(.{ .saved = snapshot });
     _ = try page.widget().draw(frame);
     try press(&page, &events, 'e');
     const request = fixture.requested_detail.?;
     try std.testing.expectEqualDeep(saved.revision, request.target.revision);
     // Leaving the reference cancels which detail may open a form, even if its read has completed.
     page.closeReference();
-    page.connectionDetail(request, .{ .found = .{ .name = saved.name, .label = saved.label.slice(), .base_url = "http://localhost:8700/v1", .revision = saved.revision, .credential = .keyless } });
+    page.updateConnections(.{ .detail = .{ .request = request, .result = .{ .found = .{
+        .name = saved.name,
+        .label = saved.label.slice(),
+        .base_url = "http://localhost:8700/v1",
+        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .revision = saved.revision,
+        .credential = .keyless,
+    } } } });
     try std.testing.expectEqual(null, page.connection_editor);
 
     page.select(.connections);
@@ -1990,7 +2017,7 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     try press(&page, &events, 'x');
     try std.testing.expectEqual(null, fixture.removed);
     snapshot.entries[0].revision = @splat(43);
-    page.showSavedConnections(snapshot);
+    page.updateConnections(.{ .saved = snapshot });
     _ = try page.widget().draw(frame);
     try press(&page, &events, vaxis.Key.tab);
     _ = try page.widget().draw(frame);
