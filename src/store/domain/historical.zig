@@ -45,8 +45,6 @@ const accepted_resolutions = store_schema.accepted_resolutions;
 
 pub const PrefixSeal = prefix_seal.PrefixSeal;
 
-const historical_content_columns_sql = "content.byte_length,content.digest,content.private,content.form";
-
 pub const HistoricalContent = struct {
     view: *RequestPage,
     content_id: i64,
@@ -926,7 +924,7 @@ pub const SettingsRead = struct {
         // A Turn runs without instructions or an output schema a database team deleted.
         out.baseline_instructions = switch (try content_domain.Field.of(row, "instructions")) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
-            .unavailable => .{ .view = view, .content_id = 0, .length = 0, .digest = content_string.digest(""), .verified = true },
+            .unavailable => unavailableContent(view),
         };
         out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
@@ -1360,11 +1358,11 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
 }
 
 const historical_entries = rsql.Read(.{
-    .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind,e.content_id," ++ historical_content_columns_sql ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,NULL AS item_id_digest,(e.source_catalog_position IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM message_admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
+    .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,NULL AS item_id_digest,(e.source_catalog_position IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM message_admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
         "(SELECT m.sender_session_ref FROM message_admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM message_admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ " " ++
         "FROM model_operation current JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
-        "LEFT JOIN content ON content.content_id=e.content_id " ++
+        content_domain.Field.join("content", "e.content_id") ++
         "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
         "AND e.entry_kind IN (1,2,4,5) AND (e.entry_kind IN (2,5) OR e.session_position>?3 OR e.session_position=?4" ++
         " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ") UNION ALL " ++
@@ -1392,11 +1390,11 @@ const historical_entries = rsql.Read(.{
     .Row = struct {
         session_position: rsql.Positive,
         entry_kind: u8,
-        content_id: ?rsql.Positive,
-        byte_length: ?u64,
-        digest: ?[32]u8,
-        private: ?bool,
-        form: ?u8,
+        content_ref: ?rsql.Positive,
+        content_length: ?u64,
+        content_digest: ?[32]u8,
+        content_private: ?bool,
+        content_form: ?u8,
         model: ?Bounded(model_capability.max_model_bytes),
         provider: ?connection.Name,
         codec: ?provider_name.Codec,
@@ -1463,7 +1461,7 @@ const EntryBatch = struct {
             return false;
         };
         view.entries_end += 1;
-        view.page.?.keep(.batch, row.content_id, &row.bytes);
+        view.page.?.keep(.batch, row.content_ref, &row.bytes);
         return true;
     }
 };
@@ -1994,20 +1992,18 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
         producer_wire = replay_wire.wireOf(row.provider orelse return error.CorruptStore, row.codec orelse return error.CorruptStore);
     } else {
         if (row.consistent != true) return error.CorruptStore;
-        const content_id = row.content_id orelse return error.CorruptStore;
-        content = .{
-            .view = view,
-            .content_id = @intCast(content_id.get()),
-            .length = row.byte_length orelse return error.CorruptStore,
-            .digest = row.digest orelse return error.CorruptStore,
-        };
-        if (row.private orelse return error.CorruptStore) return error.CorruptStore;
-        switch (try input_parts.Form.decode(row.form orelse return error.CorruptStore)) {
-            .bytes => {},
-            .parts => {
-                if (kind != .user) return error.CorruptStore;
-                input = .{ .view = view, .value = try content_domain.Value.of(content_id.get(), row.form.?, content.?.length, content.?.digest) };
-                content = null;
+        switch (try content_domain.Field.maybe(row, "content") orelse return error.CorruptStore) {
+            .unavailable => content = unavailableContent(view),
+            .present => |found| {
+                const metadata = found.metadata;
+                if (metadata.private) return error.CorruptStore;
+                switch (try input_parts.Form.decode(metadata.form)) {
+                    .bytes => content = .{ .view = view, .content_id = @intCast(found.content_id), .length = metadata.byte_length, .digest = metadata.digest },
+                    .parts => {
+                        if (kind != .user) return error.CorruptStore;
+                        input = .{ .view = view, .value = try content_domain.Value.of(found.content_id, metadata.form, metadata.byte_length, metadata.digest) };
+                    },
+                }
             },
         }
     }
@@ -2496,6 +2492,11 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     page.results_next += 1;
     view.active_tool_group_count += 1;
     return .{ .call_id = call_id, .output = output, .input = input };
+}
+
+// The model sees content a database team deleted as empty: a Turn runs without it.
+fn unavailableContent(view: *RequestPage) HistoricalContent {
+    return .{ .view = view, .content_id = 0, .length = 0, .digest = content_string.digest(""), .verified = true };
 }
 
 fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: bool) error{CorruptStore}!HistoricalContent {
