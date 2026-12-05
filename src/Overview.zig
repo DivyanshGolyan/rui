@@ -8750,12 +8750,22 @@ test "historical empty Session opens blank then hides on leave without deleting 
 }
 
 test "historical empty Session saves a real model choice then still hides on leave" {
+    const Host = struct {
+        fn configure(init: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8, attempt: session_reads.ConfigureAttempt) !configure_outcome.Completion {
+            _ = try EmptySessionOwner.configure(init, read, store, reference, attempt);
+            return .{ .outcome = .{ .accepted = .{
+                .store = try .from(store),
+                .choice = .{ .connection = view.pn(.codex), .model = EmptySessionOwner.canonical(reference).model, .effort = .high },
+            } } };
+        }
+    };
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
+    fixture.rig.overview.hooks.configure = Host.configure;
     const reference = try fixture.resumeHistoricalEmpty();
     try fixture.chooseModel();
     const saved = try preferences.load(fixture.home());
-    const remembered = saved.lastChat(fixture.home()).?;
+    const remembered = saved.lastChat(fixture.home()) orelse return error.ExpectedRememberedChoice;
     try std.testing.expectEqualStrings("gpt-5.5", remembered.model.slice());
     try std.testing.expectEqualStrings("codex", remembered.connection.slice());
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.configurations);
