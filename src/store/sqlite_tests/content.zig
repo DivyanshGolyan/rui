@@ -117,8 +117,8 @@ test "interleaved large content readers bound repeated SQLite page reads" {
         try sqlite.expectDone(remove);
     }
     try std.testing.expectEqual(@as(usize, 1), try readers[0].read(length - 1, buffer[0..1]));
-    try std.testing.expectError(error.ContentReadFailed, readers[0].read(0, &buffer));
-    try std.testing.expect(storage.isFenced());
+    try std.testing.expectError(error.ContentNotFound, readers[0].read(0, &buffer));
+    try std.testing.expect(!storage.isFenced());
 }
 
 test "retained readers allow checkpoints between committed windows" {
