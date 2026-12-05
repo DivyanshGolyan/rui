@@ -74,6 +74,7 @@ const queued_line = @import("queued_line.zig");
 const QueueHorizon = @import("queue_horizon.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
 const status_page = @import("status_page.zig");
+const chat_compose = @import("chat_compose.zig");
 const chat_panel = @import("chat_panel.zig");
 const ChatInfo = @import("chat_info.zig");
 const info_save = @import("chat_info_save.zig");
@@ -3699,53 +3700,62 @@ fn joinAdmission(self: *Self) AdmissionEnd {
 }
 
 fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
-    if (end == .absent) return;
+    const show = chat_compose.ended(switch (end) {
+        .absent => .absent,
+        .accepted => |accepted| .{ .accepted = .{ .kind = accepted.kind, .confirmed = accepted.confirmed, .created = accepted.created != null } },
+        .rejected => |rejected| .{ .rejected = .{
+            .kind = rejected.kind,
+            .first = rejected.first_key != null,
+            .retry_gone = std.mem.eql(u8, rejected.code.slice(), "retry_unavailable"),
+            .unserved = std.mem.eql(u8, rejected.code.slice(), @tagName(protocol.MessageRejection.model_capability_unavailable)),
+        } },
+        .failed => |failed| .{ .failed = .{ .first_not_sent = failed.first_not_sent, .too_large = failed.err == error.EnvironmentTooLarge } },
+    });
+    if (show == .nothing) return;
     self.failures.release();
-    switch (end) {
+    switch (show) {
+        .nothing, .cleared => {},
         .accepted => |accepted| {
-            if (accepted.created) |created| try self.attachCreated(created);
+            if (accepted.attach) try self.attachCreated(end.accepted.created.?);
             self.poll_at = 0;
-            if (accepted.confirmed and accepted.kind == .decision) self.notice.update(.{ .post = Say.quiet("  • Decision confirmed.") });
+            if (accepted.confirmed) self.notice.update(.{ .post = Say.quiet("  • Decision confirmed.") });
         },
-        .rejected => |rejected| {
-            if (rejected.first_key) |key| {
-                var writer = self.notice.compose();
-                try writer.print("Input rejected: {s} · request {s}", .{ rejected.code.slice(), &key });
-                self.notice.update(.{ .post = Say.attention(writer.buffered()) });
-                return;
-            }
-            if (rejected.kind == .session_retry and std.mem.eql(u8, rejected.code.slice(), "retry_unavailable")) {
-                try self.submission.discardRejected();
-                self.poll_at = 0;
-                self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") });
-                return;
-            }
+        .first_rejected => {
+            var writer = self.notice.compose();
+            try writer.print("Input rejected: {s} · request {s}", .{ end.rejected.code.slice(), &end.rejected.first_key.? });
+            self.notice.update(.{ .post = Say.attention(writer.buffered()) });
+        },
+        .retry_gone => {
+            try self.submission.discardRejected();
+            self.poll_at = 0;
+            self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") });
+        },
+        .rejection => |why| {
             var writer = self.failures.compose();
-            if (rejected.kind == .message and std.mem.eql(u8, rejected.code.slice(), @tagName(protocol.MessageRejection.model_capability_unavailable))) {
-                try session_notice.writeUnserved(&writer, self.line.provider);
-            } else {
-                var text: TerminalText = .{ .mode = .line };
-                try writer.writeAll(switch (rejected.kind) {
-                    .decision => "Decision rejected: ",
-                    .message => "Input rejected: ",
-                    .session_retry => "Retry rejected: ",
-                });
-                try text.feed(&writer, rejected.code.slice());
-                try text.finish(&writer);
+            switch (why) {
+                .unserved => try session_notice.writeUnserved(&writer, self.line.provider),
+                .code => {
+                    var text: TerminalText = .{ .mode = .line };
+                    try writer.writeAll(switch (end.rejected.kind) {
+                        .decision => "Decision rejected: ",
+                        .message => "Input rejected: ",
+                        .session_retry => "Retry rejected: ",
+                    });
+                    try text.feed(&writer, end.rejected.code.slice());
+                    try text.finish(&writer);
+                },
             }
             try writer.writeAll(rejection_suffix);
             self.holdFailure(.{ .say = .attention(writer.buffered()), .key = .discard }, null);
         },
-        .failed => |failed| if (failed.first_not_sent) {
-            self.sayFirstFailure(failed.err);
-        } else if (failed.err == error.EnvironmentTooLarge) {
+        .first_failure => self.sayFirstFailure(end.failed.err),
+        .too_large => {
             var writer = self.failures.compose();
             try writer.writeAll("! ");
             try self.submission.environment.describeTooLarge(&writer);
             try writer.writeAll(too_large_advice);
             self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, writer.buffered());
         },
-        .absent => {},
     }
 }
 
