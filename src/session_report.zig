@@ -6,6 +6,8 @@ const session_archive = @import("session_archive.zig");
 const session_list = @import("session_list.zig");
 const session_work = @import("session_work.zig");
 const tool_presentation = @import("tool_presentation.zig");
+const first_line = @import("first_line.zig");
+const Bounded = @import("bounded.zig").Bounded;
 
 pub const Execution = struct {
     dispatch_fenced: bool,
@@ -115,7 +117,8 @@ pub const Background = struct {
     values: u64,
     latest_value: ?Value,
 
-    pub const Value = struct { ordinal: u64, published_at: u64, text: Content };
+    /// `line` is the value's first line, cut to `first_line.max_line_bytes`, so a list can name it without reading the value.
+    pub const Value = struct { ordinal: u64, published_at: u64, text: Content, line: Bounded(first_line.max_line_bytes) };
 };
 
 pub const FullList = enum {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const first_line = @import("first_line.zig");
 const built_in_tool = @import("built_in_tool.zig");
 const cli_value = @import("cli_value.zig");
 const idempotency_key = @import("idempotency_key.zig");
@@ -150,7 +151,7 @@ pub fn Reply(comptime Capture: type) type {
                         action.attempted_at,
                         action.background_at,
                         action.values,
-                        if (action.latest_value) |value| CurrentJson.BackgroundValue{ .ordinal = value.ordinal, .published_at = value.published_at, .text = reference(value.text) } else null,
+                        if (action.latest_value) |value| CurrentJson.BackgroundValue{ .ordinal = value.ordinal, .published_at = value.published_at, .text = reference(value.text), .line = value.line.slice() } else null,
                     });
                 },
             }
@@ -529,13 +530,15 @@ pub const CurrentJson = struct {
         ordinal: u64,
         published_at: u64,
         text: Reference,
+        /// The value's first line, cut, so a list names it without reading the value.
+        line: []const u8,
 
         pub const openapi_name = "domainreportCurrentJsonBackgroundValue";
-        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"published_at\":\"", H.decimal, "\",\"text\":", H{ .json = Reference }, "}" };
+        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"published_at\":\"", H.decimal, "\",\"text\":", H{ .json = Reference }, ",\"line\":", H{ .string = first_line.max_line_bytes }, "}" };
         pub const max_json_bytes = protocol.shapeBytes(json_shape);
 
         pub fn writeJson(self: *const BackgroundValue, out: *std.Io.Writer) !void {
-            try protocol.writeShape(out, json_shape, .{ self.ordinal, self.published_at, self.text });
+            try protocol.writeShape(out, json_shape, .{ self.ordinal, self.published_at, self.text, self.line });
         }
     };
     pub const Actionable = struct {

@@ -15895,12 +15895,18 @@
           },
           "text": {
             "$ref": "#/components/schemas/ContentValue"
+          },
+          "line": {
+            "type": "string",
+            "maxLength": 256,
+            "x-rui-max-bytes": 256
           }
         },
         "required": [
           "ordinal",
           "published_at",
-          "text"
+          "text",
+          "line"
         ],
         "additionalProperties": false
       },
