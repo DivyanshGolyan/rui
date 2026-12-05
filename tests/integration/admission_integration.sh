@@ -943,8 +943,14 @@ stop_host
 python3 - "$store/rui.sqlite3" "$main_session" <<'PY'
 import sqlite3, sys
 database = sqlite3.connect(sys.argv[1])
+# A private copy of the instructions is corruption (a deleted row reads as unavailable, #2371).
 database.execute(
-    "UPDATE session SET instructions_content_id=9223372036854775807 "
+    "INSERT INTO content(content_id,digest,byte_length,private,payload,form) "
+    "SELECT (SELECT max(content_id)+1 FROM content),c.digest,c.byte_length,1,c.payload,0 "
+    "FROM content c JOIN session s ON s.instructions_content_id=c.content_id WHERE s.session_ref=?", (sys.argv[2],)
+)
+database.execute(
+    "UPDATE session SET instructions_content_id=(SELECT max(content_id) FROM content) "
     "WHERE session_ref=?", (sys.argv[2],)
 )
 database.commit()
