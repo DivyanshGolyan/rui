@@ -1907,10 +1907,24 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     const entry = try init.gpa.create(OverviewEntry);
     defer init.gpa.destroy(entry);
     try prepareOverview(init, options, entry);
+    if (entry.recovery) |*recovery| {
+        const dialog = @import("HostSettingsRecoveryDialog.zig");
+        var phase: dialog.Entry = .invalid;
+        while (true) {
+            var candidate = (try dialog.recover(init, recovery.incident, phase)) orelse return;
+            defer candidate.deinit(init.gpa);
+            try completeRecoveryEntry(init, entry, &candidate, &recovery.selection);
+            if (entry.launch.?.outcome != .failed) break;
+            const failure = entry.launch.?.outcome.failed.cause;
+            if (failure.err != error.HostReadinessUnconfirmed and failure.err != error.StoreIdentityMismatch) break;
+            phase = .dispatch_changed;
+        }
+    }
     if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
     const selectors: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
-    const sign_in = entry.binding == null;
+    const sign_in = entry.binding == null and entry.placement == null;
     return openOverview(init, .{
+        .placement = if (entry.placement) |*paths| paths else null,
         .store = entry.store.slice(),
         .workspace = entry.workspace_buffer[0..entry.workspace_len],
         .home = entry.home,
@@ -1928,7 +1942,7 @@ fn openOverview(init: std.process.Init, options: Overview.Options) !void {
     defer init.gpa.destroy(directory_buffer);
     var with_directory = options;
     with_directory.directory = requestDirectory(init, directory_buffer) catch |err| return Overview.printFailure(err, options.store, options.open, null);
-    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .activate = activateOverview, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
+    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .activate = if (options.placement == null) activateOverview else null, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
         defer request.deinit(init.gpa);
         finishRelaunch(init, with_directory, request, .{});
     }
@@ -2085,6 +2099,11 @@ const OverviewEntry = struct {
     binding: ?new_session_selection.Binding,
     launch: ?HostLaunchResult = null,
     login_at: ?u64,
+    placement: ?platform.Paths = null,
+    recovery: ?struct {
+        incident: host_start.InvalidSavedSettings,
+        selection: new_session_selection.Snapshot,
+    } = null,
 };
 
 fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *OverviewEntry) !void {
@@ -2102,6 +2121,12 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (intent.needsPreferences()) try preferences.load(home) else .{} };
     var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const destination = try snapshot.destination(home, &fallback);
+    entry.placement = null;
+    entry.recovery = null;
+    if (try host_start.invalidSavedSettings(init, destination.path)) |incident| {
+        entry.recovery = .{ .incident = incident, .selection = snapshot };
+        return;
+    }
     try preflightNewSession(init.io, destination.path, destination.saved);
     const served = storeReadiness(init, destination.path, localReadiness(init)).readiness;
     const paths = platform.resolveClientPaths(init.io, destination.path) catch null;
@@ -2132,6 +2157,30 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     }
 }
 
+fn completeRecoveryEntry(init: std.process.Init, entry: *OverviewEntry, candidate: *const host_start.RecoveryCandidate, selection: *const new_session_selection.Snapshot) !void {
+    entry.launch = .failed(.setup, error.HostLaunchFailed);
+    holdStore(candidate.paths.selector());
+    host_start.startRecovery(init, candidate, &entry.launch.?);
+    if (entry.launch.?.outcome != .ready) return;
+    const facts = &entry.launch.?.outcome.ready.facts;
+    const connections = &facts.capabilities.connections;
+    var served: provider_selection.Readinesses = .{};
+    for (connections.slice()) |connection| if (connection.route != .unserved) served.set(connection.name, .configured);
+    const remembered = selection.rememberedBinding(facts.store.slice());
+    const provisional = remembered orelse try selection.resolve(&served);
+    entry.binding = if (provisional) |binding| binding: {
+        const route = connections.route(binding.provider.slice());
+        if (route == .unserved and remembered == null) {
+            host_start.launchFailure(&entry.launch.?, .provider_unserved, error.HostModelUnavailable, candidate.paths.selector());
+            return;
+        }
+        break :binding remembered orelse selection.startupBinding(binding, route);
+    } else null;
+    try entry.store.set(candidate.paths.selector());
+    entry.placement = candidate.paths;
+    entry.login_at = null;
+}
+
 fn activateOverview(init: std.process.Init, intent: new_session_selection.Intent, connection: ?*const host_start.Connection) !@import("SignIn.zig").Activation {
     return activateOverviewConnectionUsing(init, intent, connection, .{});
 }
@@ -2144,6 +2193,7 @@ fn activateOverviewConnectionUsing(init: std.process.Init, intent: new_session_s
     const entry = try init.gpa.create(OverviewEntry);
     defer init.gpa.destroy(entry);
     try prepareOverviewUsing(init, .{ .store = intent.store, .provider = intent.provider, .model = intent.model }, entry, ops, connection);
+    if (entry.recovery != null) return error.HostStartupFailed;
     return .{ .pending = connection != null and entry.launch != null and entry.launch.?.outcome == .ready and entry.launch.?.outcome.ready.adopted, .binding = entry.binding orelse return error.HostModelUnavailable, .store = entry.store, .launch = entry.launch };
 }
 
@@ -2564,7 +2614,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
     const target = try captureTarget(init, parsed, &directory_buffer);
     var sender = requester;
     sender.drop_reply = parsed.get("test-drop-reply");
-    var captured = try takeCapture(step, client.captureConfigure(io, input, target));
+    var captured = try takeCapture(step, sender.captureConfigure(input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;
     const human = replay == .generated;

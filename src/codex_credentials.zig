@@ -198,17 +198,16 @@ pub const PrivateFault = Owner.PublishFault;
 pub fn createPrivateObserved(path: []const u8, bytes: []const u8, buffer: []u8, published: *bool, fault: ?PrivateFault) !bool {
     var owner = try Owner.open(path);
     defer owner.close();
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
-    if (try owner.hasBytes(buffer)) return false;
-    owner.publishBytesObserved(bytes, .create, fault, published) catch |err| switch (err) {
-        error.PrivateDestinationOccupied => {
-            if (try owner.hasBytes(buffer)) return false;
-            return error.FileNotFound;
-        },
-        else => return err,
-    };
-    return true;
+    return owner.createBytesObserved(bytes, buffer, published, fault);
+}
+
+/// The caller borrows the already-open private parent of a locked edit.
+pub fn createPrivateSiblingObserved(parent: std.Io.Dir, name: []const u8, bytes: []const u8, buffer: []u8, published: *bool, fault: ?PrivateFault) !bool {
+    try private_file.validateDirectory(io, parent);
+    if (name.len == 0 or name.len > std.Io.Dir.max_name_bytes or
+        std.fs.path.basename(name).len != name.len or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidCredentialPath;
+    var owner = Owner.inDirectory(parent, name);
+    return owner.createBytesObserved(bytes, buffer, published, fault);
 }
 
 pub fn readPrivate(path: []const u8, buffer: []u8) !?[]u8 {
@@ -230,6 +229,16 @@ pub fn syncPrivateDirectory(directory: std.Io.Dir) !void {
 pub const PrivatePublication = union(enum) { committed, unconfirmed: anyerror };
 
 pub fn editPrivate(path: []const u8, buffer: []u8, context: anytype, comptime edit: anytype, fault: ?PrivateFault) !PrivatePublication {
+    const Edit = struct {
+        fn apply(ctx: @TypeOf(context), _: std.Io.Dir, current: ?[]const u8) !?[]const u8 {
+            return edit(ctx, current);
+        }
+    };
+    return editPrivateWithParent(path, buffer, context, Edit.apply, fault);
+}
+
+/// Lends the same private parent used to read and publish the locked document.
+pub fn editPrivateWithParent(path: []const u8, buffer: []u8, context: anytype, comptime edit: anytype, fault: ?PrivateFault) !PrivatePublication {
     var owner = try Owner.open(path);
     defer owner.close();
     const lock = try owner.acquireLock(.exclusive);
@@ -239,7 +248,7 @@ pub fn editPrivate(path: []const u8, buffer: []u8, context: anytype, comptime ed
         else => return err,
     };
     defer if (current) |bytes| std.crypto.secureZero(u8, bytes);
-    if (try edit(context, current)) |replacement| {
+    if (try edit(context, owner.parent, current)) |replacement| {
         var renamed = false;
         owner.publishBytesObserved(replacement, .replace, fault, &renamed) catch |err| {
             if (renamed) return .{ .unconfirmed = err };
@@ -255,9 +264,10 @@ const Owner = struct {
     name_len: usize,
 
     fn open(path: []const u8) !Owner {
-        var parent = try private_file.openParent(io, path);
-        errdefer parent.close(io);
-        const basename = std.fs.path.basename(path);
+        return inDirectory(try private_file.openParent(io, path), std.fs.path.basename(path));
+    }
+
+    fn inDirectory(parent: std.Io.Dir, basename: []const u8) Owner {
         var result: Owner = .{ .parent = parent, .name = undefined, .name_len = basename.len };
         @memcpy(result.name[0..basename.len], basename);
         return result;
@@ -319,6 +329,20 @@ const Owner = struct {
             else => return err,
         };
         std.crypto.secureZero(u8, bytes);
+        return true;
+    }
+
+    fn createBytesObserved(self: *Owner, bytes: []const u8, buffer: []u8, published: *bool, fault: ?PublishFault) !bool {
+        const lock = try self.acquireLock(.exclusive);
+        defer lock.close(io);
+        if (try self.hasBytes(buffer)) return false;
+        self.publishBytesObserved(bytes, .create, fault, published) catch |err| switch (err) {
+            error.PrivateDestinationOccupied => {
+                if (try self.hasBytes(buffer)) return false;
+                return error.FileNotFound;
+            },
+            else => return err,
+        };
         return true;
     }
 

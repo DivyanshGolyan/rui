@@ -21,6 +21,7 @@ result: struct {
     failure_origin: client.FailureOrigin = .local,
 } = .{},
 read_failure: ?protocol_reply.ReadFailure = null,
+placement: ?*const @import("platform.zig").Paths = null,
 
 pub fn start(self: *Self, io: std.Io, context: *anyopaque, run: Run) !void {
     std.debug.assert(self.thread == null);
@@ -46,7 +47,7 @@ pub fn requests(self: *Self) client.Requests {
 }
 
 pub fn readContext(self: *Self) client.ReadContext {
-    return .{ .io = self.io, .cancellation = &self.cancellation, .read_failure = &self.read_failure, .origin = &self.result.failure_origin };
+    return .{ .io = self.io, .cancellation = &self.cancellation, .read_failure = &self.read_failure, .origin = &self.result.failure_origin, .placement = self.placement };
 }
 
 pub fn completed(self: *Self) bool {

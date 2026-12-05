@@ -18,10 +18,31 @@ pub fn checkPreset(gpa: std.mem.Allocator, spec: std.json.ObjectMap) error{OutOf
     };
 }
 
-pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Allocator, host: []const u8, settings: *hs.Settings, checks: hs.Checks, failure: *start_report.Failure, source: ?*?[]u8) !std.json.Value {
+pub const SavedDocumentRevision = union(enum) {
+    absent,
+    present: [std.crypto.hash.sha2.Sha256.digest_length]u8,
+
+    pub fn fromBytes(bytes: ?[]const u8) SavedDocumentRevision {
+        const document = bytes orelse return .absent;
+        var result: SavedDocumentRevision = .{ .present = undefined };
+        std.crypto.hash.sha2.Sha256.hash(document, &result.present, .{});
+        return result;
+    }
+};
+
+pub const Capture = struct {
+    source: ?*?[]u8 = null,
+    revision: ?*?SavedDocumentRevision = null,
+};
+
+pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Allocator, host: []const u8, settings: *hs.Settings, checks: hs.Checks, failure: *start_report.Failure, capture: Capture) !std.json.Value {
+    if (capture.revision) |revision| revision.* = null;
     const path = try std.fs.path.join(scratch, &.{ host, "host.json" });
     _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return .{ .object = .{} },
+        error.FileNotFound => {
+            if (capture.revision) |revision| revision.* = .absent;
+            return .{ .object = .{} };
+        },
         else => return unreadable(failure),
     };
     const buffer = try scratch.alloc(u8, hs.max_document_bytes + 1);
@@ -30,6 +51,7 @@ pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Alloca
         scratch.free(buffer);
     }
     const bytes = private_file.read(io, path, buffer) catch return unreadable(failure);
+    if (capture.revision) |revision| revision.* = .fromBytes(bytes);
     if (bytes) |document| {
         try hs.apply(settings, settings_gpa, document, .file, checks, failure);
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, document, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
@@ -37,7 +59,7 @@ pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Alloca
             failure.* = .init(.settings_invalid, "settings: must be a JSON document");
             return error.SettingsInvalid;
         };
-        if (source) |capture| capture.* = try settings_gpa.dupe(u8, document);
+        if (capture.source) |source| source.* = try settings_gpa.dupe(u8, document);
         return parsed;
     }
     return .{ .object = .{} };

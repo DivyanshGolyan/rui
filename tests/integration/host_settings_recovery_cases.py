@@ -1,0 +1,145 @@
+"""Exercise settings recovery through the real New Session terminal entry."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from composer_first_send_cases import connection
+from host_process import short_interface_directory, stop_process
+from human_cli_fixture import panel_frame
+from model_fixture import RUI
+from terminal_process import close_pty, open_pty, spawn
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="rui-recovery-", dir=Path("/tmp").resolve()) as tmp, short_interface_directory() as interface:
+        root = Path(tmp)
+        home, directory, workspace = (root / name for name in ("home", "host", "workspace"))
+        for path in (home, directory, workspace):
+            path.mkdir(mode=0o700)
+        data = directory / "history"
+        settings = directory / "host.json"
+        sign_in = home / "sign-in.json"
+        sign_in.write_text("{}")
+        sign_in.chmod(0o600)
+        document = {"providers": {}, "connections": [connection("alpha")],
+                    "store": {"sqlite": {"dir": str(data)}}, "interface": {"dir": str(interface)}}
+        proven = json.dumps(document).encode()
+        malformed = b'{"store":'
+        env = dict(HOME=str(home), TERM="xterm-256color", PATH=os.environ["PATH"], LANG="en_US.UTF-8",
+                   RUI_CODEX_CREDENTIAL_FILE=str(sign_in))
+
+        def call(*args, at=directory):
+            result = subprocess.run([str(RUI), *args, "--store", str(at)], env=env, cwd=workspace,
+                                    capture_output=True, timeout=20)
+            assert result.returncode == 0, (args, result.stdout, result.stderr)
+            return json.loads(result.stdout)
+
+        @contextmanager
+        def terminal(at=directory):
+            master, slave = open_pty(columns=140, rows=32)
+            try:
+                process = spawn([str(RUI), "--store", str(at), "--connection", "alpha", "--model", "recovery-model"],
+                                env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+            finally:
+                close_pty(slave)
+            try:
+                yield master
+            finally:
+                stop_process(process, timeout=5)
+                close_pty(master)
+
+        def broken(master):
+            panel_frame(master, lambda frame: "Rui couldn’t start" in frame and "Restore last working settings" in frame
+                        and str(data) in frame and str(interface / "rui.sock") in frame)
+
+        def composer(master, key):
+            panel_frame(master, lambda frame: "What shall we work on?" in frame and "recovery-model" in frame, key)
+
+        settings.write_bytes(proven)
+        settings.chmod(0o600)
+        ready = call("host", "start")
+        try:
+            assert ready["store"] == str(data), ready
+            assert (directory / "host.applied").is_file()
+            prior = call("session", "configure", "--connection", "alpha", "--model", "history-model")["answer"]["session"]
+            settings.write_bytes(malformed)
+            with terminal() as master:
+                broken(master)
+                settings.write_bytes(proven)
+                composer(master, b"\r")
+                other = directory / "unconfirmed-store"
+                drifted = {**document, "store": {"sqlite": {"dir": str(other)}}}
+                settings.write_text(json.dumps(drifted))
+                panel_frame(master, lambda frame: "Send only to the recovered Store" in frame
+                            and "What shall we work on?" not in frame, b"Send only to the recovered Store\r")
+                assert not other.exists(), "first send used the newly saved Store selection"
+                settings.write_bytes(proven)
+            assert settings.read_bytes() == proven
+            assert call("host", "status")["instance"] == ready["instance"]
+            assert len(call("session", "list", "--all")["sessions"]) == 2
+
+            settings.write_bytes(malformed)
+            with terminal() as master:
+                broken(master)
+                composer(master, b"\x1b[B\r")
+            assert settings.read_bytes() == proven
+            assert call("host", "status")["instance"] == ready["instance"]
+
+            settings.write_bytes(malformed)
+            with terminal() as master:
+                broken(master)
+                panel_frame(master, lambda frame: "Reset Host settings?" in frame and "Back up and reset" in frame,
+                            b"\x1b[B\x1b[B\r")
+                assert settings.read_bytes() == malformed and not list(directory.glob("host.json.invalid-*"))
+                composer(master, b"\x1b[B\r")
+            backups = list(directory.glob("host.json.invalid-*"))
+            assert len(backups) == 1 and backups[0].read_bytes() == malformed
+            assert backups[0].stat().st_mode & 0o777 == 0o600
+            reset = json.loads(settings.read_bytes())
+            assert reset["store"] == document["store"] and reset["interface"] == document["interface"]
+            assert "connections" not in reset
+            assert sign_in.read_text() == "{}"
+            assert call("host", "status")["instance"] == ready["instance"]
+            assert call("session", "inspect", "--session", prior)["session"]["model"] == "history-model"
+            assert not (directory / "rui.sqlite3").exists(), "the settings folder became a Store"
+            print("Recovery Retry, Restore and Reset kept the exact Host, history and sign-in")
+        finally:
+            settings.write_bytes(proven)
+            assert call("host", "pause")["retirement"] == "confirmed"
+
+        unknown, new_store = root / "unknown-host", root / "selected-new-store"
+        unknown.mkdir(mode=0o700)
+        unknown_settings = unknown / "host.json"
+        unknown_settings.write_bytes(malformed)
+        unknown_settings.chmod(0o600)
+        try:
+            with terminal(unknown) as master:
+                def no_restore(frame):
+                    return "Rui couldn’t start" in frame and "Restore last working settings" not in frame
+
+                panel_frame(master, no_restore)
+                panel_frame(master, lambda frame: "Choose a Store location" in frame
+                            and "Choose a new Store location" in frame, b"\x1b[B\r")
+                panel_frame(master, no_restore, b"\r")
+                assert unknown_settings.read_bytes() == malformed
+                assert not list(unknown.glob("host.json.invalid-*"))
+                assert not (unknown / "rui.sqlite3").exists()
+                repaired = {**document, "store": {"sqlite": {"dir": str(new_store)}}}
+                unknown_settings.write_text(json.dumps(repaired))
+                panel_frame(master, lambda frame: "Confirm Store location" in frame and "Create a new Store here" in frame
+                            and str(new_store) in frame and str(interface / "rui.sock") in frame, b"\r")
+                assert not new_store.exists() and not (interface / "rui.sock").exists()
+                composer(master, b"\x1b[B\r")
+                assert call("host", "status", at=unknown)["store"] == str(new_store)
+                assert (new_store / "rui.sqlite3").is_file() and not (unknown / "rui.sqlite3").exists()
+            print("Cold recovery created only the explicitly confirmed Store")
+        finally:
+            if (interface / "rui.sock").is_socket():
+                assert call("host", "pause", at=unknown)["retirement"] == "confirmed"
+
+
+if __name__ == "__main__":
+    main()

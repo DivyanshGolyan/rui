@@ -304,10 +304,20 @@ pub noinline fn savedPlacement(io: std.Io, dir: []const u8) !Paths {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const host = try canonicalStoreDestination(io, dir, &canonical);
     var failure: start_report.Failure = undefined;
-    _ = try @import("host_settings_file.zig").read(io, arena.allocator(), arena.allocator(), host, settings, .{ .preset = @import("host_settings_file.zig").checkPreset, .host_field = @import("host_headers.zig").reservedForConnection }, &failure, null);
+    _ = try @import("host_settings_file.zig").read(io, arena.allocator(), arena.allocator(), host, settings, .{ .preset = @import("host_settings_file.zig").checkPreset, .host_field = @import("host_headers.zig").reservedForConnection }, &failure, .{});
     try anchorPlacement(io, settings, host, &failure);
     var paths = try placementPaths(io, settings);
     try paths.host_directory.set(host);
+    return paths;
+}
+
+/// Derives the default interface for an explicitly selected SQLite placement.
+/// This reads both names without loading the damaged settings or creating a Store.
+pub fn explicitSqlitePlacement(io: std.Io, host_directory: []const u8, selected: []const u8) !Paths {
+    var buffer: [protocol.max_store_bytes]u8 = undefined;
+    const canonical = try canonicalStoreDestination(io, selected, &buffer);
+    var paths = try pathsForCanonicalStore(canonical);
+    try paths.host_directory.set(host_directory);
     return paths;
 }
 

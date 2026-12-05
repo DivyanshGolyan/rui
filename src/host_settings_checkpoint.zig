@@ -44,6 +44,28 @@ pub const Pending = struct {
     }
 };
 
+pub const Read = struct {
+    snapshot: Snapshot,
+    fingerprint: [Checksum.digest_length]u8,
+
+    fn fromBytes(bytes: []const u8, directory: []const u8) !Read {
+        const snapshot = try inspect(bytes, directory);
+        return .{ .snapshot = snapshot, .fingerprint = bytes[bytes.len - Checksum.digest_length ..][0..Checksum.digest_length].* };
+    }
+};
+
+/// Borrows the admitted private record from the caller's wiping buffer.
+pub fn read(io: std.Io, gpa: std.mem.Allocator, directory: []const u8, buffer: []u8) !?Read {
+    const path = try std.fs.path.join(gpa, &.{ directory, filename });
+    defer gpa.free(path);
+    const bytes = try private_file.read(io, path, buffer) orelse return null;
+    return try Read.fromBytes(bytes, directory);
+}
+
+pub fn readAt(io: std.Io, parent: std.Io.Dir, directory: []const u8, buffer: []u8) !Read {
+    return .fromBytes(try private_file.readAt(io, parent, filename, buffer), directory);
+}
+
 fn revision(bytes: ?[]const u8) ?[Checksum.digest_length]u8 {
     const record = bytes orelse return null;
     var hash: [Checksum.digest_length]u8 = undefined;

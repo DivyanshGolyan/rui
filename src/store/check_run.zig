@@ -18,6 +18,22 @@ pub const Outcome = union(enum) {
     check_failed,
 };
 
+/// Reads the SQLite file header without connecting or opening journals. Recovery
+/// uses this after a person selects an existing Store location.
+pub fn sqliteFileHasStoreIdentity(io: std.Io, path: []const u8) !bool {
+    const header_magic = "SQLite format 3\x00";
+    const application_id_offset = 68;
+    const file: std.Io.File = .{
+        .handle = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0),
+        .flags = .{ .nonblocking = true },
+    };
+    defer file.close(io);
+    if ((try file.stat(io)).kind != .file) return false;
+    var header: [application_id_offset + @sizeOf(u32)]u8 = undefined;
+    if (try file.readPositionalAll(io, &header, 0) != header.len or !std.mem.startsWith(u8, &header, header_magic)) return false;
+    return std.mem.readInt(u32, header[application_id_offset..], .big) == schema.application_id;
+}
+
 pub fn checkSqlite(database_path: [:0]const u8, out: *std.Io.Writer, refusal: *std.Io.Writer) error{WriteFailed}!Outcome {
     var raw: ?*c.sqlite3 = null;
     defer _ = c.sqlite3_close(raw);

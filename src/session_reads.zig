@@ -1054,7 +1054,7 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
     var buffer: [4096]u8 = undefined;
     var output = job.files.inspection.writer(task.io, &buffer);
     std.debug.assert(job.inspection_kind == .requests);
-    const paths = if (job.configure_count != 0) try client.resolveClientPaths(task.io, job.store) else null;
+    const paths = if (job.configure_count != 0) try task.requests().pathsFor(job.store) else null;
     const store = if (paths) |*selected| selected.selector() else job.store;
     try job.requests(job.init, task.readContext(), store, job.session, &output.interface, &job.result.requests);
     var unable = false;

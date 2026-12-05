@@ -555,8 +555,8 @@ fn submit(raw: *anyopaque, task: *Task) !void {
     self.publication = original_state.capturing(self.publication);
     const intent = &self.intent.?;
     self.captured = switch (intent.*) {
-        .message, .message_then_deny => try self.captureDraft(task.io, intent.ticket().?, null),
-        .first_message => |*first| try self.captureDraft(task.io, first.ticket, first.creation.configuration(self.store)),
+        .message, .message_then_deny => try self.captureDraft(task.requests(), intent.ticket().?, null),
+        .first_message => |*first| try self.captureDraft(task.requests(), first.ticket, first.creation.configuration(self.store)),
         .session_retry => |offer| try client.captureSessionRetry(task.io, .{ .store = self.store, .session = self.sessionReference(), .retry_offer = offer }, self.target),
         .decision => |decision| try client.capturePermissionDecision(task.io, .{ .store = self.store, .session = self.sessionReference(), .action_id = decision.action, .decision = decision.decision }, self.target),
     };
@@ -568,7 +568,7 @@ pub fn markPublished(self: *Self) void {
     self.publication = .published;
 }
 
-fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?ConfigureInput) !client.CapturedRecord {
+fn captureDraft(self: *Self, requests: client.Requests, ticket: Input.Ticket, configuration: ?ConfigureInput) !client.CapturedRecord {
     const text = try self.input.message(ticket);
     var message: client.MessageInput = .{
         .store = self.store,
@@ -585,7 +585,7 @@ fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?C
         message.operands = operands[@intFromBool(text.len == 0)..];
         message.operand_stdin = .none;
     }
-    return client.captureMessage(io, message, self.target).get();
+    return requests.captureMessage(message, self.target).get();
 }
 
 fn draftTarget(self: *const Self, ticket: Input.Ticket) !protocol_reply.MutationTarget {

@@ -67,11 +67,12 @@ pub const FailureOrigin = enum { local, host_transport };
 pub const ReadContext = struct {
     io: std.Io,
     origin: *FailureOrigin,
+    placement: ?*const platform.Paths = null,
     cancellation: ?*const Cancellation = null,
     read_failure: ?*?protocol_reply.ReadFailure = null,
 
     pub fn requests(self: ReadContext) Requests {
-        return .{ .io = self.io, .cancellation = self.cancellation, .read_failure = self.read_failure, .failure_origin = self.origin };
+        return .{ .io = self.io, .cancellation = self.cancellation, .read_failure = self.read_failure, .failure_origin = self.origin, .placement = self.placement };
     }
 };
 
@@ -82,6 +83,22 @@ pub const Requests = struct {
     failure_origin: ?*FailureOrigin = null,
     drop_reply: ?[]const u8 = null,
     mutation_timing: ResponseTiming = .mutation,
+    /// A recovery entry binds its requests to the already checked Store and interface.
+    placement: ?*const platform.Paths = null,
+
+    pub fn pathsFor(self: Requests, selector: []const u8) !platform.Paths {
+        const paths = self.placement orelse return resolveClientPaths(self.io, selector);
+        if (!std.mem.eql(u8, paths.selector(), selector) and !paths.store_identity.eql(selector)) return error.RequestBindingMismatch;
+        return paths.*;
+    }
+
+    pub fn captureMessage(self: Requests, input: MessageInput, target: CaptureTarget) Stepped(CaptureError, CapturedRecord) {
+        return stepCapture(self, input, target, writeMessageCapture);
+    }
+
+    pub fn captureConfigure(self: Requests, input: ConfigureInput, target: CaptureTarget) Stepped(CaptureError, CapturedRecord) {
+        return stepCapture(self, input, target, writeConfigureCapture);
+    }
 
     pub fn failRead(self: Requests, failure: protocol_reply.ReadFailure) error{ CanonicalStoreFailure, HostInvocationFailed } {
         if (self.read_failure) |slot| if (slot.* == null) {
@@ -115,6 +132,11 @@ pub const Requests = struct {
         const carried: ?Environment = if (captured.target == .message) environment else null;
         if (carried) |value| if (value.bytes() > protocol.max_environment_bytes) return .fail(null, error.EnvironmentTooLarge);
         const paths = captured.resolvePaths(self.io) catch |err| return .fail(.store, err);
+        if (self.placement) |expected| {
+            if (paths.kind != expected.kind or !expected.store_identity.eql(paths.store_identity.slice()) or
+                !std.mem.eql(u8, paths.socket.slice(), expected.socket.slice()) or
+                !std.mem.eql(u8, paths.selector(), expected.selector())) return .fail(.store, error.RequestBindingMismatch);
+        }
         captured.paths = paths;
         const reply = switch (sendSource(self, &paths, std.meta.activeTag(captured.target).route(), self.mutation_timing, captured.length, &captured.file, null, null, carried, reply_buffer, null)) {
             .done => |reply| reply,
@@ -134,7 +156,7 @@ pub const Requests = struct {
     fn observeCommandUntil(self: Requests, store_path: []const u8, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer, until: ?i128) !protocol_reply.ObservationReply {
         try self.check();
         if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         return self.observeCommandAt(&paths, key, since, reply_buffer, until, null);
     }
 
@@ -154,7 +176,7 @@ pub const Requests = struct {
 
     pub fn observeMessage(self: Requests, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
         try self.check();
-        const paths = try resolveClientPaths(self.io, address.store.slice());
+        const paths = try self.pathsFor(address.store.slice());
         return self.observeMessageAt(&paths, address);
     }
 
@@ -180,7 +202,7 @@ pub const Requests = struct {
         reply_buffer.len = 0;
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         return self.inspectSessionAt(&paths, session, profile, sink, reply_buffer);
     }
 
@@ -202,7 +224,7 @@ pub const Requests = struct {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (selection.operation == 0 or selection.operation > std.math.maxInt(i64) or selection.attempt == 0 or selection.attempt > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape((protocol.inspect_session_request.head ++ protocol.inspect_session_request.failed_response ++ protocol.inspect_session_request.tail), .{ paths.store_identity.slice(), session, selection.part, selection.operation, selection.attempt });
         const fd = try openRead(self, &paths, "/v1/inspect-session", body.slice(), null);
@@ -229,7 +251,7 @@ pub const Requests = struct {
                 !std.unicode.utf8ValidateSlice(value)) return error.InvalidWorkspace;
         }
         try cursor.validate();
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         try appendListSessions(&body, paths.store_identity.slice(), workspace, archive, cursor);
         const fd = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
@@ -262,7 +284,7 @@ pub const Requests = struct {
     pub fn listArchivedWindow(self: Requests, store_path: []const u8, window: session_list.ArchivedWindow, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
         try body.appendShape(protocol.list_sessions_request.head, .{ paths.store_identity.slice(), @as(?[]const u8, null) });
@@ -279,7 +301,7 @@ pub const Requests = struct {
         try self.check();
         if (key.len == 0 or key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
         if (handle.len > 32 or text.len > protocol.max_action_value_bytes or !std.unicode.utf8ValidateSlice(text)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.FixedJsonBuffer(protocol.shapeBytes(protocol.action_publish_request)) = .{};
         try body.appendShape(protocol.action_publish_request, .{ paths.store_identity.slice(), handle, key, text });
         const fd = try openRead(self, &paths, "/v1/action-publish", body.slice(), null);
@@ -291,7 +313,7 @@ pub const Requests = struct {
         reply_buffer.len = 0;
         try self.check();
         if (!protocol.validSessionId(session) or action_id == 0 or action_id > std.math.maxInt(i64) or offset > protocol.max_sqlite_content_bytes or after > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.read_action_request.all, .{ paths.store_identity.slice(), session, action_id, offset, after });
         const fd = try openRead(self, &paths, "/v1/read-action", body.slice(), null);
@@ -316,21 +338,21 @@ pub const Requests = struct {
     fn actionContentPaths(self: Requests, store_path: []const u8, session: []const u8, action_id: u64) !platform.Paths {
         try self.check();
         if (!protocol.validSessionId(session) or action_id == 0) return error.InvalidTarget;
-        return resolveClientPaths(self.io, store_path);
+        return self.pathsFor(store_path);
     }
 
     pub fn resolveActivityRoute(self: Requests, store_path: []const u8, session: []const u8, cursor: protocol_reply.ActivityCursor) !platform.Paths {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         try cursor.validate();
-        return resolveClientPaths(self.io, store_path);
+        return self.pathsFor(store_path);
     }
 
     pub fn activityPage(self: Requests, store_path: []const u8, session: []const u8, cursor: protocol_reply.ActivityCursor) !protocol_reply.ActivityPageReply {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         try cursor.validate();
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         return self.activityPageAt(&paths, session, cursor);
     }
 
@@ -358,7 +380,7 @@ pub const Requests = struct {
 
     pub fn reloadTools(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, server: ?[]const u8) !ToolsAsked {
         try self.check();
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         if (server) |name| {
             try body.appendShape(protocol.tools_reload_request.named, .{ paths.store_identity.slice(), name });
@@ -374,7 +396,7 @@ pub const Requests = struct {
 
     pub fn toolsStatus(self: Requests, gpa: std.mem.Allocator, store_path: []const u8) !ToolsStatus {
         try self.check();
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.tools_status_request, .{paths.store_identity.slice()});
         const fd = try openRead(self, &paths, "/v1/tools-status", body.slice(), null);
@@ -386,7 +408,7 @@ pub const Requests = struct {
 
     pub fn modelList(self: Requests, store_path: []const u8, gpa: std.mem.Allocator) ![]u8 {
         try self.check();
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.model_list_request, .{paths.store_identity.slice()});
         const fd = try openRead(self, &paths, "/v1/model-list", body.slice(), null);
@@ -396,7 +418,7 @@ pub const Requests = struct {
 
     pub fn modelRefresh(self: Requests, store_path: []const u8, gpa: std.mem.Allocator, name: @import("connection.zig").Name, ticket: ?ModelRefreshTicket, deadline: i128) !ModelRefreshReply {
         try self.check();
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         var body: protocol.RequestBuffer = .{};
         if (ticket) |value| {
             try body.appendShape(protocol.model_observe_request, .{ paths.store_identity.slice(), name.slice(), value.instance, value.generation });
@@ -417,7 +439,7 @@ pub const Requests = struct {
             .session => |session| try protocol_reply.validateIdentityInputs("", session),
             .workspace => |workspace| if (workspace.len == 0 or workspace.len > protocol.max_workspace_bytes or !std.unicode.utf8ValidateSlice(workspace)) return error.InvalidWorkspace,
         }
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         const body = try gpa.create(protocol.RequestBuffer);
         defer gpa.destroy(body);
         body.len = 0;
@@ -454,7 +476,7 @@ pub const Requests = struct {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (owner.id() == 0 or owner.id() > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         return self.readPublicPartsAt(&paths, session, owner, sink, reply_buffer);
     }
 
@@ -498,7 +520,7 @@ pub const Requests = struct {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (owner.id() == 0 or owner.id() > std.math.maxInt(i64) or part.ordinal >= @import("input_parts.zig").max_parts) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         return self.openPublicPartAt(&paths, session, owner, part);
     }
 
@@ -515,7 +537,7 @@ pub const Requests = struct {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (position == 0 or position > std.math.maxInt(i64) or ordinal > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         return self.readActivityContentAt(&paths, session, position, ordinal, expected, sink);
     }
 
@@ -534,7 +556,7 @@ pub const Requests = struct {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (position == 0 or position > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
+        const paths = try self.pathsFor(store_path);
         return self.readActivityPrefixAt(&paths, session, position, buffer);
     }
 
@@ -871,10 +893,19 @@ fn upgradePathsWithLegacy(io: std.Io, paths: *const platform.Paths, legacy: []co
 }
 
 pub fn hostStatusAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
+    return hostStatusAtWithLookup(io, paths, deadline, .legacy_allowed);
+}
+
+pub fn hostStatusExact(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
+    return hostStatusAtWithLookup(io, paths, deadline, .exact);
+}
+
+fn hostStatusAtWithLookup(io: std.Io, paths: *const platform.Paths, deadline: ?i128, lookup: enum { exact, legacy_allowed }) protocol_reply.HostStatus {
     if (paths.kind == .mysql) return readHostInfo(io, paths, deadline);
     return switch (lockState(io, paths)) {
         .free => .unavailable,
         .held => held: {
+            if (lookup == .exact) break :held readHostInfo(io, paths, deadline);
             const selected = upgradePaths(io, paths);
             break :held readHostInfo(io, &selected, deadline);
         },
@@ -1952,7 +1983,7 @@ fn readResultWithSink(
 ) !protocol_reply.ResultReadReply {
     try requests.check();
     if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
-    const paths = try resolveClientPaths(requests.io, store_path);
+    const paths = try requests.pathsFor(store_path);
     return readResultAt(requests, &paths, key, sink, reply_buffer);
 }
 
@@ -2551,16 +2582,16 @@ fn readCapturedIdentity(io: std.Io, file: *std.Io.File, handle: []const u8) !pro
 
 const ErrorOf = @import("error_set.zig").Of;
 
-pub const CaptureError = ErrorOf(resolveClientPaths) || ErrorOf(writeConfigureCapture) || ErrorOf(writeMessageCapture);
+pub const CaptureError = ErrorOf(Requests.pathsFor) || ErrorOf(writeConfigureCapture) || ErrorOf(writeMessageCapture);
 
 pub fn captureConfigure(io: std.Io, input: ConfigureInput, target: CaptureTarget) Stepped(CaptureError, CapturedRecord) {
-    return stepCapture(io, input, target, writeConfigureCapture);
+    return (Requests{ .io = io }).captureConfigure(input, target);
 }
 
-fn stepCapture(io: std.Io, input: anytype, target: CaptureTarget, comptime write: anytype) Stepped(CaptureError, CapturedRecord) {
-    const paths = resolveClientPaths(io, input.store) catch |err| return .fail(.store, err);
+fn stepCapture(requests: Requests, input: anytype, target: CaptureTarget, comptime write: anytype) Stepped(CaptureError, CapturedRecord) {
+    const paths = requests.pathsFor(input.store) catch |err| return .fail(.store, err);
     var input_failure: ?Step = null;
-    var record = write(io, &paths, input, target, &input_failure) catch |err| return .fail(input_failure orelse .capture, err);
+    var record = write(requests.io, &paths, input, target, &input_failure) catch |err| return .fail(input_failure orelse .capture, err);
     record.paths = paths;
     return .{ .done = record };
 }
@@ -2617,7 +2648,7 @@ pub fn validatePeer(store: []const u8, session: []const u8) !void {
 }
 
 pub fn captureMessage(io: std.Io, input: MessageInput, target: CaptureTarget) Stepped(CaptureError, CapturedRecord) {
-    return stepCapture(io, input, target, writeMessageCapture);
+    return (Requests{ .io = io }).captureMessage(input, target);
 }
 
 fn writeMessageCapture(io: std.Io, paths: *const platform.Paths, input: MessageInput, target: CaptureTarget, input_failure: *?Step) !CapturedRecord {

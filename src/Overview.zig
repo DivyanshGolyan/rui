@@ -65,6 +65,7 @@ const handoff = @import("relaunch_handoff.zig");
 const Self = @This();
 
 pub const Options = struct {
+    placement: ?*const platform.Paths = null,
     store: []const u8,
     workspace: []const u8,
     home: []const u8,
@@ -806,7 +807,7 @@ fn dropFailedOpen(self: *Self, ctx: *vxfw.EventContext) !void {
 fn confirmSession(self: *Self) !void {
     var origin: client.FailureOrigin = .local;
     var failure: ?protocol_reply.ReadFailure = null;
-    const read: client.ReadContext = .{ .io = self.init.io, .origin = &origin, .cancellation = self.interrupted, .read_failure = &failure };
+    const read: client.ReadContext = .{ .io = self.init.io, .origin = &origin, .cancellation = self.interrupted, .read_failure = &failure, .placement = self.options.placement };
     self.hooks.confirm(self.init, read, self.options.store, &self.opened) catch |err| return if (err == error.SessionNotConfigured) error.SessionNotFound else err;
 }
 
@@ -823,8 +824,8 @@ fn openComposer(self: *Self, ctx: *vxfw.EventContext, binding: ?view.Default) !v
     else
         return error.HostModelUnavailable;
     const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
-    const remembered: ?preferences.LastChat = if (client.resolveClientPaths(self.init.io, self.options.store)) |paths| matched: {
-        const last = saved.lastChat(paths.store_identity.slice()) orelse break :matched null;
+    const remembered: ?preferences.LastChat = if (self.selectedStoreIdentity()) |identity| matched: {
+        const last = saved.lastChat(identity.slice()) orelse break :matched null;
         break :matched if (last.connection.eql(selected.provider) and last.model.eql(selected.model.slice())) last else null;
     } else |_| null;
     const creation: SessionFrontend.FirstCreation = .{
@@ -857,6 +858,11 @@ fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
 fn defaultsRevision(raw: *anyopaque) !u64 {
     const self: *Self = @ptrCast(@alignCast(raw));
     return (try preferences.load(self.options.home)).defaults_revision;
+}
+
+fn selectedStoreIdentity(self: *const Self) !protocol.Bounded(protocol.max_store_bytes) {
+    const requests: client.Requests = .{ .io = self.init.io, .placement = self.options.placement };
+    return (try requests.pathsFor(self.options.store)).store_identity;
 }
 
 fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
@@ -912,6 +918,9 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     const frontend = try self.init.gpa.create(SessionFrontend);
     const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
+    frontend.reader.placement = self.options.placement;
+    frontend.skill_task.placement = self.options.placement;
+    frontend.submission.task.placement = self.options.placement;
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
         frontend.openDraft(draft, if (self.prospect) |retained| retained.input else null);
@@ -1460,6 +1469,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .init = init,
         .memory_override = process_memory.testOverride(init.environ_map.get("RUI_TEST_MEMORY_BYTES")),
         .options = options,
+        .worker = .{ .placement = options.placement },
         .hooks = hooks,
         .ops = ops,
         .state = undefined,
@@ -1869,7 +1879,7 @@ fn readSavedConnections(self: *const Self) ?SavedConnections {
 
 fn flushSaves(self: *Self) !void {
     var origin: client.FailureOrigin = .local;
-    const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin };
+    const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin, .placement = self.options.placement };
     var failure: ?anyerror = null;
     while (for (self.jobs[0..self.job_count], 0..) |job, index| {
         if (job == .defaults or job == .move or job == .restart or job == .connection_edit) break index;
@@ -2294,7 +2304,7 @@ fn pumpLine(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn dialLine(self: *Self, requests: client.Requests, instance: ?*const [16]u8) !Dialed {
-    const paths = try client.resolveClientPaths(self.init.io, self.options.store);
+    const paths = try requests.pathsFor(self.options.store);
     const until = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds + 2 * std.time.ns_per_s;
     return switch (try line_client.open(requests, until, paths.socket.slice(), instance, .interactive)) {
         .line => |line| .{ .line = line },
@@ -2376,6 +2386,7 @@ fn hostNext(self: *const Self) ?HostLaunch.Next {
 }
 
 fn launchNext(self: *const Self) ?HostLaunch.Next {
+    if (self.options.placement != null) return null;
     return if (self.host_launch) |launch| switch (launch) {
         .failed => |cause| cause.next(),
         .ready => .start,
@@ -2470,14 +2481,17 @@ fn startHost(self: *Self) HostLaunch {
 }
 
 fn hostFacts(self: *Self) HostRead {
-    const status = client.hostStatus(self.init.io, self.options.store);
+    const status = if (self.options.placement) |paths|
+        client.hostStatusExact(self.init.io, paths, null)
+    else
+        client.hostStatus(self.init.io, self.options.store);
     const seen: ?@TypeOf(status.ready) = if (status == .ready) status.ready else null;
     const observation: HostObservation = switch (status) {
         .ready => |host| .{ .ready = .{
             .facts = .{ .instance = host.instance, .started_at = host.started_at, .slots = host.active_capacity, .slots_in_use = host.custody_occupied, .served = servedNames(host.capabilities.connections), .limited = @import("connection_limits.zig").limitedNames(host.capabilities.connections.slice(), @intCast(@max(std.Io.Clock.real.now(self.init.io).toSeconds(), 0))) },
             .paused = host.paused,
         } },
-        .unavailable => .{ .stopped = platform.StoreLease.lastStop(self.init.io, self.options.store) },
+        .unavailable => .{ .stopped = if (self.options.placement) |paths| platform.StoreLease.lastStopAt(self.init.io, paths) else platform.StoreLease.lastStop(self.init.io, self.options.store) },
         .owned_unavailable => .unavailable,
         .incompatible => .incompatible,
         .access_failure => .unreadable,
@@ -2493,7 +2507,11 @@ fn liveMemory(self: *Self, host_started_at: ?u64) view.Memory {
     if (self.memory_override) |memory| return memory;
     if (host_started_at) |started_at| {
         if (self.host_process == null or self.host_process.?.started_at != started_at) {
-            self.host_process = if (client.observeHostProcess(self.init.io, self.options.store, null)) |process|
+            const host_process = if (self.options.placement) |paths|
+                client.observeHostProcessAt(self.init.io, paths, null)
+            else
+                client.observeHostProcess(self.init.io, self.options.store, null);
+            self.host_process = if (host_process) |process|
                 .{ .started_at = started_at, .pid = process.pid }
             else |_|
                 null;
@@ -2574,6 +2592,7 @@ fn archiveSession(self: *Self, requests: client.Requests, input: client.SessionA
 }
 
 fn restartStore(self: *Self, requests: client.Requests) !Restarted {
+    if (requests.placement != null) return .unavailable("Reopen Rui to confirm the Host before restarting");
     return host_restart_all.restartSelected(self.init, self.init.gpa, self.options.home, self.options.store, requests.cancellation);
 }
 
@@ -4609,10 +4628,11 @@ test "only the Host read host_link asked for answers it; a facts read that says 
     try std.testing.expect(overview.job_count == 1 and overview.jobs[0] == .start_host);
 }
 
-test "a Host that stopped unasked starts again once by itself; any other stop waits for a click" {
-    const Case = struct { availability: HostRecovery.Availability = .stopped, last_stop: platform.StoreLease.LastStop, upgrading: bool = false, starts: usize };
+test "Host recovery automatically restarts only an unpinned Host that stopped unasked" {
+    const Case = struct { availability: HostRecovery.Availability = .stopped, last_stop: platform.StoreLease.LastStop, upgrading: bool = false, pinned: bool = false, starts: usize };
     const cases = [_]Case{
         .{ .last_stop = .unasked, .starts = 1 },
+        .{ .last_stop = .unasked, .pinned = true, .starts = 0 },
         .{ .last_stop = .asked, .starts = 0 },
         .{ .last_stop = .unknown, .starts = 0 },
         .{ .last_stop = .unasked, .upgrading = true, .starts = 0 },
@@ -4626,7 +4646,8 @@ test "a Host that stopped unasked starts again once by itself; any other stop wa
         errdefer std.debug.print("case {any}\n", .{case});
         const ops = HostRecovery.operations();
         var cancellation: client.Cancellation = .{};
-        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+        const paths: platform.Paths = .{ .store_identity = try .from("/store") };
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests", .placement = if (case.pinned) &paths else null }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
         _ = try overview.event(.{ .tick = test_now_s * 1000 });
@@ -4661,9 +4682,23 @@ test "a Host that stopped unasked starts again once by itself; any other stop wa
         } else if (!case.upgrading and case.availability == .stopped) {
             var shown = try rig.shown(46, 26);
             defer shown.deinit();
-            try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "▪ Host stopped ·") != null);
+            const text = try shown.text();
+            try std.testing.expect(std.mem.indexOf(u8, text, "▪ Host stopped") != null);
+            try std.testing.expectEqual(!case.pinned, std.mem.indexOf(u8, text, "▪ Host stopped ·") != null);
         }
     }
+}
+
+test "Host recovery scopes preferences to the Store and refuses selector-based restart" {
+    var paths: platform.Paths = .{ .store_identity = try .from("/history") };
+    try paths.host_directory.set("/settings");
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/settings", .workspace = "/work", .home = "/home", .directory = "/requests", .placement = &paths }, HostRecovery.operations(), &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    try std.testing.expectEqualStrings("/history", (try overview.selectedStoreIdentity()).slice());
+    const result = try restartStore(overview, .{ .io = overview.init.io, .placement = &paths });
+    try std.testing.expectEqualStrings("Reopen Rui to confirm the Host before restarting", result.words.slice());
 }
 
 test "the automatic start is spent once per run: a second crash and a failed start leave retry" {

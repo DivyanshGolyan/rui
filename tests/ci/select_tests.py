@@ -154,7 +154,7 @@ FIXTURES = {
     "model-picker-integration": ((I + "model_picker_integration.py", I + "model_picker_signin_integration.py",
                                   I + "model_picker_failure_integration.py"), (),
                                  ("src/Overview.zig", "src/SessionFrontend.zig", "src/model_picker_view.zig")),
-    "human-cli-integration": ((I + "human_cli_integration.py",), ("src/terminal_notice_test.zig",),
+    "human-cli-integration": ((I + "human_cli_integration.py", I + "host_settings_recovery_cases.py"), ("src/terminal_notice_test.zig",),
                               (CALLER, "src/SessionFrontend.zig", "src/Overview.zig", "src/request_wait.zig",
                                "src/cli_invocation.zig", "src/cli_args.zig", "src/slash_commands.zig")),
 }
