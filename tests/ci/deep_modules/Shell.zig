@@ -37,38 +37,85 @@ fn inScope(sources: *const Sources, scope: ?NodeId, node: NodeId) bool {
     return sources.isWithin(node, within);
 }
 
-/// What one shell field keeps that a shell may not.
+/// What one shell field or container-level `var` keeps that a shell may not.
 const Kept = struct { field: ItemId, what: []const u8 };
 
-/// What every production field of every shell keeps: the fields that keep state, and every core
-/// type the shells keep at any depth.
-const Holdings = struct { state: []const Kept, cores: Set };
+/// What the shells keep in production: the fields and container-level `var`s that keep state,
+/// every core type kept at any depth, and the units production code reaches.
+const Holdings = struct { state: []const Kept, cores: Set, reached: Set };
 
 fn holdings(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles) Allocator.Error!Holdings {
-    var named: Set = .empty;
-    for (refs) |reference| try named.put(arena, reference.item, {});
+    const reached = try reachedUnits(arena, sources, items, refs);
     var walk: Walk = .{ .arena = arena, .sources = sources, .items = items, .roles = roles };
     var kept: std.ArrayList(Kept) = .empty;
     for (items.list, 0..) |item, index| {
-        if (item.kind != .field or item.holds_nothing) continue;
+        if (item.holds_nothing or roleOf(sources, roles, item.file) != .shell) continue;
         const parent = item.parent orelse continue;
-        if (items.get(parent).kind != .type) continue;
-        if (roleOf(sources, roles, item.file) != .shell or !inProduction(items, &named, parent)) continue;
-        const field: ItemId = @fromBackingInt(@intCast(index));
+        const held = switch (item.kind) {
+            .field => items.get(parent).kind == .type,
+            .constant => isVar(sources, item),
+            else => false,
+        };
+        if (!held or !reached.contains(unit(items, if (item.kind == .field) parent else @fromBackingInt(@intCast(index))))) continue;
+        const id: ItemId = @fromBackingInt(@intCast(index));
         walk.entered.clearRetainingCapacity();
-        if (try walk.field(field)) |what| try kept.append(arena, .{ .field = field, .what = what });
+        if (try walk.field(id)) |what| try kept.append(arena, .{ .field = id, .what = what });
     }
-    return .{ .state = kept.items, .cores = walk.cores };
+    return .{ .state = kept.items, .cores = walk.cores, .reached = reached };
 }
 
-/// Whether production code can reach the container: the file's own struct, a type production
-/// code names, or a field's own struct type inside one.
-fn inProduction(items: *const Items.Items, named: *const Set, container: ItemId) bool {
-    var current = container;
+fn isVar(sources: *const Sources, item: Items.Item) bool {
+    const ast = &sources.files[@backingInt(item.file)].ast;
+    const decl = ast.fullVarDecl(item.decl) orelse return false;
+    return ast.tokenTag(decl.ast.mut_token) == .keyword_var;
+}
+
+/// The units production code reaches. A unit is a named type, a file's own struct (with its
+/// fields and methods), or a free function or constant declared at file level. Every file and every `pub`
+/// file-level function or constant is reached, and so is every unit that code in a reached unit names. A
+/// unit's mentions of itself do not reach it, so a test fixture whose own methods and fakes name
+/// it stays out, and so does whatever only it names.
+fn reachedUnits(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error!Set {
+    var reached: Set = .empty;
+    for (items.files) |file| {
+        try reached.put(arena, file, {});
+        for (items.children[@backingInt(file)]) |child| {
+            if (isPublicUnit(sources, items.get(child))) try reached.put(arena, child, {});
+        }
+    }
+    var grew = true;
+    while (grew) {
+        grew = false;
+        for (refs) |reference| {
+            if (!reached.contains(unit(items, reference.holder))) continue;
+            if ((try reached.getOrPut(arena, unit(items, reference.item))).found_existing) continue;
+            grew = true;
+        }
+    }
+    return reached;
+}
+
+fn isPublicUnit(sources: *const Sources, item: *const Items.Item) bool {
+    const ast = &sources.files[@backingInt(item.file)].ast;
+    return switch (item.kind) {
+        .constant => (ast.fullVarDecl(item.decl) orelse return false).visib_token != null,
+        .function => {
+            var buffer: [1]Ast.Node.Index = undefined;
+            return (ast.fullFnProto(&buffer, syntax.protoNode(ast, item.decl)) orelse return false).visib_token != null;
+        },
+        else => false,
+    };
+}
+
+/// The unit that holds the item: its nearest named type, or the file-level constant or free
+/// function it sits in, or its file (whose methods belong to it). A field's own struct type is part of the type that declares the field.
+fn unit(items: *const Items.Items, id: ItemId) ItemId {
+    var current = id;
     while (true) {
         const item = items.get(current);
-        const parent = item.parent orelse return true;
-        if (!item.unnamed) return named.contains(current);
+        const parent = item.parent orelse return current;
+        if ((item.kind == .type or item.kind == .namespace) and !item.unnamed) return current;
+        if (items.get(parent).parent == null and (item.kind == .constant or (item.kind == .function and !item.takesSelf()))) return current;
         current = parent;
     }
 }
@@ -171,7 +218,7 @@ fn isEnumOrUnionItem(sources: *const Sources, items: *const Items.Items, id: Ite
     return syntax.isEnumOrUnion(ast, decl.ast.init_node.unwrap() orelse return false);
 }
 
-/// `shell-state`: a field declared in a shell that keeps, at any depth, a primitive other than a
+/// `shell-state`: a field or container-level `var` declared in a shell that keeps, at any depth, a primitive other than a
 /// run of bytes, or an enum, union or error set, unless a core's or a per-client store's type
 /// holds it. Such a field is a flag, a counter, a mode or an id the shell remembers, and a later
 /// branch on it is a decision.
@@ -226,15 +273,16 @@ fn stateDiagnostic(arena: Allocator, sources: *const Sources, items: *const Item
 /// keeps, at any depth. The shell then decides from the core's insides instead of asking the core.
 /// Values a shell only receives or passes on, such as Events, Effects, facts and views, are open.
 pub fn read(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
-    const kept = (try holdings(arena, sources, items, refs, roles)).cores;
+    const held = try holdings(arena, sources, items, refs, roles);
     var by_field: std.AutoArrayHashMapUnmanaged(ItemId, std.ArrayList(u32)) = .empty;
     for (refs, 0..) |reference, index| {
         const item = items.get(reference.item);
         if (item.kind != .field) continue;
         const owner = item.parent orelse continue;
-        if (items.get(owner).kind != .type or !kept.contains(rootType(items, owner))) continue;
+        if (items.get(owner).kind != .type or !held.cores.contains(rootType(items, owner))) continue;
         if (roleOf(sources, roles, item.file) != .core) continue;
         if (roleOf(sources, roles, reference.file) != .shell) continue;
+        if (!held.reached.contains(unit(items, reference.holder))) continue;
         if (!inScope(sources, scope, reference.from)) continue;
         const slot = try by_field.getOrPut(arena, reference.item);
         if (!slot.found_existing) slot.value_ptr.* = .empty;
