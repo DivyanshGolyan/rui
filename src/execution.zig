@@ -323,6 +323,7 @@ pub const DispatchCapacity = packed struct(u3) {
 pub const CustodyPool = struct {
     records: []CustodyRecord,
     /// How many records are in each state, moved with every transition so no reader walks the records.
+    /// A transition adds to its new state before leaving its old one, so a reader on another thread may briefly count a record twice but never misses one.
     counts: std.EnumArray(State, std.atomic.Value(usize)),
 
     pub fn initialize(records: []CustodyRecord) CustodyPool {
@@ -333,8 +334,8 @@ pub const CustodyPool = struct {
     }
 
     fn moved(self: *CustodyPool, from: State, to: State) void {
-        _ = self.counts.getPtr(from).fetchSub(1, .acq_rel);
         _ = self.counts.getPtr(to).fetchAdd(1, .acq_rel);
+        _ = self.counts.getPtr(from).fetchSub(1, .acq_rel);
     }
 
     fn count(self: *const CustodyPool, state: State) usize {
@@ -533,7 +534,7 @@ pub const CustodyPool = struct {
     }
 
     pub fn occupied(self: *const CustodyPool) usize {
-        return self.records.len - self.count(.free);
+        return self.count(.reserved) + self.count(.attached) + self.count(.detached);
     }
 
     fn current(self: *CustodyPool, token: CustodyToken) !*CustodyRecord {
