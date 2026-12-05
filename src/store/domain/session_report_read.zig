@@ -3,6 +3,7 @@ const provider_route = @import("../../provider_route.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const session_id = @import("../../session_id.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
+const first_line = @import("../../first_line.zig");
 const built_in_tool = @import("../../built_in_tool.zig");
 const cli_value = @import("../../cli_value.zig");
 const content_string = @import("../../content_string.zig");
@@ -23,6 +24,7 @@ const action_domain = @import("action.zig");
 const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
+const content_parts = @import("content_parts.zig");
 const model_admission_domain = @import("model_admission.zig");
 const reads_domain = @import("reads.zig");
 const report_domain = @import("report.zig");
@@ -140,7 +142,7 @@ const recent_messages = rsql.Read(.{
 fn backgroundBranchSql(comptime index: []const u8) []const u8 {
     return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
-        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest " ++
+        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest,substr(@payload(value),1," ++ std.fmt.comptimePrint("{d}", .{latest_head_bytes}) ++ ") AS latest_head " ++
         "FROM action_operation a @index(" ++ index ++ ") " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
@@ -174,6 +176,7 @@ const background_actions = rsql.Read(.{
         latest_at: ?rsql.Positive,
         latest_length: ?u64,
         latest_digest: ?[32]u8,
+        latest_head: ?Bounded(latest_head_bytes),
     },
     .cardinality = .each,
 });
@@ -215,6 +218,8 @@ const unresolved_actions = rsql.Read(.{
 });
 
 const Description = Bounded(tool_presentation.max_description_bytes);
+/// The bytes of a published value read to find its first line: a line longer than this is cut anyway.
+const latest_head_bytes = 4 * first_line.max_line_bytes;
 
 const publications_sql = "WITH publications AS (SELECT operation.operation_id," ++
     "CASE WHEN count(*)=count(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") " ++
@@ -324,8 +329,8 @@ fn runCurrent(a: *ReadAccess) !void {
 
 const CurrentFacts = struct {
     archive: archive_state.Result = null,
-    instructions: content_domain.content_metadata.Row = undefined,
-    output_schema: content_domain.content_metadata.Row = undefined,
+    instructions: content_domain.content_field.Result = null,
+    output_schema: content_domain.content_field.Result = null,
     counts: SessionCounts,
     compaction: model_admission_domain.CompactionRead,
     work: WorkRead,
@@ -333,7 +338,7 @@ const CurrentFacts = struct {
     first_row: report_domain.first_message.Result = null,
     active: reads_domain.First(SelectedRow) = .{},
     queued: reads_domain.First(SelectedRow) = .{},
-    outcome: content_domain.content_metadata.Row = undefined,
+    outcome: content_domain.content_field.Result = null,
     tools: *ToolNames,
     tools_found: store_access.Found = undefined,
 };
@@ -361,6 +366,11 @@ const set_names = rsql.Read(.{
     .cardinality = .optional,
 });
 
+/// Content the report reads by id, which a database team may have deleted (#2371).
+fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Result) error{CorruptStore}!@import("../../content_value.zig").Available {
+    return content_parts.publicAvailable(.ofMetadata(content_id, metadata), null);
+}
+
 const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 
 noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
@@ -375,7 +385,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     };
     const instructions_id = current.instructions_id.?;
     if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
-    const metadata = content_domain.content_metadata;
+    const metadata = content_domain.content_field;
     a.read(metadata, .{ .content_id = @intCast(instructions_id) }, &facts.instructions);
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.output_schema);
     a.read(archive_state, .{ .session = session_ref }, &facts.archive);
@@ -439,8 +449,8 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .loaded_tools = loaded_tools,
         .app_tools = declared,
         .permission_mode = permission_mode,
-        .instructions = .{ .length = facts.instructions.byte_length, .digest = facts.instructions.digest },
-        .output_schema = if (current.output_schema_id != null) .{ .length = facts.output_schema.byte_length, .digest = facts.output_schema.digest } else null,
+        .instructions = try publicAvailable(@intCast(instructions_id), facts.instructions),
+        .output_schema = if (current.output_schema_id) |content_id| try publicAvailable(@intCast(content_id), facts.output_schema) else null,
         .label = if (current.label) |*label| label.slice() else null,
         .created_at = current.created_at,
         .archive_state = if (facts.archive) |row| row.archive_state else .active,
@@ -448,7 +458,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .work = work,
         .latest_outcome = if (outcome) |found| .{
             .code = found.code,
-            .content = if (found.content_id != null) .{ .length = facts.outcome.byte_length, .digest = facts.outcome.digest } else null,
+            .content = if (found.content_id) |content_id| try publicAvailable(content_id, facts.outcome) else null,
         } else null,
         .peers = .{ .from_person_at = if (facts.person) |found| found.admitted_at.get() else null },
         .first_message = first_message,
@@ -575,12 +585,14 @@ fn reportedTool(tool: []const u8, digest: *const [32]u8, server: ?[]const u8) Va
 }
 
 fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.Row {
+    const head = row.latest_head orelse Bounded(latest_head_bytes){};
     const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
     const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
     const latest: ?session_report.Background.Value = if (row.latest_ordinal) |ordinal| .{
         .ordinal = ordinal.get(),
         .published_at = (row.latest_at orelse return error.CorruptStore).get(),
         .text = .{ .length = row.latest_length orelse return error.CorruptStore, .digest = row.latest_digest orelse return error.CorruptStore },
+        .line = first_line.cut(first_line.max_line_bytes, first_line.firstTextLine(head.slice())),
     } else null;
     return .{
         .background_actions = .{

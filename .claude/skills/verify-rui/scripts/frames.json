@@ -7,7 +7,7 @@
   "states": [
     {
       "name": "deleted-message-content",
-      "note": "A middle Message whose content row a database team deleted from the Store draws a content unavailable line between readable Messages (the Session report still needs the first Message)",
+      "note": "A middle Message whose content row a database team deleted from the Store draws a content unavailable line between readable Messages",
       "open": "Deleted content witness",
       "cast": [
         {
@@ -31,6 +31,40 @@
       ],
       "expect": [
         "Draft the release notes.",
+        "content unavailable",
+        "Summarise the open issues."
+      ],
+      "absent": [
+        "Quote the deleted words back to me."
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "deleted-first-message-content",
+      "note": "A Session whose first Message's content row a database team deleted still opens: the first Message draws a content unavailable line above the readable ones",
+      "open": "Deleted first witness",
+      "cast": [
+        {
+          "label": "Deleted first witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Quote the deleted words back to me.",
+            "Summarise the open issues."
+          ],
+          "delete_content": [
+            1
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Summarise the open issues."
+        }
+      ],
+      "expect": [
         "content unavailable",
         "Summarise the open issues."
       ],

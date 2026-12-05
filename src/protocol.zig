@@ -638,9 +638,9 @@ pub const FirstMessage = struct {
     admission: u64,
     admitted_at: u64,
     sender: ?Peer,
-    content: content_value.Value,
+    content: content_value.Available,
 
-    pub const json_shape = .{ "{\"position\":\"", Hole.decimal, "\",\"admission\":\"", Hole.decimal, "\",\"admitted_at\":\"", Hole.decimal, "\",\"sender\":", Hole{ .optional_json = Peer }, ",\"content\":", Hole{ .json = ContentValueJson }, "}" };
+    pub const json_shape = .{ "{\"position\":\"", Hole.decimal, "\",\"admission\":\"", Hole.decimal, "\",\"admitted_at\":\"", Hole.decimal, "\",\"sender\":", Hole{ .optional_json = Peer }, ",\"content\":", Hole{ .json = AvailableContentJson }, "}" };
     pub const max_json_bytes = shapeBytes(json_shape);
 
     pub fn fromCore(first: session_list.FirstMessage) FirstMessage {
@@ -654,7 +654,7 @@ pub const FirstMessage = struct {
     }
 
     pub fn writeJson(self: *const FirstMessage, out: *std.Io.Writer) !void {
-        try writeShape(out, json_shape, .{ self.position, self.admission, self.admitted_at, self.sender, ContentValueJson{ .value = self.content } });
+        try writeShape(out, json_shape, .{ self.position, self.admission, self.admitted_at, self.sender, AvailableContentJson{ .value = self.content } });
     }
 };
 
@@ -3491,7 +3491,7 @@ test "Archived window wire: the window and its row limit decode both ways, refus
         .archive_seq = 42,
         .stopped_at = 1700,
         .label = null,
-        .first = .{ .position = 3, .admission = 7, .admitted_at = 90, .sender = null, .content = .{ .text = .{ .length = 5, .digest = digest } } },
+        .first = .{ .position = 3, .admission = 7, .admitted_at = 90, .sender = null, .content = .{ .value = .{ .text = .{ .length = 5, .digest = digest } } } },
         .first_prefix = "hello",
     };
     try row.writeJson(&row_out);

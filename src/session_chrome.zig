@@ -25,6 +25,38 @@ pub const Footer = struct {
         if (waiting and input == .escape) decision.forward = false;
         return decision;
     }
+
+    /// What the chat can say about opening a waiting choice: whether chat info has read the
+    /// status page (or a draft needs none), whether the chat is busy with its first message,
+    /// and whether the model list is ready.
+    pub const Readiness = struct { info_read: bool, busy: bool, models_ready: bool };
+
+    pub const Event = union(enum) {
+        /// The chat could open the waiting choice now; it opens unless something it needs is not ready.
+        settle: Readiness,
+        /// Focus moved away or the chat refused the choice, so nothing waits any more.
+        drop,
+    };
+
+    /// Returns the choice to open now, if any. A busy chat drops the choice instead of keeping it.
+    pub fn update(self: *Footer, event: Event) ?FooterField {
+        const ready = switch (event) {
+            .drop => {
+                self.pending = null;
+                return null;
+            },
+            .settle => |ready| ready,
+        };
+        const field = self.pending orelse return null;
+        if (!ready.info_read) return null;
+        if (ready.busy) {
+            self.pending = null;
+            return null;
+        }
+        if (field == .model and !ready.models_ready) return null;
+        self.pending = null;
+        return field;
+    }
 };
 
 pub const ChoiceAction = enum { pick, close };
@@ -699,6 +731,24 @@ test "deferred footer effect is superseded by interaction without making invisib
     const decision = footer.step(&owner, true, .{ .click = .effort });
     try std.testing.expectEqual(@as(?FooterField, .effort), footer.pending);
     try std.testing.expectEqual(@as(?FooterField, .effort), decision.open_choice);
+}
+
+test "a waiting footer choice opens once chat info has read the page and the model list is ready, and a busy chat drops it" {
+    const fields = [_]?FooterField{ null, .connection, .model, .effort };
+    for (fields) |pending| for ([_]bool{ false, true }) |info_read| for ([_]bool{ false, true }) |busy| for ([_]bool{ false, true }) |models_ready| {
+        errdefer std.debug.print("pending={?} info_read={} busy={} models_ready={}\n", .{ pending, info_read, busy, models_ready });
+        var footer: Footer = .{ .pending = pending };
+        const opened = footer.update(.{ .settle = .{ .info_read = info_read, .busy = busy, .models_ready = models_ready } });
+        const waits = !info_read or (!busy and pending == .model and !models_ready);
+        const opens = !waits and !busy;
+        try std.testing.expectEqual(if (opens) pending else null, opened);
+        try std.testing.expectEqual(if (waits) pending else null, footer.pending);
+    };
+    for (fields) |pending| {
+        var footer: Footer = .{ .pending = pending };
+        try std.testing.expectEqual(@as(?FooterField, null), footer.update(.drop));
+        try std.testing.expectEqual(@as(?FooterField, null), footer.pending);
+    }
 }
 
 test "footer standalone actions describe pick retry and close from one owner" {

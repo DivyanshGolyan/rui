@@ -84,7 +84,7 @@ pub const FirstMessage = struct {
     admission: u64,
     admitted_at: u64,
     sender: ?Bounded(session_id.max_reference_bytes),
-    content: content_value.Value,
+    content: content_value.Available,
 };
 
 pub const Peers = struct { from_person_at: ?u64 };
