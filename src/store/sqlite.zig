@@ -243,10 +243,10 @@ pub fn servedFunction(context: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.s
 
 pub fn admitsFunction(context: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
     std.debug.assert(argc == 1);
-    const served_set: *const provider_route.Served = @ptrCast(@alignCast(c.sqlite3_user_data(context)));
+    const gate: *const @import("../connection_pause.zig").Gate = @ptrCast(@alignCast(c.sqlite3_user_data(context)));
     const text = c.sqlite3_value_text(argv[0]);
     const length = c.sqlite3_value_bytes(argv[0]);
-    const admitted = if (text == null or length < 0) false else served_set.admits(text[0..@intCast(length)]);
+    const admitted = if (text == null or length < 0) false else gate.admits(text[0..@intCast(length)]);
     c.sqlite3_result_int(context, @intFromBool(admitted));
 }
 

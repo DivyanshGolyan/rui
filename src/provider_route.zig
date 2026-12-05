@@ -33,14 +33,11 @@ pub const Entry = struct {
     codec: provider_name.Codec,
     web_search: bool,
     policy: ?*const connection.Connection = null,
-    paused_until_ms: i64 = 0,
 };
 
 pub const Served = struct {
     entries: [max_served]Entry = undefined,
     len: usize = 0,
-    /// Counts every pause set, lifted or ended, so an idle loop knows admission's answer may have changed.
-    pacing: u64 = 0,
 
     pub fn put(self: *Served, entry: Entry) error{ServedFull}!void {
         if (self.len == max_served) return error.ServedFull;
@@ -55,57 +52,6 @@ pub const Served = struct {
     pub fn of(self: *const Served, name: []const u8) ?*const Entry {
         for (self.items()) |*entry| if (std.mem.eql(u8, entry.name.slice(), name)) return entry;
         return null;
-    }
-
-    fn mutableOf(self: *Served, name: []const u8) ?*Entry {
-        for (self.entries[0..self.len]) |*entry| if (std.mem.eql(u8, entry.name.slice(), name)) return entry;
-        return null;
-    }
-
-    /// Pauses admission for a served name until `until_ms`. A later pause keeps the later deadline.
-    /// Returns false when the name is not served.
-    pub fn pause(self: *Served, name: []const u8, until_ms: i64) bool {
-        const entry = self.mutableOf(name) orelse return false;
-        if (until_ms > entry.paused_until_ms) {
-            entry.paused_until_ms = until_ms;
-            self.pacing +%= 1;
-        }
-        return true;
-    }
-
-    /// Clears a pause, e.g. after the first success on the connection.
-    pub fn resumeName(self: *Served, name: []const u8) void {
-        const entry = self.mutableOf(name) orelse return;
-        if (entry.paused_until_ms == 0) return;
-        entry.paused_until_ms = 0;
-        self.pacing +%= 1;
-    }
-
-    /// Clears every pause whose deadline is <= `now_ms`. The execution loop calls it at the top of each
-    /// admission pass; every change bumps `pacing`, which the loop's idle keys include.
-    pub fn release(self: *Served, now_ms: i64) void {
-        for (self.entries[0..self.len]) |*entry| {
-            if (entry.paused_until_ms == 0 or entry.paused_until_ms > now_ms) continue;
-            entry.paused_until_ms = 0;
-            self.pacing +%= 1;
-        }
-    }
-
-    /// The earliest pause deadline still set, which the loop wakes at.
-    pub fn nextPauseEnd(self: *const Served) ?i64 {
-        var earliest: ?i64 = null;
-        for (self.items()) |entry| {
-            if (entry.paused_until_ms == 0) continue;
-            earliest = if (earliest) |at| @min(at, entry.paused_until_ms) else entry.paused_until_ms;
-        }
-        return earliest;
-    }
-
-    /// True when the name is served and not paused. `@served` ignores pauses.
-    /// Call `release` first so expired pauses are cleared.
-    pub fn admits(self: *const Served, name: []const u8) bool {
-        const entry = self.of(name) orelse return false;
-        return entry.route != .unserved and entry.paused_until_ms == 0;
     }
 
     pub fn allowsModel(self: *const Served, name: []const u8, model: []const u8) bool {
@@ -205,76 +151,6 @@ test "CM-49 served lookup finds exactly the listed names" {
     try std.testing.expect(full.of("c16") == null);
     try std.testing.expectError(error.ServedFull, full.put(codex));
     try std.testing.expect(full.of("codex") == null);
-}
-
-test "served pause admits only after its deadline and keeps the name served" {
-    var served = builtIns(.endpoint);
-    const codex = "codex";
-    try std.testing.expect(served.admits(codex));
-    try std.testing.expect(served.pause(codex, 5000));
-    try std.testing.expect(!served.admits(codex));
-    served.release(4999);
-    try std.testing.expectEqual(@as(?i64, 5000), served.nextPauseEnd());
-    try std.testing.expect(!served.admits(codex));
-    served.release(5000);
-    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
-    try std.testing.expect(served.admits(codex));
-    try std.testing.expectEqual(Route.endpoint, served.route(codex));
-    try std.testing.expect(served.pause(codex, 7000));
-    served.resumeName(codex);
-    try std.testing.expect(served.admits(codex));
-    try std.testing.expect(!served.pause("openai-missing", 5000));
-    try std.testing.expect(!served.admits("openai-missing"));
-    served.resumeName("openai-missing");
-    try std.testing.expect(served.admits("openai"));
-}
-
-test "served pause keeps the later deadline when paused again" {
-    var served = builtIns(.endpoint);
-    try std.testing.expect(served.pause("codex", 9000));
-    try std.testing.expect(served.pause("codex", 8000));
-    served.release(8500);
-    try std.testing.expectEqual(@as(?i64, 9000), served.nextPauseEnd());
-    try std.testing.expect(!served.admits("codex"));
-    served.release(9000);
-    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
-    try std.testing.expect(served.admits("codex"));
-}
-
-test "served release clears expired pauses, keeps the earliest deadline, and counts every change" {
-    var served = builtIns(.endpoint);
-    const before = served.pacing;
-    served.release(1000);
-    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
-    try std.testing.expect(served.pause("codex", 9000));
-    try std.testing.expect(served.pause("openai", 7000));
-    served.release(7000);
-    try std.testing.expectEqual(@as(?i64, 9000), served.nextPauseEnd());
-    try std.testing.expect(served.admits("openai"));
-    try std.testing.expect(!served.admits("codex"));
-    served.release(9000);
-    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
-    try std.testing.expect(served.admits("codex"));
-    try std.testing.expect(served.admits("openai"));
-    try std.testing.expectEqual(before + 4, served.pacing);
-    served.release(10_000);
-    served.resumeName("codex");
-    try std.testing.expect(served.pause("codex", 0));
-    try std.testing.expectEqual(before + 4, served.pacing);
-}
-
-test "served pause leaves other connections admitted and unpaused on first success" {
-    var served: Served = .{};
-    try served.put(builtIn(.codex, .endpoint));
-    try served.put(builtIn(.chatgpt, .chatgpt_plan));
-    try std.testing.expect(served.pause("codex", 9000));
-    try std.testing.expect(!served.admits("codex"));
-    try std.testing.expect(served.admits("chatgpt"));
-    try std.testing.expect(served.route("codex") == .endpoint);
-    served.resumeName("codex");
-    try std.testing.expect(served.admits("codex"));
-    try std.testing.expect(!served.admits("nope"));
-    try std.testing.expect(served.route("nope") == .unserved);
 }
 
 test "built-in entries carry each provider's codec and web_search" {

@@ -58,10 +58,13 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub fn serve(e: *Engine, served: *@import("../provider_route.zig").Served) !void {
+    pub fn serve(e: *Engine, served: *@import("../provider_route.zig").Served, gate: *const @import("../connection_pause.zig").Gate) !void {
         switch (e.*) {
-            .sqlite => |*s| try s.serve(served),
-            .mysql => |*s| s.state.served = served,
+            .sqlite => |*s| try s.serve(served, gate),
+            .mysql => |*s| {
+                s.state.served = served;
+                s.state.pauses = gate.pauses;
+            },
         }
     }
 

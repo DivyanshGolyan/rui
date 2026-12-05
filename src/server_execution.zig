@@ -1142,11 +1142,11 @@ const NativeTurn = struct {
     /// Ends every rate-limit pause whose deadline has passed and returns the served set's pacing count,
     /// so a pause that starts, lifts or ends changes the loop's idle keys like a commit does.
     pub fn releasePauses(self: *const NativeTurn) u64 {
-        const served = self.run.shared.store.servedSet();
-        if (served.nextPauseEnd() != null) {
-            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| served.release(now_ms) else |_| {}
+        const pauses = self.run.shared.store.connectionPauses();
+        if (pauses.nextEnd() != null) {
+            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| pauses.release(now_ms) else |_| {}
         }
-        return served.pacing;
+        return pauses.pacing;
     }
 
     pub fn commitGeneration(self: *const NativeTurn) u64 {
@@ -1342,7 +1342,7 @@ const NativeTurn = struct {
     }
 
     pub fn scheduledRetry(self: *const NativeTurn) execution_turn.ScheduledRetry {
-        const pause_end: u64 = @intCast(@max(0, self.run.shared.store.servedSet().nextPauseEnd() orelse return self.scheduled_retry));
+        const pause_end: u64 = @intCast(@max(0, self.run.shared.store.connectionPauses().nextEnd() orelse return self.scheduled_retry));
         return switch (self.scheduled_retry) {
             .unknown => .unknown,
             .none => .{ .at_unix_ms = pause_end },
@@ -3060,7 +3060,7 @@ fn completeTransfer(
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
             noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
-            if (routed) |key| run.shared.store.servedSet().resumeName(key.provider.slice());
+            if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
             switch (completed.next) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
@@ -3144,7 +3144,7 @@ fn pauseRateLimited(run: *Run, key: provider.TurnStateKey, failure: execution.Tr
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     const wait_ms = @max(failure.retry_after_ms orelse 0, run.settings.limits.retry_waits_ms[0]);
     const until_ms = @max(now_ms +| @as(i64, @intCast(@min(wait_ms, std.math.maxInt(i64)))), failure.retry_after_deadline_ms orelse 0);
-    _ = run.shared.store.servedSet().pause(key.provider.slice(), until_ms);
+    run.shared.store.connectionPauses().pause(key.provider.slice(), until_ms);
 }
 
 fn failureClass(

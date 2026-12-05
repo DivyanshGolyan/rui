@@ -59,10 +59,10 @@ test "a paused served name stays served but is not admitted until resumed" {
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    try std.testing.expect(storage.servedSet().pause("openai", std.math.maxInt(i64)));
+    storage.connectionPauses().pause("openai", std.math.maxInt(i64));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT rui_served('openai')"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT rui_admits('openai')"));
-    storage.servedSet().resumeName("openai");
+    storage.connectionPauses().lift("openai");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT rui_admits('openai')"));
 }
 

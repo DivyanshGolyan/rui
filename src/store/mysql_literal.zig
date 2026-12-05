@@ -2,6 +2,7 @@ const std = @import("std");
 const Bounded = @import("../bounded.zig").Bounded;
 const isBounded = @import("../bounded.zig").isBounded;
 const provider_route = @import("../provider_route.zig");
+const connection_pause = @import("../connection_pause.zig");
 const connection = @import("../connection.zig");
 const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
@@ -15,6 +16,7 @@ const null_text = "NULL";
 pub const Bound = struct {
     now: i64,
     served: *const provider_route.Served,
+    pauses: *const connection_pause.Pauses = &connection_pause.none,
 };
 
 pub const Error = error{IntegerOutOfRange};
@@ -81,7 +83,7 @@ fn admitsName(index: usize, bound: Bound) []const u8 {
     const entries = bound.served.items();
     if (index >= entries.len) return "";
     const name = entries[index].name.slice();
-    return if (bound.served.admits(name)) name else "";
+    return if (connection_pause.Gate.of(bound.served, bound.pauses).admits(name)) name else "";
 }
 
 fn slotLength(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound) Error!usize {
@@ -249,7 +251,8 @@ test "@admits binds only the served names that are not paused, and '' for the re
     var set: provider_route.Served = .{};
     try set.put(provider_route.builtIn(.codex, .endpoint));
     try set.put(provider_route.builtIn(.chatgpt, .chatgpt_plan));
-    try std.testing.expect(set.pause("codex", 1_700_000_100));
+    var pauses: connection_pause.Pauses = .{};
+    pauses.pause("codex", 1_700_000_100);
     const names = [_][]const u8{ "", "chatgpt" };
     const slots = comptime blk: {
         var list: []const u8 = "";
@@ -263,7 +266,7 @@ test "@admits binds only the served names that are not paused, and '' for the re
         "SELECT @now,@admits(?1)",
         Args,
         .{ .provider = "x" },
-        .{ .now = 1_700_000_000, .served = &set },
+        .{ .now = 1_700_000_000, .served = &set, .pauses = &pauses },
         "SELECT 1700000000,(_utf8mb4 X'78' COLLATE utf8mb4_0900_bin IN (" ++ slots ++ "))",
     );
 }
