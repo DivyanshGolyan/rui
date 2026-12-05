@@ -10,9 +10,9 @@ Keys and Host controls are in the sources listed under Gotchas.
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only chat-working,chat-queued,tools-running,tools-group,tools-steps-running,background-count,stop,stop-narrow,stopped,chat-failed,chat-retried,host-stopped,host-stopped-chat,host-back`.
+Run `$V frames FULLSHA --only chat-working,chat-queued,tools-running,tools-group,tools-steps-running,background-count,stop,stop-narrow,stopped,chat-failed,chat-retried,host-stopped,host-settings-invalid,host-stopped-chat,host-back`.
 
-Frame states: `chat-working`, `chat-queued`, `tools-running`, `tools-group`, `tools-steps-running`, `background-count`, `stop`, `stop-narrow`, `stopped`, `chat-failed`, `chat-retried`, `chat-unreachable`, `host-stopped`, `host-stopped-chat`, `host-back`, `provider-unserved-night`, `send-host-stopped`
+Frame states: `chat-working`, `chat-queued`, `tools-running`, `tools-group`, `tools-steps-running`, `background-count`, `stop`, `stop-narrow`, `stopped`, `chat-failed`, `chat-retried`, `chat-unreachable`, `host-stopped`, `host-settings-invalid`, `host-stopped-chat`, `host-back`, `provider-unserved-night`, `send-host-stopped`
 
 Run `$V frames FULLSHA --only provider-unserved-night --sizes 140x40,46x30`. It is a generic witness of the `restart` host step, not proof of any tool.
 
