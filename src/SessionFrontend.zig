@@ -1167,10 +1167,17 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         }
     }
     self.notice.update(.dismiss);
-    if (event == .key_press) if (background_list.press(&self.tools, self.tool_rows.listed(), toolsKey(event.key_press))) |effect| {
-        self.runToolsEffect(effect);
-        ctx.consumeAndRedraw();
-        return;
+    // While the list is open the draft is hidden, so nothing reaches it: the list takes the keys but Tab, and a paste goes nowhere.
+    if (self.tools.open) switch (event) {
+        .key_press => |key| if (background_list.press(&self.tools, self.tool_rows.listed(), toolsKey(key))) |effect| {
+            self.runToolsEffect(effect);
+            ctx.consumeAndRedraw();
+            return;
+        },
+        else => {
+            ctx.consumeEvent();
+            return;
+        },
     };
     const input: session_keys.Input = .{
         .key = sessionKey(event),
@@ -1311,6 +1318,8 @@ fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
 
 fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    // The draft is hidden under the open background list and comes back as it was.
+    if (self.tools.open) return;
     self.notice.update(.dismiss);
     self.notice.update(.withdraw);
     _ = self.app_content.cancelQuote();
@@ -13430,8 +13439,10 @@ test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows m
     try std.testing.expect(std.mem.indexOf(u8, shown, "Watch the release · 3 of 10 built") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "Read the docs page") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") == null);
-    // Keys belong to the list: Down moves the highlight, typing leaves the hidden draft alone.
-    try held.keys("\x1b[Bx");
+    // Keys belong to the list: Down moves the highlight; typing and pasting leave the hidden draft alone.
+    try held.keys("\x1b[Bx\x1b[200~pasted\x1b[201~");
+    var pasted: vxfw.clipboard.Result = .{ .generation = 1, .outcome = .{ .text = "clipboard" } };
+    try pasteClipboard(&held.self, &ctx, &pasted);
     try std.testing.expectEqual(@as(?u64, 9), held.self.tools.highlight);
     // Each read while the list is open takes the rows again.
     try std.testing.expect(held.self.freeze(.activity).read_tools);
@@ -13440,5 +13451,7 @@ test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows m
     try held.keys("\x1b");
     try std.testing.expect(!held.self.tools.open);
     shown = try held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") != null and std.mem.indexOf(u8, shown, "draft wordsx") == null);
+    try std.testing.expectEqualStrings("draft words", held.self.input.composition().bytes);
+    try std.testing.expect(held.self.input.image() == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") != null);
 }
