@@ -985,7 +985,7 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
     const action = self.screen.action_view != null or self.live.work.first_action != null or self.reading.prepared_action != null;
     return .{
-        .held = if (self.submission.view()) |submission| submission.progress.state else null,
+        .held = if (self.submission.view()) |submission| submission.state else null,
         .published = !self.firstPending() and self.submission.published(),
         .draft_empty = self.draftSafeToLeave(),
         .action = action,
@@ -3552,7 +3552,7 @@ fn waitingAction(self: *const Self) ?session_notice.Action {
 
 fn heldOriginal(self: *const Self) ?session_notice.Held {
     const submission = self.submission.view() orelse return null;
-    return .{ .kind = submission.kind, .state = submission.progress.state, .failure = if (self.heldFailure()) |failure| failure.bar else null };
+    return .{ .kind = submission.kind, .state = submission.state, .failure = if (self.heldFailure()) |failure| failure.bar else null };
 }
 
 fn runLine(self: *Self) !void {
