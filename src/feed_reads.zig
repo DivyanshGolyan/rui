@@ -315,9 +315,9 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     }
     try std.testing.expect(P.applyScan(null, null, null, null, 0).rows == .append);
     try std.testing.expectEqual(@as(usize, 7), P.applyScan(null, high, null, null, 7).rows.count_only);
-    var opening: Opening = .{ .owed = false };
-    _ = opening.jumpToEnd(false);
-    state.opening = opening.owed;
+    var jumped: Opening = .{ .owed = false };
+    _ = jumped.jumpToEnd(false);
+    state.opening = jumped.owed;
     try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
 
     const independent_scan = P.request(.scan, state).?;
