@@ -81,7 +81,11 @@ fn entries(arena: Allocator, members: []const u8, functions: []const u8) ![]cons
 const Checked = struct { state: []const Diagnostic.Diagnostic, read: []const Diagnostic.Diagnostic };
 
 fn checked(arena: Allocator, members: []const u8, functions: []const u8) !Checked {
-    const loaded = try Fixture.load(arena, try entries(arena, members, functions), "src/main.zig");
+    return checkedFiles(arena, try entries(arena, members, functions));
+}
+
+fn checkedFiles(arena: Allocator, files: []const Sources.Memory.Entry) !Checked {
+    const loaded = try Fixture.load(arena, files, "src/main.zig");
     const roles = try Roles.parse(arena, roles_text);
     const all = try References.collect(arena, &loaded.sources, &loaded.items);
     const refs = try TestCode.production(arena, &loaded.sources, &loaded.items, all);
@@ -170,17 +174,85 @@ test "a shell may hold bytes, core types, per-client stores, structs that hold o
     try expectKeys(&.{}, got.state);
 }
 
-test "a container only tests reach keeps what it likes" {
+test "a container only tests reach keeps what it likes, even when its own methods and fakes name it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const got = try checked(arena.allocator(),
+        \\    prod: Prod = .{},
+    ,
+        \\    const Prod = struct {
+        \\        on: bool = false,
+        \\        fn flip(self: *Prod) void {
+        \\            self.on = !self.on;
+        \\        }
+        \\    };
+        \\    const Fake = struct {
+        \\        hits: usize = 0,
+        \\        state: core.State = .{},
+        \\        fn bump(self: *Fake) void {
+        \\            self.hits += 1;
+        \\        }
+        \\        fn call(context: *anyopaque) u32 {
+        \\            const self: *Fake = @ptrCast(@alignCast(context));
+        \\            return self.state.count;
+        \\        }
+        \\    };
+        \\    const Rig = struct { fake: Fake = .{}, seen: bool = false };
+        \\    test "probe" {
+        \\        var rig: Rig = .{};
+        \\        rig.fake.bump();
+        \\    }
+    );
+    try expectKeys(&.{"shell.Shell.Prod.on"}, got.state);
+    try expectKeys(&.{}, got.read);
+}
+
+test "a free function only tests call is not production, and neither is what only it names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = try a.dupe(Sources.Memory.Entry, try entries(a, "", ""));
+    files[files.len - 1].text = try std.mem.concat(a, u8, &.{
+        files[files.len - 1].text,
+        \\const Seen = struct {
+        \\    hits: usize = 0,
+        \\    var now: Seen = .{};
+        \\};
+        \\const fake = struct {
+        \\    fn bump() void {
+        \\        Seen.now.hits += 1;
+        \\    }
+        \\};
+        \\fn rig() void {
+        \\    fake.bump();
+        \\}
+        \\test "rig" {
+        \\    rig();
+        \\}
+        \\
+    });
+    try expectKeys(&.{}, (try checkedFiles(a, files)).state);
+    const used = try a.dupe(Sources.Memory.Entry, files);
+    used[used.len - 1].text = try std.mem.replaceOwned(u8, a, files[files.len - 1].text, "pub const Shell = struct {", "pub const Shell = struct {\n    pub fn run() void {\n        rig();\n    }");
+    try expectKeys(&.{"shell.Seen.hits"}, (try checkedFiles(a, used)).state);
+}
+
+test "a shell keeps no state in a container-level var either" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const got = try checked(arena.allocator(), "",
-        \\    const Probe = struct { calls: usize = 0 };
-        \\    test "probe" {
-        \\        var probe: Probe = .{};
-        \\        probe.calls += 1;
+        \\    var dirty: bool = false;
+        \\    var text: [8]u8 = undefined;
+        \\    var bare: core.Bare = .{};
+        \\    const Signals = struct {
+        \\        var flags: other.Flags = .{};
+        \\    };
+        \\    pub fn peek() bool {
+        \\        return dirty or Signals.flags.dirty or bare.n == 0;
         \\    }
     );
-    try expectKeys(&.{}, got.state);
+    try expectKeys(&.{ "shell.Shell.Signals.flags", "shell.Shell.dirty" }, got.state);
+    try expectKeys(&.{"core.Bare.n"}, got.read);
 }
 
 test "a shell may not look inside a core type it keeps, may use the values a core hands out, and test code is not a shell" {
