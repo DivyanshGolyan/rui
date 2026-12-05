@@ -79,17 +79,23 @@ prepare_dependencies() {
         case "$prepared" in *" $expected "*) continue ;; esac
         archive=
         if [[ ! -d "$packages/$expected" ]]; then
-            archive="$scratch/$expected/${url##*/}"
-            mkdir -p "${archive%/*}"
-            printf 'Preparing pinned %s dependency ...\n' "$name"
-            if ! download "$url" "$archive"; then
-                [[ -n $git_remote ]] || return 1
-                printf "Falling back to git for %s ...\n" "$name"
-                git init -q "$scratch/$expected/repo"
-                git -C "$scratch/$expected/repo" fetch --depth 1 "$git_remote" "$git_revision"
-                archive="$scratch/$expected/export"
-                mkdir -p "$archive"
-                git -C "$scratch/$expected/repo" archive FETCH_HEAD | tar -x -C "$archive"
+            # The second loop's zig fetch re-hashes the tree, so the source only needs to be available, not trusted.
+            if [[ -n ${RUI_PACKAGE_SOURCES:-} && -d "$RUI_PACKAGE_SOURCES/$expected" ]]; then
+                archive=$RUI_PACKAGE_SOURCES/$expected
+                printf 'Reusing verified pinned %s dependency ...\n' "$name"
+            else
+                archive="$scratch/$expected/${url##*/}"
+                mkdir -p "${archive%/*}"
+                printf 'Preparing pinned %s dependency ...\n' "$name"
+                if ! download "$url" "$archive"; then
+                    [[ -n $git_remote ]] || return 1
+                    printf "Falling back to git for %s ...\n" "$name"
+                    git init -q "$scratch/$expected/repo"
+                    git -C "$scratch/$expected/repo" fetch --depth 1 "$git_remote" "$git_revision"
+                    archive="$scratch/$expected/export"
+                    mkdir -p "$archive"
+                    git -C "$scratch/$expected/repo" archive FETCH_HEAD | tar -x -C "$archive"
+                fi
             fi
         fi
         fetch_names+=("$name")
