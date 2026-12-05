@@ -112,9 +112,10 @@ class PlanTest(unittest.TestCase):
             self.tag(tag, sha)
         version = tag[1:]
         names = release.publication.expected_assets(version)
-        payload = {name: f"{name} bytes".encode() for name in names - {"SHA256SUMS", "install.sh"}}
+        payload = {name: f"{name} bytes".encode() for name in names - {"SHA256SUMS", "SHA256SUMS.sig", "install.sh"}}
         payload["SHA256SUMS"] = "".join(
             f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(payload.items())).encode()
+        payload["SHA256SUMS.sig"] = b"signature"
         payload["install.sh"] = b"#!/bin/sh\nexit 0\n"
         self.assets[tag] = payload
         identity = len(self.records) + 1
