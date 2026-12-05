@@ -385,6 +385,10 @@ pub const StopResult = struct {
     outcome: StopOutcome,
 };
 
+/// One background Action of a Session, asked to stop from the chat's list of running tools.
+pub const ActionStop = struct { reference: Reference, action: u64 };
+pub const ActionStopResult = struct { request: ActionStop, outcome: StopOutcome };
+
 pub const Viewport = struct { first: usize, end: usize };
 const ViewRows = struct { first: Reference, last: Reference };
 const Focus = struct { first: usize, end: usize };
@@ -420,6 +424,7 @@ pub const Event = union(enum) {
     archived: ArchivedAnswer,
     first_line: FirstLine,
     stop: StopResult,
+    stop_action: ActionStopResult,
     archive: ArchiveResult,
     pin: PinResult,
 
@@ -1123,6 +1128,8 @@ pub const ChatReads = enum { own, linked, owed };
 pub const ConversationInput = union(enum) {
     other,
     stop: bool,
+    /// Stop one of the chat's running background tools.
+    stop_action: u64,
     archive: ArchiveState,
     unarchive,
     pin: bool,
@@ -1229,6 +1236,7 @@ pub const Effect = union(enum) {
     choose_startup_model: Provider,
 
     stop: Reference,
+    stop_action: ActionStop,
     archive: ArchiveRequest,
     pin: PinRequest,
 
@@ -1318,10 +1326,26 @@ pub const Effects = struct {
 pub const Said = struct {
     notice: ?state_marks.Say = null,
     stoppable: bool,
+    stopping: ToolsStopping = .{},
+};
+
+/// The chat's background tools whose stop is out: their rows say so and offer no second stop.
+pub const ToolsStopping = struct {
+    actions: [max_requests]u64 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const ToolsStopping) []const u64 {
+        return self.actions[0..self.len];
+    }
 };
 
 pub fn conversation(state: *const State, ref: Reference, can_stop: bool) Said {
-    return .{ .notice = footerNotice(state), .stoppable = can_stop and state.openStop(ref) == null };
+    var stopping: ToolsStopping = .{};
+    for (state.requests[0..state.request_count]) |*held| if (held.kind == .stop_action and held.status == .pending and std.mem.eql(u8, &held.session.?, &ref)) {
+        stopping.actions[stopping.len] = held.action;
+        stopping.len += 1;
+    };
+    return .{ .notice = footerNotice(state), .stoppable = can_stop and state.openStop(ref) == null, .stopping = stopping };
 }
 
 fn statusSaid(state: *const State, caps: Caps, buffer: *[upgrade_status.max_line_bytes]u8) ?StatusLine {
@@ -1337,7 +1361,7 @@ const StopBaseline = struct {
     work: session_work.Work,
 };
 
-pub const RequestKind = enum { stop, archive, unarchive, pin, unpin, send, configure };
+pub const RequestKind = enum { stop, stop_action, archive, unarchive, pin, unpin, send, configure };
 pub const RequestStatus = enum { pending, done, failed, unknown };
 
 pub const Request = struct {
@@ -1347,6 +1371,8 @@ pub const Request = struct {
     status: RequestStatus = .pending,
     stop_baseline: ?StopBaseline = null,
     stop_overlay: bool = true,
+    /// The Action a `stop_action` request stops.
+    action: u64 = 0,
 
     text: Bounded(@max(max_handle_bytes, session_work.max_code_bytes)) = .{},
 
@@ -1816,6 +1842,13 @@ pub const State = struct {
         for (self.requests[0..self.request_count], 0..) |*held, at| {
             if (held.kind != kind or held.status != .pending) continue;
             if (ref == null or std.mem.eql(u8, &held.session.?, &ref.?)) return at;
+        }
+        return null;
+    }
+
+    fn pendingAction(self: *const State, stop: ActionStop) ?usize {
+        for (self.requests[0..self.request_count], 0..) |*held, at| {
+            if (held.kind == .stop_action and held.status == .pending and held.action == stop.action and std.mem.eql(u8, &held.session.?, &stop.reference)) return at;
         }
         return null;
     }
@@ -2304,6 +2337,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .other => state.notice = null,
                 .chat_read => |read| state.linked(if (read.read) .{ .read_done = read.ticket } else .{ .read_failed = read.ticket }, &effects),
                 .stop => |can_stop| stopKey(state, .{ .reference = input.reference, .work = input.work, .can_stop = can_stop }, &effects),
+                .stop_action => |action| stopAction(state, .{ .reference = input.reference, .action = action }, &effects),
                 .archive => |archive| archiveIntent(state, .{ .ask = .{ .reference = input.reference, .work = input.work, .archive = archive } }, &effects),
                 .unarchive => archiveIntent(state, .{ .restore = input.reference }, &effects),
                 .pin => |pinned| pinIntent(state, .{ .reference = input.reference, .pinned = pinned }, &effects),
@@ -2410,6 +2444,21 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 },
             }
             state.listSoon(&effects);
+        },
+        .stop_action => |result| {
+            const at = state.pendingAction(result.request).?;
+            const ref = &result.request.reference;
+            switch (result.outcome) {
+                .stopped => state.answer(at, .done, ""),
+                .failed => |code| {
+                    state.answer(at, .failed, code);
+                    state.say(.attention, "{s} tool not stopped: {s}", .{ ref, code });
+                },
+                .unconfirmed => |handle| {
+                    state.answer(at, .unknown, handle);
+                    state.say(.attention, "{s} tool stop unsure; details on exit", .{ref});
+                },
+            }
         },
         .leave => {
             state.left = true;
@@ -2563,6 +2612,12 @@ pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.
                 .failed => try writer.print("rui: Could not stop {s}: {s}\n", .{ &request.session.?, text }),
                 .unknown => try writer.print("rui: Not sure {s} stopped. Check with: rui request recover {s}\n", .{ &request.session.?, text }),
                 .done => try writer.print("rui: Stopped {s}.\n", .{&request.session.?}),
+            },
+            .stop_action => switch (request.status) {
+                .pending => try writer.print("rui: Tool {d} in {s} was not stopped.\n", .{ request.action, &request.session.? }),
+                .failed => try writer.print("rui: Could not stop tool {d} in {s}: {s}\n", .{ request.action, &request.session.?, text }),
+                .unknown => try writer.print("rui: Not sure tool {d} in {s} stopped. Check with: rui request recover {s}\n", .{ request.action, &request.session.?, text }),
+                .done => try writer.print("rui: Stopped tool {d} in {s}.\n", .{ request.action, &request.session.? }),
             },
             .send => try submission.writeGuide(request.sent, writer),
             .configure => switch (request.status) {
@@ -3431,6 +3486,14 @@ fn firstLine(state: *State, result: FirstLine) error{OutOfMemory}!void {
     retitle(state, row, before.name.slice());
     const after = RowPresentation.of(state, row);
     if (classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
+}
+
+/// One stop per tool at a time: a second ask while the first is out sends nothing.
+fn stopAction(state: *State, stop: ActionStop, effects: *Effects) void {
+    if (state.pendingAction(stop) != null or !state.request(.stop_action, stop.reference)) return;
+    state.requests[state.request_count - 1].action = stop.action;
+    effects.add(.{ .stop_action = stop });
+    effects.intent_admission = .admitted;
 }
 
 const StopTarget = struct { reference: Reference, work: Kind, can_stop: bool };
@@ -4883,6 +4946,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             .read_archived => |read| try std.testing.expect(std.meta.eql(read, got.read_archived)),
             .open => |ref| try std.testing.expectEqualStrings(&ref, &got.open),
             .stop => |ref| try std.testing.expectEqualStrings(&ref, &got.stop),
+            .stop_action => |request| try std.testing.expect(std.meta.eql(request, got.stop_action)),
             .pin => |request| {
                 try std.testing.expectEqualStrings(&request.reference, &got.pin.reference);
                 try std.testing.expectEqual(request.pinned, got.pin.pinned);
@@ -12063,6 +12127,35 @@ test "an open asks the model list again whether the menu is unread, held or load
         try std.testing.expectEqual(read, shown_models.read);
         try std.testing.expectEqual(loading, shown_models.menu.loading());
     }
+}
+
+test "a tool stop is sent once per tool while it is out, and its answer settles it, says a refusal and names an unsure one on departure" {
+    var state = try testState();
+    defer state.deinit();
+    const ref: Reference = "k7m2qx".*;
+    const ask = struct {
+        fn of(action: u64) Event {
+            return .{ .conversed = .{ .reference = "k7m2qx".*, .work = .working, .input = .{ .stop_action = action } } };
+        }
+    }.of;
+    var effects = try step(&state, ask(7));
+    try expectEffects(&.{.{ .stop_action = .{ .reference = ref, .action = 7 } }}, effects);
+    try std.testing.expectEqual(IntentAdmission.admitted, effects.intent_admission);
+    effects = try step(&state, ask(7));
+    try expectEffects(&.{}, effects);
+    try std.testing.expectEqual(IntentAdmission.refused, effects.intent_admission);
+    try expectEffects(&.{.{ .stop_action = .{ .reference = ref, .action = 9 } }}, try step(&state, ask(9)));
+    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 7 }, .outcome = .stopped } });
+    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 9 }, .outcome = .{ .failed = "action_finished" } } });
+    try say_text.expect("! k7m2qx tool not stopped: action_finished", state.notice.?.said());
+    try std.testing.expectEqual(@as(usize, 0), state.request_count);
+    _ = try step(&state, ask(7));
+    _ = try step(&state, .{ .stop_action = .{ .request = .{ .reference = ref, .action = 7 }, .outcome = .{ .unconfirmed = "stop-handle" } } });
+    try say_text.expect("! k7m2qx tool stop unsure; details on exit", state.notice.?.said());
+    var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer departure.deinit();
+    try writeDeparture(&state, null, &departure.writer);
+    try std.testing.expectEqualStrings("rui: Not sure tool 7 in k7m2qx stopped. Check with: rui request recover stop-handle\n", departure.written());
 }
 
 test "request status is the newest request of the kind made for the Session" {

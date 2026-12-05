@@ -46,13 +46,6 @@ pub const State = struct {
     /// The highlighted row's Action, and where it last stood, so the highlight lands nearby when that row settles.
     highlight: ?u64 = null,
     at: usize = 0,
-    /// Actions asked to stop that are still listed: their rows say so, and a second stop sends nothing.
-    stopping: [max_rows]u64 = undefined,
-    stopping_len: usize = 0,
-
-    pub fn isStopping(self: *const State, action: u64) bool {
-        return std.mem.indexOfScalar(u64, self.stopping[0..self.stopping_len], action) != null;
-    }
 };
 
 pub const Event = union(enum) {
@@ -66,8 +59,6 @@ pub const Event = union(enum) {
     stop,
     /// A click on one row's `▪ stop`.
     stop_row: u64,
-    /// The Host refused or failed a stop: the row offers it again.
-    stop_failed: u64,
     /// A fresh read of the running tools, in background order.
     rows,
 };
@@ -78,7 +69,7 @@ pub const Effect = union(enum) {
     take_keys,
     /// The draft comes back with its keys.
     restore_draft,
-    /// Ask the Host to stop this Action.
+    /// Ask the Host to stop this Action; the overview owns the request, and sends one per tool while it is out.
     stop: u64,
 };
 
@@ -103,23 +94,13 @@ pub fn update(state: *State, rows: []const u64, event: Event) Effect {
         },
         .stop => {
             if (!state.open) return .none;
-            return stop(state, listed, state.highlight orelse return .none);
+            return stop(listed, state.highlight orelse return .none);
         },
         .stop_row => |action| {
             if (!state.open) return .none;
-            return stop(state, listed, action);
-        },
-        .stop_failed => |action| {
-            forget(state, action);
-            return .none;
+            return stop(listed, action);
         },
         .rows => {
-            var kept: usize = 0;
-            for (state.stopping[0..state.stopping_len]) |action| if (indexOf(listed, action) != null) {
-                state.stopping[kept] = action;
-                kept += 1;
-            };
-            state.stopping_len = kept;
             if (!state.open) return .none;
             if (listed.len == 0) return close(state);
             if (indexOf(listed, state.highlight)) |at| {
@@ -156,17 +137,9 @@ fn close(state: *State) Effect {
     return .restore_draft;
 }
 
-fn stop(state: *State, listed: []const u64, action: u64) Effect {
-    if (indexOf(listed, action) == null or state.isStopping(action)) return .none;
-    state.stopping[state.stopping_len] = action;
-    state.stopping_len += 1;
+fn stop(listed: []const u64, action: u64) Effect {
+    if (indexOf(listed, action) == null) return .none;
     return .{ .stop = action };
-}
-
-fn forget(state: *State, action: u64) void {
-    const at = std.mem.indexOfScalar(u64, state.stopping[0..state.stopping_len], action) orelse return;
-    state.stopping[at] = state.stopping[state.stopping_len - 1];
-    state.stopping_len -= 1;
 }
 
 fn indexOf(listed: []const u64, action: ?u64) ?usize {
@@ -227,31 +200,6 @@ test "background list keys: the list takes every key but Tab while open, and non
     try std.testing.expect(!state.open);
 }
 
-test "background list sends one stop per tool until the Host refuses it or the row leaves" {
-    const rows = [_]u64{ 7, 9 };
-    var state: State = .{};
-    try std.testing.expectEqualDeep(Effect.take_keys, update(&state, &rows, .open));
-    try std.testing.expectEqualDeep(Effect{ .stop = 7 }, update(&state, &rows, .stop));
-    try std.testing.expect(state.isStopping(7));
-    // A second Enter or click on a tool already asked to stop sends nothing.
-    try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, .stop));
-    try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, .{ .stop_row = 7 }));
-    // A refused stop is offered again.
-    try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, .{ .stop_failed = 7 }));
-    try std.testing.expect(!state.isStopping(7));
-    try std.testing.expectEqualDeep(Effect{ .stop = 7 }, update(&state, &rows, .stop));
-    // Once the stopped tool leaves the list it is forgotten, so a later tool reusing nothing stays stoppable.
-    try std.testing.expectEqualDeep(Effect.none, update(&state, &.{9}, .rows));
-    try std.testing.expect(!state.isStopping(7));
-    try std.testing.expectEqual(@as(?u64, 9), state.highlight);
-    // A stop asked while the list was open is still tracked after Esc, and the last row settling closes nothing twice.
-    try std.testing.expectEqualDeep(Effect{ .stop = 9 }, update(&state, &.{9}, .stop));
-    try std.testing.expectEqualDeep(Effect.restore_draft, update(&state, &.{9}, .close));
-    try std.testing.expect(state.isStopping(9));
-    try std.testing.expectEqualDeep(Effect.none, update(&state, &.{}, .rows));
-    try std.testing.expectEqual(@as(usize, 0), state.stopping_len);
-}
-
 test "background list keeps at most max_rows rows and never stops one past them" {
     var rows: [max_rows + 3]u64 = undefined;
     for (&rows, 0..) |*row, index| row.* = index + 1;
@@ -260,8 +208,7 @@ test "background list keeps at most max_rows rows and never stops one past them"
     for (0..max_rows + 5) |_| _ = update(&state, &rows, .down);
     try std.testing.expectEqual(@as(?u64, max_rows), state.highlight);
     try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, .{ .stop_row = max_rows + 1 }));
-    for (rows[0..max_rows]) |action| _ = update(&state, &rows, .{ .stop_row = action });
-    try std.testing.expectEqual(@as(usize, max_rows), state.stopping_len);
+    try std.testing.expectEqualDeep(Effect{ .stop = max_rows }, update(&state, &rows, .{ .stop_row = max_rows }));
 }
 
 test "background rows keep the first max_rows tools in order" {
