@@ -326,7 +326,11 @@ pub fn recall(raw: *anyopaque, task: *Task) !void {
         if (page.facts.count == 0) return;
         const row = page.facts.items[0];
         const at: Input.Recalled = .{ .position = row.position, .end = page.facts.end };
-        if (row.value.admission.content == .text) if (row.value.admission.content.text.length <= Input.capacity) if (try stageRecalled(requests, job, task.io, at, row.value.admission.content.text)) |found| {
+        const text: ?content_value.Reference = switch (row.value.admission.content) {
+            .value => |value| if (value == .text) value.text else null,
+            .unavailable => null,
+        };
+        if (text) |reference| if (reference.length <= Input.capacity) if (try stageRecalled(requests, job, task.io, at, reference)) |found| {
             job.result.recalled = found;
             return;
         };
@@ -1301,7 +1305,7 @@ const FakeHost = struct {
     }
 
     fn message(admission: u64) protocol.ActivityItem.Value {
-        return .{ .admission = .{ .admission = admission, .key = .{}, .turn = null, .state = .queued, .content = textValue(), .admitted_at = 1 } };
+        return .{ .admission = .{ .admission = admission, .key = .{}, .turn = null, .state = .queued, .content = .{ .value = textValue() }, .admitted_at = 1 } };
     }
 
     fn received(admission: u64, peer: protocol.NamedPeer) protocol.ActivityItem.Message {
@@ -1373,7 +1377,7 @@ const FakeHost = struct {
             aggregates.queued.count += 1;
             aggregates.queued.newest_admission = value.admission.admission;
             aggregates.queued.newest_position = at;
-            aggregates.queued.newest_content = value.admission.content;
+            aggregates.queued.newest_content = value.admission.content.value;
         }
         if (kinds.eql(.full)) facts.aggregates = aggregates;
         facts.work = .{ .work = if (self.work_state) |state| .{ .state = state, .turn = 1, .operation = 1 } else if (self.held) .{ .state = .{ .working = .{ .since = 1 } }, .turn = 1, .operation = 1 } else .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 };
@@ -2142,10 +2146,11 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
     const content: content_value.Value = .{ .text = .{ .length = 3, .digest = @splat(0xab) } };
     const Kind = struct { value: protocol.ActivityItem.Value, line: []const u8, packed_: bool };
     const kinds = [_]Kind{
-        .{ .value = .{ .received = .{ .admission = 5, .key = .{}, .turn = 3, .state = .applied, .content = content, .admitted_at = std.math.maxInt(u64), .origin = .{ .peer = peer } } }, .line = "← Received message from 9f8e7d", .packed_ = true },
+        .{ .value = .{ .received = .{ .admission = 5, .key = .{}, .turn = 3, .state = .applied, .content = .{ .value = content }, .admitted_at = std.math.maxInt(u64), .origin = .{ .peer = peer } } }, .line = "← Received message from 9f8e7d", .packed_ = true },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = null }, .action = .{ .kind = .search } } }, .line = "✓ Search", .packed_ = true },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = find, .code = .failed, .sign = .failed, .publication_position = null }, .action = .{ .kind = .find_in_page } } }, .line = "× Find", .packed_ = false },
         .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 0, .completion = .completed } }, .line = "▪ Stopped", .packed_ = false },
+        .{ .value = .{ .user = .{ .admission = 6, .key = .{}, .turn = 3, .state = .applied, .content = .unavailable, .admitted_at = std.math.maxInt(u64) } }, .line = "content unavailable", .packed_ = false },
     };
     var documents: [kinds.len]Viewport.Sized(512, true) = undefined;
     var texts: [kinds.len]Text = undefined;
@@ -2557,7 +2562,7 @@ test "session_reads stopped collapsed Messages retain their exact ordered identi
         for (tail[0..count], 1..) |*row, position| {
             var message = FakeHost.message(position).admission;
             if (position == count) try message.key.set(&@as([36]u8, @splat('K')));
-            message.content = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } };
+            message.content = .{ .value = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } };
             row.* = .{ .value = .{ .admission = message }, .excluded_at = count + 1 };
         }
         tail[count] = .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = count, .completion = .completed } } };
@@ -2720,7 +2725,7 @@ test "SUI-16 session_reads recall passes over a Message the draft refuses in one
         for (&tail, texts, 1..) |*row, body, admission| {
             var value = FakeHost.message(admission);
             const reference: content_value.Reference = .{ .length = body.len, .digest = protocol.contentDigest(body) };
-            value.admission.content = if (refused == null and admission == bad + 1) .{ .parts = .{ .identity = reference, .owner = .{ .message = admission } } } else .{ .text = reference };
+            value.admission.content = .{ .value = if (refused == null and admission == bad + 1) .{ .parts = .{ .identity = reference, .owner = .{ .message = admission } } } else .{ .text = reference } };
             row.* = .{ .value = value };
         }
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &texts };
@@ -2761,7 +2766,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
     received.origin = .{ .peer = peer };
     const source = "  雪e\u{301}\n  body\n\nlast";
     var authored = FakeHost.message(1);
-    authored.admission.content = .{ .text = .{ .length = source.len, .digest = protocol.contentDigest(source) } };
+    authored.admission.content = .{ .value = .{ .text = .{ .length = source.len, .digest = protocol.contentDigest(source) } } };
     const Case = enum { person, peer, stopped };
     for (std.enums.values(Case)) |case| {
         const tail = [_]FakeHost.Tail{

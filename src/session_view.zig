@@ -1246,17 +1246,25 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
         .person, .action, .server_event => {},
     }
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(true);
-    const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value.content, .row = item.value == .user };
     try userPrefix(sink, value.admitted_at);
-    const display = try open(reads, scratch, item, value.content);
-    var body: UserBody(@TypeOf(sink)) = undefined;
-    try body.init(sink, display.length, false);
-    try stream(reads, &display, &body);
-    if (try body.finishMessage(block)) {
-        try sink.feed("\n");
-    } else try Text.writeBody(sink, "\n");
+    switch (value.content) {
+        .value => |shown| {
+            const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown, .row = item.value == .user };
+            const display = try open(reads, scratch, item, shown);
+            var body: UserBody(@TypeOf(sink)) = undefined;
+            try body.init(sink, display.length, false);
+            try stream(reads, &display, &body);
+            if (try body.finishMessage(block)) {
+                try sink.feed("\n");
+            } else try Text.writeBody(sink, "\n");
+        },
+        .unavailable => try sink.feed(unavailable_body),
+    }
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(false);
 }
+
+/// Drawn where a message's text would be when a database team deleted its content (#2371).
+pub const unavailable_body = Mark.body ++ Mark.summary ++ "content unavailable" ++ Mark.reset ++ "\n";
 
 fn open(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value) !value_reads.Display {
     return switch (try value_reads.Display.openActivity(reads, item.position, item.ordinal, value, scratch)) {

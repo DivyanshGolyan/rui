@@ -292,8 +292,8 @@ const PromotedAction = struct {
         const message = page.facts.items[0].value.received;
         try std.testing.expect(message.origin == .action);
         try std.testing.expectEqual(self.action, message.origin.action);
-        try std.testing.expectEqual(@as(u64, text.len), message.content.text.length);
-        try std.testing.expectEqualSlices(u8, &protocol.contentDigest(text), &message.content.text.digest);
+        try std.testing.expectEqual(@as(u64, text.len), message.content.value.text.length);
+        try std.testing.expectEqualSlices(u8, &protocol.contentDigest(text), &message.content.value.text.digest);
     }
 
     fn receipt(self: PromotedAction, storage: *store.Store) !@import("content_value.zig").Value {

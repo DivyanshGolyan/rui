@@ -923,7 +923,7 @@ test "INS-12 every public reader projects parts with their owner" {
                 const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
                 var shown: usize = 0;
                 for (page.items[0..page.count]) |item| if (item.value == .admission) {
-                    try std.testing.expectEqualDeep(parts_value, item.value.admission.content);
+                    try std.testing.expectEqualDeep(parts_value, item.value.admission.content.value);
                     shown += 1;
                 };
                 try std.testing.expectEqual(@as(usize, 1), shown);
@@ -933,7 +933,7 @@ test "INS-12 every public reader projects parts with their owner" {
             {
                 const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.user) });
                 try std.testing.expectEqual(@as(usize, 1), page.count);
-                try std.testing.expectEqualDeep(parts_value, page.items[0].value.user.content);
+                try std.testing.expectEqualDeep(parts_value, page.items[0].value.user.content.value);
                 try std.testing.expectError(error.ContentIsParts, storage.openActivityContent(&.{ .session = session, .position = page.items[0].position, .ordinal = 0 }));
             }
             var historical: store_testing.TestingPage = undefined;
@@ -990,7 +990,7 @@ test "INS-12 every public reader projects parts with their owner" {
                 var shown: usize = 0;
                 for (page.items[0..page.count]) |item| switch (item.value) {
                     .admission, .user => |message| {
-                        try std.testing.expectEqualDeep(parts_value, message.content);
+                        try std.testing.expectEqualDeep(parts_value, message.content.value);
                         try std.testing.expectError(error.ContentIsParts, storage.openActivityContent(&.{ .session = session, .position = item.position, .ordinal = 0 }));
                         shown += 1;
                     },
@@ -1092,7 +1092,7 @@ test "INS-12 every public reader projects parts with their owner" {
                 var admissions: usize = 0;
                 for (page.items[0..page.count]) |item| {
                     if (item.value != .admission) continue;
-                    try std.testing.expectEqualDeep(expected, item.value.admission.content);
+                    try std.testing.expectEqualDeep(expected, item.value.admission.content.value);
                     admissions += 1;
                 }
                 try std.testing.expectEqual(@as(usize, 1), admissions);

@@ -717,7 +717,7 @@ test "inline skills keep the typed text once and project each bound skill as its
             try std.testing.expect(reply == .accepted);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(typed), &reply.accepted.content.text.digest);
             const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.admission) });
-            try std.testing.expectEqualSlices(u8, &protocol.contentDigest(typed), &page.items[0].value.admission.content.text.digest);
+            try std.testing.expectEqualSlices(u8, &protocol.contentDigest(typed), &page.items[0].value.admission.content.value.text.digest);
             try std.testing.expectEqual(@as(u64, 7), try store_testing.queryU64(&storage, "SELECT count(DISTINCT content_id) FROM message_skill", .{}));
             _ = (try storage.admitNextModelAttempt(.{})).?;
             const Entry = struct { kind: u64, skill: u64, name: []const u8, bytes: []const u8 };

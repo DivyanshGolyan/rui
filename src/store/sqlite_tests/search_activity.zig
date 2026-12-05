@@ -238,7 +238,7 @@ fn textPartsAreSearchedEachAlone() !void {
     try storage.activityPage(&page_request, page);
     try std.testing.expectEqual(@as(usize, 1), page.count);
     const parts_position = page.items[0].position;
-    const value = page.items[0].value.admission.content;
+    const value = page.items[0].value.admission.content.value;
     try std.testing.expect(value == .parts);
     const manifest_bytes: usize = @intCast(value.parts.identity.length);
 

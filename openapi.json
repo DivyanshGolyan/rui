@@ -2193,7 +2193,7 @@
                         "$ref": "#/components/schemas/MessageOrigin"
                       },
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       }
                     },
                     "required": [
@@ -2273,7 +2273,7 @@
                         "$ref": "#/components/schemas/MessageOrigin"
                       },
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       }
                     },
                     "required": [
@@ -2777,7 +2777,7 @@
                         "$ref": "#/components/schemas/MessageOrigin"
                       },
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       }
                     },
                     "required": [
@@ -3930,6 +3930,68 @@
           "first_prefix"
         ],
         "additionalProperties": false
+      },
+      "AvailableContent": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "text"
+              },
+              "bytes": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "type",
+              "bytes",
+              "sha256"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "parts"
+              },
+              "bytes": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "owner": {
+                "$ref": "#/components/schemas/PartOwner"
+              }
+            },
+            "required": [
+              "type",
+              "bytes",
+              "sha256",
+              "owner"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          }
+        ]
       },
       "CallActivity": {
         "type": "object",

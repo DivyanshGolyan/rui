@@ -688,7 +688,7 @@ export interface components {
                     state: "queued" | "applied" | "excluded";
                     admitted_at: components["schemas"]["Decimal"];
                     origin: components["schemas"]["MessageOrigin"];
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
@@ -704,7 +704,7 @@ export interface components {
                     state: "queued" | "applied" | "excluded";
                     admitted_at: components["schemas"]["Decimal"];
                     origin: components["schemas"]["MessageOrigin"];
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
@@ -801,7 +801,7 @@ export interface components {
                     state: "queued" | "applied" | "excluded";
                     admitted_at: components["schemas"]["Decimal"];
                     origin: components["schemas"]["MessageOrigin"];
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
@@ -1009,6 +1009,21 @@ export interface components {
             label: string | null;
             first: components["schemas"]["FirstMessage"] | null;
             first_prefix: string | null;
+        };
+        AvailableContent: {
+            /** @constant */
+            type: "text";
+            bytes: components["schemas"]["Decimal"];
+            sha256: string;
+        } | {
+            /** @constant */
+            type: "parts";
+            bytes: components["schemas"]["Decimal"];
+            sha256: string;
+            owner: components["schemas"]["PartOwner"];
+        } | {
+            /** @constant */
+            type: "unavailable";
         };
         CallActivity: {
             total: components["schemas"]["Decimal"];

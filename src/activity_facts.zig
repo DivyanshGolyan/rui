@@ -36,6 +36,8 @@ pub const Item = struct {
     pub const Body = union(enum) {
         none,
         value: content_value.Value,
+        /// Content a database team deleted (#2371).
+        unavailable,
         call: struct { name: activity_read.ProposalFieldReference, arguments: activity_read.ProposalFieldReference },
         hosted: HostedBody,
         /// A failed Turn's words are saved inline as its report, not as content.
@@ -53,7 +55,10 @@ pub const Item = struct {
 
     pub fn body(self: *const Item) Body {
         return switch (self.value) {
-            .admission, .user, .received => |message| .{ .value = message.content },
+            .admission, .user, .received => |message| switch (message.content) {
+                .value => |value| .{ .value = value },
+                .unavailable => .unavailable,
+            },
             .assistant => |assistant| .{ .value = .{ .text = assistant.content } },
             .instruction => |instruction| .{ .value = .{ .text = instruction.content } },
             .skill => |skill| .{ .value = .{ .text = skill.content } },
@@ -68,7 +73,7 @@ pub const Item = struct {
             .stop, .approval_requested, .session_changed, .compacted, .model_call => .none,
         };
     }
-    pub const Message = struct { admission: u64, key: Bounded(idempotency_key.max_bytes), turn: ?u64, state: enum { queued, applied, excluded }, content: content_value.Value, admitted_at: u64, origin: Origin = .person };
+    pub const Message = struct { admission: u64, key: Bounded(idempotency_key.max_bytes), turn: ?u64, state: enum { queued, applied, excluded }, content: content_value.Available, admitted_at: u64, origin: Origin = .person };
 
     pub const Origin = union(enum) {
         person,

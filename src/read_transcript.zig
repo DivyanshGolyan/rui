@@ -254,7 +254,7 @@ fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8,
             try out.writeAll(": ");
             try std.json.Stringify.value(utf8_validation.wholePrefix(line) orelse "", .{}, out);
         }
-    }
+    } else if (item.body() == .unavailable) try out.writeAll(" content unavailable");
     if (note) |description| try out.print(": {s}", .{description});
     try out.writeByte('\n');
 }
@@ -355,7 +355,7 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             if (offset > total) return error.InvalidOffset;
             text = try arena.dupe(u8, joined[@intCast(offset)..][0..@min(window_bytes, joined.len - @as(usize, @intCast(offset)))]);
         },
-        .none => {
+        .none, .unavailable => {
             if (offset != 0) return error.InvalidOffset;
             return outline(store, arena, session, item, out);
         },
