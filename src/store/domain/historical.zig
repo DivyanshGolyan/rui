@@ -1565,7 +1565,6 @@ fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_positio
     return if (view.entries_end == 0) null else &view.entries[0];
 }
 
-
 fn pageBytesSql(comptime table: []const u8, comptime name: []const u8) []const u8 {
     return "CASE WHEN " ++ table ++ ".byte_length BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{Page.inline_bytes}) ++ " THEN @payload(" ++ table ++ ") END AS " ++ name;
 }
