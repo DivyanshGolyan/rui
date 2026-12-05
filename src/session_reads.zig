@@ -635,7 +635,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         if (toggled != null and toggled.?.key.order(key) != .eq) continue;
         const open = if (toggled) |one| one.open else job.opened.has(key);
         var capture: RowCapture = .{ .task = task, .file = job.files.inspection, .start = offset, .row = &row, .watch_key = job.local_message_key, .cap_target = switch (item.value) {
-            .assistant => |answer| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = .{ .text = answer.content } },
+            .assistant => |answer| switch (answer.content) {
+                .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
+                .unavailable => null,
+            },
             else => null,
         } };
         const rendered = try View.renderWith(reads, job.files.parts, job.sessionProvider(), item, page.facts.work.work.state.holdsQueue(), &capture, job.colour, job.home, .{ .viewport = job.width_method }, if (open) .{ .open = output.? } else .closed);
@@ -1020,7 +1023,11 @@ fn lastAnswer(requests: client.Requests, store: []const u8, session: []const u8)
     };
     if (page.facts.count == 0) return null;
     const item = page.facts.items[0];
-    const text = item.value.assistant.content;
+    const text = switch (item.value.assistant.content) {
+        // A deleted answer has nothing to copy (#2371).
+        .value => |value| value.identity(),
+        .unavailable => return null,
+    };
     return .{ .position = item.position, .ordinal = item.ordinal, .content = .{ .bytes = text.length, .digest = text.digest } };
 }
 
@@ -2058,7 +2065,7 @@ test "Session Activity draws zero-byte assistant items without a row and still v
                 var writer = std.Io.Writer.fixed(&buffer);
                 var sink: TestRowSink = .{ .out = &writer };
                 var item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{
-                    .assistant = .{ .content = .{ .length = host.text.len, .digest = protocol.contentDigest(host.text) }, .final = final },
+                    .assistant = .{ .content = .{ .value = .{ .text = .{ .length = host.text.len, .digest = protocol.contentDigest(host.text) } } }, .final = final },
                 } };
                 const requests: client.Requests = .{ .io = std.testing.io };
                 _ = try View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none);
@@ -2067,7 +2074,7 @@ test "Session Activity draws zero-byte assistant items without a row and still v
                 } else {
                     try std.testing.expect(std.mem.indexOf(u8, row_text.visible(writer.buffered()), host.text) != null);
                 }
-                item.value.assistant.content.digest = protocol.contentDigest("different");
+                item.value.assistant.content.value.text.digest = protocol.contentDigest("different");
                 try std.testing.expectError(error.ContentBindingMismatch, View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none));
             };
         }
@@ -2169,6 +2176,7 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = find, .code = .failed, .sign = .failed, .publication_position = null }, .action = .{ .kind = .find_in_page } } }, .line = "× Find", .packed_ = false },
         .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 0, .completion = .completed } }, .line = "▪ Stopped", .packed_ = false },
         .{ .value = .{ .user = .{ .admission = 6, .key = .{}, .turn = 3, .state = .applied, .content = .unavailable, .admitted_at = std.math.maxInt(u64) } }, .line = "content unavailable", .packed_ = false },
+        .{ .value = .{ .assistant = .{ .content = .unavailable, .final = true } }, .line = "content unavailable", .packed_ = false },
     };
     var documents: [kinds.len]Viewport.Sized(512, true) = undefined;
     var texts: [kinds.len]Text = undefined;
@@ -2647,7 +2655,7 @@ test "session_reads capped answer target opens the whole authenticated answer" {
     var hash = protocol.contentHasher();
     hash.update(text);
     const reference: content_value.Reference = .{ .length = text.len, .digest = hash.finalResult() };
-    const tail = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = reference, .final = true } } }};
+    const tail = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = reference } }, .final = true } } }};
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .content_texts = &.{text} };
     var domain: Domain = .{ .text = text, .reference = reference };
     try host.withHost(&domain);

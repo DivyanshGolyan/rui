@@ -39,7 +39,7 @@ pub const ItemJson = struct {
         pub const admission = message;
         pub const user = message;
         pub const received = message;
-        pub const assistant = .{ "{\"content\":", H{ .json = ContentValueJson }, ",\"final\":", H.boolean, "}" };
+        pub const assistant = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"final\":", H.boolean, "}" };
         pub const call = .{ "{\"operation\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"action\":", H.optional_id, ",\"rejection\":", H{ .optional_tag = protocol.ProposalRejection }, ",\"fields\":[", H{ .json = ContentValueJson }, ",", H{ .json = ContentValueJson }, ",", H{ .json = ContentValueJson }, "]" } ++ call_details ++ .{"}"};
         pub const tool_result = .{ "{\"content\":", H{ .json = ContentValueJson }, ",\"presentation\":", H{ .json = ToolPresentationJson }, "}" };
         pub const hosted_call = .{ "{\"presentation\":", H{ .json = ToolPresentationJson }, ",\"action\":", H{ .json = protocol.HostedActionJson }, "}" };
@@ -83,7 +83,7 @@ pub const ItemJson = struct {
             .skill => |skill| try writeShape(out, value_shapes.skill, .{ skill.admission, skill.turn, skill.ordinal, skill.name.slice(), ContentValueJson.text(skill.content) }),
             .compacted => |compacted| try writeShape(out, value_shapes.compacted, .{ compacted.operation, compacted.dropped }),
             .model_call => |call| try writeShape(out, value_shapes.model_call, .{ call.model.slice(), if (call.served_model) |model| model.slice() else null, call.input_tokens, call.output_tokens, call.cached_tokens, call.latency_ms, call.first_event_ms, call.status.slice(), call.attempts }),
-            .assistant => |assistant| try writeShape(out, value_shapes.assistant, .{ ContentValueJson.text(assistant.content), assistant.final }),
+            .assistant => |assistant| try writeShape(out, value_shapes.assistant, .{ protocol.AvailableContentJson{ .value = assistant.content }, assistant.final }),
             .tool_result => |result| try writeShape(out, value_shapes.tool_result, .{ ContentValueJson{ .value = result.content }, ToolPresentationJson{ .value = result.presentation } }),
             .hosted_call => |hosted| try writeShape(out, value_shapes.hosted_call, .{ ToolPresentationJson{ .value = hosted.presentation }, protocol.HostedActionJson{ .value = hosted.action } }),
             .call => |call| {

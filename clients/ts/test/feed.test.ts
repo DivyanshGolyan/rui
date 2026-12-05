@@ -314,10 +314,11 @@ test("feed observations belong to the handle that read them", async () => {
 	assert.deepEqual(paths, ["/v1/activity-page"]);
 });
 
-test("a Message or Turn answer whose content a database team deleted keeps its row and reads no content", async () => {
+test("a Message or a Turn answer whose content a database team deleted keeps its row and reads no content", async () => {
 	const unavailable = { type: "unavailable" } as const;
 	const values = [
 		{ user: { content: unavailable } },
+		{ assistant: { content: unavailable, final: true } },
 		{ turn_ended: { session: "s", turn: "1", operation: "1", ending: "done", code: "completed", content: unavailable, report: null } },
 	];
 	for (const value of values) {
@@ -332,7 +333,7 @@ test("a Message or Turn answer whose content a database team deleted keeps its r
 		for await (const entry of session.listActivity()) entries.push(entry);
 		assert.equal(entries.length, 1);
 		const entry = entries[0];
-		assert.ok(entry?.kind === "user" || entry?.kind === "turn_ended");
+		assert.ok(entry?.kind === "user" || entry?.kind === "assistant" || entry?.kind === "turn_ended");
 		assert.deepEqual(entry.content, unavailable);
 		assert.equal("text" in entry, false);
 		assert.equal("parts" in entry, false);

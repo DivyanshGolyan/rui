@@ -713,7 +713,7 @@ export interface components {
             at: components["schemas"]["Decimal"];
             value: {
                 assistant: {
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                     final: boolean;
                 };
             };

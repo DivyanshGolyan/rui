@@ -1712,12 +1712,15 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             if (value.origin != .person) return row;
             try messageWith(reads, scratch, item, value, .none, sink, colour);
         },
-        .assistant => |assistant| {
-            var answer: Answer(@TypeOf(sink)) = undefined;
-            answer.init(sink, home, colour, destination);
-            try content(reads, scratch, item, .{ .text = assistant.content }, &answer);
-            try answer.finish();
-            if (assistant.content.length != 0) try Text.writeBody(sink, "\n");
+        .assistant => |assistant| switch (assistant.content) {
+            .value => |value| {
+                var answer: Answer(@TypeOf(sink)) = undefined;
+                answer.init(sink, home, colour, destination);
+                try content(reads, scratch, item, value, &answer);
+                try answer.finish();
+                if (value.identity().length != 0) try Text.writeBody(sink, "\n");
+            },
+            .unavailable => try sink.feed(unavailable_body),
         },
         .tool_result, .hosted_call => unreachable,
         .turn_ended => |ended| {

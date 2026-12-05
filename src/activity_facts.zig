@@ -63,7 +63,7 @@ pub const Item = struct {
     pub fn body(self: *const Item) Body {
         return switch (self.value) {
             .admission, .user, .received => |message| .available(message.content),
-            .assistant => |assistant| .{ .value = .{ .text = assistant.content } },
+            .assistant => |assistant| .available(assistant.content),
             .instruction => |instruction| .{ .value = .{ .text = instruction.content } },
             .skill => |skill| .{ .value = .{ .text = skill.content } },
             .agents_md => |agents_md| .{ .value = .{ .text = agents_md.content } },
@@ -148,7 +148,8 @@ pub const Item = struct {
             return out;
         }
     };
-    pub const Assistant = struct { content: content_value.Reference, final: bool = false };
+    /// `content` is the answer's text, or `unavailable` once a database team deleted it (#2371).
+    pub const Assistant = struct { content: content_value.Available, final: bool = false };
     /// `content` is a completed Turn's answer text, or `unavailable` once a database team deleted it (#2371).
     pub const TurnEnded = struct { session: Bounded(session_id.bytes), turn: u64, operation: u64, ending: turn_ending.TurnEnding, code: Bounded(outcome_code.max_bytes), content: ?content_value.Available, report: failure_report.Report = .empty };
     pub const Stop = struct { key: Bounded(idempotency_key.max_bytes), turn: ?u64, cutoff: u64, completion: mutation_answer.SessionStopCompletion };

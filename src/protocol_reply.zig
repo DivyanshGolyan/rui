@@ -70,7 +70,7 @@ pub const ActivityPage = struct {
         const AgentsMd = struct { turn: JsonString(20), content: Ref };
         const ModelCall = struct { model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20) };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: Ref, final: bool }, call: Call, tool_result: struct { content: Ref, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
+        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: Ref, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
@@ -153,7 +153,10 @@ pub const ActivityPage = struct {
                         .attempts = try id(call.attempts, false),
                     } };
                 },
-                .assistant => |assistant| fact.value = .{ .assistant = .{ .content = try textOf(assistant.content), .final = assistant.final } },
+                .assistant => |assistant| {
+                    if (!assistant.content.isText()) return error.InvalidActivityPage;
+                    fact.value = .{ .assistant = .{ .content = assistant.content.value, .final = assistant.final } };
+                },
                 .tool_result => |result| {
                     if (result.presentation.value.publication_position != fact.position) return error.InvalidActivityPage;
                     fact.value = .{ .tool_result = .{ .content = result.content.value, .presentation = result.presentation.value } };
@@ -2787,7 +2790,7 @@ test "a turn_ended row's ending agrees with its saved code, content and report, 
         var code: protocol.Bounded(protocol.max_code_bytes) = .{};
         try code.set(case.code);
         var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .count = 2, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-        facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .assistant = .{ .content = reference, .final = case.ending == .done } } };
+        facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = reference } }, .final = case.ending == .done } } };
         facts.items[1] = .{ .position = 2, .at = 1, .value = .{ .turn_ended = .{ .session = .{ .bytes = "k7m2qx".*, .len = 6 }, .turn = 1, .operation = 1, .ending = case.ending, .code = code, .content = case.content, .report = case.report orelse .empty } } };
         try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
@@ -2811,7 +2814,7 @@ test "an activity row carries its time, and a Message's rows carry its admission
     for ([_]struct { value: protocol.ActivityItem.Value, at: u64, failure: ?anyerror = null }{
         .{ .value = .{ .admission = message }, .at = 1792925000 },
         .{ .value = .{ .admission = message }, .at = 1792925001, .failure = error.InvalidActivityPage },
-        .{ .value = .{ .assistant = .{ .content = content.text } }, .at = 0, .failure = error.InvalidResponse },
+        .{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = content.text } } } }, .at = 0, .failure = error.InvalidResponse },
     }) |case| {
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = case.at, .value = case.value };
@@ -2824,7 +2827,7 @@ test "an activity row carries its time, and a Message's rows carry its admission
         } else try std.testing.expectEqual(case.at, (try ActivityPage.parse(writer.buffered(), .{})).facts.items[0].at);
     }
     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-    facts.items[0] = .{ .position = 1, .at = 7, .value = .{ .assistant = .{ .content = content.text } } };
+    facts.items[0] = .{ .position = 1, .at = 7, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = content.text } } } } };
     try facts.work.workspace.set("/w");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -2852,6 +2855,26 @@ test "an activity Message's content travels as its value or as unavailable on ev
         try std.testing.expectEqualDeep(facts.items[0].value, page.facts.items[0].value);
         try std.testing.expectEqual(content == .unavailable, page.facts.items[0].body() == .unavailable);
     };
+}
+
+test "an assistant row's answer travels as text or as unavailable, and a parts answer is refused" {
+    const reference: content_value.Reference = .{ .length = 3, .digest = protocol.contentDigest("abc") };
+    for ([_]content_value.Available{ .{ .value = .{ .text = reference } }, .unavailable, .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .message = 1 } } } } }) |content| {
+        var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
+        facts.items[0] = .{ .position = 1, .at = 7, .value = .{ .assistant = .{ .content = content, .final = true } } };
+        try facts.work.workspace.set("/w");
+        var buffer: [activity_reply.max_page_bytes]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try activity_reply.writePage(&writer, &facts);
+        try std.testing.expectEqual(content == .unavailable, std.mem.indexOf(u8, writer.buffered(), "\"content\":{\"type\":\"unavailable\"}") != null);
+        if (content == .value and content.value == .parts) {
+            try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(writer.buffered(), .{}));
+            continue;
+        }
+        const page = try ActivityPage.parse(writer.buffered(), .{});
+        try std.testing.expectEqualDeep(facts.items[0].value, page.facts.items[0].value);
+        try std.testing.expectEqual(content == .unavailable, page.facts.items[0].body() == .unavailable);
+    }
 }
 
 test "an activity Message's origin travels as one value and its row kind must admit it" {

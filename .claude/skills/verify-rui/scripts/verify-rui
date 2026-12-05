@@ -2438,10 +2438,11 @@ def validate_scenario(data, sizes=None):
                     and len(set(skills)) == len(skills), f"{name}: invalid cast skills")
             messages = entry.get("messages")
             require(isinstance(messages, list) and bool(messages) and all(isinstance(m, str) and m for m in messages), f"{name}: messages must be nonempty strings")
-            deleted = entry.get("delete_content", [])
-            require(isinstance(deleted, list) and all(type(n) is int and 1 <= n <= len(messages) for n in deleted)
-                    and len(set(deleted)) == len(deleted) and not (deleted and "creator" in entry),
-                    f"{name}: delete_content lists distinct 1-based positions of this cast's own messages")
+            for field, what in (("delete_content", "messages"), ("delete_answers", "messages, whose answers are deleted")):
+                deleted = entry.get(field, [])
+                require(isinstance(deleted, list) and all(type(n) is int and 1 <= n <= len(messages) for n in deleted)
+                        and len(set(deleted)) == len(deleted) and not (deleted and ("creator" in entry or (field == "delete_answers" and "sender" in entry))),
+                        f"{name}: {field} lists distinct 1-based positions of this cast's own {what}")
             for expanded in cast_entries([entry]):
                 require(expanded["label"] not in labels and expanded["label"] != "overview", f"{name}: duplicate/reserved cast label {expanded['label']}")
                 labels.add(expanded["label"])
@@ -2699,29 +2700,37 @@ def seed_cast(run, entries, *, ordered=False):
                 wait_for(settled, f"peer {entry['label']} {settle}", timeout=40)
             else:
                 frame_request(run, result, settle, sid)
-        if entry.get("delete_content"):
-            delete_message_content(run, sid, entry["delete_content"])
+        if entry.get("delete_content") or entry.get("delete_answers"):
+            delete_message_content(run, sid, entry.get("delete_content", []), entry.get("delete_answers", []))
         if ordered:
             run._cast_settled_at = time.monotonic()
 
 
-def delete_message_content(run, sid, positions):
-    """Delete the content rows of a Session's Messages straight from the Store, as a database team would.
+def delete_message_content(run, sid, positions, answers=()):
+    """Delete the content rows of a Session's Messages, and of the answers of the Turns they started,
+    straight from the Store, as a database team would.
 
+    The cast settles each Message before the next, so Message n starts its own Turn.
     The Host holds the SQLite file exclusively, so it is paused for the delete and started again."""
     import sqlite3
     stop_host(run)
     with contextlib.closing(sqlite3.connect(run.store / "rui.sqlite3", timeout=10)) as database, database:
         contents = [row[0] for row in database.execute(
             "SELECT content_id FROM message_admission WHERE session_ref=? ORDER BY admission_id", (sid,))]
+        outcomes = [row[0] for row in database.execute(
+            "SELECT t.outcome_content_id FROM message_admission m JOIN turn t ON t.first_admission_id=m.admission_id "
+            "WHERE m.session_ref=? ORDER BY m.admission_id", (sid,))]
         if any(n > len(contents) for n in positions):
             raise FrameFailure(f"Session {sid} has {len(contents)} admitted Messages; cannot delete content of {positions}")
-        for n in positions:
-            database.execute("DELETE FROM content WHERE content_id=?", (contents[n - 1],))
+        if any(n > len(outcomes) or outcomes[n - 1] is None for n in answers):
+            raise FrameFailure(f"Session {sid} has answers {outcomes}; cannot delete the answers of Messages {list(answers)}")
+        for content in [contents[n - 1] for n in positions] + [outcomes[n - 1] for n in answers]:
+            database.execute("DELETE FROM content WHERE content_id=?", (content,))
     launch_host(run)
     run.frame_served = None
     append_jsonl(run.evidence / "frames-deleted-content.jsonl",
-                 {"session": sid, "positions": positions, "content_ids": [contents[n - 1] for n in positions]})
+                 {"session": sid, "positions": positions, "content_ids": [contents[n - 1] for n in positions],
+                  "answers": list(answers), "answer_content_ids": [outcomes[n - 1] for n in answers]})
 
 
 class FrameTerminal:

@@ -2321,7 +2321,7 @@
                     "type": "object",
                     "properties": {
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       },
                       "final": {
                         "type": "boolean"

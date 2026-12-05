@@ -605,7 +605,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     const values = [_]protocol.ActivityItem.Value{
         .{ .admission = .{ .admission = max, .key = key, .turn = max, .state = Worst.tag(@FieldType(protocol.ActivityItem.Message, "state")), .content = .{ .value = reference }, .admitted_at = max, .origin = .{ .peer = peer } } },
         .{ .user = .{ .admission = max, .key = key, .turn = max, .state = Worst.tag(@FieldType(protocol.ActivityItem.Message, "state")), .content = .{ .value = reference }, .admitted_at = max, .origin = .{ .peer = peer } } },
-        .{ .assistant = .{ .content = text, .final = false } },
+        .{ .assistant = .{ .content = .{ .value = reference }, .final = false } },
         .{ .call = .{ .position = max, .operation = max, .turn = max, .call_ordinal = max, .action = max, .rejection = Worst.tag(protocol.ProposalRejection), .fields = @splat(field), .description = .{ .bytes = @splat(1), .len = CallText.max_description_bytes }, .tool = .{ .bytes = @splat(1), .len = CallText.max_tool_bytes }, .server = .{ .bytes = @splat(1), .len = CallText.max_server_bytes } } },
         .{ .tool_result = .{ .content = reference, .presentation = presentation } },
         .{ .hosted_call = .{ .presentation = presentation, .action = hosted_worst } },

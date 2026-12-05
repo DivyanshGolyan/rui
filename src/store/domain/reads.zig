@@ -542,7 +542,8 @@ const public_tool_result = rsql.Read(.{
     .compound = true,
 });
 
-pub const PublicContent = struct { id: i64, value: content_value.Value, tool_operation: ?u64, admitted_at: ?u64, at: u64, source_action: ?u64 = null, owner: ?content_value.Owner = null, turn: ?u64 = null, revision: ?u64 = null };
+/// `value` is `unavailable` once a database team deleted the content (#2371); each reader decides what that shows.
+pub const PublicContent = struct { id: i64, value: content_value.Available, tool_operation: ?u64, admitted_at: ?u64, at: u64, source_action: ?u64 = null, owner: ?content_value.Owner = null, turn: ?u64 = null, revision: ?u64 = null };
 
 const PublicContentRead = struct {
     position: u64,
@@ -551,7 +552,7 @@ const PublicContentRead = struct {
     skill: ?*activity_facts.Item.Skill = null,
     content: PublicContent = undefined,
     missing: missing_assistant_entry.Result = null,
-    metadata: content_metadata.Row = undefined,
+    metadata: content_domain.content_field.Result = null,
     outcome: ToolOutcomeCheck = .{},
     count: RowCount = .{},
     values: bool = false,
@@ -589,12 +590,12 @@ const PublicContentRead = struct {
 
     fn queueMetadata(read: *PublicContentRead, a: *ReadAccess) void {
         if (read.content.tool_operation) |operation| a.readEach(operation_outcome, .{ .operation = operation }, std.math.maxInt(u64), &read.outcome);
-        a.read(content_metadata, .{ .content_id = @intCast(read.content.id) }, &read.metadata);
+        a.read(content_domain.content_field, .{ .content_id = @intCast(read.content.id) }, &read.metadata);
     }
 
     fn takeMetadata(read: *PublicContentRead) !void {
         if (read.content.tool_operation != null) try read.outcome.finish();
-        read.content.value = try content_parts.publicValue(&read.metadata, read.content.owner);
+        read.content.value = try content_parts.publicAvailable(.ofMetadata(@intCast(read.content.id), read.metadata), read.content.owner);
     }
 };
 
@@ -1723,13 +1724,21 @@ pub const ItemRead = struct {
                         const found = content.read.content;
                         item.at = found.at;
                         if (read.kind == 3) {
-                            item.value = .{ .assistant = .{ .content = found.value.text, .final = content.answer != null } };
-                            read.exposes(@intCast(found.id), found.value);
+                            item.value = .{ .assistant = .{ .content = found.value, .final = content.answer != null } };
+                            switch (found.value) {
+                                .value => |value| read.exposes(@intCast(found.id), value),
+                                .unavailable => {},
+                            }
                             read.done = true;
                             return;
                         }
+                        // These kinds do not yet show content a database team deleted (#2371), so it still fences.
+                        const value = switch (found.value) {
+                            .value => |value| value,
+                            .unavailable => return error.CorruptStore,
+                        };
                         if (read.kind == 16 or read.kind == 17 or read.kind == 18) {
-                            const text = switch (found.value) {
+                            const text = switch (value) {
                                 .text => |reference| reference,
                                 .parts => return error.CorruptStore,
                             };
@@ -1738,13 +1747,13 @@ pub const ItemRead = struct {
                                 18 => item.value = .{ .agents_md = .{ .turn = found.turn orelse return error.CorruptStore, .content = text } },
                                 else => item.value = .{ .instruction = .{ .turn = found.turn, .revision = found.revision, .content = text } },
                             }
-                            read.exposes(@intCast(found.id), found.value);
+                            read.exposes(@intCast(found.id), value);
                             read.done = true;
                             return;
                         }
                         if (found.tool_operation == null) return error.CorruptStore;
-                        item.value.tool_result.content = found.value;
-                        read.exposes(@intCast(found.id), found.value);
+                        item.value.tool_result.content = value;
+                        read.exposes(@intCast(found.id), value);
                         return content.presentation.checkCall();
                     },
                     else => try content.presentation.finish(),
