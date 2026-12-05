@@ -255,3 +255,15 @@ test "a call of a method the lint cannot resolve is a leak as before" {
     });
     try expectKeys(&.{"q.Q.items"}, keys);
 }
+
+test "a field's own struct type is part of its owner, not a type whose fields leak" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keys = try keysOf(a, &.{
+        .{ .path = "src/main.zig", .text = main_text },
+        .{ .path = "src/q.zig", .text = "pub const Q = struct {\n    reading: struct {\n        n: u8 = 0,\n        head: u8 = 0,\n    } = .{},\n    pub fn full(self: *Q) u8 {\n        self.reading.head += 1;\n        return self.reading.n;\n    }\n};\n" },
+        .{ .path = "src/user.zig", .text = "const q = @import(\"q.zig\");\npub fn bump(x: *q.Q) void {\n    x.reading.n = 1;\n}\n" },
+    });
+    try expectKeys(&.{}, keys);
+}

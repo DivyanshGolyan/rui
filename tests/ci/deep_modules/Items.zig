@@ -22,6 +22,8 @@ pub const Item = struct {
     plain: Plain,
     type_expr: ?Ast.Node.Index,
     alias_of: ?Ast.Node.Index,
+    /// A field's own struct type, which has no name of its own: it is part of the field's owner.
+    unnamed: bool = false,
 
     pub fn takesSelf(self: Item) bool {
         return self.receiver != .none;
@@ -36,9 +38,17 @@ pub const Items = struct {
     list: []Item,
     files: []const ItemId,
     children: []const []ItemId,
+    /// Each field's own struct type, by the type expression that declares it.
+    field_types: std.AutoHashMapUnmanaged(Declared, ItemId),
+
+    pub const Declared = struct { file: FileId, node: Ast.Node.Index };
 
     pub fn get(self: *const Items, id: ItemId) *const Item {
         return &self.list[@backingInt(id)];
+    }
+
+    pub fn fieldType(self: *const Items, file: FileId, node: Ast.Node.Index) ?ItemId {
+        return self.field_types.get(.{ .file = file, .node = node });
     }
 };
 
@@ -57,7 +67,9 @@ pub fn collect(arena: Allocator, sources: *const Sources) Allocator.Error!Items 
         files[i] = try walker.container(ctx, Sources.stem(file.path), null, .root, .root, file.ast.rootDecls(), true);
     }
     const list = try walker.items.toOwnedSlice(arena);
-    const items: Items = .{ .list = list, .files = files, .children = try buildChildren(arena, list) };
+    var field_types: std.AutoHashMapUnmanaged(Items.Declared, ItemId) = .empty;
+    for (list, 0..) |item, index| if (item.unnamed) try field_types.put(arena, .{ .file = item.file, .node = item.type_expr.? }, @fromBackingInt(@intCast(index)));
+    const items: Items = .{ .list = list, .files = files, .children = try buildChildren(arena, list), .field_types = field_types };
     for (list) |*item| {
         if (item.kind != .function) continue;
         const owner = item.parent orelse continue;
@@ -164,6 +176,13 @@ const Walker = struct {
         }
         item.holds_nothing = item.plain == .nothing;
         _ = try self.add(item);
+        const type_node = container_field.ast.type_expr.unwrap() orelse return;
+        const shape = syntax.unwrapOptional(ctx.ast, type_node);
+        var container_buffer: [2]Ast.Node.Index = undefined;
+        const found = syntax.containerIn(ctx.ast, &container_buffer, shape) orelse return;
+        if (!found.is_struct or !syntax.hasFields(ctx.ast, found.members)) return;
+        const unnamed = try self.container(ctx, item.name, owner, node, shape, found.members, true);
+        self.items.items[@backingInt(unnamed)].unnamed = true;
     }
 };
 

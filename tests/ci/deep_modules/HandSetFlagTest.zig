@@ -71,13 +71,12 @@ test "setting true or oring bits counts, and every other assignment does not" {
     }
 }
 
-test "only the field that is set counts, not what is inside it or beside it" {
+test "an element of an array field is not the field" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const inner = "    inner: struct { dirty: bool = false } = .{},\n    flags: [2]bool = .{ false, false },\n";
-    try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, inner, "x.inner.dirty = true;", 0, 3, "")));
-    try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, inner, "x.flags[0] = true;", 0, 3, "")));
+    const flags = "    flags: [2]bool = .{ false, false },\n";
+    try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, flags, "x.flags[0] = true;", 0, 3, "")));
 }
 
 test "a function counts once however often it sets, and setters in every file count" {
@@ -113,4 +112,16 @@ test "test code holds no setters" {
     try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, flag, "x.dirty = true;", 0, 1, declared)));
     const helper = "pub fn rig(x: *q.Q) !void {\n    try std.testing.expect(true);\n    x.dirty = true;\n}\n";
     try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, flag, "x.dirty = true;", 0, 1, helper)));
+}
+
+test "a flag inside a field's own struct type is set by hand like the owner's own" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nested = "    reading: struct {\n        opening: bool = true,\n    } = .{},\n    inner: struct { dirty: bool = false } = .{},\n";
+    try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, nested, "x.reading.opening = true;", 0, 1, "")));
+    const got = try checked(a, try fixture(a, nested, "x.reading.opening = true;", 0, 2, ""));
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("`Q.reading.opening` is set by hand in 2 functions", got[0].message);
+    try testing.expectEqual(@as(usize, 1), try count(a, try fixture(a, nested, "x.inner.dirty = true;", 0, 3, "")));
 }

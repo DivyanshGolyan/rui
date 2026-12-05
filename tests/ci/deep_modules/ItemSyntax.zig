@@ -10,6 +10,10 @@ pub fn containerIn(ast: *const Ast, buffer: *[2]Ast.Node.Index, node: Ast.Node.I
     return .{ .members = decl.ast.members, .is_struct = ast.tokenTag(decl.ast.main_token) == .keyword_struct };
 }
 
+pub fn unwrapOptional(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    return if (ast.nodeTag(node) == .optional_type) ast.nodeData(node).node else node;
+}
+
 pub fn hasFields(ast: *const Ast, members: []const Ast.Node.Index) bool {
     for (members) |node| switch (ast.nodeTag(node)) {
         .container_field_init, .container_field_align, .container_field => return true,
