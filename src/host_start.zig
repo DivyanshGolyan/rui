@@ -172,7 +172,8 @@ pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
     const applied_path = try std.fs.path.join(gpa, &.{ host, checkpoint.filename });
     const applied_buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
     const bytes = (try private_file.read(init.io, applied_path, applied_buffer)) orelse return .no_checkpoint;
-    const document = (try checkpoint.inspect(bytes, host)).document orelse return .no_checkpoint;
+    // A Host that last started with no host.json started from the empty document.
+    const document = (try checkpoint.inspect(bytes, host)).document orelse "{}";
     const target = try savedPath(init, gpa, dir);
     const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
     const Restoring = struct {
