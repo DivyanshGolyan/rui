@@ -16,7 +16,6 @@ import resource
 import select
 import shutil
 import signal
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -286,7 +285,7 @@ def managed_descriptor_rejection(store, env, limit):
     failed = run_start(store, env, preexec_fn=limits)
     assert failed.returncode == 1 and time.monotonic() - before < 5, failed
     for text in ("[internal_unexpected]", "RLIMIT_NOFILE",
-                 "minimum intake", "ulimit -Hn", "rui host start"):
+                 "one running call", "ulimit -Hn", "rui host start"):
         assert text in failed.stderr, (text, failed.stderr)
     line = next(line for line in failed.stderr.splitlines() if "descriptor capacity insufficient:" in line)
     fields = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", line)}
@@ -294,7 +293,7 @@ def managed_descriptor_rejection(store, env, limit):
     assert inherited in os_semantics.INHERITED_DESCRIPTORS, fields
     fixed_host = os_semantics.HOST_FIXED_DESCRIPTORS
     authentication = os_semantics.AUTHENTICATION_DESCRIPTORS
-    execution, clients = (DEFAULT_ACTIVE_CAPACITY - 1) * 5 + 10, INTAKE * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
+    execution, clients = 10, INTAKE * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
     expected = dict(active_capacity=DEFAULT_ACTIVE_CAPACITY, soft_limit=limit, inherited=inherited,
                     fixed_host=fixed_host, clients=clients, execution=execution,
                     authentication=authentication, self_wake=2, lines=LINE_DESCRIPTORS,
@@ -307,140 +306,31 @@ def managed_descriptor_rejection(store, env, limit):
 
 
 def startup_limits(root, env):
-    required = managed_descriptor_rejection(root / "hard-256", env, 256)
-    minimum = required - os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS * (INTAKE - 10)
+    minimum = managed_descriptor_rejection(root / "hard-256", env, 256)
     observed = managed_descriptor_rejection(root / "hard-below-minimum", env, minimum - 1)
-    if observed != required:
-        required, minimum = observed, observed - os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS * (INTAKE - 10)
-        assert managed_descriptor_rejection(root / "hard-below-minimum-again", env, minimum - 1) == required
-    print(f"default capacity refused below {minimum} descriptors (default intake needs {required})", flush=True)
+    if observed != minimum:
+        minimum = observed
+        assert managed_descriptor_rejection(root / "hard-below-minimum-again", env, minimum - 1) == minimum
+    print(f"default capacity refused below {minimum} descriptors (the reserve plus one running call)", flush=True)
     for name, hard in (("soft-256", None), ("linux-1024", 1024), ("hard-minimum", minimum)):
         store = root / name
         def limits():
             _, inherited_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
             resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard) if hard else (256, inherited_hard))
+        calls = DEFAULT_ACTIVE_CAPACITY if hard is None else min(DEFAULT_ACTIVE_CAPACITY, 1 + (hard - minimum) // 5)
         try:
             started = run_start(store, env, preexec_fn=limits)
             assert started.returncode == 0, started.stderr
             reported = status(store, env)
             assert reported["status"] == "ready", reported
-            assert reported["active_capacity"] == str(DEFAULT_ACTIVE_CAPACITY), reported
+            assert reported["active_capacity"] == str(calls), (calls, reported)
             assert json.loads(started.stdout) == reported, (started, reported)
             capacity = int(reported["intake_capacity"])
-            if hard == 1024:
-                expected_capacity = INTAKE - max(0, -(-(required - 1024) // os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS))
-                assert capacity == expected_capacity and reported["descriptor_limit"] == "1024", reported
-            elif hard:
-                assert capacity == 10 and reported["descriptor_limit"] == str(hard), reported
+            assert capacity == INTAKE, reported
+            if hard:
+                assert reported["descriptor_limit"] == str(hard), reported
             else:
-                assert capacity == INTAKE and int(reported["descriptor_limit"]) >= required, reported
-            if hard == minimum:
-                socket_path = str(store_endpoint(store))
-                borrowers = []
-                try:
-                    for _ in range(capacity):
-                        peer = os_semantics.unix_stream()
-                        borrowers.append(peer)
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                        peer.sendall(b"POST /v1/configure HTTP/1.1\r\n")
-                    assert status(store, env)["status"] == "ready"
-                    with os_semantics.unix_stream() as peer:
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                        peer.sendall(b"POST /v1/configure HTTP/1.1\r\n")
-                        response = bytearray()
-                        while chunk := peer.recv(4096):
-                            response.extend(chunk)
-                        header, body = bytes(response).split(b"\r\n\r\n", 1)
-                        assert header.startswith(b"HTTP/1.1 503 "), response
-                        assert json.loads(body) == {
-                            "version": host_process.WIRE_VERSION, "type": "busy", "code": "ordinary_capacity_exhausted",
-                        }, response
-                    assert status(store, env)["status"] == "ready"
-                    for _ in range(3):
-                        peer = os_semantics.unix_stream()
-                        borrowers.append(peer)
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                    assert status(store, env)["status"] == "ready", "unknown routes blocked discovery"
-                    for _ in range(3):
-                        borrowers.pop().close()
-                    for _ in range(2):
-                        peer = os_semantics.unix_stream()
-                        borrowers.append(peer)
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                        peer.sendall(b"POST /v1/control/session-stop HTTP/1.1\r\n")
-                        assert status(store, env)["status"] == "ready"
-                        peer.setblocking(False)
-                        try:
-                            assert peer.recv(1, socket.MSG_PEEK) != b"", "classified control was evicted"
-                        except BlockingIOError:
-                            pass
-                        peer.settimeout(3)
-                    for route in (b"/v1/control/session-stop", b"/v1/control/unknown"):
-                        with os_semantics.unix_stream() as excess:
-                            excess.settimeout(3)
-                            excess.connect(socket_path)
-                            excess.sendall(b"POST " + route + b" HTTP/1.1\r\n")
-                            response = bytearray()
-                            while chunk := excess.recv(4096):
-                                response.extend(chunk)
-                            header, body = bytes(response).split(b"\r\n\r\n", 1)
-                            assert header.startswith(b"HTTP/1.1 503 "), response
-                            assert json.loads(body) == {
-                                "version": host_process.WIRE_VERSION, "type": "busy", "code": "control_capacity_exhausted",
-                            }, response
-                    peer = os_semantics.unix_stream()
-                    borrowers.append(peer)
-                    peer.connect(socket_path)
-                    assert status(store, env)["status"] == "ready", "unknown route blocked reserved discovery"
-                    for _ in range(3):
-                        borrowers.pop().close()
-                    fields = b"Content-Type: application/json\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\nContent-Length: 2\r\n\r\n"
-                    for tail in (b"", fields + b"{"):
-                        discovery = os_semantics.unix_stream()
-                        borrowers.append(discovery)
-                        discovery.settimeout(3)
-                        discovery.connect(socket_path)
-                        discovery.sendall(b"POST /v1/host-info HTTP/1.1\r\n" + tail)
-                        with os_semantics.unix_stream() as excess:
-                            excess.settimeout(3)
-                            excess.connect(socket_path)
-                            excess.sendall(b"POST /v1/host-info HTTP/1.1\r\n")
-                            response = bytearray()
-                            while chunk := excess.recv(4096):
-                                response.extend(chunk)
-                            header, body = bytes(response).split(b"\r\n\r\n", 1)
-                            assert header.startswith(b"HTTP/1.1 503 "), response
-                            assert json.loads(body) == {
-                                "version": host_process.WIRE_VERSION, "type": "busy", "code": "discovery_capacity_exhausted",
-                            }, response
-                        for _ in range(2):
-                            control = os_semantics.unix_stream()
-                            borrowers.append(control)
-                            control.settimeout(3)
-                            control.connect(socket_path)
-                            control.sendall(b"POST /v1/control/session-stop HTTP/1.1\r\n" + tail)
-                        for control in borrowers[-2:]:
-                            control.sendall(fields + b"{}" if not tail else b"}")
-                            response = bytearray()
-                            while chunk := control.recv(4096):
-                                response.extend(chunk)
-                            assert bytes(response).startswith(b"HTTP/1.1 400 "), response
-                            assert json.loads(bytes(response).split(b"\r\n\r\n", 1)[1])["type"] == "invocation_error"
-                        for _ in range(3):
-                            borrowers.pop().close()
-                        assert status(store, env)["status"] == "ready"
-                    stopped = subprocess.run(
-                        [RUI, "host", "pause", "--store", store, "--instance", instance(reported, DEFAULT_ACTIVE_CAPACITY)],
-                        env=env, text=True, capture_output=True, timeout=5,
-                    )
-                    assert stopped.returncode == 0 and json.loads(stopped.stdout)["status"] == "acknowledged", stopped
-                finally:
-                    for peer in borrowers:
-                        peer.close()
+                assert int(reported["descriptor_limit"]) >= minimum + (DEFAULT_ACTIVE_CAPACITY - 1) * 5, reported
             records = list((store / "diagnostics").glob("*.jsonl"))
             assert records and any(f"ordinary_intake={capacity}" in path.read_text() for path in records)
             print(f"detached startup {name}: {reported}", flush=True)
@@ -455,7 +345,7 @@ def startup_limits(root, env):
     failed = run_start(store, env, preexec_fn=lower_descriptor_limit)
     assert failed.returncode == 1 and time.monotonic() - before < 5, failed
     assert "[internal_unexpected]" in failed.stderr, failed.stderr
-    assert "RLIMIT_NOFILE" in failed.stderr and "minimum intake" in failed.stderr, failed.stderr
+    assert "RLIMIT_NOFILE" in failed.stderr and "one running call" in failed.stderr, failed.stderr
     assert not (store / "host.lock").exists()
 
     store = root / "soft-256"
