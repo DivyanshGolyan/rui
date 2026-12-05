@@ -9143,10 +9143,12 @@ const EmptySessionOwner = struct {
         session.archive_state = row.archive_state;
         const FeedPolicy = @import("feed_reads.zig").Policy(@import("feed_window.zig").Key);
         chat.job = .{
-            .phase = .activity,
-            .feed_page = FeedPolicy.request(.scan, .{ .opening = false, .now_ns = 0, .scan_due_ns = std.math.maxInt(i96), .at_end = true }),
-            .open_status = true,
-            .status_taken = session,
+            .env = .{ .status_taken = session },
+            .request = .{
+                .phase = .activity,
+                .feed_page = FeedPolicy.request(.scan, .{ .opening = false, .now_ns = 0, .scan_due_ns = std.math.maxInt(i96), .at_end = true }),
+                .open_status = true,
+            },
             .result = .{
                 .status = true,
                 .work = .{ .read_version = .{ .instance = @splat(1), .generation = generation }, .work = row.work.core() },
@@ -9157,8 +9159,8 @@ const EmptySessionOwner = struct {
                 .at_end = true,
             },
         };
-        chat.job.phase = .activity;
-        chat.job.feed_read = .scan;
+        chat.job.request.phase = .activity;
+        chat.job.request.feed_read = .scan;
         chat.reading.opening.owed = false;
         chat.screen.feed.at_start = true;
         chat.screen.feed.at_end = true;
@@ -9424,7 +9426,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     _ = current.input.append("Retained draft");
     current.input.editor().setCursor(4);
     current.poll_at = std.math.maxInt(i96);
-    current.job.phase = .permission;
+    current.job.request.phase = .permission;
     current.job.result.work.work.first_action = 17;
     current.job.result.action = 17;
     try current.files.action.writePositionalAll(std.testing.io, "$ echo safe\n", 0);
