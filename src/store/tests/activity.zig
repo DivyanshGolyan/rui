@@ -244,9 +244,8 @@ test "a Turn answer a database team deleted reads as unavailable on its assistan
 test "content a database team deleted reads as unavailable on its tool_result, instruction, skill and AGENTS.md rows, and a private one fences" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private };
-        /// `result` is a resolved Action's output on a tool_result row. A refused call's rejection still fences when
-        /// deleted, since the call row and model history share its consistency check; the page keeps one beside it.
-        const Target = enum { result, instruction, skill, agents_md };
+        /// `result` is a resolved Action's output on a tool_result row, and `rejection` a refused call's text on one.
+        const Target = enum { result, rejection, instruction, skill, agents_md };
         const Kinds = enum { full, own };
 
         fn run(case: *store_testing.Case) !void {
@@ -258,7 +257,7 @@ test "content a database team deleted reads as unavailable on its tool_result, i
 
         fn kindOf(target: Target) protocol.ActivityItem.Kind {
             return switch (target) {
-                .result => .tool_result,
+                .result, .rejection => .tool_result,
                 .instruction => .instruction,
                 .skill => .skill,
                 .agents_md => .agents_md,
@@ -269,6 +268,7 @@ test "content a database team deleted reads as unavailable on its tool_result, i
             if (std.meta.activeTag(item.value) != kindOf(target)) return false;
             return switch (target) {
                 .result => item.value.tool_result.presentation.code != .unknown_tool,
+                .rejection => item.value.tool_result.presentation.code == .unknown_tool,
                 .instruction, .skill, .agents_md => true,
             };
         }

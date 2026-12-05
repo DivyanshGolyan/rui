@@ -189,6 +189,7 @@ fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { pri
         request.before_position = item.position;
         request.before_ordinal = item.ordinal;
     }
+    if (damage == .missing) return testingDeletedRejection(&storage, route, request, item, target_sibling);
     const result: anyerror!void = if (route == .content)
         if (storage.openActivityContent(&.{ .session = request.session, .position = item.position, .ordinal = item.ordinal })) |location| blk: {
             var reader: ContentReader = undefined;
@@ -200,6 +201,31 @@ fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { pri
     try std.testing.expectError(error.CorruptStore, result);
     try std.testing.expect(storage.isFenced());
     try std.testing.expectError(error.StoreFenced, store_testing.conversationRows(&storage, request));
+    try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
+    try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
+}
+
+// A rejection text a database team deleted (#2371) reads as unavailable on its own row and leaves its group whole.
+fn testingDeletedRejection(storage: *Store, route: TestingPublicReadRoute, request: store_testing.ConversationRows, item: anytype, target_sibling: bool) !void {
+    const location: @import("../../activity_read.zig").ReadActivityContent = .{ .session = request.session, .position = item.position, .ordinal = item.ordinal };
+    if (route == .content) {
+        if (target_sibling) {
+            var reader: ContentReader = undefined;
+            reader.open(try storage.openActivityContent(&location));
+            reader.close();
+        } else try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&location));
+    } else {
+        const page = try store_testing.conversationRows(storage, request);
+        // The cursor reads the rows before the damaged one, which its group's check still covers.
+        if (route == .cursor) try std.testing.expect(page.count != 0) else {
+            const read = for (page.items[0..page.count]) |*row| {
+                if (row.position == item.position and row.ordinal == item.ordinal) break row;
+            } else return error.TestExpectedTargetRow;
+            try std.testing.expect(read.value == .tool_result);
+            try std.testing.expect((read.value.tool_result.content == .unavailable) == !target_sibling);
+        }
+    }
+    try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
 }
@@ -216,10 +242,10 @@ test "INS-4 a private tool result fences its cursor" {
     try testingToolPublicCorruption(.cursor, .private, false);
 }
 
-test "INS-4 a completed tool group with missing content fences" {
-    try testingToolPublicCorruption(.page, .missing, false);
-    try testingToolPublicCorruption(.content, .missing, false);
-    try testingToolPublicCorruption(.cursor, .missing, false);
+test "INS-4 a completed tool group whose rejection text a database team deleted reads whole" {
+    for ([_]TestingPublicReadRoute{ .page, .cursor, .content }) |route| for ([_]bool{ false, true }) |target_sibling| {
+        try testingToolPublicCorruption(route, .missing, target_sibling);
+    };
 }
 
 test "INS-4 a completed tool group with corrupt sibling provenance fences" {
@@ -228,7 +254,6 @@ test "INS-4 a completed tool group with corrupt sibling provenance fences" {
         try testingToolPublicCorruption(route, .sibling_call_id, true);
         try testingToolPublicCorruption(route, .sibling_arguments, true);
         try testingToolPublicCorruption(route, .private, true);
-        try testingToolPublicCorruption(route, .missing, true);
     }
 }
 
