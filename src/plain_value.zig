@@ -50,10 +50,9 @@ fn expectSame(comptime T: type, value: T) !void {
     defer allocator.free(text);
     const parsed = try std.json.parseFromSlice(T, allocator, text, .{});
     defer parsed.deinit();
-    if (!std.meta.eql(value, parsed.value)) {
-        std.debug.print("{s} changed in a JSON round trip: {s}\n", .{ @typeName(T), text });
-        return error.TestExpectedEqual;
-    }
+    const again = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+    defer allocator.free(again);
+    try std.testing.expectEqualStrings(text, again);
 }
 
 /// A value with every byte set: `seed` picks the union tag and enum value at the top level, and
@@ -64,7 +63,7 @@ fn sample(comptime T: type, comptime seed: usize) T {
         .int => |info| if (info.bits == 0) 0 else @intCast(@min(seed + 'a', std.math.maxInt(T))),
         .float => @floatFromInt(seed),
         .void => {},
-        .@"enum" => |info| @enumFromInt(info.field_values[seed % info.field_values.len]),
+        .@"enum" => |info| @fromBackingInt(@intCast(info.field_values[seed % info.field_values.len])),
         .array => |info| @splat(sample(info.child, seed)),
         .optional => |info| sample(info.child, seed),
         .@"struct" => |info| value: {
