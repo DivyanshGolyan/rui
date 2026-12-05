@@ -6510,6 +6510,7 @@ fn captureInfo(held: *HeldFrontend, label: []const u8) !void {
     self.job.status_taken = session;
     self.job.result.status = true;
     try self.applyStatus();
+    try std.testing.expectEqual(session, &self.inspection.sessions[self.inspection.status.?]);
     self.poll_at = std.math.maxInt(i96);
 }
 
