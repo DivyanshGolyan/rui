@@ -8,7 +8,7 @@ import threading
 
 import h2_fixture
 import host_process
-from human_cli_fixture import open_new_chat, overview_frame, overview_title, terminal_exit
+from human_cli_fixture import overview_frame, overview_title, terminal_exit
 import settings_fixture
 from typescript_configure_fixture import typescript_configure_witness
 from terminal_process import close_pty, open_pty, spawn
@@ -186,25 +186,18 @@ def preferences_bridge(binary, root, store_settings, env):
                 finally:
                     preferences.write_bytes(original)
 
-                records = config / "requests"
                 for model, effort in (("gpt-5.5", "max"), ("gpt-6.1-sol", "low")):
-                    before = set(records.glob("*.json"))
                     master, slave = open_pty()
                     caller = None
                     try:
                         caller = spawn([str(binary), "--store", store, "--connection", "openai", "--model", model],
                                        cwd=workspace, env=clean, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
                         overview_frame(master, overview_title)
-                        open_new_chat(master)
-                        captured = set(records.glob("*.json")) - before
-                        assert len(captured) == 1, captured
-                        request = json.loads(captured.pop().read_text())
-                        assert request["configuration"]["connection"] == "openai", request
-                        assert request["configuration"]["model"] == model, request
-                        assert request["configuration"]["preferences"] == {"reasoning_effort": "max", "permission_mode": "bypass"}, request
-                        receipt = invoke("request", "recover", request["key"])
-                        assert receipt["answer"]["replayed"] is True, receipt
-                        check(inspect(receipt["context"]["session"]), model, effort, "bypass")
+                        configuration, session = settings_fixture.first_chat_message(
+                            master, invoke, store, config / "requests")
+                        assert configuration["connection"] == "openai" and configuration["model"] == model, configuration
+                        assert configuration["preferences"] == expected, configuration
+                        check(inspect(session), model, effort, "bypass")
                         os.write(master, b"\x04")
                         _, errors = terminal_exit(caller, master)
                         assert caller.wait(timeout=5) == 0, errors
