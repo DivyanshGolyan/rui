@@ -128,6 +128,132 @@ pub fn Notice(comptime capacity: usize) type {
     };
 }
 
+/// The chat bar's notice. A notice posted while the chat handles an event shows when the chat next
+/// presents: a later post replaces it, a withdraw takes it back, and an offer posts only when
+/// nothing waits. A notice shown at once replaces the one on show but not one waiting to present.
+/// The one on show lasts `notice_ms`, or until the person's next input dismisses it.
+pub fn Board(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        posted: ?Say = null,
+        /// Where a notice is composed before it is posted; the post may point into it.
+        text: [capacity]u8 = undefined,
+        shown: Notice(capacity) = .{},
+
+        pub const Event = union(enum) {
+            /// Show this notice when the chat next presents, in place of any waiting.
+            post: Say,
+            /// Post this notice only when none waits.
+            offer: Say,
+            /// Take back the waiting notice.
+            withdraw,
+            /// Show this notice at once, in place of the one on show.
+            show: struct { say: Say, now_ms: u64 },
+            /// Say the copy reached the clipboard, and what the copy answers.
+            copied: struct { now_ms: u64, answers: NoticeAnswers },
+            /// The person's input takes the notice on show down.
+            dismiss,
+        };
+
+        pub fn update(self: *Self, event: Event) void {
+            switch (event) {
+                .post => |say| self.posted = say,
+                .offer => |say| if (self.posted == null) {
+                    self.posted = say;
+                },
+                .withdraw => self.posted = null,
+                .show => |shown| self.shown.show(shown.say, shown.now_ms),
+                .copied => |copied| self.shown.showCopy(copied.now_ms, copied.answers),
+                .dismiss => self.shown.dismiss(),
+            }
+        }
+
+        pub fn pending(self: *const Self) ?Say {
+            return self.posted;
+        }
+
+        pub fn compose(self: *Self) std.Io.Writer {
+            return .fixed(&self.text);
+        }
+
+        /// The first `len` bytes of the compose buffer, for a notice written by a function that
+        /// takes a buffer.
+        pub fn scratch(self: *Self, comptime len: usize) *[len]u8 {
+            return self.text[0..len];
+        }
+
+        /// Shows the posted notice, and says whether the bar changed.
+        pub fn present(self: *Self, now_ms: u64) bool {
+            const say = self.posted orelse return false;
+            self.shown.show(say, now_ms);
+            self.posted = null;
+            return true;
+        }
+
+        pub fn showsPanelCopy(self: *const Self, now_ms: u64) bool {
+            return self.shown.showsPanelCopy(now_ms);
+        }
+
+        pub fn current(self: *const Self, now_ms: u64) ?Say {
+            return self.shown.current(now_ms);
+        }
+
+        /// Takes down a notice whose time ran out, and says whether the bar changed.
+        pub fn expire(self: *Self, now_ms: u64) bool {
+            return self.shown.expire(now_ms);
+        }
+    };
+}
+
+test "which notice the chat bar shows across posts, offers, withdraws, immediate shows, input and time" {
+    const Step = union(enum) { post: []const u8, offer: []const u8, withdraw, show: []const u8, dismiss, present, wait: u64 };
+    const Case = struct { name: []const u8, steps: []const Step, pending: ?[]const u8, shown: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .name = "a post waits for present", .steps = &.{.{ .post = "a" }}, .pending = "a", .shown = null },
+        .{ .name = "a later post replaces it", .steps = &.{ .{ .post = "a" }, .{ .post = "b" }, .present }, .pending = null, .shown = "b" },
+        .{ .name = "a withdraw takes it back", .steps = &.{ .{ .post = "a" }, .withdraw, .present }, .pending = null, .shown = null },
+        .{ .name = "an offer yields to a waiting post", .steps = &.{ .{ .post = "a" }, .{ .offer = "b" }, .present }, .pending = null, .shown = "a" },
+        .{ .name = "an offer posts when nothing waits", .steps = &.{ .{ .offer = "b" }, .present }, .pending = null, .shown = "b" },
+        .{ .name = "an immediate show, then a post that presents over it", .steps = &.{ .{ .show = "now" }, .{ .post = "a" }, .present }, .pending = null, .shown = "a" },
+        .{ .name = "a post, then an immediate show it presents over", .steps = &.{ .{ .post = "a" }, .{ .show = "now" }, .present }, .pending = null, .shown = "a" },
+        .{ .name = "an immediate show with nothing waiting stays", .steps = &.{ .{ .show = "now" }, .present }, .pending = null, .shown = "now" },
+        .{ .name = "input dismisses the shown notice but not a waiting one", .steps = &.{ .{ .show = "now" }, .{ .post = "a" }, .dismiss }, .pending = "a", .shown = null },
+        .{ .name = "time takes the shown notice down", .steps = &.{ .{ .show = "now" }, .{ .wait = notice_ms } }, .pending = null, .shown = null },
+        .{ .name = "it shows until its time runs out", .steps = &.{ .{ .show = "now" }, .{ .wait = notice_ms - 1 } }, .pending = null, .shown = "now" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var board: Board(16) = .{};
+        var now: u64 = 100;
+        for (case.steps) |step| switch (step) {
+            .post => |words| board.update(.{ .post = Say.quiet(words) }),
+            .offer => |words| board.update(.{ .offer = Say.quiet(words) }),
+            .withdraw => board.update(.withdraw),
+            .show => |words| board.update(.{ .show = .{ .say = Say.quiet(words), .now_ms = now } }),
+            .dismiss => board.update(.dismiss),
+            .present => _ = board.present(now),
+            .wait => |ms| {
+                now += ms;
+                _ = board.expire(now);
+            },
+        };
+        if (case.pending) |words| try std.testing.expectEqualStrings(words, board.pending().?.words) else try std.testing.expect(board.pending() == null);
+        if (case.shown) |words| try std.testing.expectEqualStrings(words, board.current(now).?.words) else try std.testing.expect(board.current(now) == null);
+    }
+}
+
+test "a composed notice is copied when it shows, so the buffer can compose the next" {
+    var board: Board(64) = .{};
+    var writer = board.compose();
+    try writer.print("composed {d}", .{2});
+    board.update(.{ .post = Say.attention(writer.buffered()) });
+    try std.testing.expect(board.present(10));
+    try std.testing.expect(!board.present(11));
+    writer = board.compose();
+    try writer.writeAll("next one!!");
+    try std.testing.expectEqualStrings("composed 2", board.current(11).?.words);
+}
+
 pub fn noticeLine(arena: std.mem.Allocator, say: Say) std.mem.Allocator.Error![]const u8 {
     std.debug.assert(!std.mem.startsWith(u8, say.words, "!"));
     const sign = say.sign();
