@@ -1,4 +1,4 @@
-name: Compare the complete Linux CLI and TypeScript promotion batch
+name: Verify the production Linux client lane controller
 on: workflow_dispatch
 
 permissions:
@@ -26,12 +26,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.ARCHIVE_SOURCE }}
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: probe
-          sparse-checkout: tests/ci/linux_shared_batch_probe.py
-          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
@@ -61,7 +55,7 @@ jobs:
           zig build --fetch=all
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: add2aef1261927b6051e8bf62062a99e732a0977
+          ref: 4780554a6699a2536be399150e8b16ea726b2c3d
           path: paired-controller
           sparse-checkout: |
             tests/ci/isolated_linux_suites.py
@@ -74,14 +68,17 @@ jobs:
           "$RUNNER_TEMP/pair-python/bin/python" -m pip install --disable-pip-version-check \
             -r tests/integration/requirements.txt -r tests/ci/requirements.txt
           echo "$RUNNER_TEMP/pair-python/bin" >> "$GITHUB_PATH"
-      - name: Execute the same target inventory in both schedules
+      - name: Run the original batch through the production controller
         env:
-          ORDER: ${{ matrix.order }}
+          PACKED_GROUPS: '[{"name":"chatgpt-login-integration+codex-credential-integration+deep-modules+human-cli-integration+measurement-check+public-parts-integration+skills-integration+test-logic","targets":["chatgpt-login-integration","codex-credential-integration","deep-modules","human-cli-integration","measurement-check","public-parts-integration","skills-integration","test-logic"],"part":"all"},{"name":"ts-client","targets":["ts-client"],"part":"all"}]'
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/shared-batch/failures
+          QUARANTINE: promotion
         run: |
           set -euo pipefail
           cp paired-controller/tests/ci/{isolated_linux_suites,qualification}.py tests/ci/
+          mkdir -p "$RUI_FAILURE_ARTIFACTS"
           python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started"
-          python3 -B probe/tests/ci/linux_shared_batch_probe.py "$RUNNER_TEMP/shared-batch" "$ORDER"
+          /usr/bin/time -f 'paired_acceptance_seconds=%e' python3 -B tests/ci/isolated_linux_suites.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.1
         if: ${{ !cancelled() }}
         with:
