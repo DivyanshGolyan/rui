@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      pr_cache_compare:
+        description: Diagnostic only, compare ordinary Linux PR compiler cache layouts on this exact source
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -85,6 +89,95 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  pr_cache_compare:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_cache_compare }}
+    name: Linux PR cache crossover (${{ matrix.first }} first)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - first: compiled
+            second: baseline
+          - first: baseline
+            second: compiled
+    env:
+      TARGETS: '["deep-modules", "human-cli-integration", "peer-integration", "test-logic", "test-native"]'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - name: Record exact source and prepare independent cache arms
+        env:
+          EXPECTED: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          awk -F: '/^model name/ { print "CPU:", $2; exit }' /proc/cpuinfo
+          df -h "$GITHUB_WORKSPACE"
+          mkdir -p "$RUNNER_TEMP/rui-pr-cache-proof"
+          python3 -m pip install --disable-pip-version-check -r tests/integration/requirements.txt -r tests/ci/requirements.txt
+      - uses: ./.github/actions/darwin-tmpdir
+      - name: Restore first ordinary PR cache
+        id: first
+        uses: ./.github/actions/setup
+        with:
+          targets: ${{ env.TARGETS }}
+          cache-part: ${{ matrix.first }}
+          reuse-screen-observer: 'true'
+          publish-caches: 'false'
+      - name: Record first cache and run the normal PR compile and selected tests
+        env:
+          FLAVOR: ${{ matrix.first }}
+          CACHE_MATCH: ${{ steps.first.outputs.build-match }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/rui-pr-cache-proof/$FLAVOR"
+          mkdir "$evidence"
+          echo "Cache flavor: $FLAVOR ($CACHE_MATCH)"
+          du -a -b .zig-cache "$HOME/.cache/zig" zig-pkg > "$evidence/cache-before.tsv"
+          /usr/bin/time -f '%e' -o "$evidence/compile.seconds"             python3 -B tests/ci/build_artifact.py compile "$TARGETS" 2>&1 | tee "$evidence/compile.log"
+          zig build --fetch=all
+          /usr/bin/time -f '%e' -o "$evidence/selected.seconds"             python3 -B tests/ci/run_selected.py "$TARGETS" --ci-artifacts .zig-cache/o/ci-compiled 2>&1 | tee "$evidence/selected.log"
+      - name: Move first arm's writable cache roots out of the second arm
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/rui-pr-cache-first"
+          mkdir "$store"
+          mv .zig-cache "$store/workspace"
+          mv "$HOME/.cache/zig" "$store/global"
+          mv zig-pkg "$store/packages"
+          if [ -d screen-emulator/zig-pkg ]; then mv screen-emulator/zig-pkg "$store/screen-packages"; fi
+      - name: Restore second ordinary PR cache
+        id: second
+        uses: ./.github/actions/setup
+        with:
+          targets: ${{ env.TARGETS }}
+          cache-part: ${{ matrix.second }}
+          reuse-screen-observer: 'true'
+          publish-caches: 'false'
+      - name: Record second cache and run the normal PR compile and selected tests
+        env:
+          FLAVOR: ${{ matrix.second }}
+          CACHE_MATCH: ${{ steps.second.outputs.build-match }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/rui-pr-cache-proof/$FLAVOR"
+          mkdir "$evidence"
+          echo "Cache flavor: $FLAVOR ($CACHE_MATCH)"
+          du -a -b .zig-cache "$HOME/.cache/zig" zig-pkg > "$evidence/cache-before.tsv"
+          /usr/bin/time -f '%e' -o "$evidence/compile.seconds"             python3 -B tests/ci/build_artifact.py compile "$TARGETS" 2>&1 | tee "$evidence/compile.log"
+          zig build --fetch=all
+          /usr/bin/time -f '%e' -o "$evidence/selected.seconds"             python3 -B tests/ci/run_selected.py "$TARGETS" --ci-artifacts .zig-cache/o/ci-compiled 2>&1 | tee "$evidence/selected.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: pr-cache-proof-${{ matrix.first }}-first
+          path: ${{ runner.temp }}/rui-pr-cache-proof
+          if-no-files-found: error
+          retention-days: 3
   # Archive consumers wait for their own platform while selection and fixture
   # compilation start immediately. Publication remains with Promote.
   # Linux host_launch.c needs closefrom from glibc 2.34. Zig's macOS minimum is 15.
@@ -361,7 +454,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !inputs.pr_cache_compare && !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
