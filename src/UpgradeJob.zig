@@ -112,8 +112,22 @@ pub fn settle(self: *Self) void {
     self.run(self.life.step(.settle), work) catch unreachable;
 }
 
-/// What the finished run leaves to show after it.
-pub fn report(self: *const Self) lifecycle.Report {
+/// Whether the finished run leaves anything to show after it.
+pub fn reports(self: *const Self) bool {
+    return self.report() != .none;
+}
+
+/// Writes what the finished run leaves to show: the detailed report after a failure, kept
+/// cleanup or an incompatible Host, otherwise the receipt.
+pub fn writeAfter(self: *const Self, writer: *std.Io.Writer) !void {
+    switch (self.report()) {
+        .none => {},
+        .receipt => try self.writeReceipt(writer),
+        .detailed => try self.writeReport(writer),
+    }
+}
+
+fn report(self: *const Self) lifecycle.Report {
     return lifecycle.report(self.failure != null, self.cleanup.any(), self.outcome == .incompatible, self.result != null);
 }
 
@@ -159,7 +173,7 @@ fn ending(self: *const Self) upgrade_status.Ended {
     return upgrade_run.ending(self.facts(), self.life.cancelling);
 }
 
-pub fn writeReceipt(self: *const Self, writer: *std.Io.Writer) !void {
+fn writeReceipt(self: *const Self, writer: *std.Io.Writer) !void {
     std.debug.assert(!self.life.started() or self.life.finished());
     if (self.result) |*result| try upgrade.writeResult(writer, result);
     if (self.checked) |*checked| try installation_path.write(writer, &checked.path, checked.home);
@@ -185,7 +199,7 @@ pub fn hasWindowGuidance(self: *const Self) bool {
     return upgrade_run.windowGuidance(self.facts(), self.cleanup.any(), if (self.checked) |checked| checked.path.state == .selected else true);
 }
 
-pub fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
+fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
     std.debug.assert(!self.life.started() or self.life.finished());
     if (self.checked) |*checked| try upgrade.writeCheck(writer, checked);
     if (self.result) |*result| {

@@ -999,11 +999,9 @@ fn keepUpgrade(self: *Self) !void {
         const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.unicode) .unicode else .ascii);
         self.relaunch_line_len = line.len;
     }
-    const report = job.report();
-    if (report != .none) {
+    if (job.reports()) {
         if (self.upgrade_report == null) self.upgrade_report = .init(self.init.gpa);
-        const writer = &self.upgrade_report.?.writer;
-        if (report == .detailed) try job.writeReport(writer) else try job.writeReceipt(writer);
+        try job.writeAfter(&self.upgrade_report.?.writer);
     }
     job.deinit();
 }

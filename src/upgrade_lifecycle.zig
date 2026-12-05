@@ -41,18 +41,18 @@ pub const Lifecycle = struct {
         switch (event) {
             .begin => {
                 std.debug.assert(self.stage == .idle);
-                if (self.cancelling) return self.end(.check);
-                self.stage = .{ .running = .check };
-                return .start_check;
+                self.stage = if (self.cancelling) .{ .finished = .check } else .{ .running = .check };
+                return if (self.cancelling) .finish else .start_check;
             },
-            .start_failed => return self.end(self.operation()),
+            .start_failed => {
+                self.stage = .{ .finished = self.operation() };
+                return .finish;
+            },
             .joined => |joined| {
                 std.debug.assert(self.stage == .running);
-                if (self.stage.running == .check and joined.installs and !self.cancelling) {
-                    self.stage = .{ .running = .install };
-                    return .start_install;
-                }
-                return self.end(self.operation());
+                const installs = self.stage.running == .check and joined.installs and !self.cancelling;
+                self.stage = if (installs) .{ .running = .install } else .{ .finished = self.operation() };
+                return if (installs) .start_install else .finish;
             },
             .cancel => {
                 if (self.stage == .finished) return .none;
@@ -62,7 +62,7 @@ pub const Lifecycle = struct {
             .settle => {
                 if (self.stage != .running) return .none;
                 self.cancelling = true;
-                _ = self.end(self.operation());
+                self.stage = .{ .finished = self.operation() };
                 return .abandon;
             },
         }
@@ -82,11 +82,6 @@ pub const Lifecycle = struct {
             .idle => .check,
             .running, .finished => |op| op,
         };
-    }
-
-    fn end(self: *Lifecycle, op: Operation) Effect {
-        self.stage = .{ .finished = op };
-        return .finish;
     }
 };
 
