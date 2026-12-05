@@ -232,7 +232,7 @@ const test_result: upgrade.Result = .{
 
 test "joined installation cancellation retains the actual publication receipt" {
     var job: Self = .{ .life = .{ .stage = .{ .running = .install }, .cancelling = true }, .result = test_result };
-    job.finish();
+    endForTest(&job);
     try std.testing.expectEqual(Outcome.compatible, job.outcome);
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -468,7 +468,7 @@ test "the run's status: checking, the release found, each restart step, then how
         try std.testing.expectEqualDeep(upgrade_status.Run{ .installing = .{ .found = found, .step = case[1] } }, job.status());
     }
     job.result = .{ .installation = .{ .installed = .{ .operation_build = "/b", .selected_after = "/b", .selected_version = .{ .schema = 60, .patch = 1 } } }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1 } } } }}) }, .store = "/s" };
-    job.finish();
+    endForTest(&job);
     try std.testing.expectEqualDeep(upgrade_status.Run{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 60, .patch = 1 }, .restarted = true } }, .outcome = .compatible } }, job.status());
     job.result = null;
     job.checked = null;
@@ -506,7 +506,7 @@ test "a newer build already selected installs quietly: no older release found, t
     job.phase.store(.publishing, .release);
     try std.testing.expectEqual(upgrade_status.Run.checking, job.status());
     job.result = .{ .installation = .{ .unchanged = .{ .operation_build = "/b", .selected_after = "/b", .selected_version = .{ .schema = 60, .patch = 2 } } }, .hosts = .{ .version = .{ .schema = 60, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "", .state = .{ .outcome = .superseded } }}) }, .store = "" };
-    job.finish();
+    endForTest(&job);
     try std.testing.expectEqualDeep(upgrade_status.Run{ .ended = .{ .how = .{ .superseded = .{ .schema = 60, .patch = 2 } }, .outcome = .compatible } }, job.status());
     job.result = null;
     job.checked = null;
@@ -518,7 +518,7 @@ test "the selected build already current installs quietly: no found release, the
     job.phase.store(.publishing, .release);
     try std.testing.expectEqual(upgrade_status.Run.checking, job.status());
     job.result = .{ .installation = .{ .unchanged = .{ .operation_build = "/b", .selected_after = "/b", .selected_version = .{ .schema = 60, .patch = 1 } } }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "", .state = .{ .outcome = .not_needed } }}) }, .store = "" };
-    job.finish();
+    endForTest(&job);
     try std.testing.expectEqualDeep(upgrade_status.Run{ .ended = .{ .how = .{ .up_to_date = .{ .schema = 60, .patch = 1 } }, .outcome = .compatible } }, job.status());
     job.result = null;
     job.checked = null;
@@ -640,7 +640,7 @@ test "Upgrade publication version survives cancellation and restart discovery or
             .hosts = .{ .failure = failure },
             .store = "/store",
         } };
-        job.finish();
+        endForTest(&job);
         const ended = job.status().ended.how;
         try std.testing.expectEqualDeep(upgrade_status.Version{ .schema = 61, .patch = 2 }, if (failure == error.Cancelled) ended.upgraded.version else ended.incompatible);
         try std.testing.expect(job.hasWindowGuidance());
@@ -676,4 +676,10 @@ test "a window outside the selected build still relaunches when the build was al
     try std.testing.expect(!runsFrom("/lib/rui/b1/bin/rui", "/lib/rui/b2"));
     try std.testing.expect(!runsFrom("/lib/rui/b22/bin/rui", "/lib/rui/b2"));
     try std.testing.expect(!runsFrom("/lib/rui/b2", "/lib/rui/b2"));
+}
+
+/// Ends a run its test built by hand, as the lifecycle ends it after the worker joins.
+fn endForTest(job: *Self) void {
+    job.life.stage = .{ .finished = job.life.operation() };
+    job.finish();
 }
