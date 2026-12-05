@@ -832,7 +832,7 @@ test "plain runs end at the first quote, backslash, control or non-ASCII byte at
     var bytes: [40]u8 = undefined;
     for ([_]u8{ '"', '\\', 0x00, 0x1f, 0x80, 0xff }) |stop| {
         for (0..bytes.len + 1) |at| {
-            @memset(&bytes, 'a');
+            for (&bytes, 0..) |*byte, index| byte.* = ([_]u8{ 0x20, 0x21, 'a', 0x7e, 0x7f })[index % 5];
             if (at < bytes.len) bytes[at] = stop;
             try std.testing.expectEqual(at, plainLength(&bytes));
         }
