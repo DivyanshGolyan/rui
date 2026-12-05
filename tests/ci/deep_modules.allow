@@ -23,7 +23,6 @@ field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.feed
 field-leak app_input.Frame.modal
-field-leak app_settings.app_settings.reference_open
 field-leak feed_window.Window.document
 field-leak model_adapter.Preparation.page
 field-leak model_adapter.Preparation.request

@@ -9,6 +9,11 @@ const vxfw = vaxis.vxfw;
 const TerminalApp = @import("TerminalApp.zig");
 const Root = @import("Root.zig");
 const AppSettings = @import("app_settings.zig");
+const connection_editor = @import("connection_edit_job.zig");
+const SavedConnections = @import("host_start.zig").SavedConnections;
+const ConnectionChange = @import("host_start.zig").ConnectionChange;
+const ConnectionFailure = @import("host_start.zig").ConnectionFailure;
+const ConnectionName = @import("connection.zig").Name;
 const SignIn = @import("SignIn.zig");
 const AppScreen = @import("AppScreen.zig");
 const GroupedList = @import("GroupedList.zig");
@@ -33,6 +38,8 @@ const stderr = @import("stderr.zig");
 const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
+const overview_search = @import("overview_search.zig");
+const SearchWorker = @import("overview_search_worker.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const say_text = @import("testing/say_text.zig");
 const provider_selection = @import("provider_selection.zig");
@@ -278,6 +285,9 @@ const Job = union(enum) {
     models: ModelWork,
     defaults: DefaultsEdit,
     move: MoveRequest,
+    saved_connections,
+    connection_detail: AppSettings.DetailRequest,
+    connection_edit: struct { request: *connection_editor.Request, kind: std.meta.Tag(ConnectionChange) },
     restart,
 
     /// A later Host read folds into the queued one; one host_link asked for keeps its ticket.
@@ -288,6 +298,7 @@ const Job = union(enum) {
     fn deinit(self: Job, gpa: std.mem.Allocator) void {
         switch (self) {
             .defaults => |edit| edit.deinit(gpa),
+            .connection_edit => |edit| edit.request.destroy(gpa),
             else => {},
         }
     }
@@ -305,12 +316,18 @@ const Answer = union(enum) {
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
     moved: @import("host_start.zig").MoveResult,
+    saved_connections: ?SavedConnections,
+    connection_detail: AppSettings.DetailRead,
+    connection_edit: struct { result: connection_editor.Result, saved: ?SavedConnections },
     restarted: Restarted,
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .menu => |*menu| menu.value.deinit(gpa),
             .model_refresh => |*reply| reply.menu.deinit(gpa),
+            .connection_detail => |*read| if (read.* == .found) {
+                if (read.found) |*detail| detail.deinit(gpa);
+            },
             else => {},
         }
         self.* = .none;
@@ -331,6 +348,9 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
     .defaults = .{ .class = .mutation, .saves = true },
     .move = .{ .class = .mutation, .saves = true },
     .restart = .{ .class = .mutation, .saves = true },
+    .saved_connections = .{ .class = .read },
+    .connection_detail = .{ .class = .read },
+    .connection_edit = .{ .class = .mutation, .saves = true },
 });
 
 const background_wait_ms = 200;
@@ -344,15 +364,20 @@ const Signals = struct {
 init: std.process.Init,
 options: Options,
 signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
+connection_failures: std.ArrayList(ConnectionFailure) = .empty,
 hooks: Hooks,
 ops: Operations,
 state: view.State,
+search: overview_search.Search = .{},
+search_worker: ?SearchWorker = null,
 /// Whether the last defaults save wrote them; null before the first one finishes.
 defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
-restart_shown: AppSettings.RestartView = .idle,
+/// How the last finished Host restart went; a queued or running one shows as running instead.
+restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
+/// What the last finished reorder came to; a queued or running one shows as moving instead.
 last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
 animation_time_ms: ?*const u64 = null,
@@ -498,6 +523,7 @@ fn stopApp(self: *Self) void {
     self.sign_in.cancel();
     if (self.app_session) |left| if (left.frontend) |frontend| frontend.stop();
     self.worker.cancel();
+    if (self.search_worker) |*search_worker| search_worker.cancel();
 }
 
 fn initScreen(self: *Self, screen: *SessionScreen) !void {
@@ -559,13 +585,14 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         },
         .tick => {
             try self.pumpLine(ctx);
+            try self.pumpSearch(ctx);
             if (self.state.pointer_over and (!self.root.listVisible() or self.root.input.layer != .main)) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
                 ctx.redraw = true;
             }
             if (self.signInIsFirstRun()) return;
-            try self.appNext(ctx, try self.event(.{ .list_settled = .{
+            if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
                 .wide = self.root.size.width >= Root.split_at,
                 .focused = self.root.input.listFocused() and self.root.input.layer == .main,
                 .click_clock_ms = if (self.root.input.pasting) null else self.animationMs(),
@@ -623,6 +650,28 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (input == .key_press and delivery.under == .main) {
+        const key = input.key_press;
+        if (!delivery.pasted and key.matchExact('s', .{ .alt = true })) {
+            if (self.search.presentation() == null) {
+                _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+            }
+            try self.root.focusSearch(ctx);
+            ctx.consumeAndRedraw();
+            return;
+        }
+        if (self.search.presentation() != null and (delivery.list_origin or self.root.session == null or key.matchExact(vaxis.Key.escape, .{}) or key.matchExact(vaxis.Key.up, .{ .alt = true }) or key.matchExact(vaxis.Key.down, .{ .alt = true }))) {
+            if (try self.searchKey(ctx, key, delivery.pasted)) {
+                ctx.consumeAndRedraw();
+                return;
+            }
+            // Search replaces the roster, so its unhandled keys cannot act on a hidden selection.
+            if (delivery.pasted or !key.matchExact('c', .{ .ctrl = true })) {
+                ctx.consumeEvent();
+                return;
+            }
+        }
+    }
     const semantic = listKey(input, delivery);
     const before = self.state.cursor.selected;
     try self.appNext(ctx, try self.event(.{ .input = .{
@@ -637,6 +686,119 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         self.app_sessions.followSelection();
     }
     ctx.consumeAndRedraw();
+}
+
+/// The Host adapter takes the latest request; edits supersede work not yet dispatched.
+pub fn takeSearchWork(self: *Self) ?overview_search.Work {
+    return self.search.step(.take_work).work;
+}
+
+/// A target carries the exact matching activity, including for the currently open Session.
+pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
+    return self.search.step(.take_target).target;
+}
+
+pub fn acceptSearchPage(self: *Self, generation: u64, page: overview_search.Page) bool {
+    return self.search.step(.{ .page = .{ .generation = generation, .page = page } }).accepted;
+}
+
+pub fn retrySearch(self: *Self) void {
+    _ = self.search.step(.retry);
+}
+
+pub fn failSearch(self: *Self, generation: u64, status: overview_search.Status) bool {
+    return self.search.step(.{ .failure = .{ .generation = generation, .status = status, .at_ms = self.realMs() } }).accepted;
+}
+
+fn searchKey(self: *Self, ctx: *vxfw.EventContext, key: vaxis.Key, pasted: bool) !bool {
+    if (!pasted and key.matchExact(vaxis.Key.escape, .{})) {
+        const effect = self.search.step(.close);
+        if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
+        return true;
+    }
+    const action: ?@FieldType(overview_search.Event, "key") = if (pasted) null else action: {
+        if (key.matchExact(vaxis.Key.up, .{}) or key.matchExact(vaxis.Key.up, .{ .alt = true })) break :action .previous;
+        if (key.matchExact(vaxis.Key.down, .{}) or key.matchExact(vaxis.Key.down, .{ .alt = true })) break :action .next;
+        if (key.matchExact('r', .{ .ctrl = true })) break :action .refresh;
+        if (key.matchExact(vaxis.Key.enter, .{})) break :action .enter;
+        if (key.matchExact(vaxis.Key.left, .{}) or key.matchExact('b', .{ .ctrl = true })) break :action .left;
+        if (key.matchExact(vaxis.Key.right, .{}) or key.matchExact('f', .{ .ctrl = true })) break :action .right;
+        if (key.matchExact(vaxis.Key.home, .{}) or key.matchExact('a', .{ .ctrl = true })) break :action .home;
+        if (key.matchExact(vaxis.Key.end, .{}) or key.matchExact('e', .{ .ctrl = true })) break :action .end;
+        if (key.matchExact(vaxis.Key.backspace, .{})) break :action .backspace;
+        if (key.matchExact(vaxis.Key.delete, .{})) break :action .delete;
+        break :action null;
+    };
+    const effect = if (action) |value| self.search.step(.{ .key = value }) else switch (keypress.classify(key)) {
+        .text => |text| self.search.step(.{ .text = text }),
+        else => return false,
+    };
+    if (effect.follow) self.app_sessions.followSelection();
+    return true;
+}
+
+fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    const upgrading = self.state.upgrading();
+    const busy = if (self.search_worker) |*worker| worker.task.thread != null else false;
+    const decision = self.search.step(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
+    if (decision.cancel) if (self.search_worker) |*worker| worker.cancel();
+    if (upgrading) {
+        if (self.search_worker) |*worker| if (worker.take()) |finished| {
+            _ = finished.outcome catch |err| {
+                if (err == error.CanonicalStoreFailure) return err;
+                _ = self.search.step(.interrupted);
+                return;
+            };
+            _ = self.search.step(.interrupted);
+        };
+        return;
+    }
+    if (self.search_worker) |*worker| if (worker.take()) |finished| {
+        if (finished.outcome) |answer| {
+            const accepted = switch (answer) {
+                .ready => |page| self.acceptSearchPage(finished.work.generation, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
+                .building => self.failSearch(finished.work.generation, .building),
+                .unsupported => self.failSearch(finished.work.generation, .unsupported),
+                .restart => self.search.step(.{ .restart = finished.work.generation }).accepted,
+            };
+            if (accepted) ctx.redraw = true;
+        } else |err| {
+            if (err == error.CanonicalStoreFailure) return err;
+            if (self.failSearch(finished.work.generation, .failed)) ctx.redraw = true;
+        }
+    };
+    const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
+        .busy = if (self.search_worker) |*worker| worker.task.thread != null else false,
+        .upgrading = false,
+        .at_ms = self.realMs(),
+    } }).work;
+    if (ready) |pending| {
+        if (self.search_worker == null) {
+            const file = self.hooks.scratch(self.init) catch {
+                _ = self.failSearch(pending.generation, .failed);
+                ctx.redraw = true;
+                return;
+            };
+            self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
+        }
+        self.search_worker.?.start(pending) catch {
+            _ = self.failSearch(pending.generation, .failed);
+            ctx.redraw = true;
+        };
+    }
+    if (self.takeSearchTarget()) |target| {
+        if (self.app_session) |current| if (current.frontend) |frontend| {
+            if (std.mem.eql(u8, &current.session, &target.session)) {
+                frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+                if (self.root.size.width < Root.split_at) try self.root.focusChat(ctx);
+                ctx.redraw = true;
+                return;
+            }
+        };
+        _ = self.search.step(.{ .landing = target });
+        try self.appNext(ctx, try self.event(.{ .open = target.session }));
+        if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
+    }
 }
 
 fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) view.Input {
@@ -671,6 +833,11 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
 
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.search.presentation() != null) {
+        _ = self.search.step(.{ .viewport = .{ .top = top, .height = height } });
+        ctx.redraw = true;
+        return;
+    }
     if (self.state.archive != .archived) return;
     try self.appNext(ctx, try self.event(.{ .viewport = .{ .first = top, .end = top + height } }));
     ctx.redraw = true;
@@ -678,6 +845,20 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (click == .search) {
+        if (self.search.presentation() == null) {
+            _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+        }
+        try self.root.focusSearch(ctx);
+        ctx.redraw = true;
+        return;
+    }
+    if (click == .search_result) {
+        const effect = self.search.step(.{ .choose = click.search_result });
+        if (effect.follow) self.app_sessions.followSelection();
+        ctx.redraw = true;
+        return;
+    }
     const upgrade_admitted = if (self.app_session) |shown| (if (shown.frontend) |frontend| frontend.admitsUpgrade() else true) else true;
     try self.appNext(ctx, try self.event(.{ .clicked = .{ .target = click, .upgrade_admitted = upgrade_admitted, .at_ms = self.animationMs() } }));
     ctx.redraw = true;
@@ -889,9 +1070,14 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
+    if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
+        self.follow.return_to = null;
+        frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+    };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref });
     try self.root.openSession(ctx, child, frontend.keyOwner());
+    if (self.search.presentation() != null and self.root.size.width >= Root.split_at) try self.root.focusSearch(ctx);
 }
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
@@ -950,8 +1136,8 @@ fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     const job = &self.upgrade_job;
-    if (!job.started and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
-    const done = job.started and try job.advance();
+    if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
+    const done = job.life.started() and try job.advance();
     const stands = job.status();
     if (!std.meta.eql(stands, self.state.upgrade.run.?)) {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
@@ -991,7 +1177,7 @@ fn conversationSettled(self: *const Self) bool {
 
 fn keepUpgrade(self: *Self) !void {
     const job = &self.upgrade_job;
-    if (!job.started) return;
+    if (!job.life.started()) return;
     self.upgrade_guidance = self.upgrade_guidance or job.hasWindowGuidance();
     if (self.relaunch_build) |build| self.init.gpa.free(build);
     self.relaunch_build = null;
@@ -1001,11 +1187,9 @@ fn keepUpgrade(self: *Self) !void {
         const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.unicode) .unicode else .ascii);
         self.relaunch_line_len = line.len;
     }
-    const detailed = job.failure != null or job.cleanup.any() or job.outcome == .incompatible;
-    if (detailed or job.result != null) {
+    if (job.reports()) {
         if (self.upgrade_report == null) self.upgrade_report = .init(self.init.gpa);
-        const writer = &self.upgrade_report.?.writer;
-        if (detailed) try job.writeReport(writer) else try job.writeReceipt(writer);
+        try job.writeAfter(&self.upgrade_report.?.writer);
     }
     job.deinit();
 }
@@ -1032,7 +1216,17 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     self.release_watch.settle();
     const kept = self.keepUpgrade();
     self.worker.cancel();
-    const answered: anyerror!?Next = if (self.event(.leave)) |_| self.complete() else |err| err;
+    const completed: anyerror!?Next = if (self.event(.leave)) |_| self.complete() else |err| err;
+    const search_ended: anyerror!void = if (self.search_worker) |*worker| result: {
+        if (worker.task.thread == null) break :result {};
+        const result = worker.join();
+        _ = result.outcome catch |err| {
+            if (err == error.CanonicalStoreFailure) break :result err;
+            break :result {};
+        };
+        break :result {};
+    } else {};
+    const answered: anyerror!?Next = if (search_ended) |_| completed else |err| err;
     const saved = self.flushSaves();
     var left = self.app_session;
     self.app_session = null;
@@ -1067,7 +1261,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
-    const guidance = has_failure or self.upgrade_guidance or text.buffered().len != 0 or
+    const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgrade.run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
@@ -1088,13 +1282,30 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
 noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure, text: []const u8) !void {
     if (self.upgrade_report) |*report| _ = stderr.writeReceipt(report.written());
     _ = stderr.write(text);
-    if (left) |held| return self.leaveFinished(held, departure);
+    const reported = self.reportConnectionFailures();
+    if (left) |held| {
+        try self.leaveFinished(held, departure);
+        return reported;
+    }
+    try reported;
     try sign_in_ended;
     TerminalApp.detached(self.options.store, null, null);
     try ended;
     _ = try answered;
     try saved;
     try kept;
+}
+
+fn reportConnectionFailures(self: *const Self) !void {
+    if (self.connection_failures.items.len == 0) return;
+    var bytes: [1024]u8 = undefined;
+    var output = std.Io.File.stderr().writerStreaming(self.init.io, &bytes);
+    try self.writeConnectionFailures(&output.interface);
+    try output.interface.flush();
+}
+
+fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
+    for (self.connection_failures.items) |*failure| try failure.writeReport(writer);
 }
 
 fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
@@ -1190,6 +1401,7 @@ const SessionRows = struct {
         const self: *const SessionRows = @ptrCast(@alignCast(raw));
         return switch (target) {
             .open => |reference| if (view.lineOfReference(self.state, reference)) |line| @intCast(line) else null,
+            .search_result => |choice| if (view.Lines.searchTarget(self.state, choice)) |line| @intCast(line) else null,
             else => null,
         };
     }
@@ -1418,7 +1630,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
-    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
@@ -1430,6 +1642,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
     try self.state.init(init.gpa, .{ .cwd = options.workspace, .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
     errdefer self.state.deinit();
+    self.state.search = &self.search;
     if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
 }
@@ -1487,9 +1700,16 @@ pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
     self.queue(.{ .defaults = owned });
 }
 
+/// The queued or running Command of this kind, if any.
+fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
+    if (self.worker.thread != null and self.job == kind) return self.job;
+    for (self.commands.queued()) |job| if (job == kind) return job;
+    return null;
+}
+
 /// Pending while a save is queued or running; otherwise how the last one went.
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
-    if (self.commands.holds(.defaults) or (self.worker.thread != null and self.job == .defaults)) return .pending;
+    if (self.queuedOrRunning(.defaults) != null) return .pending;
     const written = self.defaults_written orelse return .idle;
     return if (written) .saved else .failed;
 }
@@ -1546,40 +1766,61 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).connections_seen;
         }
         fn askConnections(raw: *anyopaque) void {
-            owner(raw).queueHost(null);
+            const overview = owner(raw);
+            overview.queueHost(null);
+            if (platform.resolveClientSelection(overview.options.store) == .mysql or overview.state.left or overview.commands.full()) return;
+            if (overview.worker.thread != null and overview.job == .saved_connections) return;
+            if (overview.commands.holds(.saved_connections)) return;
+            overview.queue(.saved_connections);
+        }
+        fn connectionDetail(raw: *anyopaque, request: AppSettings.DetailRequest) !void {
+            const overview = owner(raw);
+            if (overview.state.left or overview.commands.full()) return error.ConnectionSettingsBusy;
+            overview.queue(.{ .connection_detail = request });
+        }
+        fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
+            const overview = owner(raw);
+            if (overview.state.left or overview.commands.full()) return error.ConnectionSettingsBusy;
+            // Reserve the recovery receipt before a write can stage a private key.
+            try overview.connection_failures.ensureUnusedCapacity(overview.init.gpa, 1);
+            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
+            overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
         }
         fn checkConnection(raw: *anyopaque, name: @import("connection.zig").Name) void {
             view.checkConnection(&owner(raw).state, name);
         }
         fn moveConnection(raw: *anyopaque, name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full()) return;
-            if (overview.last_move) |last| if (last.what == .moving) return;
+            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.move) != null) return;
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
-            overview.last_move = .{ .name = name, .what = .moving };
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full() or overview.restart_shown == .running) return;
+            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.restart) != null) return;
             overview.queue(.restart);
-            overview.restart_shown = .running;
         }
         fn restartOf(raw: *anyopaque) AppSettings.Restart {
             const overview = owner(raw);
-            return .{ .view = overview.restart_shown, .words = overview.restart_words.slice() };
+            const shown: AppSettings.RestartView = if (overview.queuedOrRunning(.restart) != null) .running else if (overview.restarted) |category| .{ .done = category } else .idle;
+            return .{ .view = shown, .words = overview.restart_words.slice() };
         }
         fn movedOf(raw: *anyopaque, name: @import("connection.zig").Name) ?@import("connections_panel.zig").Moved {
-            const last = owner(raw).last_move orelse return null;
+            const overview = owner(raw);
+            if (overview.queuedOrRunning(.move)) |job| return if (job.move.name.eql(name)) .moving else null;
+            const last = overview.last_move orelse return null;
             return if (last.name.eql(name)) last.what else null;
         }
         fn connectionCheck(raw: *anyopaque, name: @import("connection.zig").Name) Refresh.Check {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection } else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .move_connection = Callbacks.moveConnection, .moved_of = Callbacks.movedOf, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
+    if (self.search_worker) |*search_worker| search_worker.deinit();
+    self.root.closeSettingsReference();
+    self.connection_failures.deinit(self.init.gpa);
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     if (self.prospect) |retained| retained.input.deinit(self.init.gpa);
@@ -1679,6 +1920,10 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
+        if (next == .connection_edit or next == .connection_detail or next == .saved_connections) {
+            _ = try self.deliver(err);
+            return;
+        }
         if (next != .start_host) return err;
         self.host.apply(.{ .worker_failed = err });
     };
@@ -1747,11 +1992,27 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             _ = try preferences.update(self.options.home, edit.edit, &readiness);
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
+        .saved_connections => self.answer = .{ .saved_connections = self.readSavedConnections() },
+        .connection_detail => |request| {
+            var failure: @import("start_report.zig").Failure = .init(.settings_invalid, "Host settings could not be read.");
+            const detail = @import("host_start.zig").inspectSavedConnection(self.init, self.options.store, request.target.name, self.init.gpa, &failure);
+            self.answer = .{ .connection_detail = if (detail) |found| .{ .found = found } else |err| .{ .failed = .of(err, failure) } };
+        },
+        .connection_edit => |edit| {
+            const result = edit.request.execute(self.init, self.options.store);
+            self.answer = .{ .connection_edit = .{ .result = result, .saved = self.readSavedConnections() } };
+        },
         .move => |request| {
             var failure: @import("start_report.zig").Failure = undefined;
             self.answer = .{ .moved = try @import("host_start.zig").moveSavedConnection(self.init, self.options.store, request.name.slice(), request.direction, &failure) };
         },
     }
+}
+
+fn readSavedConnections(self: *const Self) ?SavedConnections {
+    var failure: @import("start_report.zig").Failure = undefined;
+    // The settings page displays its saved-list error independently of the running Host's status.
+    return @import("host_start.zig").inspectSavedConnections(self.init, self.options.store, &failure) catch null;
 }
 
 fn flushSaves(self: *Self) !void {
@@ -1827,9 +2088,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         } } }),
         .archive => |request| {
             const result = answer.reply.archive(request);
-            if (self.app_session) |attached| if (attached.frontend) |frontend| {
-                if (std.mem.eql(u8, &result.request.reference, &attached.session)) frontend.archiveAnswered(result);
-            };
+            if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
             return self.event(.{ .archive = result });
         },
 
@@ -1852,17 +2111,46 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 return self.event(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } });
             },
         },
+        .saved_connections => {
+            self.root.updateConnections(.{ .saved = if (outcome) |_| answer.saved_connections else |_| null });
+        },
+        .connection_detail => |request| {
+            self.root.updateConnections(.{ .detail = .{
+                .request = request,
+                .result = if (outcome) |_| answer.connection_detail else |err| .{ .failed = .{ .cause = err } },
+            } });
+        },
+        .connection_edit => |edit| {
+            const result = if (outcome) |_| answer.connection_edit.result else |err| @as(connection_editor.Result, .{ .failed = .{ .cause = err } });
+            if (outcome) |_| {
+                self.root.updateConnections(.{ .saved = answer.connection_edit.saved });
+            } else |_| {}
+            if (result == .answered and result.answered == .failed) {
+                self.connection_failures.appendAssumeCapacity(result.answered.failed);
+            }
+            self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
+            if (self.state.left) switch (result) {
+                .failed => |problem| return problem.cause,
+                .unconfirmed => |uncertain| return uncertain.original,
+                .answered => |published| switch (published) {
+                    .committed, .unchanged => {},
+                    .conflict, .reserved => return error.ConnectionSettingsChanged,
+                    .failed => |problem| return problem.cause,
+                    .unconfirmed => |uncertain| return uncertain.cause,
+                },
+            };
+        },
         .restart => {
             if (outcome) |_| {
                 self.restart_words = answer.restarted.words;
-                self.restart_shown = .{ .done = answer.restarted.category };
+                self.restarted = answer.restarted.category;
                 // The Host that answered before the restart is gone; read the one that is there now.
                 if (self.state.left) {
                     if (answer.restarted.failure) |err| return err;
                 } else self.queueHost(null);
             } else |err| {
                 self.restart_words.set("could not restart the Host") catch unreachable;
-                self.restart_shown = .{ .done = .failed };
+                self.restarted = .failed;
                 if (self.state.left) return err;
             }
         },
@@ -1969,6 +2257,10 @@ fn service(raw: *anyopaque) !bool {
 }
 
 fn quiesceUpgrade(self: *Self) !bool {
+    if (self.search_worker) |*worker| {
+        worker.cancel();
+        if (worker.task.thread != null) return false;
+    }
     if (self.worker.thread == null) try self.dispatch(.all);
     if (self.worker.thread != null) {
         switch (Commands.rule(self.job).class) {
@@ -3306,6 +3598,49 @@ fn readFailure(code: []const u8) protocol_reply.ReadFailure {
     failure.diagnostic.type.set("invocation_error") catch unreachable;
     failure.diagnostic.code.set(code) catch unreachable;
     return failure;
+}
+
+test "overview search preserves canonical Store failures during polling upgrade and departure" {
+    const Run = struct {
+        fn fail(raw: *anyopaque, task: *ClientTask) !void {
+            const canonical: *bool = @ptrCast(@alignCast(raw));
+            return task.requests().failRead(readFailure(if (canonical.*) "canonical_store_failure" else "host_busy"));
+        }
+        fn completed(task: *ClientTask) !bool {
+            return task.completed();
+        }
+    };
+    for ([_]enum { normal, upgrading, departure, recoverable }{ .normal, .upgrading, .departure, .recoverable }) |scenario| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = overview.search.step(.{ .open = false });
+        _ = overview.search.step(.{ .text = "search" });
+        const request = overview.search.step(.take_work).work.?;
+        const file = try tmp.dir.createFile(std.testing.io, "search", .{ .read = true });
+        overview.search_worker = .{ .io = std.testing.io, .store = "/store", .file = file, .work = request };
+        var canonical = scenario != .recoverable;
+        const task = &overview.search_worker.?.task;
+        try task.start(std.testing.io, &canonical, Run.fail);
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), task, Run.completed);
+        if (scenario == .upgrading) overview.state.upgrade.run = .checking;
+        if (scenario == .departure) {
+            var buffer: [1024]u8 = undefined;
+            _ = try finishedWith(rig, {}, error.CanonicalStoreFailure, &buffer);
+        } else {
+            var ctx = rig.context();
+            defer ctx.cmds.deinit(std.testing.allocator);
+            if (scenario == .recoverable) {
+                try overview.pumpSearch(&ctx);
+                try std.testing.expectEqual(.failed, overview.search.presentation().?.status);
+            } else {
+                try std.testing.expectError(error.CanonicalStoreFailure, overview.pumpSearch(&ctx));
+            }
+        }
+    }
 }
 
 test "a canonical Store failure in a listing ends the overview" {
@@ -5185,7 +5520,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.appUpgrade(&ctx);
-    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.started);
+    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.life.started());
     try std.testing.expect(try rig.press("\x1b[27u") == null);
     Gate.release.store(true, .release);
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Gate.completed);
@@ -5287,7 +5622,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     try overview.startUpgrade();
     try std.testing.expect(overview.state.upgrading());
     for (0..3) |_| try overview.appUpgrade(&ctx);
-    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.started);
+    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.life.started());
     _ = try conversed(overview, .idle, .cancel_upgrade);
     frontend.reader.cancel();
     frontend.reader.join() catch {};
@@ -6658,7 +6993,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     overview.commands = .{};
     try overview.startUpgrade();
     try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
-    try std.testing.expect(!overview.upgrade_job.started);
+    try std.testing.expect(!overview.upgrade_job.life.started());
     try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
     try overview.startUpgrade();
@@ -6668,7 +7003,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try overview.root.openSettings(&ctx);
     ctx.phase = .capturing;
     try overview.root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(overview.upgrade_job.cancelling);
+    try std.testing.expect(overview.upgrade_job.life.cancelling);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     const page = overview.root.settings_page.widget();
     const selected = overview.state.cursor.selected;
@@ -6713,6 +7048,37 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     backend.move_connection.?(backend.context, other, .up);
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, other));
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
+}
+
+test "Connections keeps staged key cleanup instructions after a failed save on screen or departure" {
+    for ([_]bool{ false, true }) |leaving| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const backend = overview.settingsBackend();
+        const name = ConnectionName.parse("edge").?;
+        try backend.edit_connections.?.submit(backend.context, name, .{ .remove = @splat(0) });
+        overview.job = overview.commands.next(false).?;
+        if (leaving) _ = try overview.event(.leave);
+        overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
+            .cause = error.InputOutput,
+            .cleanup = .{ .cause = error.AccessDenied, .key_file = try .from("/store/owner's staged key") },
+        } } } } };
+        if (leaving) {
+            try std.testing.expectError(error.InputOutput, overview.deliver({}));
+        } else {
+            try std.testing.expectEqual(null, try overview.deliver({}));
+            try std.testing.expectEqualStrings("Could not save. Exit Rui for private key cleanup instructions.", overview.root.settings_page.connection_notice.?);
+        }
+        var bytes: [512]u8 = undefined;
+        var receipt = std.Io.Writer.fixed(&bytes);
+        try overview.writeConnectionFailures(&receipt);
+        try std.testing.expectEqualStrings(
+            "Connection not saved (InputOutput); private key cleanup unconfirmed (AccessDenied). Remove the unreferenced staged key with: rm -f -- $'/store/owner\\'s staged key'\n",
+            receipt.buffered(),
+        );
+    }
 }
 
 test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {
@@ -7127,9 +7493,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     };
                     overview.upgrade_job = .{
                         .allocator = a,
-                        .started = true,
-                        .finished = true,
-                        .operation = .install,
+                        .life = .{ .stage = .{ .finished = .install } },
                         .outcome = outcome,
                         .failure = if (guidance) error.ConnectionRefused else null,
                         .checked = .{
@@ -10293,4 +10657,159 @@ fn archivedLaterRestoreCase() !void {
 test "SUI-138 Archived membership respects observed Host order" {
     try archivedLaterWindowCase();
     try archivedLaterRestoreCase();
+}
+
+test "overview search routes input, targets and invalidates closed requests" {
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    const chat: vxfw.Text = .{ .text = "Chat" };
+    overview.root.session = chat.widget();
+    overview.root.input.area = .main;
+    {
+        var frame = try rig.shown(140, 24);
+        defer frame.deinit();
+    }
+    try std.testing.expect(try rig.press("\x1bsneedle") == null);
+    try std.testing.expect(overview.search.presentation() != null);
+    try std.testing.expect(overview.root.input.listFocused());
+    try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
+    try std.testing.expect(try rig.press("\x1b[DX") == null);
+    try std.testing.expectEqualStrings("needlXe", overview.search.presentation().?.query);
+    try std.testing.expect(try rig.press("\x7f") == null);
+    try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
+    const pending = overview.takeSearchWork().?;
+    try std.testing.expectEqualStrings("needle", pending.request.start.slice());
+    const first: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+    const second: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 9, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = true };
+    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{}, .next = try overview_search.Cursor.from("empty"), .catching_up = false }));
+    try std.testing.expectEqualStrings("empty", overview.takeSearchWork().?.request.next.slice());
+    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
+    try std.testing.expect(overview.takeSearchWork() == null);
+    try std.testing.expect(try rig.press("\x1b[B") == null);
+    try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
+    try std.testing.expectEqualStrings("more", overview.takeSearchWork().?.request.next.slice());
+    try std.testing.expect(try rig.press("\r") == null);
+    try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
+    try std.testing.expect(try rig.press("\x1b") == null);
+    try std.testing.expect(overview.search.presentation() == null);
+    try std.testing.expect(overview.root.input.mainFocused());
+    try std.testing.expect(overview.root.session != null);
+    try std.testing.expect(try rig.press("\x1bsn") == null);
+    const newer = overview.takeSearchWork().?;
+    try std.testing.expect(newer.generation != pending.generation);
+    try std.testing.expect(!overview.acceptSearchPage(pending.generation, .{ .rows = &.{first}, .next = null, .catching_up = false }));
+    overview.root.input.area = .main;
+    {
+        var frame = try rig.shown(46, 24);
+        defer frame.deinit();
+    }
+    try std.testing.expect(try rig.press("\x1b") == null);
+    try std.testing.expect(overview.search.presentation() == null);
+    try std.testing.expect(overview.root.session != null);
+}
+
+test "overview search never acts on the hidden roster selection" {
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |archived| for ([_]enum { idle, loading, empty, populated }{ .idle, .loading, .empty, .populated }) |phase| for ([_][]const u8{ "\x1ba", "\x18", "\x1b?", "\x0e", "\x0f", "\x1bb" }) |chord| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        const selected = overview.state.cursor.selected.session;
+        for (overview.state.rows.items) |*row| if (std.mem.eql(u8, &row.reference, &selected)) {
+            row.archive_state = if (archived) .archived else .active;
+            break;
+        };
+        {
+            var frame = try rig.shown(width, 30);
+            defer frame.deinit();
+        }
+        try std.testing.expect(try rig.press("\x1bs") == null);
+        if (phase != .idle) try std.testing.expect(try rig.press("needle") == null);
+        if (phase == .empty or phase == .populated) {
+            const request = overview.takeSearchWork().?;
+            const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+            const rows: []const overview_search.Row = if (phase == .empty) &.{} else &.{row};
+            try std.testing.expect(overview.acceptSearchPage(request.generation, .{ .rows = rows, .next = null, .catching_up = false }));
+        }
+        const before = overview.state.cursor.selected;
+        const notice = overview.state.notice;
+        const requests = overview.state.request_count;
+        try std.testing.expect(try rig.press(chord) == null);
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
+        try std.testing.expectEqual(requests, overview.state.request_count);
+        try std.testing.expectEqualDeep(before, overview.state.cursor.selected);
+        try std.testing.expectEqualDeep(notice, overview.state.notice);
+        try std.testing.expectEqualStrings(if (phase == .idle) "" else "needle", overview.search.presentation().?.query);
+    };
+}
+
+test "overview search leaves focus traversal and Ctrl-C to the app" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const rig = try openListed();
+        defer rig.close();
+        {
+            var frame = try rig.shown(width, 30);
+            defer frame.deinit();
+        }
+        try std.testing.expect(try rig.press("\x1bsneedle") == null);
+        {
+            var frame = try rig.shown(width, 30);
+            defer frame.deinit();
+        }
+        try std.testing.expect(rig.overview.root.input.listFocused());
+        try std.testing.expect(try rig.press("\t") == null);
+        try std.testing.expect(!rig.overview.root.input.listFocused());
+        try std.testing.expectEqualStrings("needle", rig.overview.search.presentation().?.query);
+        try std.testing.expect(try rig.press("\x1bs") == null);
+        try std.testing.expect(rig.overview.root.input.listFocused());
+        try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
+    }
+}
+
+test "search opens exact Activity and preserves a prospective composer" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const reference = try fixture.resumeHistoricalEmpty();
+        try fixture.leave();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        try std.testing.expect(try rig.clickNewSession(width, 30) == null);
+        try std.testing.expect(try rig.settle() == null);
+        const draft = fixture.frontend();
+        try std.testing.expect(draft.isDraft());
+        _ = draft.input.append("unsent draft");
+        draft.input.editors[draft.input.active].setCursor(4);
+        {
+            var shown = try rig.shown(width, 30);
+            defer shown.deinit();
+        }
+        try std.testing.expect(try rig.press("\x1bsneedle") == null);
+        const pending = overview.takeSearchWork().?;
+        const target: overview_search.Target = .{ .session = reference, .position = 17, .ordinal = 2 };
+        const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+        try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+        try std.testing.expect(try rig.press("\r") == null);
+        {
+            var ctx = rig.context();
+            defer ctx.cmds.deinit(std.testing.allocator);
+            try overview.pumpSearch(&ctx);
+            try std.testing.expect(!ctx.quit);
+        }
+        const opened = fixture.frontend();
+        try std.testing.expect(!opened.isDraft());
+        try std.testing.expectEqualStrings(&reference, opened.session);
+        try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.reveal_queued);
+        try std.testing.expectEqualStrings("unsent draft", overview.prospect.?.input.snapshot.bytes);
+        try std.testing.expectEqual(@as(usize, 4), overview.prospect.?.input.snapshot.cursor);
+        try std.testing.expect(try rig.press("\x1b") == null);
+        try fixture.leave();
+        try std.testing.expect(try rig.clickNewSession(width, 30) == null);
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expect(fixture.frontend().isDraft());
+        try std.testing.expectEqualStrings("unsent draft", fixture.frontend().input.composition().bytes);
+        try std.testing.expectEqual(@as(usize, 4), fixture.frontend().input.composition().cursor);
+    }
 }
