@@ -10,7 +10,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      SOURCE: c50a8bac3dd8f5022ea24b1a7841b9841852af2d
+      SOURCE: 2500e8f757888eed55c1548b02afcd9ebe9b658e
+      TRUSTED_BASE: ee7beb39414351fd18a63ebde6d03587b1970877
       TARGETS: '["activity-integration","admission-integration","cli-image-integration","control-integration","conversation-page-integration","deep-modules","host-status-integration","host-stop-integration","human-cli-integration","model-picker-integration","overview-integration","public-parts-integration","read-image-integration","request-wait-integration","session-list-integration","test-logic","test-native","test-store"]'
       RUI_FOCUSED_DIAGNOSTIC: 'true'
       SKIPS: '["test_formal_models"]'
@@ -19,6 +20,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SOURCE }}
+          fetch-depth: 2
+          fetch-tags: true
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,6 +43,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^1)" = "$TRUSTED_BASE"
+          git update-ref refs/remotes/origin/main "$TRUSTED_BASE"
+          git worktree add --detach "$RUNNER_TEMP/pr-policy" "$SOURCE"
           awk -F: '/^model name/ {print $2; exit}' /proc/cpuinfo
           mkdir "$RUNNER_TEMP/crossover"
           echo "RUI_POLICY_TMPDIR=${TMPDIR:-}" >> "$GITHUB_ENV"
@@ -57,14 +63,29 @@ jobs:
           mkdir "$RUNNER_TEMP/crossover/$arm"
           unset TMPDIR
           if [ -n "$RUI_POLICY_TMPDIR" ]; then export TMPDIR="$RUI_POLICY_TMPDIR"; fi
+          # Check the actual candidate tree. The diagnostic command wrapper changes
+          # only the native checkout and deliberately has no generated link table.
+          cd "$RUNNER_TEMP/pr-policy"
           /usr/bin/time -f '%e' -o "$RUNNER_TEMP/crossover/$arm/elapsed" \
             bash .github/actions/policy/beside.sh -- bash -euo pipefail -c '
+              cd "$GITHUB_WORKSPACE"
               TMPDIR="$RUI_ACCEPTANCE_TMPDIR" python3 -B tests/ci/run_selected.py "$TARGETS" --in-place --quarantine "$QUARANTINE"
               zig build --fetch=all' 2>&1 | tee "$RUNNER_TEMP/crossover/$arm/output.log"
           grep -qx 'policy=success' "$GITHUB_OUTPUT"
           export GITHUB_OUTPUT="$original_output"
           BASH
       - uses: ./.github/actions/darwin-tmpdir
+      - name: Install the ordinary PR policy dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check -r tests/integration/requirements.txt -r tests/ci/requirements.txt
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          bash .github/scripts/install-actionlint.sh "$RUNNER_TEMP/actionlint"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
       - name: Restore the ordinary PR dependency and observer caches
         uses: ./.github/actions/setup
         with:
