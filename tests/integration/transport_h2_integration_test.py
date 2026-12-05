@@ -268,14 +268,13 @@ class MessageObservationTests(unittest.TestCase):
 
 class ManagedDescriptorTests(unittest.TestCase):
     def test_managed_transfer_cannot_renew_result_read_or_release_budget(self):
-        cases = ((platform, inherited, observed, intake)
+        cases = ((platform, inherited, observed)
                  for platform, inherited in (("linux", 3), ("darwin", 3), ("darwin", 4))
-                 for observed, intake in ((False, 100), (True, 100), (False, 10)))
-        for platform, inherited, observed, intake in cases:
+                 for observed in (False, True))
+        for platform, inherited, observed in cases:
             for late in (None, "read", "release", "preparation_completed", "codex_transfer",
                          "preparation_completed_at_deadline", "codex_transfer_at_deadline"):
-                with self.subTest(platform=platform, inherited=inherited, observed=observed,
-                                  intake=intake, late=late), tempfile.TemporaryDirectory() as temporary:
+                with self.subTest(platform=platform, inherited=inherited, observed=observed, late=late), tempfile.TemporaryDirectory() as temporary:
                     root = pathlib.Path(temporary) / "managed"
                     root.mkdir()
                     clock = [0.0]
@@ -330,7 +329,7 @@ class ManagedDescriptorTests(unittest.TestCase):
                             required = inherited + fixed + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + authentication + 2 + codex_h2.LINE_DESCRIPTORS
                             limit = int(args[4])
                             launches.append(limit)
-                            if limit >= required - codex_h2.ORDINARY_EXCHANGE_DESCRIPTORS * (100 - 10):
+                            if limit >= required:
                                 return SimpleNamespace(returncode=0, stdout="ready ", stderr="")
                             return SimpleNamespace(returncode=1, stdout="", stderr=(
                                 "descriptor capacity insufficient: active_capacity=1 "
@@ -345,13 +344,13 @@ class ManagedDescriptorTests(unittest.TestCase):
                     def start(args, **kwargs):
                         fixed, authentication = (10, 7) if platform == "darwin" else (9, 6)
                         full = inherited + fixed + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + authentication + 2 + codex_h2.LINE_DESCRIPTORS
-                        limit = full - (codex_h2.ORDINARY_EXCHANGE_DESCRIPTORS * (100 - 10) if intake == 10 else 0) + (2 if observed else 0)
+                        limit = full + (2 if observed else 0)
                         self.assertEqual(int(args[4]), limit)
-                        self.assertEqual(kwargs["required_fields"]["intake_capacity"], str(intake))
+                        self.assertEqual(kwargs["required_fields"]["intake_capacity"], "100")
                         self.assertEqual(kwargs["required_fields"]["descriptor_requirement"], str(limit))
                         self.assertEqual(kwargs["required_fields"]["descriptor_limit"], str(limit))
-                        below_minimum = full - inherited - codex_h2.ORDINARY_EXCHANGE_DESCRIPTORS * (100 - 10) - 1
-                        self.assertEqual(launches, [below_minimum + 3] + ([below_minimum + 4] if inherited == 4 else []))
+                        below_default = full - inherited + 3 - 1
+                        self.assertEqual(launches, [below_default] + ([full - 1] if inherited == 4 else []))
                         return SimpleNamespace(pid=1), {}
 
                     with contextlib.ExitStack() as stack:
@@ -373,13 +372,13 @@ class ManagedDescriptorTests(unittest.TestCase):
                         stack.enter_context(patch.object(codex_h2.codex, "expected_user_agent", return_value="rui/test-revision"))
                         stack.enter_context(patch.object(codex_h2.subprocess, "run", side_effect=process))
                         if late is None or (not observed and late not in ("read", "release")):
-                            codex_h2.run(observed=observed, intake=intake)
+                            codex_h2.run(observed=observed)
                             if observed:
                                 self.assertEqual(forwarded, [entry for identity in identities for entry in (
                                     ("preparation_completed", identity), ("codex_transfer", {"operation": identity["operation"]}))])
                         else:
                             with self.assertRaisesRegex(AssertionError, "original deadline|preparation_completed|codex_transfer"):
-                                codex_h2.run(observed=observed, intake=intake)
+                                codex_h2.run(observed=observed)
 
     def test_inherited_allocator_descriptor_preserves_exact_managed_boundary(self):
         for inherited, required in ((3, 3 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS), (4, 4 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS)):

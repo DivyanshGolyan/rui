@@ -27,6 +27,8 @@ pub const Actions = struct {
     details: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     key: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
     stop: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
+    /// `& N` on the bottom edge: opens the list of running background tools.
+    tools: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     back: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
     latest: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
     status_page: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
@@ -93,6 +95,8 @@ pick: Chip,
 close: Chip,
 keys: chrome.FooterKeys = chrome.footerKeys(.closed),
 details: Chip,
+/// `& N`, the running background tools' count, which opens their list.
+tools: Chip,
 repair_details: bool = false,
 notice_priority: @FieldType(View, "notice_priority") = .normal,
 list_visible: bool = false,
@@ -113,6 +117,7 @@ pub fn init(actions: Actions) Self {
         .pick = chip(actions.pick orelse actions.status_page, actions.userdata),
         .close = chip(actions.close orelse actions.status_page, actions.userdata),
         .details = chip(actions.details orelse actions.key, actions.userdata),
+        .tools = chip(actions.tools orelse actions.status_page, actions.userdata),
     };
 }
 
@@ -141,6 +146,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.details.focused = view.focused == .details;
     self.status.key.focused = view.focused == .needs;
     self.status.stop.focused = view.focused == .stop;
+    self.tools.focused = view.focused == .tools;
     self.status.bar = chrome.bar(.{
         .needs = view.needs,
         .progress = view.progress,
@@ -190,6 +196,7 @@ pub fn focusWidget(self: *Self, target: app_input.Target) ?vxfw.Widget {
         .details => self.details.widget(),
         .needs => self.status.key.widget(),
         .stop => self.status.stop.widget(),
+        .tools => self.tools.widget(),
         .list, .settings_row, .input => null,
     };
 }
@@ -316,7 +323,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     var surface = try footer.widget().draw(ctx);
     surface.widget = .{ .userdata = self, .drawFn = drawFooter, .eventHandler = footerEvent };
     if (surface.size.width == 0 or surface.size.height == 0) return surface;
-    const children = try ctx.arena.alloc(vxfw.SubSurface, keys.len + spans.len + 1);
+    const children = try ctx.arena.alloc(vxfw.SubSurface, keys.len + spans.len + 2);
     var count: usize = 0;
     const back_col: u16 = 2; // after the "─ " lead
     if (!self.list_visible and right_col > back_col) {
@@ -345,6 +352,16 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     }
     var col: usize = right_col + 1;
     var first = background.len == 0;
+    self.tools.label = "";
+    if (!first and notice_line == null) {
+        // `& N` leads the right side whether keys or facts follow it, and is a control that opens the list.
+        const width = ctx.stringWidth(background);
+        if (col + width <= surface.size.width) {
+            self.tools.label = background;
+            children[count] = try footerChip(&self.tools, self.facts.style, self.facts.method, ctx, @intCast(col), @intCast(width));
+            count += 1;
+        }
+    }
     if (!first) col += ctx.stringWidth(background);
     for (keys) |key| if (keys_shown and key.label.len != 0) {
         if (!first) col += ctx.stringWidth(" · ");

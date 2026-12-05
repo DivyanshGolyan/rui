@@ -151,4 +151,3 @@ if __name__ == "__main__":
     named_sign_in_connections_run()
     run()
     run(observed=True)
-    run(intake=10)
