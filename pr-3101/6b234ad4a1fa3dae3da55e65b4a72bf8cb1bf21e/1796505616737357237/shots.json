@@ -1,0 +1,28 @@
+[
+  {
+    "name": "deleted-tool-result",
+    "size": "140x40",
+    "files": {
+      "png": "deleted-tool-result@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6b234ad4a1fa3dae3da55e65b4a72bf8cb1bf21e",
+    "note": "A tool result whose content row a database team deleted from the Store keeps its row; Ctrl-O opens it to a content unavailable line where the output would be",
+    "cells_sha256": "fd3b39efc63e03f7827bb3021ec32d8173d6db39d3ebec7ea3fcf36d805935a5"
+  },
+  {
+    "name": "deleted-tool-result",
+    "size": "46x30",
+    "files": {
+      "png": "deleted-tool-result@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6b234ad4a1fa3dae3da55e65b4a72bf8cb1bf21e",
+    "note": "A tool result whose content row a database team deleted from the Store keeps its row; Ctrl-O opens it to a content unavailable line where the output would be",
+    "cells_sha256": "d97ca8dd99b3f54b5289dac895a595b8360f2f7af459733f87d76c5dcd9c4105"
+  }
+]
