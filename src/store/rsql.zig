@@ -582,6 +582,7 @@ fn templateRecord(comptime mysql: Template) []const u8 {
             .argument => |n| std.fmt.comptimePrint("a{d},", .{n}),
             .now => "n,",
             .served => |position| std.fmt.comptimePrint("s{d},", .{position}),
+            .admits => |position| std.fmt.comptimePrint("m{d},", .{position}),
         };
         return parts ++ "\x1f" ++ slots;
     }
@@ -1984,6 +1985,7 @@ const arg_a = "\x01";
 const arg_b = "\x02";
 const arg_set = "\x03";
 const served_slots = "\x04";
+const admits_slots = "\x05";
 const expression_markers = [_]ExpressionMarker{
     .{ .name = "bytes", .arity = 1, .sqlite = "CAST(" ++ arg_a ++ " AS BLOB)", .mysql = "CAST(" ++ arg_a ++ " AS BINARY)" },
     .{ .name = "octets", .arity = 1, .sqlite = "length(CAST(" ++ arg_a ++ " AS BLOB))", .mysql = "OCTET_LENGTH(" ++ arg_a ++ ")" },
@@ -2000,6 +2002,7 @@ const expression_markers = [_]ExpressionMarker{
     .{ .name = "max_where", .arity = 2, .sqlite = "max(" ++ arg_a ++ ") FILTER (WHERE " ++ arg_b ++ ")", .mysql = "max(CASE WHEN " ++ arg_b ++ " THEN " ++ arg_a ++ " END)" },
     .{ .name = "list", .arity = 1, .sqlite = "group_concat(" ++ arg_a ++ ",',')", .mysql = "GROUP_CONCAT(" ++ arg_a ++ " SEPARATOR ',')" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
+    .{ .name = "admits", .arity = 1, .sqlite = "rui_admits(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ admits_slots ++ "))" },
     .{
         .name = "payload",
         .arity = 1,
@@ -2086,6 +2089,8 @@ pub const Slot = union(enum) {
     now,
     /// The served set's entry at this position, or '' past the set.
     served: usize,
+    /// The served set's entry at this position while it is admitted (not paused), or '' otherwise.
+    admits: usize,
 };
 
 pub const Template = struct {
@@ -2347,7 +2352,7 @@ const MysqlRenderer = struct {
         if (arguments.len != kind.arity) return r.refuse(std.fmt.comptimePrint("rsql: @{s} takes {d} arguments", .{ name, kind.arity }));
         var from: usize = 0;
         for (kind.mysql, 0..) |byte, index| {
-            if (byte > served_slots[0]) continue;
+            if (byte > admits_slots[0]) continue;
             r.emit(kind.mysql[from..index]);
             from = index + 1;
             switch (byte) {
@@ -2357,6 +2362,10 @@ const MysqlRenderer = struct {
                 served_slots[0] => for (0..provider_route.max_served) |position| {
                     if (position != 0) r.emit(",");
                     r.slot(.{ .served = position });
+                },
+                admits_slots[0] => for (0..provider_route.max_served) |position| {
+                    if (position != 0) r.emit(",");
+                    r.slot(.{ .admits = position });
                 },
                 else => unreachable,
             }
@@ -2947,6 +2956,24 @@ test "@served is the opening's function on SQLite and a slot per served position
     inline for (0..provider_route.max_served) |index| {
         list = list ++ (if (index == 0) "?" else ",?");
         slots = slots ++ .{Slot{ .served = index }};
+    }
+    try std.testing.expectEqualStrings("SELECT created_seq FROM session WHERE (provider IN (" ++ list ++ ")) AND created_seq>?", comptime S.mysql.prepared());
+    try std.testing.expectEqualDeep(slots ++ &[_]Slot{.{ .argument = 0 }}, S.mysql.slots);
+}
+
+test "@admits is rui_admits on SQLite and a slot per served position on MySQL, apart from @served" {
+    const S = Read(.{
+        .sql = "SELECT created_seq FROM session WHERE @admits(provider) AND created_seq>?1",
+        .Args = struct { after: u64 },
+        .Row = struct { created_seq: u64 },
+        .cardinality = .optional,
+    });
+    try std.testing.expectEqualStrings("SELECT created_seq FROM session WHERE rui_admits(provider) AND created_seq>?1", S.sql);
+    comptime var list: []const u8 = "";
+    comptime var slots: []const Slot = &.{};
+    inline for (0..provider_route.max_served) |index| {
+        list = list ++ (if (index == 0) "?" else ",?");
+        slots = slots ++ .{Slot{ .admits = index }};
     }
     try std.testing.expectEqualStrings("SELECT created_seq FROM session WHERE (provider IN (" ++ list ++ ")) AND created_seq>?", comptime S.mysql.prepared());
     try std.testing.expectEqualDeep(slots ++ &[_]Slot{.{ .argument = 0 }}, S.mysql.slots);

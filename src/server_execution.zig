@@ -1139,6 +1139,16 @@ const NativeTurn = struct {
         return self.run.shared.lifecycle.takeControlsChanged();
     }
 
+    /// Ends every rate-limit pause whose deadline has passed and returns the served set's pacing count,
+    /// so a pause that starts, lifts or ends changes the loop's idle keys like a commit does.
+    pub fn releasePauses(self: *const NativeTurn) u64 {
+        const pauses = self.run.shared.store.connectionPauses();
+        if (pauses.nextEnd() != null) {
+            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| pauses.release(now_ms) else |_| {}
+        }
+        return pauses.pacing;
+    }
+
     pub fn commitGeneration(self: *const NativeTurn) u64 {
         return self.run.shared.store.commitGeneration();
     }
@@ -1332,7 +1342,12 @@ const NativeTurn = struct {
     }
 
     pub fn scheduledRetry(self: *const NativeTurn) execution_turn.ScheduledRetry {
-        return self.scheduled_retry;
+        const pause_end: u64 = @intCast(@max(0, self.run.shared.store.connectionPauses().nextEnd() orelse return self.scheduled_retry));
+        return switch (self.scheduled_retry) {
+            .unknown => .unknown,
+            .none => .{ .at_unix_ms = pause_end },
+            .at_unix_ms => |due| .{ .at_unix_ms = @min(due, pause_end) },
+        };
     }
 
     pub fn unixMilliseconds(self: *const NativeTurn) ?u64 {
@@ -3045,6 +3060,7 @@ fn completeTransfer(
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
             noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
+            if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
             switch (completed.next) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
@@ -3061,6 +3077,7 @@ fn completeTransfer(
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
             noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
+            if (routed) |key| pauseRateLimited(run, key, failure);
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
@@ -3115,6 +3132,19 @@ fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_rep
 test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("openai: connection refused", unansweredReport("openai", "connection refused").message.text.slice());
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
+}
+
+/// A 429 pauses its connection for every Session on it until the provider's Retry-After, or the
+/// first configured wait when it names none; the connection's next answered success lifts it.
+fn pauseRateLimited(run: *Run, key: provider.TurnStateKey, failure: execution.TransferFailure) void {
+    switch (failure.code) {
+        .temporary_http => |status| if (status != 429) return,
+        else => return,
+    }
+    const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
+    const wait_ms = @max(failure.retry_after_ms orelse 0, run.settings.limits.retry_waits_ms[0]);
+    const until_ms = @max(now_ms +| @as(i64, @intCast(@min(wait_ms, std.math.maxInt(i64)))), failure.retry_after_deadline_ms orelse 0);
+    run.shared.store.connectionPauses().pause(key.provider.slice(), until_ms);
 }
 
 fn failureClass(

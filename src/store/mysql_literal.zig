@@ -2,6 +2,7 @@ const std = @import("std");
 const Bounded = @import("../bounded.zig").Bounded;
 const isBounded = @import("../bounded.zig").isBounded;
 const provider_route = @import("../provider_route.zig");
+const connection_pause = @import("../connection_pause.zig");
 const connection = @import("../connection.zig");
 const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
@@ -15,6 +16,7 @@ const null_text = "NULL";
 pub const Bound = struct {
     now: i64,
     served: *const provider_route.Served,
+    pauses: *const connection_pause.Pauses = &connection_pause.none,
 };
 
 pub const Error = error{IntegerOutOfRange};
@@ -76,11 +78,20 @@ fn servedName(index: usize, bound: Bound) []const u8 {
     return if (index < entries.len) entries[index].name.slice() else "";
 }
 
+/// The text admits slot `index` binds: that served entry's name while it is admitted (not paused), or '' otherwise.
+fn admitsName(index: usize, bound: Bound) []const u8 {
+    const entries = bound.served.items();
+    if (index >= entries.len) return "";
+    const name = entries[index].name.slice();
+    return if (connection_pause.Gate.of(bound.served, bound.pauses).admits(name)) name else "";
+}
+
 fn slotLength(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound) Error!usize {
     return switch (slot) {
         .argument => |index| valueLength(ArgType(Args, index), argument(Args, index, args)),
         .now => std.fmt.count("{d}", .{bound.now}),
         .served => |index| textLength(servedName(index, bound).len),
+        .admits => |index| textLength(admitsName(index, bound).len),
     };
 }
 
@@ -89,6 +100,7 @@ fn writeSlot(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, b
         .argument => |index| try writeValue(ArgType(Args, index), argument(Args, index, args), w),
         .now => try w.print("{d}", .{bound.now}),
         .served => |index| try writeText(servedName(index, bound), w),
+        .admits => |index| try writeText(admitsName(index, bound), w),
     }
 }
 
@@ -230,6 +242,31 @@ test "@served binds each served name in slot order, and '' past the served set" 
         Args,
         .{ .provider = "x" },
         .{ .now = 1_700_000_000, .served = &set },
+        "SELECT 1700000000,(_utf8mb4 X'78' COLLATE utf8mb4_0900_bin IN (" ++ slots ++ "))",
+    );
+}
+
+test "@admits binds only the served names that are not paused, and '' for the rest" {
+    const Args = struct { provider: []const u8 };
+    var set: provider_route.Served = .{};
+    try set.put(provider_route.builtIn(.codex, .endpoint));
+    try set.put(provider_route.builtIn(.chatgpt, .chatgpt_plan));
+    var pauses: connection_pause.Pauses = .{};
+    pauses.pause("codex", 1_700_000_100);
+    const names = [_][]const u8{ "", "chatgpt" };
+    const slots = comptime blk: {
+        var list: []const u8 = "";
+        for (0..provider_route.max_served) |index| {
+            const text = if (index < names.len) names[index] else "";
+            list = list ++ (if (index == 0) "" else ",") ++ servedLiteral(text);
+        }
+        break :blk list;
+    };
+    try expectRendered(
+        "SELECT @now,@admits(?1)",
+        Args,
+        .{ .provider = "x" },
+        .{ .now = 1_700_000_000, .served = &set, .pauses = &pauses },
         "SELECT 1700000000,(_utf8mb4 X'78' COLLATE utf8mb4_0900_bin IN (" ++ slots ++ "))",
     );
 }

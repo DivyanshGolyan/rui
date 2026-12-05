@@ -256,6 +256,9 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn consumeControlHint(_: *@This()) bool {
                     return false;
                 }
+                pub fn releasePauses(_: *@This()) u64 {
+                    return 0;
+                }
                 pub fn commitGeneration(self: *@This()) u64 {
                     return self.storage.commitGeneration();
                 }
