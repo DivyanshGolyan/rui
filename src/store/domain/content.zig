@@ -34,7 +34,14 @@ pub const Field = union(enum) {
     present: Present,
     unavailable,
 
-    pub const Present = struct { content_id: u64, metadata: content_metadata.Row };
+    pub const Present = struct {
+        content_id: u64,
+        metadata: content_metadata.Row,
+
+        pub fn value(found: Present) error{CorruptStore}!Value {
+            return Value.of(found.content_id, found.metadata.form, found.metadata.byte_length, found.metadata.digest);
+        }
+    };
 
     /// A LEFT JOIN, so the row stays when its content is gone.
     pub fn join(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
