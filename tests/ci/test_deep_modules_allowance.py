@@ -160,6 +160,19 @@ class CheckTest(unittest.TestCase):
         self.commit("field-leak T.x\nfield-leak T.y\nhand-set-flag T.a\n")
         self.assertEqual(len(allowance.check(self.root)[2]), 1)
 
+    def test_check_holds_the_shells_of_the_merge_base(self):
+        roles = self.root / allowance.ROLES
+        roles.parent.mkdir(parents=True, exist_ok=True)
+        (self.root / "src/A.zig").write_text("")
+        roles.write_text('const shells = .{ "A.zig" };\n')
+        run_git(self.root, "add", "src")
+        self.commit(TANGLE_BASE)
+        self.base()
+        roles.write_text("const shells = .{};\n")
+        failures = allowance.check(self.root)[2]
+        self.assertEqual(len(failures), 1)
+        self.assertIn("A.zig", failures[0])
+
     def test_check_bootstraps_when_the_file_is_absent_at_the_merge_base(self):
         self.commit(None)
         self.base()
@@ -167,6 +180,28 @@ class CheckTest(unittest.TestCase):
         base, trusted, failures = allowance.check(self.root)
         self.assertIsNone(trusted)
         self.assertEqual(failures, [])
+
+
+class ShellsTest(unittest.TestCase):
+    def test_shells_reads_the_list(self):
+        source = 'const shells = .{ "A.zig", "b/c.zig" };\nconst per_client = .{ "D.zig" };\n'
+        self.assertEqual(allowance.shells(source), {"A.zig", "b/c.zig"})
+        self.assertEqual(allowance.shells("const shells = .{};\n"), set())
+        self.assertIsNone(allowance.shells("const shell_files = .{};\n"))
+
+    def test_a_shell_may_join_or_leave_with_its_file(self):
+        exists = {"A.zig"}.__contains__
+        self.assertEqual(allowance.dropped_shells({"A.zig"}, 'const shells = .{ "A.zig", "B.zig" };', exists), [])
+        self.assertEqual(allowance.dropped_shells({"A.zig", "Gone.zig"}, 'const shells = .{ "A.zig" };', exists), [])
+
+    def test_a_shell_whose_file_remains_may_not_leave(self):
+        failures = allowance.dropped_shells({"A.zig"}, "const shells = .{};", {"A.zig"}.__contains__)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("`A.zig` left the `shells` list", failures[0])
+
+    def test_a_missing_list_fails_and_no_trusted_list_passes(self):
+        self.assertEqual(len(allowance.dropped_shells(set(), "const shell_files = .{};", bool)), 1)
+        self.assertEqual(allowance.dropped_shells(None, "", bool), [])
 
 
 if __name__ == "__main__":
