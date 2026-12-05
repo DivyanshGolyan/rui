@@ -1607,11 +1607,11 @@ pub const Store = struct {
         through.* = self.changes.newest;
         const since = self.identities().idle_checked orelse return .all;
         if (!self.changes.covers(since) or self.touched.everything) return .all;
-        var sessions: model_admission_domain.IdleScope.Sessions = .{};
+        var sessions: model_admission_domain.IdleScope.Collector = .{ .room = &self.identities().idle_sessions };
         var newer = self.changes.newer(since);
         while (newer.next()) |visit| if (!sessions.add(&visit.session)) return .all;
         for (self.touched.entries[0..self.touched.count]) |*touched| if (!sessions.add(&touched.session)) return .all;
-        return .{ .sessions = sessions };
+        return sessions.scope();
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2617,6 +2617,8 @@ const HostValues = struct {
     survey: Survey = .{},
     /// The newest recorded generation through which every open Turn's continuation marker read clean; null before the first full check.
     idle_checked: ?u64 = null,
+    /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.
+    idle_sessions: [256]change_ring.Id = undefined,
 };
 
 const Survey = packed struct(u16) {

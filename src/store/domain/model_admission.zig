@@ -439,28 +439,32 @@ const disagreeing_continuation_in = rsql.Read(.{
     .sql = disagreeingContinuationSql("active.session_ref=?1 AND "),
     .Args = struct { session: []const u8 },
     .Row = Disagrees,
-    .cardinality = .optional,
+    .cardinality = .each,
 });
 
 /// The open Turns an idle check reads: every one, or only those of the Sessions a commit touched since the last clean check.
 /// A marker can only start to disagree in a commit that changes its Session's rows, and every such commit touches the Session.
 pub const IdleScope = union(enum) {
     all,
-    sessions: Sessions,
+    /// Borrowed from the Store: stays put until the survey's reads have run.
+    sessions: []const change_ring.Id,
 
-    pub const Sessions = struct {
-        ids: [max]change_ring.Id = undefined,
-        len: u8 = 0,
+    /// Gathers distinct Sessions into room the caller owns.
+    pub const Collector = struct {
+        room: []change_ring.Id,
+        len: usize = 0,
 
-        pub const max = 8;
-
-        /// Adds `id` unless it is already there; false when the set is full.
-        pub fn add(self: *Sessions, id: *const change_ring.Id) bool {
-            for (self.ids[0..self.len]) |*kept| if (std.mem.eql(u8, kept, id)) return true;
-            if (self.len == max) return false;
-            self.ids[self.len] = id.*;
+        /// Adds `id` unless it is already there; false when the room is full.
+        pub fn add(self: *Collector, id: *const change_ring.Id) bool {
+            for (self.room[0..self.len]) |*kept| if (std.mem.eql(u8, kept, id)) return true;
+            if (self.len == self.room.len) return false;
+            self.room[self.len] = id.*;
             self.len += 1;
             return true;
+        }
+
+        pub fn scope(self: *const Collector) IdleScope {
+            return .{ .sessions = self.room[0..self.len] };
         }
     };
 };
@@ -1012,17 +1016,22 @@ fn queueSelectedContext(reader: anytype, kind: ModelAdmissionKind, row: *Selecte
 
 const IdleChecks = struct {
     scope: IdleScope = .all,
-    disagreeing: [IdleScope.Sessions.max]?Disagrees = @splat(null),
+    whole: ?Disagrees = null,
+    scoped: reads_domain.First(Disagrees) = .{},
     blocked: reads_domain.First(blocked_operation.Row) = .{},
+    /// A scoped check also validates the scope's blocked tool calls, so a clean one can advance the checkpoint.
+    outcomes: reads_domain.ToolOutcomeCheck = .{},
     calls_validated: bool = false,
 
-    /// `checks` must stay put until the reads run: they bind its copy of the scope's Sessions.
+    /// `checks` must stay put until the reads run.
     fn queue(checks: *IdleChecks, reader: anytype, scope: IdleScope) void {
         checks.scope = scope;
-        switch (checks.scope) {
-            .all => reader.read(disagreeing_continuation, .{}, &checks.disagreeing[0]),
-            .sessions => |*sessions| for (sessions.ids[0..sessions.len], checks.disagreeing[0..sessions.len]) |*id, *found|
-                reader.read(disagreeing_continuation_in, .{ .session = id }, found),
+        switch (scope) {
+            .all => reader.read(disagreeing_continuation, .{}, &checks.whole),
+            .sessions => |sessions| for (sessions) |*id| {
+                reader.readEach(disagreeing_continuation_in, .{ .session = id }, 1, &checks.scoped);
+                reader.readEach(blocked_tool_calls_in, .{ .session = id }, std.math.maxInt(u64), &checks.outcomes);
+            },
         }
         reader.readEach(blocked_operation, .{}, 1, &checks.blocked);
     }
@@ -1034,8 +1043,15 @@ const IdleChecks = struct {
     }
 
     fn markersAgree(checks: *const IdleChecks) bool {
-        for (checks.disagreeing) |found| if (found != null) return false;
-        return true;
+        return checks.whole == null and checks.scoped.row == null;
+    }
+
+    /// Runs after the queued reads: a scoped check's tool calls are validated by then.
+    fn finish(checks: *IdleChecks) error{CorruptStore}!void {
+        if (checks.scope == .sessions) {
+            try checks.outcomes.finish();
+            checks.calls_validated = true;
+        }
     }
 
     fn settled(checks: *const IdleChecks) error{CorruptStore}!bool {
@@ -1428,12 +1444,13 @@ pub const DispatchSurvey = struct {
         reader.read(retrying_attempt, .{}, &survey.retry);
     }
 
-    fn unsettled(survey: *const DispatchSurvey) error{CorruptStore}!bool {
+    fn unsettled(survey: *DispatchSurvey) error{CorruptStore}!bool {
+        try survey.idle.finish();
         if (survey.message != null and survey.continuation != null) return false;
         return !try survey.idle.settled();
     }
 
-    pub fn work(survey: *const DispatchSurvey) error{CorruptStore}!?DispatchWork {
+    pub fn work(survey: *DispatchSurvey) error{CorruptStore}!?DispatchWork {
         if (try survey.unsettled()) return null;
         return survey.found();
     }
@@ -1458,7 +1475,7 @@ pub fn dispatchWork(reader: anytype, paused: bool, capacity: action_domain.Capac
     var survey: DispatchSurvey = .{};
     survey.queue(reader, paused, capacity, scope);
     try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
-    if (try survey.unsettled()) {
+    if (try survey.unsettled() and !survey.idle.calls_validated) {
         try validateBlockedToolCalls(reader, &survey.idle.scope);
         survey.idle.calls_validated = true;
     }
@@ -1628,7 +1645,7 @@ fn validateBlockedToolCalls(reader: anytype, scope: *const IdleScope) !void {
 fn queueBlockedToolCalls(reader: anytype, scope: *const IdleScope, check: *reads_domain.ToolOutcomeCheck) void {
     switch (scope.*) {
         .all => reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), check),
-        .sessions => |*sessions| for (sessions.ids[0..sessions.len]) |*id|
+        .sessions => |sessions| for (sessions) |*id|
             reader.readEach(blocked_tool_calls_in, .{ .session = id }, std.math.maxInt(u64), check),
     }
 }
@@ -1643,7 +1660,7 @@ test "an idle check is clean only when markers agree and any blocked tool calls 
         .{ .disagrees = true, .blocked = true, .validated = true, .clean = false },
     }) |case| {
         var checks: IdleChecks = .{ .calls_validated = case.validated };
-        if (case.disagrees) checks.disagreeing[0] = std.mem.zeroes(Disagrees);
+        if (case.disagrees) checks.whole = std.mem.zeroes(Disagrees);
         if (case.blocked) checks.blocked.row = .{ .operation_id = .of(1) };
         try std.testing.expectEqual(case.clean, checks.clean());
     }
