@@ -665,7 +665,7 @@ fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Com
 }
 
 fn configureJob(self: *const Self) bool {
-    return self.job.request.info_edit != null or self.job.request.info_slash;
+    return self.job.request.info != null or self.job.request.info_slash;
 }
 
 fn configuresLine(text: []const u8) bool {
@@ -3797,7 +3797,7 @@ fn settleReader(self: *Self) !void {
         .page => try self.showInspection(),
     };
     if (reader_policy.commandSettled(end == .complete, phase)) self.inspection.command_running = false;
-    if (end == .complete and phase == .inspection and inspection == .command and self.job.request.info_edit == null) switch (slash_commands.parse(self.job.request.command_text[0..self.job.request.command_text_length])) {
+    if (end == .complete and phase == .inspection and inspection == .command and self.job.request.info == null) switch (slash_commands.parse(self.job.request.command_text[0..self.job.request.command_text_length])) {
         .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
         else => {},
     };

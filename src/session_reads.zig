@@ -239,7 +239,8 @@ pub const Request = struct {
     colour: bool = false,
     unicode_script: bool = true,
     width_method: Viewport.Method = .wcwidth,
-    info_edit: ?ChatInfo.Edit = null,
+    /// A chat-info edit to save; label and model text live in `command_text`, so a copied Request still reads its own text.
+    info: ?Info = null,
     info_slash: bool = false,
     configure_keys: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Original = undefined,
     configure_count: usize = 0,
@@ -268,8 +269,27 @@ pub const Request = struct {
     hint_first: ?Line.First = null,
     provider: ?@import("connection.zig").Name = null,
 
+    const Info = union(enum) {
+        value: ChatInfo.Edit,
+        text: struct { kind: enum { model, label }, length: usize },
+    };
+
     pub fn setInfoEdit(self: *Request, edit: ChatInfo.Edit) !void {
-        self.info_edit = try edit.copiedInto(&self.command_text);
+        self.info = switch (try edit.copiedInto(&self.command_text)) {
+            .model => |text| .{ .text = .{ .kind = .model, .length = text.len } },
+            .label => |text| .{ .text = .{ .kind = .label, .length = text.len } },
+            else => |value| .{ .value = value },
+        };
+    }
+
+    pub fn infoEdit(self: *const Request) ?ChatInfo.Edit {
+        return switch (self.info orelse return null) {
+            .value => |value| value,
+            .text => |text| switch (text.kind) {
+                .model => .{ .model = self.command_text[0..text.length] },
+                .label => .{ .label = self.command_text[0..text.length] },
+            },
+        };
     }
 };
 
@@ -393,7 +413,7 @@ pub fn runCommand(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     var read = task.readContext();
     read.cancellation = job.env.interrupted;
-    const run: CommandRun = .{ .command = job.env.command, .init = job.env.init, .requests = read, .store = job.env.store, .session = job.env.session, .line = job.request.command_text[0..job.request.command_text_length], .configure = job.env.configure, .edit = job.request.info_edit, .slash = job.request.info_slash, .completion = &job.result.configure };
+    const run: CommandRun = .{ .command = job.env.command, .init = job.env.init, .requests = read, .store = job.env.store, .session = job.env.session, .line = job.request.command_text[0..job.request.command_text_length], .configure = job.env.configure, .edit = job.request.infoEdit(), .slash = job.request.info_slash, .completion = &job.result.configure };
     const ended = run.into(job.env.files.inspection);
     job.result.rendering = ended.rendering;
     job.result.command_stderr_restored = ended.stderr_restored;
@@ -2801,13 +2821,16 @@ test "chat info worker owns typed model and label bytes until completion" {
     var label = "lane four".*;
     try job.request.setInfoEdit(.{ .label = &label });
     @memset(&label, 'x');
-    try std.testing.expectEqualStrings("lane four", job.request.info_edit.?.label);
+    try std.testing.expectEqualStrings("lane four", job.request.infoEdit().?.label);
+    const copied = job.request;
+    @memset(&job.request.command_text, 'y');
+    try std.testing.expectEqualStrings("lane four", copied.infoEdit().?.label);
     var model = "future-chat".*;
     try job.request.setInfoEdit(.{ .model = &model });
     @memset(&model, 'x');
-    try std.testing.expectEqualStrings("future-chat", job.request.info_edit.?.model);
+    try std.testing.expectEqualStrings("future-chat", job.request.infoEdit().?.model);
     try job.request.setInfoEdit(.{ .permission = .ask });
-    try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, job.request.info_edit.?);
+    try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, job.request.infoEdit().?);
 }
 
 test "SUI-16 session_reads recall passes over a Message the draft refuses in one step, whatever refuses it" {
@@ -2948,8 +2971,8 @@ test "chat info worker owns semantic tool edits across source reuse" {
     @memset(edit.tools.loaded.names.bytes[0..edit.tools.loaded.names.len], 'y');
     edit.tools.allowed.names.len = 0;
     edit.tools.loaded.names.len = 0;
-    try std.testing.expectEqualStrings("bash none", job.request.info_edit.?.tools.allowed.names.slice());
-    try std.testing.expectEqualStrings("none", job.request.info_edit.?.tools.loaded.names.slice());
+    try std.testing.expectEqualStrings("bash none", job.request.infoEdit().?.tools.allowed.names.slice());
+    try std.testing.expectEqualStrings("none", job.request.infoEdit().?.tools.loaded.names.slice());
 }
 
 test "session_reads native queued personal bands preserve peer presentation and hide background Actions" {
