@@ -52,7 +52,7 @@ function narrowed(entry: FeedEntry): void {
 			// @ts-expect-error The wire session field is exposed as sessionId.
 			void entry.session;
 			const ending: "done" | "context_full" | "provider_refused" | "out_of_quota" | "provider_unavailable" | "stopped" | "interrupted" | "failed" = entry.ending;
-			const content: Schemas["ContentValue"] | null = entry.content;
+			const content: Schemas["AvailableContent"] | null = entry.content;
 			void [sessionId, ending, content];
 			break;
 		}
@@ -314,24 +314,32 @@ test("feed observations belong to the handle that read them", async () => {
 	assert.deepEqual(paths, ["/v1/activity-page"]);
 });
 
-test("a Message whose content a database team deleted keeps its row and reads no content", async () => {
-	const paths: string[] = [];
-	const items = [{ position: "1", ordinal: "0", at: "1", value: { user: { content: { type: "unavailable" } } } }];
-	const link: Link = { async exchange(path) {
-		paths.push(path);
-		return Buffer.from(JSON.stringify({ work: { actions: { stop: false, interrupt: null, decide: null } }, delta: "full", since: null, items, more: false, end: "1" }));
-	} };
-	const session = new Session(link, "s");
-	const entries: FeedEntry[] = [];
-	for await (const entry of session.listActivity()) entries.push(entry);
-	assert.equal(entries.length, 1);
-	assert.ok(entries[0]?.kind === "user");
-	assert.deepEqual(entries[0].content, { type: "unavailable" });
-	assert.equal("text" in entries[0], false);
-	assert.equal("parts" in entries[0], false);
-	assert.equal("contentBytes" in entries[0], false);
-	await assert.rejects(session.readPart(entries[0], 0), TypeError);
-	assert.deepEqual(paths, ["/v1/activity-page"]);
+test("a Message or Turn answer whose content a database team deleted keeps its row and reads no content", async () => {
+	const unavailable = { type: "unavailable" } as const;
+	const values = [
+		{ user: { content: unavailable } },
+		{ turn_ended: { session: "s", turn: "1", operation: "1", ending: "done", code: "completed", content: unavailable, report: null } },
+	];
+	for (const value of values) {
+		const paths: string[] = [];
+		const items = [{ position: "1", ordinal: "0", at: "1", value }];
+		const link: Link = { async exchange(path) {
+			paths.push(path);
+			return Buffer.from(JSON.stringify({ work: { actions: { stop: false, interrupt: null, decide: null } }, delta: "full", since: null, items, more: false, end: "1" }));
+		} };
+		const session = new Session(link, "s");
+		const entries: FeedEntry[] = [];
+		for await (const entry of session.listActivity()) entries.push(entry);
+		assert.equal(entries.length, 1);
+		const entry = entries[0];
+		assert.ok(entry?.kind === "user" || entry?.kind === "turn_ended");
+		assert.deepEqual(entry.content, unavailable);
+		assert.equal("text" in entry, false);
+		assert.equal("parts" in entry, false);
+		assert.equal("contentBytes" in entry, false);
+		await assert.rejects(session.readPart(entry, 0), TypeError);
+		assert.deepEqual(paths, ["/v1/activity-page"]);
+	}
 });
 
 test("TS-7 feed parts entries", async () => {

@@ -1,6 +1,7 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
+const content_value = @import("../../content_value.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const content_domain = @import("../domain/content.zig");
@@ -158,6 +159,57 @@ test "the newest queued Message whose content a database team deleted reads as u
                 try std.testing.expectEqualDeep(was, now);
             }
             try std.testing.expectEqual(@as(usize, 1), unavailable);
+        }
+    }.run);
+}
+
+test "a Turn answer a database team deleted reads as unavailable on its turn_ended row, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { deleted, private };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]Damage{ .deleted, .private }) |damage| damaged(case, damage) catch |err| {
+                std.debug.print("{s} answer on the activity page\n", .{@tagName(damage)});
+                return err;
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, damage: Damage) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "damaged-outcome");
+            try submitTestMessage(&storage, &tmp, "damaged-outcome-message", "damaged-outcome-message", session.slice(), "question");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}"};
+            try settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.turn_ended) };
+            try request.session.set(session.slice());
+            const before = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 1), before.count);
+            const answer: content_value.Reference = .{ .length = 6, .digest = protocol.contentDigest("answer") };
+            try std.testing.expectEqualDeep(@as(?content_value.Available, .{ .value = .{ .text = answer } }), before.items[0].value.turn_ended.content);
+            const content_id = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{});
+            switch (damage) {
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
+                    try std.testing.expect(storage.isFenced());
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    const after = try store_core.activityPageForTesting(&storage, request);
+                    try std.testing.expect(!storage.isFenced());
+                    var expected = before.items[0];
+                    expected.value.turn_ended.content = .unavailable;
+                    try std.testing.expectEqualDeep(expected, after.items[0]);
+                    try std.testing.expect(after.items[0].body() == .unavailable);
+                    try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = request.session, .position = after.items[0].position }));
+                    try std.testing.expect(!storage.isFenced());
+                },
+            }
         }
     }.run);
 }

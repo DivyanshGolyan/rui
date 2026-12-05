@@ -42,6 +42,13 @@ pub const Item = struct {
         hosted: HostedBody,
         /// A failed Turn's words are saved inline as its report, not as content.
         report: *const failure_report.Report,
+
+        fn available(content: content_value.Available) Body {
+            return switch (content) {
+                .value => |value| .{ .value = value },
+                .unavailable => .unavailable,
+            };
+        }
     };
 
     pub const HostedBody = struct {
@@ -55,17 +62,14 @@ pub const Item = struct {
 
     pub fn body(self: *const Item) Body {
         return switch (self.value) {
-            .admission, .user, .received => |message| switch (message.content) {
-                .value => |value| .{ .value = value },
-                .unavailable => .unavailable,
-            },
+            .admission, .user, .received => |message| .available(message.content),
             .assistant => |assistant| .{ .value = .{ .text = assistant.content } },
             .instruction => |instruction| .{ .value = .{ .text = instruction.content } },
             .skill => |skill| .{ .value = .{ .text = skill.content } },
             .agents_md => |agents_md| .{ .value = .{ .text = agents_md.content } },
             .call => |call| .{ .call = .{ .name = call.fields[@backingInt(tool_proposal.Field.name)], .arguments = call.fields[@backingInt(tool_proposal.Field.arguments)] } },
             .tool_result => |result| .{ .value = result.content },
-            .turn_ended => |*ended| if (ended.content) |reference| .{ .value = .{ .text = reference } } else if (!ended.report.isEmpty()) .{ .report = &ended.report } else .none,
+            .turn_ended => |*ended| if (ended.content) |content| .available(content) else if (!ended.report.isEmpty()) .{ .report = &ended.report } else .none,
             .hosted_call => |hosted| blk: {
                 const text = hosted.action.body();
                 break :blk if (text.len == 0) .none else .{ .hosted = text };
@@ -145,7 +149,8 @@ pub const Item = struct {
         }
     };
     pub const Assistant = struct { content: content_value.Reference, final: bool = false };
-    pub const TurnEnded = struct { session: Bounded(session_id.bytes), turn: u64, operation: u64, ending: turn_ending.TurnEnding, code: Bounded(outcome_code.max_bytes), content: ?content_value.Reference, report: failure_report.Report = .empty };
+    /// `content` is a completed Turn's answer text, or `unavailable` once a database team deleted it (#2371).
+    pub const TurnEnded = struct { session: Bounded(session_id.bytes), turn: u64, operation: u64, ending: turn_ending.TurnEnding, code: Bounded(outcome_code.max_bytes), content: ?content_value.Available, report: failure_report.Report = .empty };
     pub const Stop = struct { key: Bounded(idempotency_key.max_bytes), turn: ?u64, cutoff: u64, completion: mutation_answer.SessionStopCompletion };
     pub const ApprovalRequested = struct {
         session: Bounded(session_id.bytes),

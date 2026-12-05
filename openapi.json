@@ -2615,7 +2615,7 @@
                       "content": {
                         "anyOf": [
                           {
-                            "$ref": "#/components/schemas/ContentText"
+                            "$ref": "#/components/schemas/AvailableContent"
                           },
                           {
                             "type": "null"

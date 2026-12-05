@@ -1600,7 +1600,7 @@ pub const ItemRead = struct {
         content: struct { read: PublicContentRead, presentation: PresentationRead = undefined, answer: answer_entry.Result = null },
         call: struct { proposal: ProposalRead, resolved: call_details.Row = undefined, found: store_access.Found = undefined },
         hosted: HostedRead,
-        outcome: struct { read: OutcomeRead, metadata: content_metadata.Row = undefined },
+        outcome: struct { read: OutcomeRead, metadata: content_domain.content_field.Result = null },
         stop: StopRead,
         approval: struct { row: approval_request.Result = null, metadata: activity_read.ProposalMetadata = undefined, proposal: ProposalRead = undefined, details: call_details.Row = undefined, found: store_access.Found = undefined },
         change: struct { row: session_change.Row = undefined, found: store_access.Found = undefined },
@@ -1659,7 +1659,7 @@ pub const ItemRead = struct {
             10 => read.state.hosted.queue(a, session),
             6 => {
                 const outcome = &read.state.outcome;
-                if (read.round == 1) outcome.read.queue(a, session) else a.read(content_metadata, .{ .content_id = outcome.read.content_id.? }, &outcome.metadata);
+                if (read.round == 1) outcome.read.queue(a, session) else a.read(content_domain.content_field, .{ .content_id = outcome.read.content_id.? }, &outcome.metadata);
             },
             7 => read.state.stop.queue(a, session),
             12 => {
@@ -1776,9 +1776,12 @@ pub const ItemRead = struct {
                     item.at = outcome.read.at;
                     if (outcome.read.content_id != null) return;
                 } else {
-                    const content = try content_parts.publicValue(&outcome.metadata, null);
-                    item.value.turn_ended.content = content.text;
-                    read.exposes(outcome.read.content_id.?, content);
+                    const content = try content_parts.publicAvailable(.ofMetadata(outcome.read.content_id.?, outcome.metadata), null);
+                    item.value.turn_ended.content = content;
+                    switch (content) {
+                        .value => |value| read.exposes(outcome.read.content_id.?, value),
+                        .unavailable => {},
+                    }
                 }
             },
             7 => {

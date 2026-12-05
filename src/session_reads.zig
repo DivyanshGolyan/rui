@@ -1346,7 +1346,7 @@ const FakeHost = struct {
             }
             var code: Bounded(protocol.max_code_bytes) = .{};
             code.set("completed") catch unreachable;
-            return .{ .position = position, .at = 1, .value = .{ .turn_ended = .{ .session = .{ .bytes = "k7m2qx".*, .len = 6 }, .turn = position, .operation = position, .ending = .done, .code = code, .content = content() } } };
+            return .{ .position = position, .at = 1, .value = .{ .turn_ended = .{ .session = .{ .bytes = "k7m2qx".*, .len = 6 }, .turn = position, .operation = position, .ending = .done, .code = code, .content = .{ .value = .{ .text = content() } } } } };
         }
         const tail = self.tail[position - self.history - 1];
         var value = tail.value;
@@ -2099,7 +2099,7 @@ test "activity golden stop with interrupted ending draws one line across pages" 
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("cancelled");
     const stop: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = .{ .stop = .{ .key = .{}, .turn = 2, .cutoff = 0, .completion = .completed } } };
-    const ended: protocol.ActivityItem = .{ .position = 2, .at = 2, .value = .{ .turn_ended = .{ .session = session, .turn = 2, .operation = 3, .ending = .stopped, .code = code, .content = .{ .length = 99, .digest = @splat(0) } } } };
+    const ended: protocol.ActivityItem = .{ .position = 2, .at = 2, .value = .{ .turn_ended = .{ .session = session, .turn = 2, .operation = 3, .ending = .stopped, .code = code, .content = .{ .value = .{ .text = .{ .length = 99, .digest = @splat(0) } } } } } };
     const page = try std.testing.allocator.create(protocol_reply.ActivityPage);
     defer std.testing.allocator.destroy(page);
     for ([_]bool{ false, true }) |colour| {

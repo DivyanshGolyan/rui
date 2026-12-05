@@ -60,7 +60,7 @@ pub const ActivityPage = struct {
         const Fact = protocol.ActivityItem;
         const Message = struct { admission: JsonString(20), key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), state: JsonEnum(@FieldType(Fact.Message, "state")), admitted_at: JsonString(20), origin: JsonOrigin, content: JsonAvailableContent };
         const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]Ref, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
-        const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?Ref, report: ?JsonFailureReport };
+        const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent, report: ?JsonFailureReport };
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
         const Compacted = struct { operation: JsonString(20), dropped: JsonString(20) };
@@ -183,9 +183,10 @@ pub const ActivityPage = struct {
                     const done = ending.sign() == .finished;
                     const cancelled = ending.sign() == .stopped;
                     if (ended.code.slice().len == 0 or done != ended.code.eql("completed") or cancelled != ended.code.eql("cancelled") or
-                        (done != (ended.content != null)) or ((done or cancelled) and ended.report != null)) return error.InvalidActivityPage;
+                        (done != (ended.content != null)) or ((done or cancelled) and ended.report != null) or
+                        (if (ended.content) |content| !content.isText() else false)) return error.InvalidActivityPage;
                     const report = try reportOf(ended.report);
-                    fact.value = .{ .turn_ended = .{ .session = ended.session.value, .turn = try id(ended.turn, false), .operation = try id(ended.operation, false), .ending = ending, .code = ended.code.value, .content = if (ended.content) |reference| try textOf(reference) else null, .report = report } };
+                    fact.value = .{ .turn_ended = .{ .session = ended.session.value, .turn = try id(ended.turn, false), .operation = try id(ended.operation, false), .ending = ending, .code = ended.code.value, .content = if (ended.content) |content| content.value else null, .report = report } };
                 },
                 .stop => |stop| {
                     fact.value = .{ .stop = .{ .key = stop.key.value, .turn = if (stop.turn) |turn| try id(turn, false) else null, .cutoff = try id(stop.cutoff, true), .completion = stop.completion.value } };
@@ -2762,10 +2763,14 @@ test "an activity page's aggregates are read exactly when every kind is asked fo
 }
 
 test "a turn_ended row's ending agrees with its saved code, content and report, and a final answer crosses" {
-    const content: content_value.Reference = .{ .length = 1, .digest = @splat(1) };
-    const Case = struct { ending: protocol.TurnEnding, code: []const u8, content: ?content_value.Reference, valid: bool, report: ?failure_report.Report = null };
+    const reference: content_value.Reference = .{ .length = 1, .digest = @splat(1) };
+    const content: content_value.Available = .{ .value = .{ .text = reference } };
+    const Case = struct { ending: protocol.TurnEnding, code: []const u8, content: ?content_value.Available, valid: bool, report: ?failure_report.Report = null };
     for ([_]Case{
         .{ .ending = .done, .code = "completed", .content = content, .valid = true },
+        .{ .ending = .done, .code = "completed", .content = .unavailable, .valid = true },
+        .{ .ending = .done, .code = "completed", .content = .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .message = 1 } } } }, .valid = false },
+        .{ .ending = .stopped, .code = "cancelled", .content = .unavailable, .valid = false },
         .{ .ending = .done, .code = "completed", .content = null, .valid = false },
         .{ .ending = .done, .code = "provider_policy", .content = content, .valid = false },
         .{ .ending = .stopped, .code = "cancelled", .content = null, .valid = true },
@@ -2782,7 +2787,7 @@ test "a turn_ended row's ending agrees with its saved code, content and report, 
         var code: protocol.Bounded(protocol.max_code_bytes) = .{};
         try code.set(case.code);
         var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .count = 2, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-        facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .assistant = .{ .content = content, .final = case.ending == .done } } };
+        facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .assistant = .{ .content = reference, .final = case.ending == .done } } };
         facts.items[1] = .{ .position = 2, .at = 1, .value = .{ .turn_ended = .{ .session = .{ .bytes = "k7m2qx".*, .len = 6 }, .turn = 1, .operation = 1, .ending = case.ending, .code = code, .content = case.content, .report = case.report orelse .empty } } };
         try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
@@ -2795,6 +2800,8 @@ test "a turn_ended row's ending agrees with its saved code, content and report, 
         const page = try ActivityPage.parse(writer.buffered(), .{});
         try std.testing.expectEqual(case.ending == .done, page.facts.items[0].value.assistant.final);
         try std.testing.expectEqual(case.ending, page.facts.items[1].value.turn_ended.ending);
+        try std.testing.expectEqualDeep(case.content, page.facts.items[1].value.turn_ended.content);
+        try std.testing.expectEqual(case.content != null and case.content.? == .unavailable, page.facts.items[1].body() == .unavailable);
     }
 }
 
