@@ -42,7 +42,7 @@ pub fn ofTypeExpr(items: *const Items.Items, sources: *const Sources, scope: Ite
             return wrap(.error_union, ofTypeExpr(items, sources, scope, file, payload_node));
         },
         .call_one, .call_one_comma, .call, .call_comma => return generic(items, sources, scope, file, node),
-        else => return named(items, sources, scope, file, node),
+        else => return if (items.fieldType(file, node)) |container| .{ .container = container } else named(items, sources, scope, file, node),
     }
 }
 

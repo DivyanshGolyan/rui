@@ -160,11 +160,9 @@ new_below: usize = 0,
 reveal_queued: ?feed_window.Key = null,
 reveal_asked: ?reader_policy.Asked = null,
 open_group: @import("activity_group.zig").OpenGroup = .{},
-expansion: struct {
-    queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
-    reading: ?OpenRequest = null,
-    generation: u64 = 0,
-} = .{},
+expansion: Expansion = .{},
+/// Counts the page's asks to open or reveal; a read answers only the ask it was made for.
+ask_generation: u64 = 0,
 presence: departure.Presence = .here,
 notice: ?Say = null,
 notice_buffer: [notice_capacity]u8 = undefined,
@@ -1376,7 +1374,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             try self.app_info.widget().handleEvent(ctx, .tick);
             if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
-            if (self.expansion.queued == .after_frame) {
+            if (self.expansion.step(.frame_drawn) == .expand_in_view) {
                 ctx.redraw = true;
                 if (try self.expand()) |peer| try self.follow(ctx, &peer);
             }
@@ -2972,14 +2970,14 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
             job.reveal = key;
             try self.launch(job, reads.reveal);
         }
-        if (self.reader.thread == null and self.expansion.queued == .ready) {
-            const request = self.expansion.queued.ready;
-            self.expansion.queued = .none;
-            self.expansion.reading = request;
-            const job = self.freeze(if (request.target == .tool) .tool else .message);
-            job.target = request.target;
-            try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
-        }
+        if (self.reader.thread == null) switch (self.expansion.step(.reader_idle)) {
+            .launch => |request| {
+                const job = self.freeze(if (request.target == .tool) .tool else .message);
+                job.target = request.target;
+                try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
+            },
+            else => {},
+        };
         if (self.reader.thread == null and !self.reading.opening.owed) if (self.input.nextStep()) |recall| {
             const job = self.freeze(.recall);
             job.recall = recall;
@@ -3383,7 +3381,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         },
         .expand => if (screen.view == .message) try screen.leaveMessage() else {
             self.dropMessageRequest();
-            self.expansion.queued = .after_frame;
+            _ = self.expansion.step(.expand_key);
         },
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.recover(null),
@@ -3459,6 +3457,86 @@ fn settledView(self: *const Self) bool {
 
 const OpenRequest = struct { target: reads.Target, asked: reader_policy.Asked };
 
+/// A message or tool output the user asked to open, from the ask to the read that answers it.
+const Expansion = struct {
+    queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
+    reading: ?OpenRequest = null,
+
+    const Event = union(enum) {
+        /// A newer ask supersedes the queued one.
+        dropped,
+        /// The expand key opens what is in view once the next frame has drawn it.
+        expand_key,
+        opened: OpenRequest,
+        frame_drawn,
+        reader_idle,
+        /// The read for a message or tool ended, with the page's ask when it completed.
+        read_settled: ?reader_policy.Asked,
+    };
+
+    const Effect = union(enum) { none, expand_in_view, launch: OpenRequest, show: OpenRequest };
+
+    fn step(self: *Expansion, event: Event) Effect {
+        switch (event) {
+            .dropped => self.queued = .none,
+            .expand_key => self.queued = .after_frame,
+            .opened => |request| self.queued = .{ .ready = request },
+            .frame_drawn => if (self.queued == .after_frame) {
+                self.queued = .none;
+                return .expand_in_view;
+            },
+            .reader_idle => if (self.queued == .ready) {
+                const request = self.queued.ready;
+                self.queued = .none;
+                self.reading = request;
+                return .{ .launch = request };
+            },
+            .read_settled => |completed| {
+                const request = self.reading orelse return .none;
+                self.reading = null;
+                if (completed) |now| if (reader_policy.messageShows(request.asked, now)) return .{ .show = request };
+            },
+        }
+        return .none;
+    }
+};
+
+test "an open request waits for its frame or an idle reader, and shows only an answer to the current ask" {
+    const asked: reader_policy.Asked = .{ .place = .feed, .sent = 1, .generation = 1 };
+    const tool: OpenRequest = .{ .target = .{ .tool = .{ .key = .{ .position = 4 }, .open = true } }, .asked = asked };
+    var expansion: Expansion = .{};
+    try std.testing.expect(expansion.step(.frame_drawn) == .none);
+    try std.testing.expect(expansion.step(.reader_idle) == .none);
+    try std.testing.expect(expansion.step(.{ .read_settled = asked }) == .none);
+
+    _ = expansion.step(.expand_key);
+    try std.testing.expect(expansion.step(.reader_idle) == .none);
+    try std.testing.expect(expansion.step(.frame_drawn) == .expand_in_view);
+    try std.testing.expect(expansion.step(.frame_drawn) == .none);
+
+    _ = expansion.step(.expand_key);
+    _ = expansion.step(.dropped);
+    try std.testing.expect(expansion.step(.frame_drawn) == .none);
+
+    _ = expansion.step(.{ .opened = tool });
+    try std.testing.expect(expansion.step(.frame_drawn) == .none);
+    try std.testing.expectEqual(tool, expansion.step(.reader_idle).launch);
+    try std.testing.expect(expansion.step(.reader_idle) == .none);
+    // An ask during the read queues behind it; the read's answer still shows while its ask is current.
+    _ = expansion.step(.expand_key);
+    try std.testing.expectEqual(tool, expansion.step(.{ .read_settled = asked }).show);
+    try std.testing.expect(expansion.step(.frame_drawn) == .expand_in_view);
+
+    const newer: reader_policy.Asked = .{ .place = .feed, .sent = 1, .generation = 2 };
+    const elsewhere: reader_policy.Asked = .{ .place = .elsewhere, .sent = 1, .generation = 1 };
+    for ([_]?reader_policy.Asked{ null, newer, elsewhere }) |completed| {
+        _ = expansion.step(.{ .opened = tool });
+        _ = expansion.step(.reader_idle);
+        try std.testing.expect(expansion.step(.{ .read_settled = completed }) == .none);
+        try std.testing.expect(expansion.reading == null);
+    }
+}
+
 fn pagePlace(self: *const Self) reader_policy.Place {
     return switch (self.screen.view) {
         .feed => .feed,
@@ -3467,7 +3545,7 @@ fn pagePlace(self: *const Self) reader_policy.Place {
 }
 
 fn pageAsked(self: *const Self) reader_policy.Asked {
-    return .{ .place = self.pagePlace(), .sent = self.admission.sent, .generation = self.expansion.generation };
+    return .{ .place = self.pagePlace(), .sent = self.admission.sent, .generation = self.ask_generation };
 }
 
 fn takeReveal(self: *Self) !?feed_window.Key {
@@ -3480,13 +3558,12 @@ fn takeReveal(self: *Self) !?feed_window.Key {
 }
 
 fn dropMessageRequest(self: *Self) void {
-    self.expansion.generation += 1;
-    self.expansion.queued = .none;
+    self.ask_generation += 1;
+    _ = self.expansion.step(.dropped);
     self.reveal_queued = null;
 }
 
 fn expand(self: *Self) !?[session_id.bytes]u8 {
-    self.expansion.queued = .none;
     if (self.app_consent.request != null and self.screen.view == .action) {
         if (self.app_preview.continuation()) |next| self.screen.continuePreview(next);
         return null;
@@ -3533,12 +3610,12 @@ fn toggleTool(self: *Self, key: feed_window.Key) void {
         self.notice = Say.attention("64 tool rows are open; close one to open another.");
         return;
     };
-    self.expansion.queued = .{ .ready = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } };
+    _ = self.expansion.step(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
     if (open) self.notice = Say.quiet("Opening tool output…");
 }
 
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
-    self.expansion.queued = .{ .ready = .{ .target = .{ .message = target }, .asked = self.pageAsked() } };
+    _ = self.expansion.step(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice = Say.quiet("Opening message…");
 }
 
@@ -3811,7 +3888,10 @@ fn settleReader(self: *Self) !void {
         self.info_effect = info_save.step(self.info_effect, .{ .worker_done = .{ .kind = .copy, .ok = end == .complete and self.job.result.copied == .clipboard } });
     }
     try self.settleConfigureObservations(end);
-    if (end != .complete and (phase == .message or phase == .tool)) self.expansion.reading = null;
+    const opened: ?OpenRequest = if (phase == .message or phase == .tool) switch (self.expansion.step(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
+        .show => |request| request,
+        else => null,
+    } else null;
     if (end == .failed and (phase == .activity or phase == .permission) and (self.job.opening or self.job.open_status or self.job.watch_status))
         self.app_info.capture(.failed);
     if (lost) {
@@ -3825,25 +3905,18 @@ fn settleReader(self: *Self) !void {
     if (self.job.reveal != null and phase == .fill) {
         defer self.reveal_asked = null;
         if (end == .complete and self.reveal_asked != null and reader_policy.messageShows(self.reveal_asked.?, self.pageAsked())) {
-            if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else try self.showStaged();
+            if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
         }
         if (end.preparationFailure()) self.notice = Say.attention("Activity target unavailable.");
         return;
     }
+    var attached: ?Attached = null;
     if (end == .complete) switch (reader_policy.shows(phase, inspection)) {
         .none => {},
-        .tool => {
-            const request = self.expansion.reading.?;
-            self.expansion.reading = null;
-            if (reader_policy.messageShows(request.asked, self.pageAsked())) try self.showTool(request.target.tool.key, request.target.tool.open);
-        },
-        .message => {
-            const request = self.expansion.reading.?;
-            self.expansion.reading = null;
-            if (reader_policy.messageShows(request.asked, self.pageAsked())) try self.screen.showMessage(self.init.io, self.files.inspection);
-        },
+        .tool => if (opened) |request| try self.showTool(request.target.tool.key, request.target.tool.open),
+        .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
         .recalled => try self.showRecalled(),
-        .staged => try self.showStaged(),
+        .staged => attached = try self.showStaged(),
         .copy => try self.showCopy(if (panel_copy) .panel_copy else .other),
         .page => try self.showInspection(),
     };
@@ -3852,7 +3925,7 @@ fn settleReader(self: *Self) !void {
         .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
         else => {},
     };
-    try self.applyReader(end);
+    try self.applyReader(end, attached);
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
@@ -3885,20 +3958,26 @@ pub fn queuedRow(self: *const Self) ?struct { newest: u64, waiting: queued_line.
     return .{ .newest = queue.newest, .waiting = waiting };
 }
 
-fn showStaged(self: *Self) !void {
+/// A provisional Message row that waits for the queue to adopt it once the page lands.
+const Attached = struct { key: [36]u8, row: feed_window.Key };
+
+/// Stages the read's rows into the feed and returns the row still waiting for adoption.
+fn showStaged(self: *Self) !?Attached {
     defer self.observeFeed();
-    const page = self.job.feed_page orelse return;
+    const page = self.job.feed_page orelse return null;
     const read = self.job.feed_read;
     const window = &self.screen.feed;
     const provisional = window.firstProvisional();
     const edge = if (read == .fill_above) window.low else window.high;
-    if (self.job.reveal == null and !FeedPolicy.applies(read, page.started_from, page.replace_from, edge, provisional)) return;
+    if (self.job.reveal == null and !FeedPolicy.applies(read, page.started_from, page.replace_from, edge, provisional)) return null;
     const result = &self.job.result;
+    const rows = result.shownRows();
+    var attached: ?Attached = null;
     const old_open_pin: ?feed_window.Key = if (self.screen.anchor.anchor == .at and window.groupOpenContaining(self.screen.anchor.anchor.at.key)) self.screen.anchor.anchor.at.key else null;
     if (read == .scan) {
         const scan = FeedPolicy.applyScan(window.high, page.started_from, page.replace_from, provisional, result.new_rows);
         if (!self.screen.anchor.following()) self.new_below += result.new_rows;
-        if (scan.rows == .count_only) return;
+        if (scan.rows == .count_only) return null;
     }
     if (self.job.reveal) |key| {
         window.beginReveal();
@@ -3920,15 +3999,15 @@ fn showStaged(self: *Self) !void {
     var complete = true;
     var inserted: usize = 0;
     const target_index: ?usize = if (self.job.reveal) |key| blk: {
-        for (result.rows[0..result.row_count], 0..) |row, index| {
+        for (rows, 0..) |row, index| {
             if (row.key.order(key) == .eq) break :blk index;
         }
         return error.ActivityTargetMissing;
     } else null;
-    for (0..result.row_count) |step| {
+    for (0..rows.len) |step| {
         const prepend = if (target_index) |index| step != 0 and step <= index else backward;
-        const index = if (target_index) |target| (if (step == 0) target else if (step <= target) target - step else step) else if (backward) result.row_count - step - 1 else step;
-        const row = &result.rows[index];
+        const index = if (target_index) |target| (if (step == 0) target else if (step <= target) target - step else step) else if (backward) rows.len - step - 1 else step;
+        const row = &rows[index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
         var target_count: usize = 0;
@@ -3957,7 +4036,7 @@ fn showStaged(self: *Self) !void {
                 _ = self.submission.observe(.{ .applied = key });
             } else if (entry.provisional) {
                 const seen = self.submission.observe(.{ .pending = .{ .key = key, .position = entry.key.position, .page_all = page.kinds == .all, .adopted = false } });
-                if (seen.await_adoption) result.attached_pending = .{ .key = key, .row = entry.key };
+                if (seen.await_adoption) attached = .{ .key = key, .row = entry.key };
             }
         }
         if (row.queue_terminal and self.queue_horizon.attach(row.key.position)) self.live.queued = .{};
@@ -3981,7 +4060,8 @@ fn showStaged(self: *Self) !void {
     } else {
         self.screen.anchor.append(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
-    self.reading.output_started = self.reading.output_started or result.row_count != 0;
+    self.reading.output_started = self.reading.output_started or rows.len != 0;
+    return attached;
 }
 
 fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document) !void {
@@ -4002,7 +4082,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
     const window = &self.screen.feed;
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
-    try self.stagedRow(&self.job.result.rows[0], document);
+    try self.stagedRow(&self.job.result.shownRows()[0], document);
     while (true) {
         if (window.showTool(key, open, feed_window.Text.fromDocument(document))) |shown| {
             const index = shown orelse return;
@@ -4052,7 +4132,7 @@ test "Activity reveal pins the exact row and preserves the draft" {
     self.job.result.row_count = 3;
     self.job.result.low = .{ .position = 10 };
     self.job.result.high = .{ .position = 30 };
-    try self.showStaged();
+    _ = try self.showStaged();
     try std.testing.expectEqualDeep(feed_window.Feed.Anchor{ .at = .{ .key = .{ .position = 20, .ordinal = 2 } } }, held.screen.anchor.anchor);
     try std.testing.expect(held.screen.feed.indexOf(.{ .position = 20, .ordinal = 2 }) != null);
     try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
@@ -4086,7 +4166,7 @@ test "Activity reveal retains the exact folded row while surrounding rows exceed
     self.job.result.row_count = 3;
     self.job.result.low = .{ .position = 10 };
     self.job.result.high = .{ .position = 30 };
-    try self.showStaged();
+    _ = try self.showStaged();
     try std.testing.expect(held.screen.feed.indexOf(key) != null);
     try std.testing.expectEqualDeep(feed_window.Feed.Anchor{ .at = .{ .key = key } }, held.screen.anchor.anchor);
 }
@@ -4223,7 +4303,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
     try say_text.expect("! Message unavailable. HTTP 503; type: busy; code: host_busy\\x1b\\n", self.notice.?);
 }
 
-fn applyReader(self: *Self, end: ReadEnd) !void {
+fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
     if (end.preparationFailure()) {
         if (self.job.phase == .fill) {
             self.reading.fills = self.reading.fills.failed(self.job.feed_read, self.job.feed_page.?);
@@ -4251,7 +4331,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
                 self.live.queued = result.queued;
                 if (result.queued_line) |shown| self.live.queued_line = shown;
             }
-            if (result.attached_pending) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
+            if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
                 _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
             };
             if (self.job.accepted) |probe| if (result.accepted) |verdict| self.settleAccepted(probe.key, verdict);
@@ -4278,7 +4358,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
 
 fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     if (end == .absent or self.job.phase != .inspection or self.job.inspection_kind != .requests) return;
-    const resolved = self.job.result.configure_resolved[0..self.job.result.configure_resolved_count];
+    const resolved = self.job.result.resolvedConfigures();
     if (resolved.len == 0) return;
     self.info_effect = info_save.step(self.info_effect, .receipt_observed);
     self.owesStatus(.ask);
@@ -4328,7 +4408,7 @@ test "deferred hint settles only for the first message still shown" {
             .label => self.line.label = .{},
             .replaced => self.hint = .absent,
         }
-        try self.applyReader(if (case == .cancelled) .{ .cancelled = .{ .phase = .hint, .rendering = false } } else .complete);
+        try self.applyReader(if (case == .cancelled) .{ .cancelled = .{ .phase = .hint, .rendering = false } } else .complete, null);
         if (case == .same) {
             try std.testing.expectEqualStrings("First message", self.line.title(&self.hint, "k7m2qx"));
         } else if (case == .absence or case == .replaced) {
@@ -4355,10 +4435,10 @@ test "archive badges follow only completed server snapshots and stay distinct fr
     }) |case| {
         const previous = self.line.archive_state;
         self.job.result = .{ .line = .{ .read = .{ .revision = 1, .end = 2 }, .archive_state = case.archive }, .work = .{ .work = .{ .state = case.work } } };
-        try self.applyReader(.{ .cancelled = .{ .phase = .activity, .rendering = false } });
+        try self.applyReader(.{ .cancelled = .{ .phase = .activity, .rendering = false } }, null);
         try std.testing.expectEqual(previous, self.line.archive_state);
         self.job.feed_page = FeedPolicy.request(.scan, self.feedState());
-        try self.applyReader(.complete);
+        try self.applyReader(.complete, null);
         try std.testing.expectEqual(case.archive, self.line.archive_state);
         try std.testing.expectEqualDeep(case.work, self.live.work.state);
         try std.testing.expectEqualStrings(case.status, statusLines(&buffer, "Command accepted", "", self.line.archive_state));
@@ -9308,13 +9388,13 @@ test "SUI-166 attached terminal rows fence older queue aggregates without losing
     self.job.result.queued = .{ .count = 20, .oldest_position = 5, .newest_admission = 21, .newest_position = 24 };
     self.job.result.queued_line = .{ .admission = 21, .line = .{} };
     try self.job.result.queued_line.?.line.set("queued-19");
-    try self.applyReader(.complete);
+    try self.applyReader(.complete, null);
     try std.testing.expect(self.queuedRow() == null);
     self.job.result.queue_cutoff = 50;
     self.job.result.queued = .{ .count = 2, .oldest_position = 48, .newest_admission = 23, .newest_position = 50 };
     self.job.result.queued_line = .{ .admission = 23, .line = .{} };
     try self.job.result.queued_line.?.line.set("newer queued Message");
-    try self.applyReader(.complete);
+    try self.applyReader(.complete, null);
     const newer = self.queuedRow().?;
     try std.testing.expectEqual(@as(u64, 2), newer.waiting.count);
     try std.testing.expectEqualStrings("newer queued Message", newer.waiting.line);
@@ -9337,7 +9417,7 @@ test "SUI-166 a newer aggregate reuses its unchanged queued preview after anothe
     self.job.result.queue_cutoff = 50;
     self.job.result.queued = .{ .count = 1, .oldest_position = 24, .newest_admission = 22, .newest_position = 24 };
     self.job.result.queued_line = null;
-    try self.applyReader(.complete);
+    try self.applyReader(.complete, null);
     const waiting = self.queuedRow().?;
     try std.testing.expectEqual(@as(u64, 1), waiting.waiting.count);
     try std.testing.expectEqualStrings("still waiting", waiting.waiting.line);

@@ -317,6 +317,13 @@ def process_state(pid, *, env=None):
     return observed.stdout.strip()
 
 
+def thread_waits_command(pid):
+    """A command that prints where each thread of a live process is waiting."""
+    if _module.DARWIN:
+        return ["sample", str(pid), "1"]
+    return ["sh", "-c", 'for t in /proc/$0/task/*; do echo "$t $(cut -d" " -f3 $t/stat) $(cat $t/wchan) $(cat $t/syscall 2>/dev/null)"; done', str(pid)]
+
+
 def describe_processes(pids):
     return subprocess.run(["ps", "-o", "pid,pgid,tpgid,stat,command", "-p", ",".join(map(str, pids))],
                           capture_output=True, text=True).stdout

@@ -1163,3 +1163,34 @@ test "a Turn runs without a message a database team deleted" {
         }
     }.run);
 }
+
+test "a tool whose description and schema a database team deleted is offered without them" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "gone-tool");
+            try submitTestMessage(&storage, &tmp, "gone-tool-one", "gone-tool-one", session.slice(), "question");
+            const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const description = try store_testing.queryU64(&storage, "SELECT tool.description_content_id FROM session s JOIN tool_set_member member ON member.tool_set_id=s.tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE s.session_ref=?1 AND member.ordinal=0", .{session.slice()});
+            const schema = try store_testing.queryU64(&storage, "SELECT tool.input_schema_content_id FROM session s JOIN tool_set_member member ON member.tool_set_id=s.tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE s.session_ref=?1 AND member.ordinal=0", .{session.slice()});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (?1,?2)", .{ description, schema });
+            var view: TestingPage = undefined;
+            view.open(&storage, attempt);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            var tool: historical_domain.HistoricalTool = .{};
+            try std.testing.expect(try view.nextTool(&tool));
+            var rendered: [64]u8 = undefined;
+            var out = std.Io.Writer.fixed(&rendered);
+            try readTestingContent(&view, tool.description, &out);
+            try readTestingContent(&view, tool.input_schema, &out);
+            try std.testing.expectEqualStrings("{\"type\":\"object\"}", out.buffered());
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}

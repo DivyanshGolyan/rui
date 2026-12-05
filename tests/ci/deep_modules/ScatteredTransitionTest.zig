@@ -118,3 +118,16 @@ test "test code holds no transitions" {
     const declared = "test \"t\" {\n    var v: q.Q = .{};\n    v.state = .closed;\n}\n";
     try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, switched, "x.state = .closed;", 1, declared)));
 }
+
+test "a state inside a field's own struct type, plain or optional, belongs to the field's owner" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nested = "    reading: struct {\n        state: enum { open, closed } = .open,\n    } = .{},\n    pub fn live(self: Q) bool {\n        return self.reading.state != .closed;\n    }\n";
+    try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, nested, "x.reading.state = .closed;", 1, "")));
+    const got = try checked(a, try fixture(a, nested, "x.reading.state = .closed;", 2, ""));
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("`Q.reading.state` is a state assigned in 2 functions", got[0].message);
+    const optional = "    held: ?struct {\n        state: enum { open, closed } = .open,\n    } = null,\n    pub fn live(self: Q) bool {\n        return self.held.?.state != .closed;\n    }\n";
+    try testing.expectEqual(@as(usize, 1), try count(a, try fixture(a, optional, "x.held.?.state = .closed;", 2, "")));
+}

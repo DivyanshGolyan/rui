@@ -252,7 +252,9 @@ pub const Job = struct {
     line_read: ?Moment = null,
     hint_first: ?Line.First = null,
     provider: ?@import("connection.zig").Name = null,
-    result: struct {
+    result: Result = .{},
+
+    pub const Result = struct {
         work: protocol.PageWork = .{},
         line: ?Line = null,
         hint: ?Hint = null,
@@ -266,7 +268,6 @@ pub const Job = struct {
         new_rows: usize = 0,
         queued: protocol.Queued = .{},
         queue_cutoff: ?u64 = null,
-        attached_pending: ?struct { key: [36]u8, row: Key } = null,
         queued_line: ?queued_line.Shown = null,
         accepted: ?Submission.Verdict = null,
         live: View.Live = .{},
@@ -283,7 +284,17 @@ pub const Job = struct {
         requests: SavedRequests = .{},
         recalled: ?Input.Found = null,
         recall_passed: bool = false,
-    } = .{},
+
+        /// The rows this read staged, in page order.
+        pub fn shownRows(self: *const Result) []const RenderedRow {
+            return self.rows[0..self.row_count];
+        }
+
+        /// The configure receipts this read found settled.
+        pub fn resolvedConfigures(self: *const Result) []const @import("configure_outcome.zig").Resolved {
+            return self.configure_resolved[0..self.configure_resolved_count];
+        }
+    };
 
     fn sessionProvider(self: *const Job) ?@import("connection.zig").Name {
         return if (self.result.line) |line| line.provider else self.provider;
@@ -481,7 +492,7 @@ pub fn reveal(raw: *anyopaque, task: *Task) !void {
         const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
         job.feed_page = plan;
         try scanAt(job, task, reads, plan);
-        for (job.result.rows[0..job.result.row_count]) |row| if (row.key.order(key) == .eq) return;
+        for (job.result.shownRows()) |row| if (row.key.order(key) == .eq) return;
     }
     // Calls, queued admissions and non-rendered rows have their own exact public content.
     try job.files.scratch.setLength(task.io, 0);
@@ -1252,7 +1263,7 @@ test "session_reads plain text keeps whole code points within its bound, escapes
 }
 
 fn firstProvisional(result: *const @FieldType(Job, "result")) ?Key {
-    for (result.rows[0..result.row_count]) |row| if (row.provisional) return row.key;
+    for (result.shownRows()) |row| if (row.provisional) return row.key;
     return null;
 }
 
