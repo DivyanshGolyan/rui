@@ -473,8 +473,10 @@ class TerminalProcessTest(unittest.TestCase):
 
         self.allocation = patch("terminal_process.pty.openpty", side_effect=allocate)
         self.allocation.start()
+        # Cleanups run last-in first-out, so a test's own cleanups stop its processes before their terminal hangs up.
+        self.addCleanup(self.close_descriptors)
 
-    def tearDown(self):
+    def close_descriptors(self):
         self.allocation.stop()
         for fd in self.descriptors:
             try:
@@ -822,14 +824,11 @@ class TerminalProcessTest(unittest.TestCase):
 
         master, slave = open_pty()
         process = spawn(["sleep", "30"], stdin=slave, stdout=slave, stderr=slave)
-        # Stop it here: tearDown closes the terminal before cleanups run, and that hangup ends the leader first.
-        try:
-            human.terminal_capture(master)
-            printed = io.StringIO()
-            with contextlib.redirect_stderr(printed), self.assertRaises(AssertionError):
-                human.keyed_frame(master, b"", lambda screen, x, y: False, timeout=.3)
-        finally:
-            stop_process(process, timeout=5)
+        self.addCleanup(stop_process, process, timeout=5)
+        human.terminal_capture(master)
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed), self.assertRaises(AssertionError):
+            human.keyed_frame(master, b"", lambda screen, x, y: False, timeout=.3)
         header, report = printed.getvalue().split("\n", 1)
         self.assertEqual(header, f"terminal stall: foreground process {process.pid}")
         self.assertIn(str(process.pid), report)
