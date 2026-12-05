@@ -4,6 +4,7 @@ const std = @import("std");
 const hs = @import("host_settings.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
 const checkpoint = @import("host_settings_checkpoint.zig");
+const private_file = @import("private_file.zig");
 const transfer = @import("host_launch_transfer.zig");
 const cli_args = @import("cli_args.zig");
 const providers = @import("providers.zig");
@@ -156,6 +157,54 @@ pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, valu
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
+}
+
+pub const Restore = enum { restored, unchanged, no_checkpoint };
+
+/// Puts back the settings document that last started the Host in `dir`, from its `host.applied` checkpoint.
+pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
+    var canonical: [protocol.max_store_bytes]u8 = undefined;
+    const host = try platform.canonicalStoreDestination(init.io, dir, &canonical);
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const gpa = memory.allocator();
+    const applied_path = try std.fs.path.join(gpa, &.{ host, checkpoint.filename });
+    const applied_buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
+    const bytes = (try private_file.read(init.io, applied_path, applied_buffer)) orelse return .no_checkpoint;
+    const document = (try checkpoint.inspect(bytes, host)).document orelse return .no_checkpoint;
+    const target = try savedPath(init, gpa, dir);
+    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    const Restoring = struct {
+        document: []const u8,
+        changed: bool = false,
+
+        fn apply(self: *@This(), current: ?[]const u8) !?[]const u8 {
+            if (current) |bytes_now| if (std.mem.eql(u8, bytes_now, self.document)) return null;
+            self.changed = true;
+            return self.document;
+        }
+    };
+    var restoring: Restoring = .{ .document = document };
+    switch (try credentials.editPrivate(target, buffer, &restoring, Restoring.apply, null)) {
+        .committed => {},
+        .unconfirmed => |cause| return cause,
+    }
+    return if (restoring.changed) .restored else .unchanged;
+}
+
+fn appliedCheckpointPresent(io: std.Io, directory: []const u8) bool {
+    var canonical: [protocol.max_store_bytes]u8 = undefined;
+    const host = platform.canonicalStoreDestination(io, directory, &canonical) catch return false;
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const applied = std.fmt.bufPrint(&path, "{s}/{s}", .{ host, checkpoint.filename }) catch return false;
+    _ = std.Io.Dir.cwd().statFile(io, applied, .{}) catch return false;
+    return true;
+}
+
+fn setRefusal(io: std.Io, result: *HostLaunchResult, failure: start_report.Failure, directory: []const u8) void {
+    result.outcome.failed.detail = .{ .refusal = failure };
+    if (failure.code == .settings_invalid) result.outcome.failed.cause.restorable = appliedCheckpointPresent(io, directory);
 }
 
 /// A move that failed after the document was published is not a move that changed nothing: a retry would move again.
@@ -2689,9 +2738,9 @@ test "SH-132 a failed Store entry reports its stage and cause as an ordinary fai
     try std.testing.expectEqualStrings("Host handover: failed at observation (OutOfMemory): could not confirm this Host; inspect with its owning client, then retry.\n", writer.buffered());
 }
 
-fn launchRefusal(result: *HostLaunchResult, failure: start_report.Failure, selector: []const u8) void {
+fn launchRefusal(io: std.Io, result: *HostLaunchResult, failure: start_report.Failure, selector: []const u8) void {
     launchFailure(result, if (failure.code == .store_schema_behind) .store_format else if (failure.code == .store_fenced) .store_identity else .child_refused, if (failure.code == .store_fenced) error.StoreIdentityMismatch else error.HostStartupFailed, selector);
-    result.outcome.failed.detail = .{ .refusal = failure };
+    setRefusal(io, result, failure, selector);
 }
 
 pub fn launchReady(result: *HostLaunchResult, ready: @import("protocol_reply.zig").HostInfoFacts, paths: *const platform.Paths, adopted: bool) void {
@@ -2987,7 +3036,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     if (typed.frozen) |bytes| {
         _ = decodeStart(init, bytes, selected, settings, &reach_failure) catch |err| {
             launchFailure(result, .child_refused, err, null);
-            result.outcome.failed.detail = .{ .refusal = reach_failure };
+            setRefusal(io, result, reach_failure, selected);
             return;
         };
     }
@@ -3020,7 +3069,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     const request = admitted catch |err| {
         var canonical: [protocol.max_store_bytes]u8 = undefined;
         launchFailure(result, .child_refused, if (err == error.SettingsInvalid) error.HostStartupFailed else err, platform.canonicalStoreDestination(io, selected, &canonical) catch null);
-        result.outcome.failed.detail = .{ .refusal = reach_failure };
+        setRefusal(io, result, reach_failure, selected);
         return;
     };
     const frame_bytes = typed.frozen orelse frozen.?.bytes;
@@ -3121,7 +3170,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         const full = result.startup_len == HostLaunchResult.max_startup_bytes or report_len == report_bytes.len;
         if ((!contended and (refusal != null or startup_closed)) or full) {
             if (observed != .ready) {
-                if (refusal) |failure| return launchRefusal(result, failure, paths.selector());
+                if (refusal) |failure| return launchRefusal(io, result, failure, paths.selector());
                 if (result.startup_len == HostLaunchResult.max_startup_bytes or report_len == report_bytes.len) return launchFailure(result, .startup_full, error.HostReadinessUnconfirmed, paths.selector());
                 if (std.mem.endsWith(u8, result.startup(), "[store_identity_mismatch]\n")) return launchFailure(result, .store_identity, error.StoreIdentityMismatch, paths.selector());
                 if (std.mem.endsWith(u8, result.startup(), "[store_format_unsupported]\n")) return launchFailure(result, .store_format, error.HostStartupFailed, paths.selector());
@@ -3169,7 +3218,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         if (delivery.input >= 0 and moved.progressed) continue;
         if (remaining > 0) ops.pause(ops.context, io, @intCast(@min(remaining, (if (delivery.input >= 0) @as(i128, 1) else 100) * std.time.ns_per_ms))) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
     }
-    if (refusal) |failure| return launchRefusal(result, failure, paths.selector());
+    if (refusal) |failure| return launchRefusal(io, result, failure, paths.selector());
     return launchFailure(result, .readiness_timeout, error.HostReadinessUnconfirmed, paths.selector());
 }
 
@@ -3282,6 +3331,53 @@ test "applied Host checkpoint advances only with current revision and renewed pr
     defer later.deinit(gpa);
     try publishCheckpoint(&later, gpa, snapshot, true, proof);
     try std.testing.expectEqualDeep(snapshot, try checkpoint.inspect((try @import("private_file.zig").read(io, later.path, buffer)).?, directory));
+}
+
+test "restoreApplied puts back the last applied settings document once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(io, "host", .{ .permissions = .fromMode(0o700) });
+    defer host.close(io);
+    var host_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = host_path[0..try host.realPath(io, &host_path)];
+    var idle = try tmp.dir.createDirPathOpen(io, "idle", .{ .permissions = .fromMode(0o700) });
+    defer idle.close(io);
+    var idle_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const idle_directory = idle_path[0..try idle.realPath(io, &idle_path)];
+    const proof = struct {
+        fn observe(verified: bool) bool {
+            return verified;
+        }
+    }.observe;
+    const document = "{\"providers\":{}}\n";
+    var pending = try checkpoint.Pending.begin(io, gpa, directory);
+    defer pending.deinit(gpa);
+    try publishCheckpoint(&pending, gpa, .{
+        .host_directory = directory,
+        .kind = .sqlite,
+        .store = "/history/applied",
+        .socket = "/applied/rui.sock",
+        .instance = @splat(1),
+        .applied = @splat(2),
+        .document = document,
+    }, true, proof);
+    const json_path = try std.fs.path.join(gpa, &.{ directory, "host.json" });
+    defer gpa.free(json_path);
+    try credentials.publishPrivate(json_path, "{\"edited\":true}\n");
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    try environment.put("HOME", "/nonexistent-host-start-test-home");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    try std.testing.expectEqual(Restore.restored, try restoreApplied(init, directory));
+    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
+    try std.testing.expectEqualStrings(document, (try private_file.read(io, json_path, buffer)).?);
+    try std.testing.expectEqual(Restore.unchanged, try restoreApplied(init, directory));
+    try std.testing.expectEqual(Restore.no_checkpoint, try restoreApplied(init, idle_directory));
 }
 
 test "Host start source provider intent distinguishes omission empty and exact sets in every layer" {
