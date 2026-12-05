@@ -228,6 +228,7 @@ pub const Job = struct {
     cursor: protocol_reply.ActivityCursor = .{},
     opening: bool = false,
     feed_page: ?FeedPolicy.Page = null,
+    reveal: ?Key = null,
     target: ?Target = null,
     opened: feed_window.Opened = .{},
     recall: ?Input.Step = null,
@@ -268,6 +269,7 @@ pub const Job = struct {
         live: View.Live = .{},
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
+        reveal_detail: bool = false,
         command_stderr_restored: bool = false,
         info_outcome: ?@import("configure_outcome.zig").Outcome = null,
         configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
@@ -448,6 +450,57 @@ pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
         else => if (task.result.failure_origin == .host_transport) return err else return,
     };
 }
+
+/// Resolve the target through public Activity before replacing any visible rows.
+pub fn reveal(raw: *anyopaque, task: *Task) !void {
+    const job: *Job = @ptrCast(@alignCast(raw));
+    const requests = task.requests();
+    const key = job.reveal.?;
+    const paths = try requests.resolveActivityRoute(job.store, job.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
+    const reads = client.SessionReads.bound(requests, &paths, job.session);
+    const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    const predecessor: ?Key = if (previous.facts.count == 0) null else .{ .position = previous.facts.items[0].position, .ordinal = previous.facts.items[0].ordinal };
+    const exact = switch (try reads.activityPage(.{ .position = if (predecessor) |p| p.position else 0, .ordinal = if (predecessor) |p| p.ordinal else null, .limit = 1 })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    if (exact.facts.count != 1 or exact.facts.items[0].position != key.position or exact.facts.items[0].ordinal != key.ordinal) return error.ActivityTargetMissing;
+    const item = exact.facts.items[0];
+    const conversational = activity_read.roleOf(std.meta.activeTag(item.value)) == .conversation and !(item.value == .admission and item.value.admission.state == .queued);
+    if (conversational) {
+        const start: ?Key = if (!previous.facts.more) null else blk: {
+            const first = previous.facts.items[previous.facts.count - 1];
+            break :blk .{ .position = first.position, .ordinal = first.ordinal };
+        };
+        const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
+        job.feed_page = plan;
+        try scanAt(job, task, reads, plan);
+        for (job.result.rows[0..job.result.row_count]) |row| if (row.key.order(key) == .eq) return;
+    }
+    // Calls, queued admissions and non-rendered rows have their own exact public content.
+    try job.files.scratch.setLength(task.io, 0);
+    var staging: ContentStaging = .{ .io = task.io, .file = job.files.scratch };
+    if (try reads.readActivityContent(key.position, key.ordinal, null, &staging)) |failure| return reads.failRead(failure);
+    try writeMessagePage(task.io, job.files.scratch, staging.offset, staging.newlines + @intFromBool(staging.last != '\n'), staging.last, key, job.store, job.session, job.files.inspection);
+    job.result.reveal_detail = true;
+}
+
+const ContentStaging = struct {
+    io: std.Io,
+    file: std.Io.File,
+    offset: u64 = 0,
+    newlines: u64 = 0,
+    last: u8 = '\n',
+    pub fn feed(self: *@This(), bytes: []const u8) !void {
+        try self.file.writePositionalAll(self.io, bytes, self.offset);
+        self.offset += bytes.len;
+        self.newlines += std.mem.count(u8, bytes, "\n");
+        if (bytes.len != 0) self.last = bytes[bytes.len - 1];
+    }
+};
 
 pub fn scan(raw: *anyopaque, task: *Task) !void {
     return scanWorker(raw, task, false);
@@ -751,21 +804,8 @@ pub fn fullMessage(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
     const target = job.target.?.message;
-    const Staging = struct {
-        io: std.Io,
-        file: std.Io.File,
-        offset: u64 = 0,
-        newlines: u64 = 0,
-        last: u8 = '\n',
-        pub fn feed(self: *@This(), bytes: []const u8) !void {
-            try self.file.writePositionalAll(self.io, bytes, self.offset);
-            self.offset += bytes.len;
-            self.newlines += std.mem.count(u8, bytes, "\n");
-            if (bytes.len != 0) self.last = bytes[bytes.len - 1];
-        }
-    };
     try job.files.scratch.setLength(task.io, 0);
-    var staging: Staging = .{ .io = task.io, .file = job.files.scratch };
+    var staging: ContentStaging = .{ .io = task.io, .file = job.files.scratch };
     const display = switch (try value_reads.Display.open(requests, job.store, job.session, target.at(), target.content, job.files.parts)) {
         .display => |opened| opened,
         .failure => |failure| return requests.failRead(failure),
@@ -773,10 +813,10 @@ pub fn fullMessage(raw: *anyopaque, task: *Task) !void {
     if (try display.stream(requests, &staging)) |failure| return requests.failRead(failure);
     if (staging.offset != display.length) return error.ContentLengthMismatch;
     const lines = staging.newlines + @intFromBool(staging.last != '\n');
-    try writeMessagePage(task.io, job.files.scratch, staging.offset, lines, staging.last, target, job.store, job.session, job.files.inspection);
+    try writeMessagePage(task.io, job.files.scratch, staging.offset, lines, staging.last, if (target.row) .{ .position = target.position, .ordinal = target.ordinal } else null, job.store, job.session, job.files.inspection);
 }
 
-fn writeMessagePage(io: std.Io, scratch: std.Io.File, length: u64, lines: u64, last: u8, target: View.Collapsed, store: []const u8, session: []const u8, file: std.Io.File) !void {
+fn writeMessagePage(io: std.Io, scratch: std.Io.File, length: u64, lines: u64, last: u8, target: ?Key, store: []const u8, session: []const u8, file: std.Io.File) !void {
     try file.setLength(io, 0);
     var page: MessagePage = .{ .io = io, .file = file };
     var size: [24]u8 = undefined;
@@ -784,8 +824,8 @@ fn writeMessagePage(io: std.Io, scratch: std.Io.File, length: u64, lines: u64, l
     try page.feed(View.Mark.summary);
     try page.feed(try std.fmt.bufPrint(&heading, "Message · {d} line{s} · {s}", .{ lines, if (lines == 1) "" else "s", byte_size.kilobytes(length, &size) }));
     try page.feed(View.Mark.reset ++ "\n");
-    if (target.row) {
-        try writeExport(&page, store, session, target.position, target.ordinal);
+    if (target) |key| {
+        try writeExport(&page, store, session, key.position, key.ordinal);
         try page.feed("\n");
     }
     try page.feed("\n");
@@ -811,8 +851,8 @@ fn writeMessagePage(io: std.Io, scratch: std.Io.File, length: u64, lines: u64, l
     var notice: [96]u8 = undefined;
     const hidden = lines - whole;
     try page.feed(try std.fmt.bufPrint(&notice, "\n! Display limit reached; {d} line{s} not shown in full\n", .{ hidden, if (hidden == 1) "" else "s" }));
-    if (target.row) {
-        try writeExport(&page, store, session, target.position, target.ordinal);
+    if (target) |key| {
+        try writeExport(&page, store, session, key.position, key.ordinal);
         try page.feed("\n");
     }
 }
@@ -825,7 +865,7 @@ test "session_reads a Message page past the display limit keeps what fits and sa
     defer scratch.close(io);
     const file = try tmp.dir.createFile(io, "page", .{ .read = true });
     defer file.close(io);
-    const target: View.Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = 0, .digest = @splat(0) } }, .row = true };
+    const target: Key = .{ .position = 7, .ordinal = 0 };
     const page = try std.testing.allocator.alloc(u8, Viewport.capacity + 4096);
     defer std.testing.allocator.free(page);
     const Case = struct { body: []const u8, lines: u64, kept: []const u8, notice: []const u8 };
@@ -2381,6 +2421,47 @@ test "session_reads long Session opening and visible fill each cost one page of 
     try std.testing.expectEqual(@as(usize, 32), host.contents);
     try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
     try std.testing.expectEqual(@as(usize, 2), host.pages);
+}
+
+test "Activity reveal seeks a bounded window and requires the exact identity" {
+    var host: FakeHost = .{ .history = 10_000, .history_users = true, .tail = &.{}, .end = 10_000 };
+    var job: Job = .{ .reveal = .{ .position = 5000 } };
+    try host.readWith(&job, reveal);
+    try std.testing.expectEqual(@as(usize, 3), host.pages);
+    try std.testing.expectEqual(@as(usize, 16), job.result.row_count);
+    try std.testing.expectEqual(@as(u64, 5000), job.result.rows[7].key.position);
+    try std.testing.expect(!job.result.reveal_detail);
+    var missing: Job = .{ .reveal = .{ .position = 5000, .ordinal = 1 } };
+    try std.testing.expectError(error.ActivityTargetMissing, host.readWith(&missing, reveal));
+}
+
+test "Activity reveal opens exact call and queued admission content" {
+    const Action = struct {
+        pub fn run(_: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
+            const io = std.testing.io;
+            const scratch = try dir.createFile(io, "reveal-scratch", .{ .read = true });
+            defer scratch.close(io);
+            const display = try dir.createFile(io, "display", .{ .read = true });
+            defer display.close(io);
+            var job: Job = .{ .store = root, .session = "k7m2qx", .reveal = .{ .position = 1 }, .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } };
+            var task: Task = .{ .io = io };
+            try reveal(&job, &task);
+            try std.testing.expect(job.result.reveal_detail);
+            try std.testing.expectEqual(@as(usize, 2), host.pages);
+            try std.testing.expectEqual(@as(usize, 1), host.contents);
+            var shown: [1024]u8 = undefined;
+            const page = shown[0..try display.readPositionalAll(io, &shown, 0)];
+            try std.testing.expect(std.mem.indexOf(u8, page, FakeHost.text) != null);
+            try std.testing.expect(std.mem.indexOf(u8, page, "--position 1 --ordinal 0") != null);
+        }
+    };
+    const call: protocol.ActivityItem.Value = .{ .call = .{ .position = 1, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } };
+    for ([_]protocol.ActivityItem.Value{ FakeHost.message(1), call }) |value| {
+        const tail = [_]FakeHost.Tail{.{ .value = value }};
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1 };
+        var action: Action = .{};
+        try host.withHost(&action);
+    }
 }
 
 test "session_reads row caps never split UTF-8 scalars or presentation controls" {

@@ -468,6 +468,8 @@ pub const Click = union(enum) {
     open: Reference,
     pin: PinRequest,
     new_session,
+    search,
+    search_result: @import("overview_search.zig").Choice,
     sessions,
     archived,
     settings,
@@ -1472,6 +1474,7 @@ pub const State = struct {
     login_at: ?u64 = null,
 
     archive: ArchiveFilter = .active,
+    search: ?*const @import("overview_search.zig").Search = null,
 
     rows: Vec(Row) = .{},
     archived: ArchivedWindow = .{},
@@ -2277,6 +2280,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                         },
                     }
                 },
+                .search, .search_result => {},
                 .pin => |request| pinIntent(state, request, &effects),
                 .new_session => {
                     selectCursor(state, .new_session);
@@ -4116,7 +4120,7 @@ pub fn nextRedrawAt(state: *const State, drawn: Drawn, caps: Caps, awake_ms: u64
     if (!state.pointer_over and state.key_until_ms > state.now_ms) {
         next = awake_ms +| (state.key_until_ms - state.now_ms);
     }
-    for (drawn.first..drawn.end) |at| {
+    if (!searchOpen(state)) for (drawn.first..drawn.end) |at| {
         const kind = Lines.kind(state, at) orelse break;
         if (kind != .row) continue;
         const row = &state.rows.items[state.order.items[kind.row]];
@@ -4137,7 +4141,7 @@ pub fn nextRedrawAt(state: *const State, drawn: Drawn, caps: Caps, awake_ms: u64
                 }
             },
         }
-    }
+    };
     if (drawn.header) if (band(state)) |trouble| if (trouble.trouble == .quota) {
         if (trouble.resets_at) |at| if ((Age{ .remaining = at }).nextAt(state.now_ms)) |epoch_ms| {
             const deadline = awake_ms +| (epoch_ms -| state.now_ms);
@@ -4162,6 +4166,24 @@ pub const Line = struct {
 
 pub const Region = struct { start: u16, end: u16, target: Target };
 
+pub fn searchOpen(state: *const State) bool {
+    return searchPresentation(state) != null;
+}
+
+fn searchPresentation(state: *const State) ?@import("overview_search.zig").Presentation {
+    return if (state.search) |search| search.presentation() else null;
+}
+
+fn searchNotice(search: @import("overview_search.zig").Presentation) ?[]const u8 {
+    if (search.limited) return "Limit: 1024 sessions";
+    if (search.catching_up) return "Indexing · Ctrl+R refresh";
+    return null;
+}
+
+fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize {
+    return @intFromBool(search.rows.len != 0 and searchNotice(search) != null);
+}
+
 pub const Lines = struct {
     const Entry = union(enum) { gap, row: usize, empty };
 
@@ -4170,6 +4192,7 @@ pub const Lines = struct {
     }
 
     pub fn count(state: *const State) usize {
+        if (searchPresentation(state)) |search| return @max(1, search.rows.len * 2 + searchNoticeLines(search));
         return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null));
     }
 
@@ -4177,7 +4200,17 @@ pub const Lines = struct {
         return row + @intFromBool(if (gapAt(state)) |gap| row >= gap else false);
     }
 
+    pub fn searchTarget(state: *const State, choice: @import("overview_search.zig").Choice) ?usize {
+        const search = searchPresentation(state) orelse return null;
+        if (search.generation != choice.generation) return null;
+        for (search.rows, 0..) |row, index| {
+            if (std.meta.eql(row.target, choice.target)) return index * 2 + searchNoticeLines(search);
+        }
+        return null;
+    }
+
     pub fn sessionsFrom(state: *const State, line: usize) usize {
+        if (searchPresentation(state)) |search| return (search.rows.len * 2 -| (line -| searchNoticeLines(search)) + 1) / 2;
         const before = line -| @intFromBool(if (gapAt(state)) |gap| line > gap else false);
         return state.order.items.len -| before;
     }
@@ -4188,6 +4221,7 @@ pub const Lines = struct {
     }
 
     pub fn highlighted(state: *const State, focused: bool) ?usize {
+        if (searchPresentation(state)) |search| return if (search.selected) |index| index * 2 + searchNoticeLines(search) else null;
         if (!focused) return named(state);
         return switch (state.cursor.selected) {
             .session => |ref| if (position(state, ref)) |row| lineOf(state, row) else null,
@@ -4213,11 +4247,13 @@ pub const Lines = struct {
     }
 
     pub fn spins(state: *const State, line: usize, caps: Caps) bool {
+        if (searchPresentation(state) != null) return false;
         const entry = kind(state, line) orelse return false;
         return entry == .row and rowActivity(state, entry.row, caps) == .spin;
     }
 
     pub fn at(arena: Allocator, state: *const State, line: usize, width: u16, caps: Caps, frame: u64) error{OutOfMemory}!?Line {
+        if (searchPresentation(state)) |search| return searchLine(arena, search, line, width, caps);
         const entry = kind(state, line) orelse return null;
         if (entry == .row) {
             const row = &state.rows.items[state.order.items[entry.row]];
@@ -4235,8 +4271,88 @@ pub const Lines = struct {
     }
 };
 
+fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentation, line: usize, width: u16, caps: Caps) error{OutOfMemory}!?Line {
+    if (line >= @max(1, search.rows.len * 2 + searchNoticeLines(search))) return null;
+    var built: Spans = .of(arena, caps, width);
+    built.begin();
+    if (search.rows.len == 0) {
+        const message: []const u8 = switch (search.status) {
+            .idle => "Search messages and tool descriptions",
+            .loading => "Searching…",
+            .ready => if (search.catching_up) "Indexing · Ctrl+R refresh" else "No matching sessions",
+            .building => "Search index is building",
+            .failed => "Search failed",
+            .unsupported => "Search is unavailable",
+        };
+        _ = try built.put(1, message, width -| 2, .{ .colour = .quiet });
+        return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
+    }
+    const notice = searchNoticeLines(search);
+    if (line < notice) {
+        _ = try built.put(1, searchNotice(search).?, width -| 2, .{ .colour = .quiet });
+        return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
+    }
+    const row_line = line - notice;
+    const row = &search.rows[row_line / 2];
+    if (row_line % 2 == 0) {
+        _ = try built.put(1, if (caps.unicode) "▪" else "*", 1, .{ .colour = .quiet });
+        const name = if (row.label) |*label| label.slice() else &row.target.session;
+        const badge = if (row.archived) " Archived" else "";
+        const badge_width = built.measure(badge);
+        const available = width -| 4;
+        const show_badge = badge_width + 3 <= available;
+        const used = try built.put(3, name, available -| (if (show_badge) badge_width else 0), .{ .colour = .strong });
+        if (show_badge) _ = try built.put(3 + used, badge, badge_width, .{ .colour = .quiet });
+    } else {
+        var column: usize = 3;
+        const kind: []const u8 = switch (row.kind) {
+            .user => "User · ",
+            .assistant => "Assistant · ",
+            .call => "Tool · ",
+        };
+        column += try built.put(column, kind, width -| column -| 1, .{ .colour = .quiet });
+        const mark: ?ByteSpan = .{ .start = row.highlight.offset, .len = row.highlight.length };
+        const excerpt = try fittedMarked(arena, caps, row.snippet.slice(), width -| column -| 1, .head, mark);
+        if (excerpt.span) |span| {
+            const before = excerpt.piece.bytes[0..span.start];
+            const matched = excerpt.piece.bytes[span.start..][0..span.len];
+            const after = excerpt.piece.bytes[span.start + span.len ..];
+            column += try built.put(column, before, built.measure(before), .{ .colour = .ink });
+            column += try built.put(column, matched, built.measure(matched), .{ .colour = .strong, .bold = true });
+            _ = try built.put(column, after, built.measure(after), .{ .colour = .ink });
+        } else {
+            _ = try built.put(column, excerpt.piece.bytes, excerpt.piece.cells, .{ .colour = .ink });
+        }
+    }
+    return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } } };
+}
+
+pub fn searchQuerySegments(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}![]const Segment {
+    const search = searchPresentation(state) orelse return &.{};
+    var built: Spans = .of(arena, caps, width);
+    built.begin();
+    const query = search.query;
+    if (query.len == 0) {
+        _ = try built.put(1, "Search messages and tool descriptions", width -| 2, .{ .colour = .quiet });
+    } else {
+        const cursor = @min(search.cursor, query.len);
+        const before = query[0..cursor];
+        var column: usize = 1 + try built.put(1, before, width -| 2, .{ .colour = .strong });
+        var end = cursor;
+        if (end < query.len) {
+            end += 1;
+            while (end < query.len and query[end] & 0xc0 == 0x80) end += 1;
+        }
+        const current = if (end == cursor) " " else query[cursor..end];
+        column += try built.put(column, current, width -| column -| 1, .{ .colour = .strong, .underline = true });
+        _ = try built.put(column, query[end..], width -| column -| 1, .{ .colour = .strong });
+    }
+    return segmentsOf(arena, try built.finish(), width, .{});
+}
+
 pub const Edge = enum { above, below };
 pub fn edgeAttention(state: *const State, edge: Edge, first: usize, end: usize) usize {
+    if (searchPresentation(state) != null) return 0;
     var result: usize = 0;
     for (state.order.items) |index| {
         const row = &state.rows.items[index];
@@ -4254,6 +4370,12 @@ pub fn sessionsFrom(state: *const State, line: usize) usize {
     return Lines.sessionsFrom(state, line);
 }
 pub fn lineOfReference(state: *const State, reference: Reference) ?usize {
+    if (searchPresentation(state)) |search| {
+        for (search.rows, 0..) |row, index| {
+            if (std.mem.eql(u8, &row.target.session, &reference)) return index * 2 + searchNoticeLines(search);
+        }
+        return null;
+    }
     return if (position(state, reference)) |at| Lines.lineOf(state, at) else null;
 }
 pub fn selectedLine(state: *const State) ?usize {
@@ -4384,7 +4506,7 @@ pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: C
 pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
-    var regions: [3]Region = undefined;
+    var regions: [4]Region = undefined;
     var region_count: usize = 0;
     const drop = state.carry.dropTarget(state);
     const dropping = state.carry.dropping(state);
@@ -4417,6 +4539,13 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
         taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
     const new_at = width -| 2;
+    const search_at = new_at -| 3;
+    if (search_at >= taken + gap and search_at + 1 < new_at) {
+        try built.pad(search_at, .{});
+        _ = try built.put(search_at, if (caps.unicode) "⌕" else "S", 1, .{ .colour = .ink });
+        regions[region_count] = .{ .start = @intCast(search_at), .end = @intCast(search_at + 1), .target = .search };
+        region_count += 1;
+    }
     if (new_at >= taken + gap) {
         try built.pad(new_at, .{});
         const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
@@ -6184,7 +6313,7 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
 }
 
 /// The tab row of an 80-column list: the tabs on the names' edge, the new-chat mark ending on the ages' edge.
-const tab_row_80 = "   Chats  Archived                                                            +";
+const tab_row_80 = "   Chats  Archived                                                         ⌕  +";
 
 fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
     const text = try screenText(state, 80, 24, .{});
@@ -12222,4 +12351,64 @@ test "refresh completion retains the last menu for stale host, move, and timeout
         try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
         if (scenario == .timeout) try std.testing.expect(state.modelRefreshOpportunity(21 * 1_000_000_000, false) == null);
     }
+}
+
+test "overview redraw ignores roster animation while search results are visible" {
+    var state = try opened(&.{session("aaaaaa", .{ .working = ago(0) }, .{ .label = "Working" })});
+    defer state.deinit();
+    const search_module = @import("overview_search.zig");
+    var search: search_module.Search = .{};
+    state.search = &search;
+    _ = search.step(.{ .open = false });
+    _ = search.step(.{ .text = "match" });
+    const work = search.step(.take_work).work.?;
+    const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
+    _ = search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
+    try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = 3 }, .{}, 1000));
+}
+
+test "overview search renders result lines and search control" {
+    var state: State = undefined;
+    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    defer state.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const controls_line = try controls(a, &state, 40, .{});
+    var found = false;
+    for (controls_line.regions) |region| if (region.target == .search) {
+        found = true;
+    };
+    try std.testing.expect(found);
+    try std.testing.expectEqual(@as(usize, 0), (try searchQuerySegments(a, &state, 40, .{})).len);
+    const search_module = @import("overview_search.zig");
+    var search: search_module.Search = .{};
+    state.search = &search;
+    _ = search.step(.{ .open = false });
+    _ = search.step(.{ .text = "match" });
+    const work = search.step(.take_work).work.?;
+    const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = true };
+    _ = search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    try std.testing.expectEqual(@as(usize, 2), Lines.count(&state));
+    try std.testing.expectEqual(@as(?usize, 0), lineOfReference(&state, "aaaaaa".*));
+    _ = search.step(.{ .key = .refresh });
+    const indexing = search.step(.take_work).work.?;
+    _ = search.step(.{ .page = .{ .generation = indexing.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
+    try std.testing.expectEqual(@as(?usize, 1), lineOfReference(&state, "aaaaaa".*));
+    const notice = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
+    const first = (try Lines.at(a, &state, 1, 40, .{}, 0)).?;
+    const second = (try Lines.at(a, &state, 2, 40, .{}, 0)).?;
+    try std.testing.expect((try styleOf(notice.segments, "Indexing · Ctrl+R refresh")).colour == .quiet);
+    const drawn: Click = .{ .search_result = .{ .generation = indexing.generation, .target = row.target } };
+    try std.testing.expectEqual(drawn, first.target.?);
+    try std.testing.expectEqual(drawn, second.target.?);
+    try std.testing.expect((try styleOf(first.segments, " Archived")).colour == .quiet);
+    try std.testing.expect((try styleOf(second.segments, "matching excerpt")).colour == .ink);
+    _ = search.step(.{ .key = .refresh });
+    const empty = search.step(.take_work).work.?;
+    _ = search.step(.{ .page = .{ .generation = empty.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } });
+    const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
+    try std.testing.expect((try styleOf(empty_line.segments, "No matching sessions")).colour == .quiet);
 }

@@ -22,7 +22,7 @@ A Settings save changes the terminal binding only if the edit changes the connec
 A refused replacement is reported but does not fail an otherwise successful login.
 
 The overview caches no last-seen list.
-Search is not designed yet.
+The magnifier immediately left of `+` and Alt-S open corpus search in the overview. The overview shows one result per Session, with the newest matching Activity and an Archived label when applicable. Arrow keys and clicks open the exact matching Activity; tool calls and queued Messages without a conversational row open their public detail. The search stays open while results are browsed, Escape closes it, and unsent drafts are retained. A narrow terminal gives the overview the full width and Alt-S returns to it from a conversation. Search identifies an index that is still catching up, and Ctrl-R starts a fresh search. At most 1,024 distinct Sessions are exposed in one search; the limit is shown when reached.
 `overview_view.Carry` owns archive and restore gestures through ordinary pointer routing.
 The sidebar width preference belongs to the current terminal run and applies across chats.
 Quietness is never stored or on the wire.

@@ -54,6 +54,7 @@ pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.
 
 overview: vxfw.Widget,
 overview_keys: ?Keys = null,
+search: ?*const @import("overview_search.zig").Search = null,
 session_focus: ?FocusOwner = null,
 settings_control: ?vxfw.Widget = null,
 settings_activate: ?Activate = null,
@@ -277,6 +278,10 @@ pub fn focusList(self: *Self, ctx: *vxfw.EventContext) !bool {
     return effect.focus == .list;
 }
 
+pub fn focusSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    try self.navigate(ctx, .focus_search);
+}
+
 pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
     self.closeMainPresentation();
     self.focus_frame = .{};
@@ -295,6 +300,21 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     if (routed == .key_press) {
         @import("widgets/Hover.zig").keyPressed();
         ctx.redraw = true;
+    }
+    if (self.input.layer == .main and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and routed.key_press.matchExact('s', .{ .alt = true })) {
+        if (self.overview_keys) |keys| {
+            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = false, .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
+            ctx.consumeEvent();
+            return;
+        }
+    }
+    const searching = if (self.search) |search| search.presentation() != null else false;
+    if (searching and self.input.layer == .main and !self.input.listFocused() and self.session != null and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and routed.key_press.matchExact(vaxis.Key.escape, .{})) {
+        if (self.overview_keys) |keys| {
+            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.pasting, .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
+            ctx.consumeEvent();
+            return;
+        }
     }
     if (routed == .mouse) if (try self.captureSelection(ctx, routed.mouse)) return;
     if (routed == .mouse and (routed.mouse.type == .press or routed.mouse.type == .motion)) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);

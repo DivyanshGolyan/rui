@@ -33,6 +33,8 @@ const stderr = @import("stderr.zig");
 const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
+const overview_search = @import("overview_search.zig");
+const SearchWorker = @import("overview_search_worker.zig");
 const say_text = @import("testing/say_text.zig");
 const provider_selection = @import("provider_selection.zig");
 const connection_names = @import("connection_names.zig");
@@ -390,6 +392,8 @@ signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
+search: overview_search.Search = .{},
+search_worker: ?SearchWorker = null,
 defaults_save: AppSettings.SaveState = .idle,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
 restart_shown: AppSettings.RestartView = .idle,
@@ -541,6 +545,7 @@ fn stopApp(self: *Self) void {
     self.sign_in.cancel();
     if (self.app_session) |left| if (left.frontend) |frontend| frontend.stop();
     self.worker.cancel();
+    if (self.search_worker) |*search_worker| search_worker.cancel();
 }
 
 fn initScreen(self: *Self, screen: *SessionScreen) !void {
@@ -601,13 +606,14 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         },
         .tick => {
             try self.pumpLine(ctx);
+            try self.pumpSearch(ctx);
             if (self.state.pointer_over and (!self.root.listVisible() or self.root.input.layer != .main)) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
                 ctx.redraw = true;
             }
             if (self.signInIsFirstRun()) return;
-            try self.appNext(ctx, try self.event(.{ .list_settled = .{
+            if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
                 .wide = self.root.size.width >= Root.split_at,
                 .focused = self.root.input.listFocused() and self.root.input.layer == .main,
                 .click_clock_ms = if (self.root.input.pasting) null else self.animationMs(),
@@ -665,6 +671,23 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (input == .key_press and delivery.under == .main) {
+        const key = input.key_press;
+        if (!delivery.pasted and key.matchExact('s', .{ .alt = true })) {
+            if (self.search.presentation() == null) {
+                _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+            }
+            try self.root.focusSearch(ctx);
+            ctx.consumeAndRedraw();
+            return;
+        }
+        if (self.search.presentation() != null and (delivery.list_origin or self.root.session == null or key.matchExact(vaxis.Key.escape, .{}) or key.matchExact(vaxis.Key.up, .{ .alt = true }) or key.matchExact(vaxis.Key.down, .{ .alt = true }))) {
+            if (try self.searchKey(ctx, key, delivery.pasted)) {
+                ctx.consumeAndRedraw();
+                return;
+            }
+        }
+    }
     const semantic = listKey(input, delivery);
     const before = self.state.cursor.selected;
     try self.appNext(ctx, try self.event(.{ .input = .{
@@ -679,6 +702,119 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         self.app_sessions.followSelection();
     }
     ctx.consumeAndRedraw();
+}
+
+/// The Host adapter takes the latest request; edits supersede work not yet dispatched.
+pub fn takeSearchWork(self: *Self) ?overview_search.Work {
+    return self.search.step(.take_work).work;
+}
+
+/// A target carries the exact matching activity, including for the currently open Session.
+pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
+    return self.search.step(.take_target).target;
+}
+
+pub fn acceptSearchPage(self: *Self, generation: u64, page: overview_search.Page) bool {
+    return self.search.step(.{ .page = .{ .generation = generation, .page = page } }).accepted;
+}
+
+pub fn retrySearch(self: *Self) void {
+    _ = self.search.step(.retry);
+}
+
+pub fn failSearch(self: *Self, generation: u64, status: overview_search.Status) bool {
+    return self.search.step(.{ .failure = .{ .generation = generation, .status = status, .at_ms = self.realMs() } }).accepted;
+}
+
+fn searchKey(self: *Self, ctx: *vxfw.EventContext, key: vaxis.Key, pasted: bool) !bool {
+    if (!pasted and key.matchExact(vaxis.Key.escape, .{})) {
+        const effect = self.search.step(.close);
+        if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
+        return true;
+    }
+    const action: ?@FieldType(overview_search.Event, "key") = if (pasted) null else action: {
+        if (key.matchExact(vaxis.Key.up, .{}) or key.matchExact(vaxis.Key.up, .{ .alt = true })) break :action .previous;
+        if (key.matchExact(vaxis.Key.down, .{}) or key.matchExact(vaxis.Key.down, .{ .alt = true })) break :action .next;
+        if (key.matchExact('r', .{ .ctrl = true })) break :action .refresh;
+        if (key.matchExact(vaxis.Key.enter, .{})) break :action .enter;
+        if (key.matchExact(vaxis.Key.left, .{}) or key.matchExact('b', .{ .ctrl = true })) break :action .left;
+        if (key.matchExact(vaxis.Key.right, .{}) or key.matchExact('f', .{ .ctrl = true })) break :action .right;
+        if (key.matchExact(vaxis.Key.home, .{}) or key.matchExact('a', .{ .ctrl = true })) break :action .home;
+        if (key.matchExact(vaxis.Key.end, .{}) or key.matchExact('e', .{ .ctrl = true })) break :action .end;
+        if (key.matchExact(vaxis.Key.backspace, .{})) break :action .backspace;
+        if (key.matchExact(vaxis.Key.delete, .{})) break :action .delete;
+        break :action null;
+    };
+    const effect = if (action) |value| self.search.step(.{ .key = value }) else switch (keypress.classify(key)) {
+        .text => |text| self.search.step(.{ .text = text }),
+        else => return false,
+    };
+    if (effect.follow) self.app_sessions.followSelection();
+    return true;
+}
+
+fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    const upgrading = self.state.upgrading();
+    const busy = if (self.search_worker) |*worker| worker.task.thread != null else false;
+    const decision = self.search.step(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
+    if (decision.cancel) if (self.search_worker) |*worker| worker.cancel();
+    if (upgrading) {
+        if (self.search_worker) |*worker| if (worker.take()) |finished| {
+            _ = finished.outcome catch |err| {
+                if (err == error.CanonicalStoreFailure) return err;
+                _ = self.search.step(.interrupted);
+                return;
+            };
+            _ = self.search.step(.interrupted);
+        };
+        return;
+    }
+    if (self.search_worker) |*worker| if (worker.take()) |finished| {
+        if (finished.outcome) |answer| {
+            const accepted = switch (answer) {
+                .ready => |page| self.acceptSearchPage(finished.work.generation, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
+                .building => self.failSearch(finished.work.generation, .building),
+                .unsupported => self.failSearch(finished.work.generation, .unsupported),
+                .restart => self.search.step(.{ .restart = finished.work.generation }).accepted,
+            };
+            if (accepted) ctx.redraw = true;
+        } else |err| {
+            if (err == error.CanonicalStoreFailure) return err;
+            if (self.failSearch(finished.work.generation, .failed)) ctx.redraw = true;
+        }
+    };
+    const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
+        .busy = if (self.search_worker) |*worker| worker.task.thread != null else false,
+        .upgrading = false,
+        .at_ms = self.realMs(),
+    } }).work;
+    if (ready) |pending| {
+        if (self.search_worker == null) {
+            const file = self.hooks.scratch(self.init) catch {
+                _ = self.failSearch(pending.generation, .failed);
+                ctx.redraw = true;
+                return;
+            };
+            self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
+        }
+        self.search_worker.?.start(pending) catch {
+            _ = self.failSearch(pending.generation, .failed);
+            ctx.redraw = true;
+        };
+    }
+    if (self.takeSearchTarget()) |target| {
+        if (self.app_session) |current| if (current.frontend) |frontend| {
+            if (std.mem.eql(u8, &current.session, &target.session)) {
+                frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+                if (self.root.size.width < Root.split_at) try self.root.focusChat(ctx);
+                ctx.redraw = true;
+                return;
+            }
+        };
+        _ = self.search.step(.{ .landing = target });
+        try self.appNext(ctx, try self.event(.{ .open = target.session }));
+        if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
+    }
 }
 
 fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) view.Input {
@@ -713,6 +849,11 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
 
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.search.presentation() != null) {
+        _ = self.search.step(.{ .viewport = .{ .top = top, .height = height } });
+        ctx.redraw = true;
+        return;
+    }
     if (self.state.archive != .archived) return;
     try self.appNext(ctx, try self.event(.{ .viewport = .{ .first = top, .end = top + height } }));
     ctx.redraw = true;
@@ -720,6 +861,20 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (click == .search) {
+        if (self.search.presentation() == null) {
+            _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+        }
+        try self.root.focusSearch(ctx);
+        ctx.redraw = true;
+        return;
+    }
+    if (click == .search_result) {
+        const effect = self.search.step(.{ .choose = click.search_result });
+        if (effect.follow) self.app_sessions.followSelection();
+        ctx.redraw = true;
+        return;
+    }
     const upgrade_admitted = if (self.app_session) |shown| (if (shown.frontend) |frontend| frontend.admitsUpgrade() else true) else true;
     try self.appNext(ctx, try self.event(.{ .clicked = .{ .target = click, .upgrade_admitted = upgrade_admitted, .at_ms = self.animationMs() } }));
     ctx.redraw = true;
@@ -833,9 +988,14 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference, .frontend = frontend, .files = files, .ended = .detached };
+    if (self.search.step(.{ .arrived = reference }).target) |target| {
+        self.follow.return_to = null;
+        frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+    }
     count = 0;
     _ = try self.event(.{ .conversation = reference });
     try self.root.openSession(ctx, child, frontend.keyOwner());
+    if (self.search.presentation() != null and self.root.size.width >= Root.split_at) try self.root.focusSearch(ctx);
 }
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
@@ -969,7 +1129,17 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     self.release_watch.settle();
     const kept = self.keepUpgrade();
     self.worker.cancel();
-    const answered: anyerror!?Next = if (self.event(.leave)) |_| self.complete() else |err| err;
+    const completed: anyerror!?Next = if (self.event(.leave)) |_| self.complete() else |err| err;
+    const search_ended: anyerror!void = if (self.search_worker) |*worker| result: {
+        if (worker.task.thread == null) break :result {};
+        const result = worker.join();
+        _ = result.outcome catch |err| {
+            if (err == error.CanonicalStoreFailure) break :result err;
+            break :result {};
+        };
+        break :result {};
+    } else {};
+    const answered: anyerror!?Next = if (search_ended) |_| completed else |err| err;
     const saved = self.flushSaves();
     var left = self.app_session;
     self.app_session = null;
@@ -1092,6 +1262,7 @@ const SessionRows = struct {
         const self: *const SessionRows = @ptrCast(@alignCast(raw));
         return switch (target) {
             .open => |reference| if (view.lineOfReference(self.state, reference)) |line| @intCast(line) else null,
+            .search_result => |choice| if (view.Lines.searchTarget(self.state, choice)) |line| @intCast(line) else null,
             else => null,
         };
     }
@@ -1320,7 +1491,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
-    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
@@ -1332,6 +1503,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
     try self.state.init(init.gpa, .{ .cwd = options.workspace, .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
     errdefer self.state.deinit();
+    self.state.search = &self.search;
     return self;
 }
 
@@ -1475,6 +1647,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 }
 
 fn destroy(self: *Self) void {
+    if (self.search_worker) |*search_worker| search_worker.deinit();
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     std.debug.assert(self.worker.thread == null);
@@ -1924,6 +2097,10 @@ fn service(raw: *anyopaque) !bool {
 }
 
 fn quiesceUpgrade(self: *Self) !bool {
+    if (self.search_worker) |*worker| {
+        worker.cancel();
+        if (worker.task.thread != null) return false;
+    }
     if (self.worker.thread == null) try self.dispatch(.all);
     if (self.worker.thread != null) {
         switch (self.job.quiescence()) {
@@ -3389,6 +3566,49 @@ fn readFailure(code: []const u8) protocol_reply.ReadFailure {
     failure.diagnostic.type.set("invocation_error") catch unreachable;
     failure.diagnostic.code.set(code) catch unreachable;
     return failure;
+}
+
+test "overview search preserves canonical Store failures during polling upgrade and departure" {
+    const Run = struct {
+        fn fail(raw: *anyopaque, task: *ClientTask) !void {
+            const canonical: *bool = @ptrCast(@alignCast(raw));
+            return task.requests().failRead(readFailure(if (canonical.*) "canonical_store_failure" else "host_busy"));
+        }
+        fn completed(task: *ClientTask) !bool {
+            return task.completed();
+        }
+    };
+    for ([_]enum { normal, upgrading, departure, recoverable }{ .normal, .upgrading, .departure, .recoverable }) |scenario| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        _ = overview.search.step(.{ .open = false });
+        _ = overview.search.step(.{ .text = "search" });
+        const request = overview.search.step(.take_work).work.?;
+        const file = try tmp.dir.createFile(std.testing.io, "search", .{ .read = true });
+        overview.search_worker = .{ .io = std.testing.io, .store = "/store", .file = file, .work = request };
+        var canonical = scenario != .recoverable;
+        const task = &overview.search_worker.?.task;
+        try task.start(std.testing.io, &canonical, Run.fail);
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), task, Run.completed);
+        if (scenario == .upgrading) overview.state.upgrade.run = .checking;
+        if (scenario == .departure) {
+            var buffer: [1024]u8 = undefined;
+            _ = try finishedWith(rig, {}, error.CanonicalStoreFailure, &buffer);
+        } else {
+            var ctx = rig.context();
+            defer ctx.cmds.deinit(std.testing.allocator);
+            if (scenario == .recoverable) {
+                try overview.pumpSearch(&ctx);
+                try std.testing.expectEqual(.failed, overview.search.presentation().?.status);
+            } else {
+                try std.testing.expectError(error.CanonicalStoreFailure, overview.pumpSearch(&ctx));
+            }
+        }
+    }
 }
 
 test "a canonical Store failure in a listing ends the overview" {
@@ -10456,4 +10676,77 @@ fn archivedLaterRestoreCase() !void {
 test "SUI-138 Archived membership respects observed Host order" {
     try archivedLaterWindowCase();
     try archivedLaterRestoreCase();
+}
+
+test "overview search routes input, targets and invalidates closed requests" {
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    const chat: vxfw.Text = .{ .text = "Chat" };
+    overview.root.session = chat.widget();
+    overview.root.input.area = .main;
+    {
+        var frame = try rig.shown(140, 24);
+        defer frame.deinit();
+    }
+    try std.testing.expect(try rig.press("\x1bsneedle") == null);
+    try std.testing.expect(overview.search.presentation() != null);
+    try std.testing.expect(overview.root.input.listFocused());
+    try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
+    try std.testing.expect(try rig.press("\x1b[DX") == null);
+    try std.testing.expectEqualStrings("needlXe", overview.search.presentation().?.query);
+    try std.testing.expect(try rig.press("\x7f") == null);
+    try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
+    const pending = overview.takeSearchWork().?;
+    try std.testing.expectEqualStrings("needle", pending.request.start.slice());
+    const first: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+    const second: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 9, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = true };
+    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{}, .next = try overview_search.Cursor.from("empty"), .catching_up = false }));
+    try std.testing.expectEqualStrings("empty", overview.takeSearchWork().?.request.next.slice());
+    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
+    try std.testing.expect(overview.takeSearchWork() == null);
+    try std.testing.expect(try rig.press("\x1b[B") == null);
+    try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
+    try std.testing.expectEqualStrings("more", overview.takeSearchWork().?.request.next.slice());
+    try std.testing.expect(try rig.press("\r") == null);
+    try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
+    try std.testing.expect(try rig.press("\x1b") == null);
+    try std.testing.expect(overview.search.presentation() == null);
+    try std.testing.expect(overview.root.input.mainFocused());
+    try std.testing.expect(overview.root.session != null);
+    try std.testing.expect(try rig.press("\x1bsn") == null);
+    const newer = overview.takeSearchWork().?;
+    try std.testing.expect(newer.generation != pending.generation);
+    try std.testing.expect(!overview.acceptSearchPage(pending.generation, .{ .rows = &.{first}, .next = null, .catching_up = false }));
+    overview.root.input.area = .main;
+    {
+        var frame = try rig.shown(46, 24);
+        defer frame.deinit();
+    }
+    try std.testing.expect(try rig.press("\x1b") == null);
+    try std.testing.expect(overview.search.presentation() == null);
+    try std.testing.expect(overview.root.session != null);
+}
+
+test "overview search leaves focus traversal and Ctrl-C to the app" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const rig = try openListed();
+        defer rig.close();
+        {
+            var frame = try rig.shown(width, 30);
+            defer frame.deinit();
+        }
+        try std.testing.expect(try rig.press("\x1bsneedle") == null);
+        {
+            var frame = try rig.shown(width, 30);
+            defer frame.deinit();
+        }
+        try std.testing.expect(rig.overview.root.input.listFocused());
+        try std.testing.expect(try rig.press("\t") == null);
+        try std.testing.expect(!rig.overview.root.input.listFocused());
+        try std.testing.expectEqualStrings("needle", rig.overview.search.presentation().?.query);
+        try std.testing.expect(try rig.press("\x1bs") == null);
+        try std.testing.expect(rig.overview.root.input.listFocused());
+        try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
+    }
 }

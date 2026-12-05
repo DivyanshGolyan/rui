@@ -153,6 +153,7 @@ const cores = .{
     .{ "mysql_url_value.zig", @import("mysql_url_value.zig") },
     .{ "outcome_code.zig", @import("outcome_code.zig") },
     .{ "output_item.zig", @import("output_item.zig") },
+    .{ "overview_search.zig", @import("overview_search.zig") },
     .{ "overview_style.zig", @import("overview_style.zig") },
     .{ "overview_view.zig", @import("overview_view.zig") },
     .{ "part_text.zig", @import("part_text.zig") },
