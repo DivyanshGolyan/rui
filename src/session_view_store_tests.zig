@@ -257,7 +257,7 @@ test "SUI-61 Action-sourced inputs draw nothing in the conversation" {
         pub fn excluding(_: *@This(), _: u64) void {}
     };
     var sink: Sink = .{};
-    const content_ref: @FieldType(protocol.ActivityItem.Message, "content") = .{ .text = .{ .length = 5, .digest = @splat(0) } };
+    const content_ref: @FieldType(protocol.ActivityItem.Message, "content") = .{ .value = .{ .text = .{ .length = 5, .digest = @splat(0) } } };
     for (std.enums.values(@FieldType(protocol.ActivityItem.Message, "state"))) |state| {
         const value: protocol.ActivityItem.Message = .{
             .admission = 1,

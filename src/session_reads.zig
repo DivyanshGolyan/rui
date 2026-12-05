@@ -1581,7 +1581,7 @@ test "SUI-49 Message placement preserves provenance across pages" {
                         texts[index] = try std.fmt.bufPrint(&words[index], "Message {d}", .{index + 1});
                         var value = FakeHost.message(index + 1).admission;
                         value.admitted_at = 1;
-                        value.content = .{ .text = .{ .length = texts[index].len, .digest = protocol.contentDigest(texts[index]) } };
+                        value.content = .{ .value = .{ .text = .{ .length = texts[index].len, .digest = protocol.contentDigest(texts[index]) } } };
                         tail[index] = .{ .value = .{ .admission = value } };
                         expected[index] = .{};
                     }
@@ -1891,8 +1891,8 @@ test "SUI-60 the queued strip reads a parts Message's first line through its own
     const parts = [_]content_value.Part{ value_reads.PartsHost.textPart(0, texts[0]), value_reads.PartsHost.imagePart(1, 2, 2, 70) };
     var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &texts, .served_owner = .{ .message = 1 } };
     var queued = FakeHost.message(1).admission;
-    queued.content = value_reads.PartsHost.value;
-    queued.content.parts.owner = .{ .message = queued.admission };
+    queued.content = .{ .value = value_reads.PartsHost.value };
+    queued.content.value.parts.owner = .{ .message = queued.admission };
     const tail = [_]FakeHost.Tail{.{ .value = .{ .admission = queued } }};
     var host: FakeHost = .{ .history = 20, .tail = &tail, .end = 21, .held = true, .parts = &parts_host };
     var job: Job = .{ .session = "k7m2qx", .opening = true, .line_read = .{ .revision = 1, .end = 21 } };
@@ -2912,7 +2912,7 @@ test "session_reads queued summary ignores background Actions among person and p
     try peer.session.set("9f8e7d");
     const newest_text = "update the docs\nwith this example";
     var newest = FakeHost.message(2).admission;
-    newest.content = .{ .text = .{ .length = newest_text.len, .digest = protocol.contentDigest(newest_text) } };
+    newest.content = .{ .value = .{ .text = .{ .length = newest_text.len, .digest = protocol.contentDigest(newest_text) } } };
     var incoming = FakeHost.message(3).admission;
     incoming.origin = .{ .peer = peer };
     var background = FakeHost.message(4).admission;
@@ -2932,7 +2932,7 @@ test "session_reads queued summary ignores background Actions among person and p
             .oldest_position = 1,
             .newest_admission = 2,
             .newest_position = 2,
-            .newest_content = newest.content,
+            .newest_content = newest.content.value,
         }, job.result.queued);
         try std.testing.expectEqual(@as(u64, 2), job.result.queued_line.?.admission);
         try std.testing.expectEqualStrings("update the docs", job.result.queued_line.?.line.slice());

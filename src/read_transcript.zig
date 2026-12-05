@@ -851,6 +851,38 @@ test "read_transcript reads a hosted call with nothing to open as its outline, n
     }.check);
 }
 
+test "read_transcript reads a Message a database team deleted as its outline, marked content unavailable" {
+    try storage.testing.forEachEngine(struct {
+        fn check(case: *storage.testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var database: storage.Store = undefined;
+            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+            defer database.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const session = try storage.testing.configureTestSession(&database, "gone-transcript");
+            try storage.testingSubmitMessage(&database, &tmp, "gone-transcript-input", "gone-transcript-input", session.slice(), "deleted words");
+            try storage.testing.withoutForeignKeys(&database, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission)", .{});
+            const page = try arena.create(protocol.ActivityFacts);
+            try database.activityPage(&.{ .session = session, .kinds = .initOne(.admission) }, page);
+            try std.testing.expectEqual(@as(usize, 1), page.count);
+            const item = &page.items[0];
+            try std.testing.expect(item.body() == .unavailable);
+            var outlined: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer outlined.deinit();
+            try outline(&database, arena, session.slice(), item, &outlined.writer);
+            try std.testing.expect(std.mem.endsWith(u8, outlined.written(), " content unavailable\n"));
+            var opened: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer opened.deinit();
+            try full(&database, arena, session.slice(), item, 0, &opened.writer);
+            try std.testing.expectEqualStrings(outlined.written(), opened.written());
+            try std.testing.expect(!database.isFenced());
+        }
+    }.check);
+}
+
 test "read_transcript lists instruction rows with their text and first line" {
     try storage.testing.forEachEngine(struct {
         fn check(case: *storage.testing.Case) !void {
