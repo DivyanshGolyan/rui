@@ -9012,6 +9012,60 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.count);
 }
 
+test "a prospective composer resumes after its Overview rereads the listing on upgrade completion" {
+    const version: upgrade_status.Version = .{ .schema = 61, .patch = 1 };
+    const runs = [_]upgrade_status.Run{
+        .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } },
+        .{ .ended = .{ .how = .{ .up_to_date = version }, .outcome = .unchanged } },
+        .{ .ended = .{ .how = .{ .upgraded = .{ .version = version, .restarted = true } }, .outcome = .compatible } },
+    };
+    for (runs) |ended| {
+        var stage: []const u8 = "open and edit";
+        errdefer std.debug.print("upgrade ended: {t}; stage {s}\n", .{ ended.ended.how, stage });
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        try overview.state.host.?.served.insert(view.pn(.codex));
+        try std.testing.expect(try rig.press("\rUnsent café\x1b[D\x1b[D") == null);
+        const chat = fixture.frontend();
+        const backend = chat.app_info.backend;
+        const choose = backend.choose_draft.?;
+        try choose(backend.context, .{ .effort = .high });
+        const cursor = chat.input.composition().cursor;
+        const creation = chat.draftCreation().?;
+        stage = "quiesce";
+        try overview.startUpgrade();
+        try fixture.tick();
+        try std.testing.expect(chat.reader.thread == null);
+        stage = "end and check hold";
+        _ = try overview.event(.{ .upgrade = ended });
+        try std.testing.expect(overview.state.holdsHost());
+        try std.testing.expectError(error.Busy, choose(backend.context, .{ .effort = .medium }));
+        try std.testing.expect(try rig.press("\r") == null);
+        try std.testing.expect(chat.submission.intent == null);
+        try fixture.tick();
+        try std.testing.expect(chat.reader.thread == null);
+        stage = "refresh listing";
+        _ = try view.testWalk(&overview.state);
+        const delta: view.Delta = if (overview.state.walk.phase.walking.since) .changed else .full;
+        _ = try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{
+            .delta = delta,
+            .since = .{ .instance = overview.state.read_instance.?, .generation = EmptySessionOwner.generation + 1 },
+        } } } });
+        try std.testing.expectEqual(session_upgrade.After.open, overview.state.upgrade.after);
+        stage = "check retained draft";
+        try std.testing.expectEqualStrings("Unsent café", chat.input.composition().bytes);
+        try std.testing.expectEqual(cursor, chat.input.composition().cursor);
+        try std.testing.expectEqualDeep(creation, chat.draftCreation().?);
+        try overview.state.host.?.served.insert(view.pn(.codex));
+        stage = "edit again";
+        try choose(backend.context, .{ .effort = .medium });
+        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .medium), chat.draftCreation().?.route.effort);
+        try std.testing.expect(chat.reader.thread == null and chat.session.len == 0);
+    }
+}
+
 test "a prospective composer survives upgrade handoff without a Session ID" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();

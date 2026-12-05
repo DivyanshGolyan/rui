@@ -1572,7 +1572,9 @@ def renderer_cases():
                 assert f"rui action {name} --store $'{store}' --session {oversized_session} --action {action}" in detached, detached
             assert not (workspace / "renderer-oversized-effect").exists()
         marker = answer("oversized")
-        with terminal(oversized_session) as tty:
+        # This Session already has a pending proposal. Its first complete
+        # frame can show the choice with the editor hidden.
+        with terminal(oversized_session, opening=False) as tty:
             tty.wait(CHOICE)
             assert "printf oversized" not in tty.capture.completed, tty.capture.completed
             records = set((home / ".config/rui/requests").glob("*.json"))
@@ -2322,9 +2324,9 @@ def main(selected="all"):
             blocked = spawn([str(fixture.RUI)], cwd=workspace,
                 env={**os.environ, "HOME": str(blocked_home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
             overview_frame(master, overview_title)
-            refused = overview_frame(master, lambda frame: "Not created: NotDir" in frame,
-                                     keys=b"\x1b[H\r", ready=False)
-            assert "What shall we work on?" not in refused, refused
+            keyed_frame(master, b"\x1b[H\r", lambda frame, x, y: "What shall we work on?" in frame)
+            keyed_frame(master, b"retain this draft\r", lambda frame, x, y:
+                        "Message could not be saved: NotDir" in frame and "retain this draft" in frame)
             os.write(master, b"\x03")
             output, errors = terminal_exit(blocked, master, timeout=20)
             assert blocked.returncode == 0 and errors.startswith(b"\nYour chats keep working while you are away.\n"), (output, errors)

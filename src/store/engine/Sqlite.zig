@@ -7,6 +7,9 @@ const engine = @import("../engine.zig");
 const rsql = @import("../rsql.zig");
 const store_schema = @import("../schema.zig");
 const sqlite = @import("../sqlite.zig");
+const api = @import("../../session_search.zig");
+const pages = @import("../../os/pages.zig");
+const Bounded = @import("../../bounded.zig").Bounded;
 const store_core = @import("../Store.zig");
 const c = sqlite.c;
 const Control = engine.Control;
@@ -411,3 +414,490 @@ pub fn clearTouchOracleForTesting(self: *Sqlite) void {
     defer sqlite.resetCached(statement);
     _ = c.sqlite3_step(statement);
 }
+
+pub fn registerCorpusPublication(self: *Sqlite, session: []const u8, position: u64, search_kind: api.Kind) !void {
+    return Corpus.register(self, session, position, search_kind);
+}
+
+pub fn catchUpCorpus(self: *Sqlite, source: anytype, comptime visit: anytype) !bool {
+    return Corpus.catchUp(self.database, source, visit);
+}
+
+pub fn searchCorpus(self: *Sqlite, source: anytype, comptime visit: anytype, request: *const api.Request, out: *api.Page) !void {
+    return Corpus.search(self.database, source, visit, request, out);
+}
+
+const Corpus = struct {
+    const stride: i64 = 1 << 24;
+    const scan_limit = 128;
+    const batch_limit = 32;
+    const byte_budget = 256 * 1024;
+    const chunk_bytes = 8 * 1024;
+    const linked_marker = "description";
+
+    const Publication = struct {
+        key: i64,
+        session: Bounded(@import("../../session_id.zig").bytes),
+        position: u64,
+        kind: api.Kind,
+    };
+
+    fn register(self: *Sqlite, session: []const u8, position: u64, kind: api.Kind) !void {
+        std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
+        const stmt = try self.cachedStatic("INSERT INTO corpus_publication(session_ref,position,kind) VALUES(?1,?2,?3)");
+        defer sqlite.resetCached(stmt);
+        try sqlite.bindText(stmt, 1, session);
+        try sqlite.bindU64(stmt, 2, position);
+        try sqlite.bindI64(stmt, 3, @as(i64, @backingInt(kind)) + 1);
+        try sqlite.expectDone(stmt);
+    }
+
+    const Terms = struct {
+        words: [api.max_terms][]const u8 = undefined,
+        count: usize = 0,
+
+        fn parse(input: []const u8) !Terms {
+            var terms: Terms = .{};
+            var end: usize = 0;
+            while (end < input.len) {
+                if (!wordByte(input[end])) {
+                    end += 1;
+                    continue;
+                }
+                const start = end;
+                while (end < input.len and wordByte(input[end])) end += 1;
+                if (terms.count == terms.words.len) return error.InvalidQuery;
+                terms.words[terms.count] = input[start..end];
+                terms.count += 1;
+            }
+            if (terms.count == 0) return error.InvalidQuery;
+            return terms;
+        }
+    };
+
+    fn wordByte(byte: u8) bool {
+        return std.ascii.isAlphanumeric(byte) or byte >= 128;
+    }
+
+    const CursorState = struct {
+        start: api.Start,
+        before: i64,
+        generation: Bounded(32),
+
+        fn decode(token: []const u8, state: *CursorState) !void {
+            const Decoder = std.base64.url_safe_no_pad.Decoder;
+            var buffer: [api.max_cursor_bytes]u8 = undefined;
+            const length = Decoder.calcSizeForSlice(token) catch return error.InvalidCursor;
+            Decoder.decode(buffer[0..length], token) catch return error.InvalidCursor;
+            var fields = std.mem.splitScalar(u8, buffer[0..length], ':');
+            const generation = fields.next() orelse return error.InvalidCursor;
+            if (generation.len != 32) return error.InvalidCursor;
+            state.generation.set(generation) catch return error.InvalidCursor;
+            state.before = std.fmt.parseInt(i64, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
+            if (state.before < 1 or state.before > std.math.maxInt(i64) / stride) return error.InvalidCursor;
+            const kinds = std.fmt.parseInt(u3, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
+            const archive = std.meta.stringToEnum(api.Archive, fields.next() orelse return error.InvalidCursor) orelse return error.InvalidCursor;
+            const limit = std.fmt.parseInt(u8, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
+            state.start = .{ .query = .{}, .kinds = .{ .bits = .{ .mask = kinds } }, .archive = archive, .limit = limit };
+            state.start.query.set(fields.rest()) catch return error.InvalidCursor;
+        }
+
+        fn encode(state: *const CursorState, out: *api.Cursor) !void {
+            var buffer: [384]u8 = undefined;
+            const raw = try std.fmt.bufPrint(&buffer, "{s}:{d}:{d}:{s}:{d}:{s}", .{ state.generation.slice(), state.before, state.start.kinds.bits.mask, @tagName(state.start.archive), state.start.limit, state.start.query.slice() });
+            out.len = std.base64.url_safe_no_pad.Encoder.encode(&out.bytes, raw).len;
+        }
+    };
+
+    const Checkpoint = struct {
+        generation: Bounded(32),
+        indexed: i64,
+        initial: i64,
+        latest: i64,
+        progress: Progress,
+    };
+
+    fn checkpoint(db: *c.sqlite3) !Checkpoint {
+        const stmt = try sqlite.prepare(db, "SELECT generation,indexed,initial,coalesce((SELECT max(key) FROM corpus_publication),0),field,byte_offset,chunk,skipping,(SELECT meta_value FROM store_meta WHERE meta_key='store_id') FROM corpus_checkpoint WHERE slot=1");
+        defer _ = c.sqlite3_finalize(stmt);
+        if (!try row(stmt)) return error.CorruptStore;
+        var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
+            .field = std.math.cast(u32, c.sqlite3_column_int64(stmt, 4)) orelse return error.CorruptStore,
+            .offset = std.math.cast(u64, c.sqlite3_column_int64(stmt, 5)) orelse return error.CorruptStore,
+            .chunk = std.math.cast(u24, c.sqlite3_column_int64(stmt, 6)) orelse return error.CorruptStore,
+            .skipping = c.sqlite3_column_int(stmt, 7) != 0,
+        } };
+        var generation: Bounded(32) = .{};
+        var identity: Bounded(32) = .{};
+        try sqlite.readText(stmt, 0, &generation);
+        try sqlite.readText(stmt, 8, &identity);
+        if (generation.len != 32 or identity.len != 32) return error.CorruptStore;
+        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+        hash.update(identity.slice());
+        hash.update(generation.slice());
+        const digest = hash.finalResult();
+        result.generation.bytes = std.fmt.bytesToHex(digest[0..16].*, .lower);
+        result.generation.len = 32;
+        if (result.indexed < 0 or result.initial < 0 or result.latest < result.initial or result.latest < result.indexed or result.latest >= std.math.maxInt(i64) / stride) return error.CorruptStore;
+        return result;
+    }
+
+    fn search(db: Database, source: anytype, comptime visit: anytype, request: *const api.Request, out: *api.Page) !void {
+        const current = try checkpoint(db);
+        var cursor: CursorState = undefined;
+        switch (request.*) {
+            .start => |*start| {
+                cursor.start = start.*;
+                cursor.generation = current.generation;
+            },
+            .continue_from => |*token| {
+                try CursorState.decode(token.slice(), &cursor);
+                if (!cursor.generation.eql(current.generation.slice())) {
+                    out.reset(.restart);
+                    return;
+                }
+                if (cursor.before > current.indexed + 1) return error.InvalidCursor;
+            },
+        }
+        const malformed = if (request.* == .start) error.InvalidQuery else error.InvalidCursor;
+        const terms = Terms.parse(cursor.start.query.slice()) catch return malformed;
+        if (cursor.start.limit == 0 or cursor.start.limit > api.max_hits or cursor.start.kinds.count() == 0) return malformed;
+        if (current.indexed < current.initial) {
+            out.reset(.building);
+            out.catching_up = true;
+            return;
+        }
+        out.reset(.ready);
+        out.catching_up = current.indexed < current.latest;
+        if (request.* == .start) cursor.before = current.indexed + 1;
+        const words = terms.words[0..terms.count];
+        const include_linked = cursor.start.kinds.contains(.call);
+        var candidate_query_buffer: [max_match_query_bytes]u8 = undefined;
+        const candidate_query = try matchQuery(&candidate_query_buffer, words[0], include_linked);
+        var examined: usize = 0;
+        while (examined < scan_limit and out.count < cursor.start.limit) : (examined += 1) {
+            const candidate = (try newest(db, candidate_query, cursor.before)) orelse return;
+            cursor.before = candidate.key;
+            const hit = &out.hits[out.count];
+            if (!try metadata(db, candidate.key, &cursor.start, hit)) continue;
+            hit.witness_count = 0;
+            if (candidate.linked) {
+                var match: LinkedMatch = .{ .words = words, .hit = hit };
+                try visit(source, hit.session.slice(), hit.position, hit.kind, &match);
+            } else {
+                for (words) |word| {
+                    const located = &hit.witnesses[hit.witness_count];
+                    if (!try witness(db, candidate.key, word, located)) break;
+                    if (!try verifyWitness(source, visit, hit, located)) break;
+                    hit.witness_count += 1;
+                }
+            }
+            if (hit.witness_count == words.len) out.count += 1;
+        }
+        if (cursor.before > 1 and try newest(db, candidate_query, cursor.before) != null) {
+            out.next = .{};
+            try cursor.encode(&out.next.?);
+        }
+    }
+
+    fn catchUp(db: Database, source: anytype, comptime visit: anytype) !bool {
+        var state = try checkpoint(db);
+        if (state.indexed == state.latest) return false;
+        try advanceCorpus(db, source, visit, &state);
+        return state.indexed < state.latest;
+    }
+
+    fn advanceCorpus(db: Database, source: anytype, comptime visit: anytype, state: *Checkpoint) !void {
+        const mapping = try pages.Mapped(Indexer).map();
+        defer mapping.unmap();
+        const indexer = mapping.value;
+        try sqlite.exec(db, "BEGIN IMMEDIATE");
+        errdefer sqlite.rollback(db);
+        const insert = try sqlite.prepare(db, "INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
+        defer _ = c.sqlite3_finalize(insert);
+        indexer.budget = byte_budget;
+        for (0..batch_limit) |_| {
+            if (state.indexed == state.latest or indexer.budget == 0) break;
+            const item = try nextPublication(db, state.indexed);
+            indexer.insert = insert;
+            indexer.base_row = item.key * stride;
+            indexer.progress = state.progress;
+            indexer.field = 0;
+            visit(source, item.session.slice(), item.position, item.kind, indexer) catch |err| switch (err) {
+                error.CorpusQuantum => {
+                    state.progress = indexer.progress;
+                    break;
+                },
+                else => return err,
+            };
+            state.indexed = item.key;
+            state.progress = .{};
+        }
+        const advance = try sqlite.prepare(db, "UPDATE corpus_checkpoint SET indexed=?1,field=?2,byte_offset=?3,chunk=?4,skipping=?5 WHERE slot=1");
+        defer _ = c.sqlite3_finalize(advance);
+        try sqlite.bindI64(advance, 1, state.indexed);
+        try sqlite.bindU64(advance, 2, state.progress.field);
+        try sqlite.bindU64(advance, 3, state.progress.offset);
+        try sqlite.bindU64(advance, 4, state.progress.chunk);
+        try sqlite.bindI64(advance, 5, @intFromBool(state.progress.skipping));
+        try sqlite.expectDone(advance);
+        try sqlite.exec(db, "COMMIT");
+    }
+
+    fn nextPublication(db: *c.sqlite3, after: i64) !Publication {
+        const stmt = try sqlite.prepare(db, "SELECT key,session_ref,position,kind FROM corpus_publication WHERE key>?1 ORDER BY key LIMIT 1");
+        defer _ = c.sqlite3_finalize(stmt);
+        try sqlite.bindI64(stmt, 1, after);
+        if (!try row(stmt)) return error.CorruptStore;
+        var item: Publication = .{ .key = c.sqlite3_column_int64(stmt, 0), .session = .{}, .position = try positive(stmt, 2), .kind = try kindAt(stmt, 3) };
+        try sqlite.readText(stmt, 1, &item.session);
+        return item;
+    }
+
+    const Progress = struct {
+        field: u32 = 0,
+        offset: u64 = 0,
+        chunk: u24 = 0,
+        skipping: bool = false,
+    };
+
+    const Indexer = struct {
+        insert: *c.sqlite3_stmt,
+        base_row: i64,
+        field: u32,
+        progress: Progress,
+        budget: usize,
+        buffer: [chunk_bytes]u8,
+
+        fn selectField(self: *Indexer) bool {
+            defer self.field += 1;
+            return self.field >= self.progress.field;
+        }
+
+        fn finishField(self: *Indexer) void {
+            self.progress.field = self.field;
+            self.progress.offset = 0;
+            self.progress.skipping = false;
+        }
+
+        pub fn inlineText(self: *Indexer, field: api.Field, text: []const u8) !void {
+            try self.indexInline(field, text, false);
+        }
+
+        pub fn linkedCall(self: *Indexer, name: []const u8, _: []const u8) !void {
+            try self.indexInline(.name, name, true);
+        }
+
+        fn indexInline(self: *Indexer, field: api.Field, text: []const u8, linked: bool) !void {
+            if (!self.selectField()) return;
+            if (text.len > self.budget) return error.CorpusQuantum;
+            self.budget -= text.len;
+            try self.chunk(field, null, 0, text, linked);
+            self.finishField();
+        }
+
+        pub fn content(self: *Indexer, field: api.Field, part: ?u32, reader: anytype, read_context: anytype, length: u64) !void {
+            if (!self.selectField()) return;
+            if (self.progress.offset > length) return error.CorruptStore;
+            while (self.progress.offset < length) {
+                const wanted = @min(length - self.progress.offset, self.buffer.len);
+                if (wanted > self.budget) return error.CorpusQuantum;
+                const count = try reader.readWithAccess(read_context, self.progress.offset, &self.buffer);
+                if (count == 0) return error.CorruptStore;
+                self.budget -= count;
+                var start: usize = 0;
+                if (self.progress.skipping) while (start < count and wordByte(self.buffer[start])) {
+                    start += 1;
+                };
+                var end = count;
+                if (self.progress.offset + count < length) {
+                    while (end > start and wordByte(self.buffer[end - 1])) end -= 1;
+                }
+                if (end == start) {
+                    // A whole window of a single word cannot match a bounded query.
+                    self.progress.skipping = true;
+                    self.progress.offset += count;
+                    continue;
+                }
+                try self.chunk(field, part, self.progress.offset + start, self.buffer[start..end], false);
+                self.progress.skipping = false;
+                self.progress.offset += end;
+            }
+            self.finishField();
+        }
+
+        fn chunk(self: *Indexer, field: api.Field, part: ?u32, offset: u64, text: []const u8, linked: bool) !void {
+            if (text.len == 0) return;
+            if (self.progress.chunk == std.math.maxInt(u24)) return error.CorruptStore;
+            defer sqlite.resetUnstepped(self.insert);
+            try sqlite.bindI64(self.insert, 1, self.base_row + self.progress.chunk);
+            try sqlite.bindText(self.insert, 2, text);
+            try sqlite.bindI64(self.insert, 3, @backingInt(field));
+            try sqlite.bindI64(self.insert, 4, if (part) |ordinal| @as(i64, ordinal) else -1);
+            try sqlite.bindU64(self.insert, 5, offset);
+            if (linked) try sqlite.bindText(self.insert, 6, linked_marker);
+            try sqlite.expectDone(self.insert);
+            self.progress.chunk += 1;
+        }
+    };
+
+    const Candidate = struct { key: i64, linked: bool };
+
+    fn newest(db: *c.sqlite3, query: []const u8, before: i64) !?Candidate {
+        const stmt = try sqlite.prepare(db, "SELECT rowid,linked IS NOT NULL FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid<?2 ORDER BY rowid DESC LIMIT 1");
+        defer _ = c.sqlite3_finalize(stmt);
+        try sqlite.bindText(stmt, 1, query);
+        try sqlite.bindI64(stmt, 2, before * stride);
+        if (!try row(stmt)) return null;
+        return .{ .key = @divTrunc(c.sqlite3_column_int64(stmt, 0), stride), .linked = c.sqlite3_column_int(stmt, 1) != 0 };
+    }
+
+    fn metadata(db: *c.sqlite3, key: i64, filter: *const api.Start, hit: *api.Hit) !bool {
+        const stmt = try sqlite.prepare(db, "SELECT p.session_ref,p.position,p.kind,s.label,s.archive_seq IS NOT NULL FROM corpus_publication p JOIN session s USING(session_ref) WHERE p.key=?1");
+        defer _ = c.sqlite3_finalize(stmt);
+        try sqlite.bindI64(stmt, 1, key);
+        if (!try row(stmt)) return error.CorruptStore;
+        hit.kind = try kindAt(stmt, 2);
+        hit.archived = c.sqlite3_column_int(stmt, 4) != 0;
+        if (!filter.kinds.contains(hit.kind) or (filter.archive == .active and hit.archived) or (filter.archive == .archived and !hit.archived)) return false;
+        try sqlite.readText(stmt, 0, &hit.session);
+        hit.position = try positive(stmt, 1);
+        hit.ordinal = 0;
+        hit.session_label = null;
+        if (c.sqlite3_column_type(stmt, 3) != c.SQLITE_NULL) {
+            hit.session_label = .{};
+            try sqlite.readText(stmt, 3, &hit.session_label.?);
+        }
+        return true;
+    }
+
+    fn witness(db: *c.sqlite3, key: i64, word: []const u8, out: *api.Witness) !bool {
+        const stmt = try sqlite.prepare(db, "SELECT body,field,part,byte_offset FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid>=?2 AND rowid<?3 ORDER BY rowid LIMIT 1");
+        defer _ = c.sqlite3_finalize(stmt);
+        var query_buffer: [max_match_query_bytes]u8 = undefined;
+        try sqlite.bindText(stmt, 1, try matchQuery(&query_buffer, word, false));
+        try sqlite.bindI64(stmt, 2, key * stride);
+        try sqlite.bindI64(stmt, 3, (key + 1) * stride);
+        if (!try row(stmt)) return false;
+        const text = c.sqlite3_column_text(stmt, 0) orelse return error.CorruptStore;
+        const length: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+        const field = std.enums.fromInt(api.Field, c.sqlite3_column_int(stmt, 1)) orelse return error.CorruptStore;
+        const part = c.sqlite3_column_int64(stmt, 2);
+        const base = std.math.cast(u64, c.sqlite3_column_int64(stmt, 3)) orelse return error.CorruptStore;
+        const ordinal = if (part == -1) null else std.math.cast(u32, part) orelse return error.CorruptStore;
+        if (!try matchText(out, field, ordinal, base, text[0..length], word)) return error.CorruptStore;
+        return true;
+    }
+
+    fn matchText(out: *api.Witness, field: api.Field, part: ?u32, base: u64, body: []const u8, word: []const u8) !bool {
+        const length = body.len;
+        var index: usize = 0;
+        while (index < length) {
+            if (!wordByte(body[index])) {
+                index += 1;
+                continue;
+            }
+            const start = index;
+            while (index < length and wordByte(body[index])) index += 1;
+            if (!std.ascii.eqlIgnoreCase(word, body[start..index])) continue;
+            var lower = start -| 40;
+            while (lower < start and (body[lower] & 0xc0) == 0x80) lower += 1;
+            var upper = @min(length, lower + api.max_snippet_bytes);
+            while (upper > start and upper < length and (body[upper] & 0xc0) == 0x80) upper -= 1;
+            out.field = field;
+            out.part = part;
+            out.byte_offset = base + lower;
+            try out.snippet.set(body[lower..upper]);
+            out.highlights[0] = .{ .offset = @intCast(start - lower), .length = @intCast(@min(index, upper) - start) };
+            return true;
+        }
+        return false;
+    }
+
+    const LinkedMatch = struct {
+        words: []const []const u8,
+        hit: *api.Hit,
+
+        pub fn linkedCall(self: *LinkedMatch, name: []const u8, description: []const u8) !void {
+            for (self.words) |word| {
+                const out = &self.hit.witnesses[self.hit.witness_count];
+                if (!try matchText(out, .name, null, 0, name, word) and
+                    !try matchText(out, .description, null, 0, description, word)) return;
+                self.hit.witness_count += 1;
+            }
+        }
+
+        pub fn inlineText(_: *LinkedMatch, _: api.Field, _: []const u8) !void {
+            return error.CorruptStore;
+        }
+
+        pub fn content(_: *LinkedMatch, _: api.Field, _: ?u32, _: anytype, _: anytype, _: u64) !void {
+            return error.CorruptStore;
+        }
+    };
+
+    fn verifyWitness(source: anytype, comptime visit: anytype, hit: *const api.Hit, expected: *const api.Witness) !bool {
+        var verifier: Verifier = .{ .expected = expected };
+        visit(source, hit.session.slice(), hit.position, hit.kind, &verifier) catch |err| switch (err) {
+            error.CorpusWitnessRead => return verifier.matched,
+            else => return err,
+        };
+        return false;
+    }
+
+    const Verifier = struct {
+        expected: *const api.Witness,
+        matched: bool = false,
+
+        pub fn linkedCall(_: *Verifier, _: []const u8, _: []const u8) !void {
+            return error.CorruptStore;
+        }
+
+        pub fn inlineText(self: *Verifier, field: api.Field, text: []const u8) !void {
+            if (self.expected.field != field or self.expected.part != null) return;
+            const offset = std.math.cast(usize, self.expected.byte_offset) orelse return error.CorruptStore;
+            if (offset <= text.len and self.expected.snippet.len <= text.len - offset)
+                self.matched = self.expected.snippet.eql(text[offset..][0..self.expected.snippet.len]);
+            return error.CorpusWitnessRead;
+        }
+
+        pub fn content(self: *Verifier, field: api.Field, part: ?u32, reader: anytype, read_context: anytype, length: u64) !void {
+            if (self.expected.field != field or self.expected.part != part) return;
+            if (self.expected.byte_offset > length) return error.CorpusWitnessRead;
+            var buffer: [api.max_snippet_bytes]u8 = undefined;
+            const count = try reader.readWithAccess(read_context, self.expected.byte_offset, buffer[0..self.expected.snippet.len]);
+            self.matched = self.expected.snippet.eql(buffer[0..count]);
+            return error.CorpusWitnessRead;
+        }
+    };
+
+    const body_query = "body:\"{s}\"";
+    const linked_query = " OR linked:" ++ linked_marker;
+    const max_match_query_bytes = api.max_query_bytes + body_query.len - "{s}".len + linked_query.len;
+
+    fn matchQuery(buffer: *[max_match_query_bytes]u8, word: []const u8, include_linked: bool) ![]const u8 {
+        return if (include_linked)
+            std.fmt.bufPrint(buffer, body_query ++ linked_query, .{word})
+        else
+            std.fmt.bufPrint(buffer, body_query, .{word});
+    }
+
+    fn row(stmt: *c.sqlite3_stmt) !bool {
+        return switch (c.sqlite3_step(stmt)) {
+            c.SQLITE_ROW => true,
+            c.SQLITE_DONE => false,
+            else => error.StatementFailed,
+        };
+    }
+
+    fn kindAt(stmt: *c.sqlite3_stmt, column: c_int) !api.Kind {
+        const n = c.sqlite3_column_int(stmt, column);
+        return std.enums.fromInt(api.Kind, n - 1) orelse error.CorruptStore;
+    }
+
+    fn positive(stmt: *c.sqlite3_stmt, column: c_int) !u64 {
+        const n = c.sqlite3_column_int64(stmt, column);
+        if (n <= 0) return error.CorruptStore;
+        return @intCast(n);
+    }
+};

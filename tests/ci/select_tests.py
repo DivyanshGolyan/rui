@@ -69,6 +69,7 @@ I = "tests/integration/"
 BASH = ("src/bash.zig", "src/BashLifecycle.zig", "src/deadline.zig")
 MODEL = ("src/provider.zig", "src/transport_policy.zig", "src/output_decode.zig", "src/history_memo.zig",
          "src/model_capability.zig", "src/failed_responses.zig")
+DISPATCH_RETENTION_INPUTS = ("src/retry_policy.zig", "src/failed_responses.zig", I + "model_fixture.py", I + "dispatch_integration.py")
 CREDENTIALS = ("src/codex_credential_policy.zig", "src/codex_token_wire.zig")
 UPGRADE = "src/[Uu]pgrade*.zig"
 FIXTURES = {
@@ -157,7 +158,8 @@ FIXTURES = {
                               (CALLER, "src/SessionFrontend.zig", "src/Overview.zig", "src/request_wait.zig",
                                "src/cli_invocation.zig", "src/cli_args.zig", "src/slash_commands.zig")),
 }
-FIXTURE_COVERS = {"human-cli-integration": {"canonical-failure-integration", "terminal-restoration-integration"}}
+FIXTURE_COVERS = {"human-cli-integration": {"canonical-failure-integration", "terminal-restoration-integration"},
+                  "dispatch-integration": {"dispatch-retention-integration"}}
 TEST_CODE = ("src/*tests.zig", "src/*tests/*", "src/*_test.zig", "src/*testing.zig", "src/*testing/*", "src/mcp/test_server.zig", "src/store/engine_contract.zig",
              "src/socket_fixture.zig", "src/store/mysql_dialect_check.zig", "src/store/history.zig")
 LINUX_ONLY = {"login-signal-integration", "mysql-wire-integration", "deep-modules", "deep-modules-test"}
@@ -538,6 +540,8 @@ RULES = (
      "CLI configuration surface: the measurement runners' configure call against the current CLI"),
     (("src/store.zig", "src/store/*", "!src/store/wire/*"), ("dispatch-debug-integration",), ("dispatch-debug-integration",),
      "Store SQL owners: Debug failure provenance through SQLite"),
+    (DISPATCH_RETENTION_INPUTS,
+     ("dispatch-retention-integration",), (), "Failed provider response evidence and its persisted retry"),
     (("tests/integration/check.sh",), ("check-full",), ("check-full",),
      "Shared process inventory: native cases once, scheduling modes checked by driver tests"),
     (("tests/integration/login_signal_integration.py", "build.zig"), ("login-signal-integration",), (),
@@ -664,6 +668,7 @@ DEEP_MODULES_ALLOWANCE_INPUTS = ("tests/ci/deep_modules.allow", "tests/ci/deep_m
 
 CHECK_COVERS = {
     "test", "test-native", "test-store", "test-http", "test-pg", "admission-integration", "dispatch-integration",
+    "dispatch-retention-integration",
     "read-image-integration", "bash-owner-integration", "bash-lifecycle-integration", "bash-recovery-integration",
     "bash-integration", "bash-environment-integration", "codex-integration", "control-integration",
     "host-status-integration", "host-launch-integration", "host-stop-integration",
@@ -821,7 +826,7 @@ CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIX
 STORE_PATHS = ("src/store.zig", "src/store/*", STORE_MYSQL_TIMES, *UNIT_HARNESS)
 
 
-PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check"})
+PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check", "dispatch-retention-integration"})
 PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard", "test-build-translator"})
 PROMOTION_CORE_TARGETS = frozenset({"check-full", "test-logic", "admission-debug-integration"})
 PROMOTION_EXTRA_TARGETS = frozenset({"deep-modules", "mysql-wire-integration"})
@@ -1195,7 +1200,8 @@ def revision_contents(paths, base, head):
 
 
 DIRECT, GRAPH, BROAD = 0, 1, 2
-EXTRA_OWN_FILES = {"deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
+EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
+                   "deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "host-memory": ("tests/ci/host_memory.py",),
                    # host_process.py is imported by too many fixtures to select them; its own contract runs here.

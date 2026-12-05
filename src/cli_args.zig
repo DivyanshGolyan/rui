@@ -30,6 +30,7 @@ pub const Command = enum {
     session_send,
     session_inspect,
     session_list,
+    session_search,
     session_stop,
     session_archive,
     session_unarchive,
@@ -86,6 +87,19 @@ pub const Command = enum {
             .session_send => .{ .resource = .session, .name = "send", .description = "Compose a Message from stdin and ordered --text, --text-file and --image operands and admit it to --session ID, exactly six lowercase Crockford characters (for example k7m2qx). Peers use their sender's Store and reject a conflicting --store. Without a sender, --store or saved Store defaults apply. Returns an admission receipt, before the recipient completes. Each /name word in the text that names one of the recipient's advertised skills appends that skill's complete SKILL.md and absolute path to what the model reads; the text itself is saved as written. An empty composition sends nothing.", .details = message_help, .options = destination ++ session ++ capture ++ message_operands, .mutation = true, .requires = need_session },
             .session_inspect => .{ .resource = .session, .name = "inspect", .description = "Read saved Session settings and work as JSON, or export exact retained failed-response bytes. Inspection never admits work.", .details = "--failed-response body|metadata requires --operation ID and --attempt N, excludes --profile, and writes only that stored byte stream to stdout. Redirect body output to a file; it can contain binary or private data. Missing records or omitted bodies fail on stderr. Partial bodies export their retained prefix; inspect metadata for status. No Host is started and no provider is contacted.\n", .options = destination ++ session ++ &[_]Option{ choice("profile", cli_value.ReportProfile), choice("failed-response", cli_value.FailedResponsePart), value("operation", "ID"), value("attempt", "N") }, .conflicts = &.{.{ .code = .profile_excludes_failed_response, .a = "profile", .b = "failed-response" }}, .requires = need_session },
             .session_list => .{ .resource = .session, .name = "list", .description = "List active Sessions in the current Workspace, or all Workspaces with --all, as one JSON value. --archived lists only archived Sessions; --include-archived includes both. --since TOKEN, the since of an earlier listing, lists only the Sessions that may have changed since it (delta changed), nothing (not_modified), or every Session (full).", .options = destination ++ &[_]Option{ flag("all"), flag("archived"), flag("include-archived"), value("since", "TOKEN") }, .conflicts = &.{.{ .code = .archive_visibility_conflict, .a = "archived", .b = "include-archived" }} },
+            .session_search => .{
+                .resource = .session,
+                .name = "search",
+                .description = "Search public Session Activity. Continue with --cursor and omit the query, --kind, and --limit.",
+                .positional = "QUERY",
+                .options = destination ++ &[_]Option{ value("cursor", "TOKEN"), choice("kind", @import("session_search.zig").Kind), numeric("limit", "N", 1, @import("session_search.zig").max_hits, .count_malformed), flag("json") },
+                .requires = &.{&.{ "", "cursor" }},
+                .positional_conflicts = &.{.{ .code = .invocation_invalid, .option = "cursor" }},
+                .conflicts = &.{
+                    .{ .code = .invocation_invalid, .a = "cursor", .b = "kind" },
+                    .{ .code = .invocation_invalid, .a = "cursor", .b = "limit" },
+                },
+            },
             .session_stop => .{ .resource = .session, .name = "stop", .description = "Admit a stop for selected Session work. The stop is saved, so a restarted Host does not resume that work. The address remains reusable by later input; acknowledgment is not physical retirement. --all stops every Session in the Store that is pending, working, retrying, running Bash or awaiting approval, as overview Ctrl-X would, each as its own recoverable request with one JSON reply line and a recovery handle on stderr; it needs a running Host.", .options = destination ++ session ++ capture ++ &[_]Option{flag("all")}, .conflicts = &.{ .{ .code = .all_excludes_session, .a = "all", .b = "session" }, .{ .code = .all_excludes_record, .a = "all", .b = "record" }, .{ .code = .all_excludes_key, .a = "all", .b = "key" }, .{ .code = .all_excludes_key, .a = "all", .b = "key-hex" } }, .mutation = true, .requires = &.{&.{ "session", "all" }} },
             .session_archive => .{ .resource = .session, .name = "archive", .description = "Stop current and queued work, then archive once it has settled. The saved intent survives Host restart. Pending archival rejects new Messages; a later Message to an archived Session restores it. The receipt reports pending or completed archival.", .options = destination ++ session ++ capture, .mutation = true, .requires = need_session },
             .session_unarchive => .{ .resource = .session, .name = "unarchive", .description = "Restore an archived Session to active lists without resuming stopped work. Refused while archival is still settling.", .options = destination ++ session ++ capture, .mutation = true, .requires = need_session },
@@ -636,6 +650,14 @@ test "typed choices share enum names with help and refuse unknown values" {
         const help = try testParse(case.command.definition(), &.{ flag_name, "unsupported", "--help" }, &storage);
         try std.testing.expect(help.help);
     }
+}
+
+test "session search CLI refuses a cursor mixed with a query or its filters" {
+    for ([_][]const []const u8{
+        &.{ "--cursor", "opaque", "parser" },
+        &.{ "--cursor", "opaque", "--kind", "user" },
+        &.{ "--cursor", "opaque", "--limit", "2" },
+    }) |args| _ = try expectRefusal(.session_search, args, .invocation_invalid, "cursor");
 }
 
 test "Action read accepts a bounded value ordinal cursor" {

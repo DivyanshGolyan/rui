@@ -690,6 +690,7 @@ fn templateBuilt(shape: Shape) bool {
 fn loadIn(database: []const u8, text: []const u8, unchecked: bool) !void {
     var use_buffer: [128]u8 = undefined;
     try setup(try std.fmt.bufPrint(&use_buffer, "USE {s}", .{database}));
+    if (text.len == 0) return; // A migration can have no statements for MySQL.
     if (unchecked) try setup("SET FOREIGN_KEY_CHECKS=0");
     defer if (unchecked) restore("SET FOREIGN_KEY_CHECKS=1");
     if (try run(text)) |refused| {

@@ -126,7 +126,7 @@ menu: slash_menu.Menu = .{},
 skill_task: Task = .{},
 skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
-upgrade_stale: bool = false,
+upgrade_activity_stale: bool = false,
 job: Job = .{},
 poll_at: i96 = 0,
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
@@ -2810,7 +2810,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
 }
 
 fn upgradePhase(self: *const Self) session_upgrade.Phase {
-    return self.lender.upgrade(self.lender.context).phase(self.upgrade_stale);
+    return self.lender.upgrade(self.lender.context).phase(self.upgrade_activity_stale);
 }
 
 fn upgradeHeld(self: *const Self) bool {
@@ -2827,7 +2827,11 @@ pub fn atRest(self: *const Self) bool {
 
 fn quiesceUpgrade(self: *Self) !void {
     std.debug.assert(!self.inspectionQueued());
-    self.upgrade_stale = true;
+    // Overview's listing holds every composer. Only an addressed chat owes
+    // an Activity read as well. Set that debt after settling old work: a
+    // completed first-send receipt can attach the chat here, and an old read
+    // cannot attest to the post-upgrade Activity.
+    defer self.upgrade_activity_stale = self.session.len != 0;
     self.submission.quiesce();
     if (self.submission.finished()) {
         const end = self.submission.join();
@@ -2909,7 +2913,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 };
                 self.withdrawDecided();
             }
-            if (self.prospective == null and self.upgradePhase() == .reobserving and self.reader.thread == null) try self.launch(self.freeze(.activity), reads.scan);
+            if (self.upgrade_activity_stale and self.upgradePhase() == .reobserving and self.reader.thread == null) try self.launch(self.freeze(.activity), reads.scan);
         },
         .active => {},
     }
@@ -3150,8 +3154,10 @@ test "prospective composer sends again after first admission outcomes" {
     const replies = @import("command_reply.zig");
     const Case = struct {
         const text = "Keep this draft";
-        first: enum { accepted, rejected, not_captured, uncertain },
+        first: enum { accepted, accepted_during_upgrade, rejected, not_captured, uncertain },
         calls: usize = 0,
+        original_body: @TypeOf(protocol.contentDigest("")) = undefined,
+        const upgraded: @import("upgrade_status.zig").Run = .{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 61, .patch = 1 }, .restarted = true } }, .outcome = .compatible } };
 
         const config: replies.CreationConfiguration = .{
             .connection = @import("provider_route.zig").nameOf(.codex),
@@ -3169,7 +3175,13 @@ test "prospective composer sends again after first admission outcomes" {
             const request = try wire.readRequest(fd, &request_buffer) orelse return;
             if (!request.is("/v1/message")) return error.UnexpectedRequest;
             case.calls += 1;
-            if (case.first == .uncertain and case.calls == 1) return;
+            if (case.first == .uncertain) {
+                if (case.calls == 1) {
+                    case.original_body = protocol.contentDigest(request.body);
+                    return;
+                }
+                try std.testing.expectEqual(case.original_body, protocol.contentDigest(request.body));
+            }
             const content: replies.ContentReference = .{ .length = text.len, .digest = protocol.contentDigest(text) };
             const reply: replies.MessageReply = if (case.first == .rejected and case.calls == 1) .{ .rejected = .{
                 .replayed = false,
@@ -3208,13 +3220,46 @@ test "prospective composer sends again after first admission outcomes" {
                 self.submission.directory = try std.fmt.bufPrint(&blocker, "{s}/{s}", .{ store, name });
             }
             _ = try held.draw();
-            try held.keys(text ++ "\r");
+            try held.keys(text);
+            if (case.first == .accepted) {
+                const creation = self.draftCreation().?;
+                try suspendUntilListing(held);
+                try held.keys("\r");
+                try std.testing.expect(self.submission.intent == null);
+                try std.testing.expectEqualStrings(text, self.input.composition().bytes);
+                try std.testing.expectEqualDeep(creation, self.draftCreation().?);
+                held.upgrade.reobserved();
+            }
+            try held.keys("\r");
+            if (case.first == .accepted_during_upgrade) {
+                try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), self, struct {
+                    fn done(frontend: *Self) bool {
+                        return frontend.submission.finished();
+                    }
+                }.done);
+                try std.testing.expect(held.upgrade.start());
+                try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+                held.upgrade.stand(upgraded);
+                held.upgrade.reobserved();
+                try std.testing.expectEqualStrings("k7m2qx", self.session);
+                try std.testing.expectEqual(session_upgrade.Phase.reobserving, self.upgradePhase());
+                return;
+            }
             const first = self.joinAdmission();
             errdefer std.debug.print("first result: {t}; error: {?s}\n", .{ first, if (first.failure()) |err| @errorName(err) else null });
             switch (case.first) {
                 .accepted => try std.testing.expect(first == .accepted),
+                .accepted_during_upgrade => unreachable,
                 .uncertain => {
                     try std.testing.expect(first == .failed and !first.failed.first_not_sent and self.firstPending());
+                    const original = self.submission.view().?.key;
+                    const creation = self.draftCreation().?;
+                    try suspendUntilListing(held);
+                    try held.keys("\x12");
+                    try std.testing.expect(self.submission.task.thread == null);
+                    try std.testing.expectEqual(original, self.submission.view().?.key);
+                    try std.testing.expectEqualDeep(creation, self.draftCreation().?);
+                    held.upgrade.reobserved();
                     try held.keys("no new input\r");
                     try std.testing.expect(self.input.draftEmpty());
                     try held.keys("\x12");
@@ -3230,7 +3275,17 @@ test "prospective composer sends again after first admission outcomes" {
             if (case.first != .accepted) try std.testing.expect(self.joinAdmission() == .accepted);
             try std.testing.expectEqualStrings("k7m2qx", self.session);
             try std.testing.expect(!self.isDraft() and self.input.draftEmpty());
+            try std.testing.expectEqual(session_upgrade.Phase.active, self.upgradePhase());
             try std.testing.expect(self.joinAdmission() == .absent);
+        }
+
+        fn suspendUntilListing(held: *HeldFrontend) !void {
+            const self = &held.self;
+            try std.testing.expect(held.upgrade.start());
+            try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+            held.upgrade.stand(upgraded);
+            try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+            try std.testing.expect(self.reader.thread == null and self.session.len == 0);
         }
     };
     for (std.enums.values(@FieldType(Case, "first"))) |first| {
@@ -4023,7 +4078,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
             const cursor = result.cursor;
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
             if (read == .opening) self.reading.opening = false;
-            self.upgrade_stale = false;
+            self.upgrade_activity_stale = false;
             self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.inspection.status_requested);
         }
         if (phase == .permission) {
@@ -6705,10 +6760,13 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
     defer held.destroy();
     const self = &held.self;
     try std.testing.expect(self.atRest() and !self.upgradeHeld());
-    held.upgrade = .{ .run = .checking };
+    armActivityRead(held);
+    try startReader(held, RowWorkers.ok);
+    try std.testing.expect(held.upgrade.start());
     try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
-    try std.testing.expect(self.atRest() and self.upgrade_stale);
-    held.upgrade = .{ .run = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } } };
+    try std.testing.expect(self.atRest());
+    held.upgrade.stand(.{ .ended = .{ .how = .cancelled, .outcome = .unchanged } });
+    held.upgrade.reobserved();
     try std.testing.expectEqual(session_upgrade.Phase.reobserving, self.upgradePhase());
     try sendKeys(self, "not yet\r");
     try std.testing.expect(self.submission.view() == null);
@@ -6716,7 +6774,9 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
     try say_text.expect(session_upgrade.refusal(.reobserving), self.shown_notice.current(self.nowMs()).?);
     self.shown_notice.dismiss();
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), session_upgrade.rereading) != null);
-    self.upgrade_stale = false;
+    armActivityRead(held);
+    try startReader(held, RowWorkers.ok);
+    _ = try self.update(.allow_margin);
     try std.testing.expect(!self.upgradeHeld());
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), session_upgrade.rereading) == null);
 }
