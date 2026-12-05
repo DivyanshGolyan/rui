@@ -8,13 +8,13 @@ const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
+const DispatchCapacity = action_domain.Capacity;
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
-const next_action_attempt_sql = action_domain.next_action_attempt_sql;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
 const completeSessionStop = tests.completeSessionStop;
@@ -86,46 +86,34 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
     }
 }
 
-test "MCP and Bash admission seek each Action's call without scanning calls" {
+test "the ready pick walks the ready index in order and seeks each call without scanning calls" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    inline for ([_][:0]const u8{ next_action_attempt_sql, action_domain.next_mcp_action_sql }, 0..) |sql, index| {
-        const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ sql);
-        defer _ = c.sqlite3_finalize(statement);
-        try sqlite.bindI64(statement, 1, 1);
-        try sqlite.bindI64(statement, 2, 0);
-        const names: action_domain.CoreNames = .of();
-        if (index == 0) {
-            inline for (&names.digests, 3..) |*digest, parameter| try sqlite.bindBlob(statement, parameter, digest);
-        }
-        var seeks_call = false;
-        var executable_index = false;
-        var seeks_action = false;
-        while (true) switch (c.sqlite3_step(statement)) {
-            c.SQLITE_ROW => {
-                const pointer = c.sqlite3_column_text(statement, 3) orelse return error.InvalidQueryPlan;
-                const length = c.sqlite3_column_bytes(statement, 3);
-                if (length < 0) return error.InvalidQueryPlan;
-                const detail = pointer[0..@intCast(length)];
-                seeks_call = seeks_call or std.mem.indexOf(u8, detail, "SEARCH tool_call") != null;
-                executable_index = executable_index or std.mem.indexOf(u8, detail, "action_operation_executable") != null;
-                try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN tool_call") == null);
-                seeks_action = seeks_action or std.mem.indexOf(u8, detail, "SEARCH action USING INDEX sqlite_autoindex_action_operation_") != null;
-                if (index == 0) try std.testing.expect(std.mem.indexOf(u8, detail, "TEMP B-TREE") == null);
-                if (index == 1) {
-                    try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN action") == null);
-                    try std.testing.expect(std.mem.indexOf(u8, detail, "action_operation_executable") == null);
-                }
-            },
-            c.SQLITE_DONE => break,
-            else => return error.InvalidQueryPlan,
-        };
-        try std.testing.expect(seeks_call);
-        if (index == 0) try std.testing.expect(executable_index) else try std.testing.expect(seeks_action);
-    }
+    const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ action_domain.next_ready_action_sql);
+    defer _ = c.sqlite3_finalize(statement);
+    for (1..4) |parameter| try sqlite.bindI64(statement, @intCast(parameter), 1);
+    var seeks_call = false;
+    var executable_index = false;
+    while (true) switch (c.sqlite3_step(statement)) {
+        c.SQLITE_ROW => {
+            const pointer = c.sqlite3_column_text(statement, 3) orelse return error.InvalidQueryPlan;
+            const length = c.sqlite3_column_bytes(statement, 3);
+            if (length < 0) return error.InvalidQueryPlan;
+            const detail = pointer[0..@intCast(length)];
+            seeks_call = seeks_call or std.mem.indexOf(u8, detail, "SEARCH tool_call") != null;
+            executable_index = executable_index or std.mem.indexOf(u8, detail, "action_operation_executable") != null;
+            try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN tool_call") == null);
+            try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN turn") == null);
+            try std.testing.expect(std.mem.indexOf(u8, detail, "TEMP B-TREE") == null);
+        },
+        c.SQLITE_DONE => break,
+        else => return error.InvalidQueryPlan,
+    };
+    try std.testing.expect(seeks_call);
+    try std.testing.expect(executable_index);
 }
 
 test "MCP invalid and removed calls share their batch rejection lookup rounds" {
@@ -286,7 +274,32 @@ test "MCP work selected before its parent stops yields to the owed child stop" {
     try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
 }
 
-test "an empty MCP selection does not visit queued Bash Actions from a Bash-only offer" {
+const bash_arguments: [2][]const u8 = .{ "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}" };
+const message_arguments: [2][]const u8 = .{ "{\\\"id\\\":\\\"zzzzzz\\\",\\\"text\\\":\\\"hi\\\"}", "{\"id\":\"zzzzzz\",\"text\":\"hi\"}" };
+const stop_arguments: [2][]const u8 = .{ "{\\\"action\\\":\\\"1\\\"}", "{\"action\":\"1\"}" };
+
+/// A bypass Session offering an MCP tool, Bash and two built-ins, whose first model Attempt proposed `names` in order.
+fn queueCalls(storage: *Store, tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, names: []const []const u8) !void {
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var configuration = try completeConfiguration("ready-calls", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    configuration.configuration.tools = try .of(&.{ "bash", "fetch_page", "message_agent", "stop_action" });
+    configuration.configuration.permission_mode.state = .value;
+    try configuration.configuration.permission_mode.value.set("bypass");
+    const configured = try storage.configure(&configuration, .{});
+    try std.testing.expect(configured == .accepted);
+    try submitTestMessage(storage, tmp, "ready-calls-input", "ready-calls-input", configured.accepted.session.slice(), "propose");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const calls = try allocator.alloc(TestingCall, names.len);
+    for (calls, names, 0..) |*call, name, index| {
+        const id = try allocator.print("call-{d}", .{index});
+        const arguments: [2][]const u8 = if (std.mem.eql(u8, name, "bash")) bash_arguments else if (std.mem.eql(u8, name, "message_agent")) message_arguments else if (std.mem.eql(u8, name, "stop_action")) stop_arguments else .{ "{}", "{}" };
+        call.* = .{ .item_id = id, .name = name, .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = arguments[0], .decoded_arguments = arguments[1] };
+    }
+    try settleCallsForTesting(storage, tmp, model, "ready-calls", calls);
+    try std.testing.expectEqual(names.len, try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM action_operation WHERE authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0", .{}));
+}
+
+test "the ready pick costs the same with one or a thousand queued calls when every runner is open" {
     var costs: [2]c_int = undefined;
     for ([_]usize{ 1, 1000 }, &costs) |count, *cost| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -297,80 +310,72 @@ test "an empty MCP selection does not visit queued Bash Actions from a Bash-only
         var storage: Store = undefined;
         try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var configuration = try completeConfiguration("bash-population", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-        configuration.configuration.tools = try .of(&.{"bash"});
-        configuration.configuration.permission_mode.state = .value;
-        try configuration.configuration.permission_mode.value.set("bypass");
-        const configured = try storage.configure(&configuration, .{});
-        try std.testing.expect(configured == .accepted);
-        const session = configured.accepted.session;
-        try submitTestMessage(&storage, &tmp, "bash-population-input", "bash-population-input", session.slice(), "propose");
-        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        const calls = try allocator.alloc(TestingCall, count);
-        for (calls, 0..) |*call, index| {
-            const id = try allocator.print("call-{d}", .{index});
-            call.* = .{ .item_id = id, .name = "bash", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}" };
-        }
-        try settleCallsForTesting(&storage, &tmp, model, "bash-population-calls", calls);
-        try std.testing.expectEqual(count, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE authorized=1 AND resolution_code IS NULL", .{}));
-        const statement = try sqlite.prepare(storage.sqliteDatabase(), action_domain.next_mcp_action_sql);
+        const names = try allocator.alloc([]const u8, count);
+        for (names, 0..) |*name, index| name.* = switch (index % 3) {
+            0 => "fetch_page",
+            1 => "bash",
+            else => "message_agent",
+        };
+        try queueCalls(&storage, &tmp, allocator, names);
+        const first = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
+        const statement = try sqlite.prepare(storage.sqliteDatabase(), action_domain.next_ready_action_sql);
         defer _ = c.sqlite3_finalize(statement);
-        try sqlite.bindI64(statement, 1, 1);
-        try sqlite.bindI64(statement, 2, 0);
+        for (1..4) |parameter| try sqlite.bindI64(statement, @intCast(parameter), 1);
+        try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
+        try std.testing.expectEqual(first, @as(u64, @intCast(c.sqlite3_column_int64(statement, 0))));
         try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(statement));
         cost.* = c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 0);
     }
     try std.testing.expectEqual(costs[0], costs[1]);
 }
 
-test "MCP selection cost does not grow with earlier Operations of an open Turn" {
-    var costs: [2]c_int = undefined;
-    for ([_]usize{ 1, 32 }, &costs) |count, *cost| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: Store = undefined;
-        try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
-        defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var configuration = try completeConfiguration("mcp-history", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-        configuration.configuration.tools = try .of(&.{"fetch_page"});
-        configuration.configuration.permission_mode.state = .value;
-        try configuration.configuration.permission_mode.value.set("bypass");
-        const configured = try storage.configure(&configuration, .{});
-        try std.testing.expect(configured == .accepted);
-        const session = configured.accepted.session;
-        try submitTestMessage(&storage, &tmp, "mcp-history-input", "mcp-history-input", session.slice(), "fetch");
-        var turn_id: u64 = 0;
-        for (0..count) |index| {
-            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            if (index == 0) turn_id = model.turn_id;
-            try std.testing.expectEqual(turn_id, model.turn_id);
-            if (index + 1 < count) {
-                var key_buffer: [64]u8 = undefined;
-                const key = try std.fmt.bufPrint(&key_buffer, "mcp-history-input-{d}", .{index});
-                try submitTestMessage(&storage, &tmp, key, key, session.slice(), "continue");
-                try settleMessagesForTesting(&storage, &tmp, model, 1, false, null);
-            } else {
-                try settleCallsForTesting(&storage, &tmp, model, "mcp-history-calls", &.{
-                    .{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-                });
-            }
-        }
-        const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
-        try std.testing.expectEqual(count, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE turn_id=?1", .{turn_id}));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_code IS NULL", .{turn_id}));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0", .{}));
-        const statement = try sqlite.prepare(storage.sqliteDatabase(), action_domain.next_mcp_action_sql);
-        defer _ = c.sqlite3_finalize(statement);
-        try sqlite.bindI64(statement, 1, 1);
-        try sqlite.bindI64(statement, 2, 0);
-        try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
-        try std.testing.expectEqual(selected.action_id, @as(u64, @intCast(c.sqlite3_column_int64(statement, 0))));
-        try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(statement));
-        cost.* = c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 0);
+test "the ready pick takes the oldest ready call of any kind and skips only runners that are not ready" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
+    defer storage.close() catch unreachable;
+    try queueCalls(&storage, &tmp, arena.allocator(), &.{ "bash", "fetch_page", "message_agent" });
+    const ids: [3]u64 = .{
+        try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{}),
+        try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id)+1 FROM action_operation", .{}),
+        try store_testing.sqlite_only.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}),
+    };
+    const open: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true };
+    const bash_busy: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true, .bash_open = false };
+    const both_busy: DispatchCapacity = .{ .free_credit = .one, .mcp_open = false, .bash_open = false };
+
+    try std.testing.expect(try storage.nextCoreWork(open) == null);
+    try std.testing.expect(try storage.nextAction(.mcp, open) == null);
+    try std.testing.expectEqual(ids[0], (try storage.nextAction(.bash, open)).?.action_id);
+    try std.testing.expectEqual(ids[1], (try storage.nextCoreWork(bash_busy)).?.mcp.action_id);
+    try std.testing.expectEqual(ids[2], (try storage.nextCoreWork(both_busy)).?.action.binding.action_id);
+    try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = true }) == null);
+
+    try std.testing.expectEqual(ids[0], (try storage.admitNextActionAttempt(open, 300_000, .{})).?.permit.binding.action_id);
+    const mcp = (try storage.nextCoreWork(open)).?.mcp;
+    try std.testing.expectEqual(ids[1], mcp.action_id);
+    try storage.resolveAction(mcp, .spawn_failed, "not run", .{});
+    try std.testing.expectEqual(ids[2], (try storage.nextCoreWork(open)).?.action.binding.action_id);
+}
+
+test "every call, stop_action included, waits for a free execution slot" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
+    defer storage.close() catch unreachable;
+    try queueCalls(&storage, &tmp, arena.allocator(), &.{ "message_agent", "stop_action" });
+    for ([_]bool{ false, true }) |mcp_open| {
+        try std.testing.expect(try storage.nextCoreWork(.fromFree(0, mcp_open)) == null);
+        try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(0, mcp_open))).core);
     }
-    try std.testing.expectEqual(costs[0], costs[1]);
+    const message = (try storage.nextCoreWork(.fromFree(1, false))).?.action;
+    try std.testing.expectEqual(action_domain.CoreTool.message_agent, message.tool);
 }
 
 test "MCP calls in one Session run at once and recover without replay" {

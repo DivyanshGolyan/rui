@@ -93,7 +93,6 @@ const completeConfiguration = store_testing.completeConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
 const empty_active_context = action_domain.empty_active_context;
-const next_action_attempt_sql = action_domain.next_action_attempt_sql;
 const pending_message_count_sql = command_domain.pending_message_count_sql;
 const retry_admission_page_rows = model_admission_domain.retry_admission_page_rows;
 const retry_admission_select_sql = model_admission_domain.retry_admission_select_sql;
@@ -1509,7 +1508,10 @@ test {
 pub fn recoverPairForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, prefix: []const u8) ![2]u64 {
     try settleTwoActionsForTesting(storage, tmp, binding, prefix);
     var ids: [2]u64 = undefined;
-    for (&ids) |*id| id.* = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding.action_id;
+    for (&ids, 0..) |*id, ordinal| {
+        id.* = try store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND call_ordinal=?2", .{ binding.operation_id, ordinal });
+        try std.testing.expect(try storage.admitActionAttempt(.{ .action_id = id.*, .runner = .bash }, 300_000, .{}) != null);
+    }
     for (ids) |_| try std.testing.expect(try storage.recoverOneUncertainAction(ActiveOperationFilter.empty()));
     return ids;
 }

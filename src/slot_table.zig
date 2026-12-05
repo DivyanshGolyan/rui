@@ -32,6 +32,12 @@ pub fn Table(comptime Slot: type) type {
             return &self.entries[index].slot;
         }
 
+        /// Takes in more entries after the existing ones, which stay where they are; the new ones must be free.
+        pub fn extend(self: *Self, entries: []Entry) void {
+            std.debug.assert(entries.ptr == self.entries.ptr and entries.len >= self.entries.len);
+            self.entries = entries;
+        }
+
         pub fn indexOf(self: *const Self, slot: *const Slot) usize {
             const entry: *const Entry = @alignCast(@fieldParentPtr("slot", slot));
             const index = (@intFromPtr(entry) - @intFromPtr(self.entries.ptr)) / @sizeOf(Entry);
@@ -181,6 +187,15 @@ test "a walk survives freeing the slot it visits and stops at a slot that change
     try std.testing.expect(walk.next() == null);
     try expectWalk(&table, .red, &.{1});
     try expectWalk(&table, .blue, &.{2});
+}
+
+test "extending keeps every slot and list in place" {
+    var entries: [4]Table(TestSlot).Entry = @splat(.{});
+    var table: Table(TestSlot) = .init(entries[0..2]);
+    table.set(table.at(1), .{ .red = 1 });
+    table.extend(&entries);
+    table.set(table.at(3), .{ .red = 3 });
+    try expectWalk(&table, .red, &.{ 1, 3 });
 }
 
 test "zeroed entries are free slots on no list" {

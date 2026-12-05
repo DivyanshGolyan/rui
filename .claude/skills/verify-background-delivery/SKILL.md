@@ -27,7 +27,7 @@ Delivery when due needs no rule of its own: in the code and the model, a backgro
 
 | Model action | Code |
 | --- | --- |
-| `Dispatch`, `WaiterRuns` | `src/store/domain/action.zig` `next_action_attempt` and `next_mcp_action`, reading `capacity.hasCredit()` |
+| `Dispatch`, `WaiterRuns` | `src/store/domain/action.zig` `next_ready_action`, reading `capacity.hasCredit()` (a stop_action starts without credit) |
 | `Promote` | `control.choose` in `src/store/domain/action_control.zig` (no capacity input) |
 | `Settle`, `Recover` | `src/store/domain/action.zig` `SettleAttempt` (`settle_facts`) and `RecoverUncertain` (`uncertain_facts`), then `sourced_input.Final.admit`; the permission `deny` in `src/store/domain/command.zig` `DecidePermission` takes the same path |
 | `UserStops`, `OwedStopSettles` | `src/store/domain/command.zig` `StopSession`, with `admission_cutoff` and `action_cutoff`; owed settlement sets `session_stop_owed.settled=1` |

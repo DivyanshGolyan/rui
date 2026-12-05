@@ -2156,7 +2156,7 @@ fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testi
     };
     try settleCallsForTesting(&storage, &tmp, model, "budget-stop-calls", &calls);
     const target = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
-    const source = (try replies.keep(storage.nextCoreWork(.fromFree(2, true)))).?.action;
+    const source = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .multiple, .mcp_open = true, .bash_open = false }))).?.action;
     try std.testing.expectEqual(action_domain.CoreTool.stop_action, source.tool);
     meter.start();
     const stopped = try replies.keep(storage.stopAction(source.binding, target, .{}));
