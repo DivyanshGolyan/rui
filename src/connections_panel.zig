@@ -1,4 +1,4 @@
-//! Read-only Connections reference over host_info's facts; nothing here reaches the Host. A window is named by its length
+//! Connections reference over saved settings and host_info; nothing here reaches the Host. A window is named by its length
 //! in minutes, never by its slot, because the provider chooses which slot carries which window. Each row is its own short
 //! fact, so the longest one still fits the narrowest dialog.
 const std = @import("std");
@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
+const projection = @import("connection_settings_rows.zig");
 const provider_route = @import("provider_route.zig");
 const Panel = @import("widgets/Panel.zig");
 const Check = @import("model_refresh_state.zig").Check;
@@ -14,7 +15,7 @@ const max_line = 96;
 const lines_per_connection = 10;
 /// The widest account row the narrowest (40-column) dialog leaves after the row's border and indent.
 const max_account_cells = 37;
-const max_lines = connection.max_served * lines_per_connection + 2;
+const max_lines = connection.max_served * (lines_per_connection + 1) + connection.max_list * 3 + 2;
 const bar_cells = 10;
 const max_named_days = 999;
 const indent: [24]u8 = @splat(' ');
@@ -31,9 +32,9 @@ pub const Note = struct { check: Check = .idle, moved: ?Moved = null };
 pub const Rows = struct {
     fields: [max_lines]Panel.Field = undefined,
     lines: [max_lines][max_line]u8 = undefined,
-    names: [connection.max_served][connection.max_name_bytes]u8 = undefined,
-    labels: [connection.max_served][connection.max_label_bytes]u8 = undefined,
-    spans: [connection.max_served]Panel.Block = undefined,
+    names: [projection.max_rows][connection.max_name_bytes]u8 = undefined,
+    labels: [projection.max_rows][connection.max_label_bytes]u8 = undefined,
+    spans: [projection.max_rows]Panel.Block = undefined,
     len: usize = 0,
     span_count: usize = 0,
 
@@ -44,14 +45,28 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    /// `notes` pair with `facts` by position; a connection past its end has none.
-    pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
+    /// `notes` pair with the loaded facts, which form the leading part of the projection.
+    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
         rows.len = 0;
-        rows.span_count = @min(facts.len, connection.max_served);
-        for (facts[0..rows.span_count], 0..) |fact, index| {
+        rows.span_count = entries.len;
+        for (entries, 0..) |row, index| {
             if (index > 0) rows.add("", "", .{});
             const first = rows.len;
-            rows.addConnection(index, fact, if (index < notes.len) notes[index] else .{}, now, unicode);
+            const name = row.name.slice();
+            const label = row.label();
+            @memcpy(rows.names[index][0..name.len], name);
+            @memcpy(rows.labels[index][0..label.len], label);
+            rows.add(rows.names[index][0..name.len], "", .{});
+            rows.fields[rows.len - 1].right = rows.labels[index][0..label.len];
+            const status: ?[]const u8 = switch (row.status()) {
+                .active => if (row.saved != null) "Active" else null,
+                .saved_only => "Saved, not active",
+                .active_label_changed => "Active with previous name",
+                .active_removal_saved => "Active, removal saved",
+                .unavailable => "Unavailable",
+            };
+            if (status) |words| rows.add("", "  {s}", .{words});
+            if (row.loaded) |fact| rows.addConnection(fact.*, if (index < notes.len) notes[index] else .{}, now, unicode);
             rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
@@ -90,14 +105,7 @@ pub const Rows = struct {
         return rows.spans[0..rows.span_count];
     }
 
-    fn addConnection(rows: *Rows, index: usize, fact: protocol.ConnectionFact, note: Note, now: u64, unicode: bool) void {
-        // Copied, because the fields outlive this call's fact.
-        const name = fact.name.slice();
-        @memcpy(rows.names[index][0..name.len], name);
-        rows.add(rows.names[index][0..name.len], "", .{});
-        const label = fact.label.slice();
-        @memcpy(rows.labels[index][0..label.len], label);
-        rows.fields[rows.len - 1].right = rows.labels[index][0..label.len];
+    fn addConnection(rows: *Rows, fact: protocol.ConnectionFact, note: Note, now: u64, unicode: bool) void {
         // The account tells two connections signed in to different ChatGPT accounts apart.
         if (fact.account) |account| {
             const email = account.slice();
@@ -258,6 +266,11 @@ fn text(field: Panel.Field, buffer: []u8) []const u8 {
     return std.fmt.bufPrint(buffer, "{s}|{s}", .{ field.label, field.value }) catch unreachable;
 }
 
+fn buildServed(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
+    var entries: [projection.max_rows]projection.Row = undefined;
+    return rows.build(projection.join(&entries, null, facts), notes, now, unicode);
+}
+
 test "SUI-183 the Connections reference draws each connection as a block with its kind on the name row and each window as a bar named by its length" {
     const now: u64 = 1_800_000_000;
     const week: protocol.UsageWindow = .{ .used_percent = 47.4, .minutes = 10080, .reset_at = now + 3 * 86400 + 4 * 3600 + 59 };
@@ -293,12 +306,12 @@ test "SUI-183 the Connections reference draws each connection as a block with it
         "|  no usage limits to show",
     };
     var rows: Rows = .{};
-    const shown = rows.build(&facts, &.{}, now, true);
+    const shown = buildServed(&rows, &facts, &.{}, now, true);
     try std.testing.expectEqual(expected.len, shown.len);
     var buffer: [128]u8 = undefined;
     for (expected, shown) |want, got| try std.testing.expectEqualStrings(want, text(got, &buffer));
     var ascii: Rows = .{};
-    try std.testing.expectEqualStrings("|  weekly  #####-----  47% used", text(ascii.build(&facts, &.{}, now, false)[3], &buffer));
+    try std.testing.expectEqualStrings("|  weekly  #####-----  47% used", text(buildServed(&ascii, &facts, &.{}, now, false)[3], &buffer));
 }
 
 test "SUI-183 the Connections blocks cover each connection's rows in served order for zero, one, many and sixteen connections" {
@@ -306,14 +319,14 @@ test "SUI-183 the Connections blocks cover each connection's rows in served orde
     const served_name = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b0", "b1", "b2", "b3", "b4", "b5" };
     var facts: [connection.max_served]protocol.ConnectionFact = undefined;
     var rows: Rows = .{};
-    try std.testing.expectEqual(@as(usize, 0), rows.build(facts[0..0], &.{}, now, true).len);
+    try std.testing.expectEqual(@as(usize, 0), buildServed(&rows, facts[0..0], &.{}, now, true).len);
     try std.testing.expectEqual(@as(usize, 0), rows.blocks().len);
     facts[0] = served("a0", "ChatGPT", .chatgpt_plan, null);
-    _ = rows.build(facts[0..1], &.{}, now, true);
+    _ = buildServed(&rows, facts[0..1], &.{}, now, true);
     try std.testing.expectEqualSlices(Panel.Block, &.{.{ .first = 0, .end = 2 }}, rows.blocks());
     for ([_]usize{ 3, connection.max_served }) |count| {
         for (served_name[0..count], 0..) |name, index| facts[index] = served(name, "ChatGPT", .chatgpt_plan, null);
-        const shown = rows.build(facts[0..count], &.{}, now, true);
+        const shown = buildServed(&rows, facts[0..count], &.{}, now, true);
         const blocks = rows.blocks();
         try std.testing.expectEqual(count, blocks.len);
         try std.testing.expectEqual(count * 2 + (count - 1), shown.len);
@@ -339,7 +352,7 @@ test "SUI-183 every Connections row fits the narrowest dialog for the longest na
     };
     var rows: Rows = .{};
     for ([_]bool{ true, false }) |unicode| {
-        for (rows.build(&facts, &.{}, now, unicode)) |field| {
+        for (buildServed(&rows, &facts, &.{}, now, unicode)) |field| {
             if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
             try std.testing.expect(rowCells(field) <= width);
         }
@@ -367,20 +380,20 @@ test "SUI-250 a check row sits under the connection it asked about, says what to
     var rows: Rows = .{};
     var buffer: [128]u8 = undefined;
     for (cases) |case| {
-        const shown = rows.build(&facts, &.{ .{ .check = case.check }, .{} }, now, true);
+        const shown = buildServed(&rows, &facts, &.{ .{ .check = case.check }, .{} }, now, true);
         // Name, check, usage line; a blank row; then the unchecked connection's two rows.
         try std.testing.expectEqual(@as(usize, 6), shown.len);
         try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
         try std.testing.expectEqualSlices(Panel.Block, &.{ .{ .first = 0, .end = 3 }, .{ .first = 4, .end = 6 } }, rows.blocks());
         for ([_]bool{ true, false }) |unicode| {
-            for (rows.build(&facts, &.{ .{}, .{ .check = case.check } }, now, unicode)) |field| {
+            for (buildServed(&rows, &facts, &.{ .{}, .{ .check = case.check } }, now, unicode)) |field| {
                 if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
                 try std.testing.expect(rowCells(field) <= 40);
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 5), rows.build(&facts, &.{}, now, true).len);
-    try std.testing.expectEqual(@as(usize, 5), rows.build(&facts, &.{ .{}, .{} }, now, true).len);
+    try std.testing.expectEqual(@as(usize, 5), buildServed(&rows, &facts, &.{}, now, true).len);
+    try std.testing.expectEqual(@as(usize, 5), buildServed(&rows, &facts, &.{ .{}, .{} }, now, true).len);
 }
 
 test "SUI-252 a reorder result sits under the connection it moved, says whether a restart applies it, and fits the narrowest dialog" {
@@ -403,11 +416,11 @@ test "SUI-252 a reorder result sits under the connection it moved, says whether 
     var rows: Rows = .{};
     var buffer: [128]u8 = undefined;
     for (cases) |case| {
-        const shown = rows.build(&facts, &.{ .{ .moved = case.moved }, .{} }, now, true);
+        const shown = buildServed(&rows, &facts, &.{ .{ .moved = case.moved }, .{} }, now, true);
         try std.testing.expectEqual(@as(usize, 6), shown.len);
         try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
         // With a check too, the check reads first and the move second.
-        const both = rows.build(&facts, &.{ .{ .check = .{ .done = .reachable }, .moved = case.moved }, .{} }, now, true);
+        const both = buildServed(&rows, &facts, &.{ .{ .check = .{ .done = .reachable }, .moved = case.moved }, .{} }, now, true);
         try std.testing.expectEqualStrings("|  access ok", text(both[1], &buffer));
         try std.testing.expectEqualStrings(case.want, text(both[2], &buffer));
         for (both) |field| try std.testing.expect(rowCells(field) <= 40);
@@ -423,13 +436,13 @@ test "SUI-254 the Host's restart line sits under every connection after a blank 
     const activation = @import("host_activation.zig");
     var rows: Rows = .{};
     var buffer: [128]u8 = undefined;
-    const plain = rows.build(&facts, &.{}, now, true).len;
-    try std.testing.expectEqual(plain, rows.withHost(rows.build(&facts, &.{}, now, true), .none, true).len);
-    const running = rows.withHost(rows.build(&facts, &.{}, now, true), .running, true);
+    const plain = buildServed(&rows, &facts, &.{}, now, true).len;
+    try std.testing.expectEqual(plain, rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .none, true).len);
+    const running = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .running, true);
     try std.testing.expectEqual(plain + 2, running.len);
     try std.testing.expectEqualStrings("|", text(running[plain], &buffer));
     try std.testing.expectEqualStrings("|restarting the Host…", text(running[plain + 1], &buffer));
-    const ascii = rows.withHost(rows.build(&facts, &.{}, now, false), .running, false);
+    const ascii = rows.withHost(buildServed(&rows, &facts, &.{}, now, false), .running, false);
     for (ascii[plain + 1].value) |byte| try std.testing.expect(byte < 0x80);
     // Every word the report can give for the Host's own outcome fits, wherever it falls.
     const outcomes = [_]activation.Outcome{
@@ -438,21 +451,21 @@ test "SUI-254 the Host's restart line sits under every connection after a blank 
         .cancelled,                                         .{ .failed = .stopping },      .{ .unconfirmed = .verifying },
     };
     for (outcomes) |outcome| {
-        const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
+        const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
         for (done) |field| try std.testing.expect(rowCells(field) <= 40);
     }
     for (std.enums.values(activation.Limitation)) |limitation| {
-        const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(.{ .unsupported = .of(limitation) }) }, true);
+        const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(.{ .unsupported = .of(limitation) }) }, true);
         for (done) |field| try std.testing.expect(rowCells(field) <= 40);
     }
     for (std.enums.values(activation.Stage)) |stage| {
         for ([_]activation.Outcome{ .{ .failed = stage }, .{ .unconfirmed = stage } }) |outcome| {
-            const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
+            const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(outcome) }, true);
             for (done) |field| try std.testing.expect(rowCells(field) <= 40);
         }
     }
     for ([_]activation.TargetStep{ .resolving, .checking }) |step| {
-        const done = rows.withHost(rows.build(&facts, &.{}, now, true), .{ .done = activation.words(.{ .target_unusable = step }) }, true);
+        const done = rows.withHost(buildServed(&rows, &facts, &.{}, now, true), .{ .done = activation.words(.{ .target_unusable = step }) }, true);
         for (done) |field| try std.testing.expect(rowCells(field) <= 40);
     }
 }
@@ -471,7 +484,7 @@ test "SUI-183 an account row shows the whole email when it fits the narrowest di
     };
     for (cases) |case| {
         const facts = [_]protocol.ConnectionFact{signedIn(served("w", "ChatGPT (device code)", .chatgpt_device, null), case.email)};
-        const shown = rows.build(&facts, &.{}, now, case.unicode);
+        const shown = buildServed(&rows, &facts, &.{}, now, case.unicode);
         try std.testing.expectEqualStrings(case.want, text(shown[1], &buffer));
         try std.testing.expect(rowCells(shown[1]) <= 40);
     }
@@ -490,7 +503,7 @@ test "SUI-209 a Connections name is drawn whole and its sign-in label fits what 
                 const label = label_bytes[0..label_len];
                 const facts = [_]protocol.ConnectionFact{served(name, label, .chatgpt_device, null)};
                 var rows: Rows = .{};
-                const fields = rows.build(&facts, &.{}, now, true);
+                const fields = buildServed(&rows, &facts, &.{}, now, true);
                 var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks() };
 
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -525,7 +538,7 @@ test "SUI-183 a reset row fits the narrowest dialog for every window name agains
     for (lengths) |minutes| for (resets) |reset_at| for ([_]bool{ true, false }) |unicode| {
         const window: protocol.UsageWindow = .{ .used_percent = 100, .minutes = minutes, .reset_at = reset_at };
         const facts = [_]protocol.ConnectionFact{served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = window })};
-        for (rows.build(&facts, &.{}, now, unicode)) |field| try std.testing.expect(rowCells(field) <= 40);
+        for (buildServed(&rows, &facts, &.{}, now, unicode)) |field| try std.testing.expect(rowCells(field) <= 40);
     };
 }
 
@@ -544,7 +557,7 @@ test "SUI-183 a bar names the part used, and only a window at its limit reads 10
         const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = null };
         const facts = [_]protocol.ConnectionFact{served("work", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = null })};
         var rows: Rows = .{};
-        const shown = rows.build(&facts, &.{}, now, true);
+        const shown = buildServed(&rows, &facts, &.{}, now, true);
         var buffer: [128]u8 = undefined;
         try std.testing.expectEqualStrings("|  updated just now", text(shown[1], &buffer));
         try std.testing.expectEqualStrings(case[1], text(shown[2], &buffer));

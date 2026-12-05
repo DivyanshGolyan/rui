@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
         .{ .description = "shipping macOS product", .artifact = product.addRui(b, mac, .ReleaseSafe, "mac-release", null), .pauses = false },
         .{ .description = "split macOS release executable", .artifact = product.addSplitReleaseRui(b, mac, transport), .pauses = null },
         .{ .description = "shipping Linux product", .artifact = direct_linux, .pauses = false },
-        .{ .description = "split Linux release executable", .artifact = split_linux, .pauses = null },
+        .{ .description = "split Linux release executable", .artifact = split_linux, .pauses = null, .llvm = false },
         .{ .description = "Linux PR product", .artifact = product.addIntegrationRui(b, linux, "linux-pr-product", null, true, product.buildIdentity(b)), .pauses = false, .llvm = false },
     };
     for (cases) |case| {
