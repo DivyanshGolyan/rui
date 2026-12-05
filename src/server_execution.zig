@@ -182,9 +182,9 @@ const SlotTable = @import("slot_table.zig").Table(ExecutionSlot);
 /// One array per piece of a call's state, each indexed by custody token, so a model call
 /// touches only its slot's page and not the Bash state beside it.
 const CallRegions = struct {
-    slots: pages.Reserved(SlotTable.Entry) = .{ .items = &.{} },
-    bash_work: pages.Reserved(BashWork) = .{ .items = &.{} },
-    bash_places: pages.Reserved(bash_paths.Places) = .{ .items = &.{} },
+    slots: Reserved(SlotTable.Entry) = .{ .items = &.{} },
+    bash_work: Reserved(BashWork) = .{ .items = &.{} },
+    bash_places: Reserved(bash_paths.Places) = .{ .items = &.{} },
 
     fn reserve(calls: usize) !CallRegions {
         var regions: CallRegions = .{};
@@ -251,6 +251,7 @@ pub const Settings = struct {
 };
 
 const pages = @import("os/pages.zig");
+const Reserved = @import("os/reserved.zig").Reserved;
 const mapZeroed = pages.mapZeroed;
 const unmapZeroed = pages.unmapZeroed;
 const Limits = server_host.Limits;

@@ -3,7 +3,7 @@ const attempt = @import("attempt.zig");
 const model_timing = @import("model_timing.zig");
 const failure_class = @import("failure_class.zig");
 const transport_policy = @import("transport_policy.zig");
-const pages = @import("os/pages.zig");
+const Reserved = @import("os/reserved.zig").Reserved;
 
 const CaptureFailure = transport_policy.CaptureFailure;
 const TransferOutcome = transport_policy.TransferOutcome;
@@ -328,7 +328,7 @@ pub const CustodyPool = struct {
     /// the new records exist; readers on other threads load it with acquire and never look past it.
     available: std.atomic.Value(usize),
     /// Address space the pool grows into, so records never move; null for a fixed caller-owned array.
-    region: ?pages.Reserved(CustodyRecord) = null,
+    region: ?Reserved(CustodyRecord) = null,
     /// How many records are in each state, moved with every transition so no reader walks the records.
     /// A transition adds to its new state before leaving its old one, so a reader on another thread may briefly count a record twice but never misses one.
     counts: std.EnumArray(State, std.atomic.Value(usize)),
@@ -343,7 +343,7 @@ pub const CustodyPool = struct {
 
     /// A pool for up to `capacity` running calls that holds memory only for the records it has used.
     pub fn growing(capacity: usize) !CustodyPool {
-        const region = try pages.Reserved(CustodyRecord).reserve(capacity);
+        const region = try Reserved(CustodyRecord).reserve(capacity);
         return .{ .records = region.items, .available = .init(0), .region = region, .counts = freeCounts(capacity) };
     }
 
