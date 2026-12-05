@@ -145,7 +145,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.deepEqual(order, ['prefix-deps', 'prefix-part', 'prefix-seed']);
   const workflows = `${root}/.github/workflows`;
   const parts = new Set(['all']);
-  const prCacheChoice = "${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'compiled' }}";
+  const prCacheChoice = "${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'baseline' }}";
   for (const file of readdirSync(workflows).filter(file => file.endsWith('.yml'))) {
     for (const [, part] of readFileSync(`${workflows}/${file}`, 'utf8').matchAll(/^\s+(?:check|cache)-part: (.*?)\s*$/gm)) {
       if (part === '${{ matrix.part }}') {
@@ -158,7 +158,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
         continue;
       }
       if (file === 'check.yml' && part === prCacheChoice) {
-        parts.add('compiled');
+        parts.add('baseline');
         parts.add('compiled-unit');
         continue;
       }
@@ -176,6 +176,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(producer, /^ +check-part: compiled$/m);
   assert.match(producer, /^ +publish-caches: \$\{\{ github\.ref == 'refs\/heads\/main' && /m);
   assert.equal(prPart, prCacheChoice);
+  assert.match(prSetup, /^ +reuse-screen-observer: 'true'$/m);
   const policyOnly = "${{ needs.plan.outputs.linux_compile_targets == '[]' }}";
   for (const input of ['cold', 'compiled']) {
     assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
@@ -192,7 +193,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
       `${prefix}${part}.${'d'.repeat(64)}-`,
       `${prefix}${part}.`,
       `${v2}baseline.${'d'.repeat(64)}-`,
-    ], `linux PR can restore main's ${part} producer`);
+    ], `Linux can restore main's ${part} producer`);
   }
   assert.match(prSetup, /^ +publish-caches: 'false'$/m);
   const setupAction = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
