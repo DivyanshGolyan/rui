@@ -628,6 +628,7 @@ VAXIS_CLIPBOARD_TARGETS = ("test-native", "test-vaxis-clipboard", "human-cli-int
 
 BUILD_MODULES = {
     "build/product.zig": BUILD_HUB,
+    ".github/actions/setup/zig/action.yml": BUILD_HUB,
     "build/ci.zig": BUILD_HUB,
     "build/screen.zig": ("check-full", "skills-integration", "upgrade-integration"),
     "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "test-pg", "mysql-wire-integration"),

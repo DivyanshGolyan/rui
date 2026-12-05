@@ -83,6 +83,8 @@ The coordinator pins `self_executable` because Darwin's `std.process.executableP
 External historical installers have no serialization or no-downgrade guarantee.
 Retained executables keep running processes alive but do not guarantee rollback after Store migration.
 The `stable` branch is a compatibility pointer to the last successfully published release, not an integration branch.
+Publication signs each release's SHA256SUMS with ML-DSA-87 ([release_signature.zig](../../src/release_signature.zig)) and publishes the signature as `SHA256SUMS.sig`, so an update's authenticity need not rest on the download site's RSA or elliptic-curve certificate.
+The seed is held only by the `release` environment, which only `main` may deploy.
 [Issue #523](https://github.com/DivyanshGolyan/rui/issues/523) records the approved decision and unresolved conversion and relocation work; it does not authorize a new migration or reset policy.
 Development test Stores and configure captures are recreated for changed formats, not migrated; this does not authorize recreating user Stores.
 
