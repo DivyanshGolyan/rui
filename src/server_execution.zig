@@ -1705,7 +1705,7 @@ test "call state covers every token custody hands out as both grow, after a part
         try std.testing.expect(coverNextCall(&run));
         const token = custody.reserve().?;
         try std.testing.expect(token.index < run.slots.entries.len and token.index < run.bash_work.len and token.index < run.bash_places.len);
-        try std.testing.expect(token.index < run.turn_states.get(names[0]).entries.len);
+        try std.testing.expect(token.index < run.turn_states.get(names[0]).entries().len);
         try std.testing.expect(run.slots.at(token.index).* == .free);
     }
     try std.testing.expect(coverNextCall(&run));
@@ -1857,7 +1857,7 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
     for (entries) |entry| {
         try std.testing.expectEqual(@as(?turn_states_module.TurnStates.Held, null), entry.held);
     }
-    var states: turn_states_module.TurnStates = .{ .entries = entries };
+    var states: turn_states_module.TurnStates = .of(entries);
     defer states.deinit();
     try std.testing.expectEqualStrings("", states.replay(7, @splat(1)).value);
     const memos = try mapZeroed(model_adapter.HistoryMemos.Entry, 2);

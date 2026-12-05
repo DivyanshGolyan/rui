@@ -26,7 +26,7 @@ pub const PerConnection = struct {
     /// The entries every table can hold: the smallest across tables, or `maxInt` when no names are served.
     pub fn capacity(self: *const PerConnection) usize {
         var smallest: usize = std.math.maxInt(usize);
-        for (self.tables.values[0..self.tables.len]) |table| smallest = @min(smallest, table.entries.len);
+        for (self.tables.values[0..self.tables.len]) |table| smallest = @min(smallest, table.entries().len);
         return smallest;
     }
 
@@ -69,7 +69,10 @@ pub const PerConnection = struct {
 /// capture takes the next free entry, and once full it reuses the least recently used one in place. Storage only
 /// grows, and an entry keeps its index, so `index` and the list links never need fixing up after a growth.
 pub const TurnStates = struct {
-    entries: []Entry = &.{},
+    /// Storage never moves; only its length grows. The run thread publishes a longer length after the new pages are
+    /// mapped, and the transport thread reads it under the reactor's lock, so the two never race on the slice.
+    storage: [*]Entry = undefined,
+    length: std.atomic.Value(usize) = .init(0),
     /// Turn id to the index of its entry.
     index: std.AutoHashMapUnmanaged(u64, u32) = .{},
     held: usize = 0,
@@ -97,10 +100,20 @@ pub const TurnStates = struct {
     };
 
     /// Gives the table its storage. Storage only grows: the new slice starts with the old one, so entries keep their indices.
-    pub fn extend(self: *TurnStates, entries: []Entry) void {
-        std.debug.assert(entries.len >= self.entries.len);
-        std.debug.assert(self.entries.len == 0 or entries.ptr == self.entries.ptr);
-        self.entries = entries;
+    pub fn extend(self: *TurnStates, grown: []Entry) void {
+        const now = self.length.load(.acquire);
+        std.debug.assert(grown.len >= now);
+        std.debug.assert(now == 0 or grown.ptr == self.storage);
+        self.storage = grown.ptr;
+        self.length.store(grown.len, .release);
+    }
+
+    pub fn of(given: []Entry) TurnStates {
+        return .{ .storage = given.ptr, .length = .init(given.len) };
+    }
+
+    pub fn entries(self: *const TurnStates) []Entry {
+        return self.storage[0..self.length.load(.acquire)];
     }
 
     pub fn replay(self: *TurnStates, turn_id: u64, owner: Owner) Replay {
@@ -121,7 +134,7 @@ pub const TurnStates = struct {
     }
 
     pub fn capture(self: *TurnStates, turn_id: u64, epoch: u64, value: []const u8) void {
-        if (epoch != self.epoch or self.owner == null or value.len == 0 or self.entries.len == 0) return;
+        if (epoch != self.epoch or self.owner == null or value.len == 0 or self.entries().len == 0) return;
         if (self.find(turn_id) != null) return;
         std.debug.assert(value.len <= provider.max_turn_state_bytes);
         const allocator = std.heap.c_allocator;
@@ -131,7 +144,7 @@ pub const TurnStates = struct {
             return;
         };
         const slot = self.claim();
-        self.entries[slot] = .{ .held = .{ .turn_id = turn_id, .value = owned } };
+        self.entries()[slot] = .{ .held = .{ .turn_id = turn_id, .value = owned } };
         self.index.putAssumeCapacity(turn_id, slot);
         self.linkNewest(slot);
     }
@@ -144,7 +157,7 @@ pub const TurnStates = struct {
 
     /// The next free entry while the prefix has room; otherwise the least recently used entry, whose value is dropped.
     fn claim(self: *TurnStates) u32 {
-        if (self.held < self.entries.len) {
+        if (self.held < self.entries().len) {
             const slot: u32 = @intCast(self.held);
             self.held += 1;
             return slot;
@@ -181,7 +194,7 @@ pub const TurnStates = struct {
 
     fn entryAt(self: *TurnStates, index: u32) *Entry {
         if (builtin.is_test) self.touches += 1;
-        return &self.entries[index];
+        return &self.entries()[index];
     }
 
     fn moveNewest(self: *TurnStates, index: u32) void {
@@ -221,7 +234,7 @@ pub const TurnStates = struct {
 
 test "CM-72 a routing value replays one Turn's first value and never another Turn's" {
     var storage: [2]TurnStates.Entry = @splat(.{});
-    var states: TurnStates = .{ .entries = &storage };
+    var states: TurnStates = .of(&storage);
     defer states.deinit();
     const account: TurnStates.Owner = @splat(1);
     const refreshed = account;
@@ -254,7 +267,7 @@ test "CM-72 a routing value replays one Turn's first value and never another Tur
 
     for ([_]TurnStates.Owner{ @splat(2), @splat(3) }) |changed| {
         var owned: [1]TurnStates.Entry = @splat(.{});
-        var isolated: TurnStates = .{ .entries = &owned };
+        var isolated: TurnStates = .of(&owned);
         defer isolated.deinit();
         const original = isolated.replay(5, account);
         isolated.capture(5, original.epoch, "acct-value");
@@ -279,7 +292,7 @@ test "CM-73 owner changes invalidate paused Turns and stale completions" {
     for ([_]TurnStates.Owner{ @splat(2), @splat(3) }) |changed| {
         for ([_]bool{ false, true }) |late_completion| {
             var storage: [2]TurnStates.Entry = @splat(.{});
-            var states: TurnStates = .{ .entries = &storage };
+            var states: TurnStates = .of(&storage);
             defer states.deinit();
             const original = states.replay(1, account);
             try std.testing.expectEqualStrings("", original.value);
@@ -450,7 +463,7 @@ test "turn state LRU domain: capture, replay, bind and eviction hold for every c
 
 test "turn state find reads only the entry it finds" {
     var storage: [4]TurnStates.Entry = @splat(.{});
-    var states: TurnStates = .{ .entries = &storage };
+    var states: TurnStates = .of(&storage);
     defer states.deinit();
     const account: TurnStates.Owner = @splat(1);
     const epoch = states.replay(1, account).epoch;
