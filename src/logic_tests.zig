@@ -49,6 +49,7 @@ const cores = .{
     .{ "caller_exit.zig", @import("caller_exit.zig") },
     .{ "change_ring.zig", @import("change_ring.zig") },
     .{ "chat_choice.zig", @import("chat_choice.zig") },
+    .{ "chat_compose.zig", @import("chat_compose.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },
     .{ "chat_open.zig", @import("chat_open.zig") },
