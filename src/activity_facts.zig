@@ -189,7 +189,7 @@ pub const Queued = struct {
     oldest_position: u64 = 0,
     newest_admission: u64 = 0,
     newest_position: u64 = 0,
-    newest_content: ?content_value.Value = null,
+    newest_content: ?content_value.Available = null,
 };
 
 pub const Aggregates = struct {

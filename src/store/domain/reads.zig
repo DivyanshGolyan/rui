@@ -329,11 +329,11 @@ pub const queued = rsql.Read(.{
     .sql = "SELECT m.admission_id,m.admission_position," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=m.admission_id AND e.session_position<=?2) OR " ++
         "EXISTS(SELECT 1 FROM session_stop s WHERE s.session_ref=?1 AND s.admission_cutoff>=m.admission_id AND s.position<=?2) AS taken," ++
-        "c.byte_length,c.digest,c.private,c.form " ++
-        "FROM message_admission m @index(message_admission_person) LEFT JOIN content c ON c.content_id=m.content_id WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
+        content_domain.Field.columns("c", "m.content_id") ++ " " ++
+        "FROM message_admission m @index(message_admission_person) " ++ content_domain.Field.join("c", "m.content_id") ++ "WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
         "AND m.admission_position<=?2 ORDER BY m.admission_position DESC",
     .Args = struct { session: []const u8, position: u64 },
-    .Row = struct { admission_id: rsql.Positive, admission_position: rsql.Positive, taken: bool, byte_length: ?u64, digest: ?[32]u8, private: ?bool, form: ?u8 },
+    .Row = struct { admission_id: rsql.Positive, admission_position: rsql.Positive, taken: bool, c_ref: rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8 },
     .cardinality = .each,
 });
 
@@ -962,7 +962,7 @@ pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.Activ
     if (request.kinds.eql(.full)) {
         calls.presentAscending();
         aggregates.queued = waiting.queued;
-        if (waiting.queued.count != 0) aggregates.queued.newest_content = try content_parts.publicValue(&(waiting.newest orelse return error.CorruptStore), .{ .message = waiting.queued.newest_admission });
+        if (waiting.queued.count != 0) aggregates.queued.newest_content = try content_parts.publicAvailable(try waiting.newest, .{ .message = waiting.queued.newest_admission });
     } else page.aggregates = null;
     page.work.read_version = .{ .instance = a.store.instance, .generation = a.store.commitGeneration() };
     page.work.revision = session.revision.get();
@@ -1231,17 +1231,15 @@ const CallRows = struct {
 
 pub const QueuedMessages = struct {
     queued: activity_facts.Queued = .{},
-    newest: ?content_metadata.Row = null,
+    /// The newest queued Message's content; read only when `queued.count` is not zero.
+    newest: error{CorruptStore}!content_domain.Field = .unavailable,
 
     pub fn visit(messages: *QueuedMessages, row: *const queued.Row) bool {
         if (row.taken) return false;
         if (messages.queued.count == 0) {
             messages.queued.newest_admission = row.admission_id.get();
             messages.queued.newest_position = row.admission_position.get();
-            messages.newest = if (row.byte_length != null and row.digest != null and row.private != null and row.form != null)
-                .{ .byte_length = row.byte_length.?, .digest = row.digest.?, .private = row.private.?, .form = row.form.? }
-            else
-                null;
+            messages.newest = content_domain.Field.of(row, "c");
         }
         messages.queued.count += 1;
         messages.queued.oldest_position = row.admission_position.get();

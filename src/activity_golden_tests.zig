@@ -226,7 +226,7 @@ test "activity golden every kind" {
     var aggregates: activity_facts.Aggregates = .{ .as_of = 20, .call_activity = .{ .total = 5, .count = 2 } };
     aggregates.call_activity.entries[0] = .{ .operation = 3, .ordinal = 0, .presentation = presentation };
     aggregates.call_activity.entries[1] = .{ .operation = 3, .ordinal = 1, .presentation = .{ .line = null, .code = .succeeded, .sign = .finished, .publication_position = null } };
-    aggregates.queued = .{ .count = 2, .oldest_position = 9, .newest_admission = 6, .newest_position = 12, .newest_content = .{ .text = content } };
+    aggregates.queued = .{ .count = 2, .oldest_position = 9, .newest_admission = 6, .newest_position = 12, .newest_content = .{ .value = .{ .text = content } } };
     facts.aggregates = aggregates;
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
