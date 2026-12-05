@@ -508,14 +508,23 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     return self.widget();
 }
 
-/// Whether a chat-info status read is owed. Asking makes the next poll immediate.
-fn owesStatus(self: *Self, change: enum { ask, done }) void {
-    switch (change) {
+/// Whether a chat-info status read is owed, decided here for every event that changes it.
+fn owesStatus(self: *Self, event: enum { ask, served, command_started, message_sent }) void {
+    const waited_for = info_save.awaitingCurrent(self.info_effect);
+    switch (event) {
+        // Asking makes the next poll immediate.
         .ask => {
             self.inspection.status_requested = true;
             self.poll_at = 0;
         },
-        .done => self.inspection.status_requested = false,
+        .served => self.inspection.status_requested = false,
+        // Starting work drops an ask that nothing still waits for; during a command, an open panel waits too.
+        .command_started => if (!self.info_open and !waited_for) {
+            self.inspection.status_requested = false;
+        },
+        .message_sent => if (!waited_for) {
+            self.inspection.status_requested = false;
+        },
     }
 }
 
@@ -2891,7 +2900,7 @@ fn startQueuedCommand(self: *Self) !void {
         job.inspection_submission = self.submission.view();
         job.info_slash = self.info_effect == .configure and configuresLine(text);
 
-        if (!self.info_open and !info_save.awaitingCurrent(self.info_effect)) self.owesStatus(.done);
+        self.owesStatus(.command_started);
 
         try self.launch(job, switch (kind) {
             .command => reads.runCommand,
@@ -3174,7 +3183,7 @@ fn beginMessage(self: *Self, message: Submission.Intent) !void {
         return;
     }
     self.admission.sent += 1;
-    if (!info_save.awaitingCurrent(self.info_effect)) self.owesStatus(.done);
+    self.owesStatus(.message_sent);
     self.dropMessageRequest();
     try self.jumpToEnd();
     self.screen.anchor.follow();
@@ -4457,7 +4466,7 @@ fn applyStatus(self: *Self) !void {
         self.inspection.status = @intFromBool(self.job.status_taken == &self.inspection.sessions[1]);
     }
     if (self.job.open_status) {
-        self.owesStatus(.done);
+        self.owesStatus(.served);
         self.info_effect = info_save.step(self.info_effect, .status_refreshed);
     }
     self.app_info.capture(if (self.info_open or self.footer.pending != null) .shown else .retained);
