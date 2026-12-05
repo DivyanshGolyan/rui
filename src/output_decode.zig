@@ -270,8 +270,7 @@ pub const AnswerSelection = struct {
 
 pub const Interpret = struct {
     scratch: codecs.InterpretScratch,
-    grammar: Grammar,
-    stream: codecs.Stream,
+    decoder: Decoder,
 };
 
 pub const Interpretation = union(enum) {
@@ -311,6 +310,24 @@ pub noinline fn interpret(
     provider_failure: *ProviderFailure,
     out: *Interpretation,
 ) void {
+    interpretInPieces(storage, codec, io, source_file, source_length, metadata, event_data, operation, models, provider_failure, out, 0);
+}
+
+/// `interpret`, feeding the reply in deliveries of `piece` bytes (0: all at once).
+fn interpretInPieces(
+    storage: *Interpret,
+    codec: protocol.Codec,
+    io: std.Io,
+    source_file: std.Io.File,
+    source_length: u64,
+    metadata: *output_format.OutputMetadataWriter,
+    event_data: *EventData,
+    operation: output_format.ModelOperationKind,
+    models: ModelObservations,
+    provider_failure: *ProviderFailure,
+    out: *Interpretation,
+    piece: usize,
+) void {
     out.* = .{ .accepted = .{
         .output = .{
             .source = event_data.file,
@@ -326,7 +343,7 @@ pub noinline fn interpret(
     } };
     const accepted = &out.accepted;
     var rejection: Rejection = .{};
-    read(storage, codec, io, source_file, source_length, metadata, event_data, operation, &rejection, provider_failure, &accepted.output) catch |err| {
+    read(storage, codec, io, source_file, source_length, metadata, event_data, operation, &rejection, provider_failure, &accepted.output, piece) catch |err| {
         out.* = .{
             .rejected = .{
                 .reason = err,
@@ -356,6 +373,7 @@ fn read(
     rejection: *Rejection,
     provider_failure: *ProviderFailure,
     validated: *Validated,
+    piece: usize,
 ) !void {
     provider_failure.clear();
     const capture = pages.mapReadOnly(io, source_file, source_length) catch |err| return switch (err) {
@@ -365,100 +383,184 @@ fn read(
     defer pages.unmapReadOnly(capture);
     const events = pages.mapReadOnlyAhead(event_data.file, source_length) catch return error.EventDataMapFailed;
     defer pages.unmapReadOnly(events);
-    const grammar = &storage.grammar;
-    grammar.begin(codec, metadata, operation, rejection, provider_failure, &validated.evidence);
-    const stream = &storage.stream;
-    codecs.begin(stream, codec, switch (operation) {
-        .assistant_response => .assistant_response,
-        .compaction => .compaction,
-    });
-    var position: usize = if (std.mem.startsWith(u8, capture, "\xef\xbb\xbf")) 3 else 0;
-    var lines: u8 = 0;
-    var first_line: []const u8 = "";
-    var staged_start: u64 = 0;
-    var raw_start: u64 = 0;
-    var whole_start: u64 = 0;
-    const limit = events.len;
-    while (position < capture.len) {
-        rejection.* = .{ .byte_offset = position };
-        const line_start = position;
-        const line_end = lineEnd(capture, position);
-        position = line_end;
-        if (position < capture.len) {
-            position += 1;
-            if (capture[line_end] == '\r' and position < capture.len and capture[position] == '\n') position += 1;
+    const decoder = &storage.decoder;
+    decoder.begin(codec, metadata, operation, rejection, provider_failure, &validated.evidence);
+    const step = if (piece == 0) @max(capture.len, 1) else piece;
+    var at: usize = 0;
+    while (true) {
+        const end = @min(capture.len, at + step);
+        const more: More = if (end == capture.len) .last else .more;
+        try decoder.feed(&storage.scratch, event_data, events, .{ .bytes = capture[at..end], .start = at, .reply = capture }, more);
+        if (more == .last) break;
+        at = end;
+    }
+    try decoder.finish(event_data, validated);
+}
+
+/// The newest delivered bytes of one reply, `bytes`, beginning at byte `start` of the reply.
+/// `reply` reaches back to the reply's first byte for a line that began in an earlier delivery.
+pub const Window = struct {
+    bytes: []const u8,
+    start: u64,
+    reply: []const u8,
+
+    fn end(self: Window) u64 {
+        return self.start + self.bytes.len;
+    }
+
+    fn range(self: Window, from: u64, to: u64) []const u8 {
+        if (from >= self.start) return self.bytes[@intCast(from - self.start)..@intCast(to - self.start)];
+        return self.reply[@intCast(from)..@intCast(to)];
+    }
+};
+
+/// Whether more bytes of the reply may follow the ones being fed.
+pub const More = enum { more, last };
+
+/// One reply's checker state between deliveries: what the bytes read so far established.
+/// Fed the reply in any number of pieces, it reaches the same verdict as fed it whole.
+pub const Decoder = struct {
+    grammar: Grammar,
+    stream: codecs.Stream,
+    /// The first byte not yet consumed by a complete line.
+    position: u64,
+    /// The line ending at `position` ended with CR, so a LF that follows belongs to it.
+    after_cr: bool,
+    lines: u8,
+    first_line: codec_abi.Range,
+    staged_start: u64,
+    raw_start: u64,
+    whole_start: u64,
+
+    pub fn begin(self: *Decoder, codec: protocol.Codec, metadata: *output_format.OutputMetadataWriter, operation: output_format.ModelOperationKind, rejection: *Rejection, provider_failure: *ProviderFailure, evidence: *Evidence) void {
+        self.grammar.begin(codec, metadata, operation, rejection, provider_failure, evidence);
+        codecs.begin(&self.stream, codec, switch (operation) {
+            .assistant_response => .assistant_response,
+            .compaction => .compaction,
+        });
+        self.position = 0;
+        self.after_cr = false;
+        self.lines = 0;
+        self.first_line = .{ .start = 0, .length = 0 };
+        self.staged_start = 0;
+        self.raw_start = 0;
+        self.whole_start = 0;
+    }
+
+    /// Consumes every complete line the window ends, and with `.last` the unterminated rest.
+    pub fn feed(self: *Decoder, scratch: *codecs.InterpretScratch, event_data: *EventData, events: []const u8, window: Window, more: More) !void {
+        if (self.position == 0) {
+            const bom = "\xef\xbb\xbf";
+            const seen = window.range(0, @min(bom.len, window.end()));
+            if (std.mem.startsWith(u8, bom, seen)) {
+                if (seen.len == bom.len) self.position = bom.len else if (more == .more) return;
+            }
         }
-        const line = capture[line_start..line_end];
-        if (line.len == 0) {
-            if (lines == 0) continue;
+        if (self.after_cr and self.position < window.end()) {
+            self.after_cr = false;
+            if (window.range(self.position, self.position + 1)[0] == '\n') self.position += 1;
+        }
+        while (self.position < window.end()) {
+            self.grammar.rejection.* = .{ .byte_offset = self.position };
+            const line_start = self.position;
+            const scan_from = @max(line_start, window.start);
+            const found = window.start + lineEnd(window.bytes, @intCast(scan_from - window.start));
+            if (found == window.end() and more == .more) return;
+            self.position = found;
+            if (found < window.end()) {
+                self.position += 1;
+                if (window.range(found, found + 1)[0] == '\r') {
+                    if (self.position < window.end()) {
+                        if (window.range(self.position, self.position + 1)[0] == '\n') self.position += 1;
+                    } else self.after_cr = true;
+                }
+            }
+            try self.line(scratch, event_data, events, window, line_start, found);
+        }
+    }
+
+    fn line(self: *Decoder, scratch: *codecs.InterpretScratch, event_data: *EventData, events: []const u8, window: Window, line_start: u64, line_end: u64) !void {
+        const bytes = window.range(line_start, line_end);
+        const grammar = &self.grammar;
+        const stream = &self.stream;
+        const limit = events.len;
+        if (bytes.len == 0) {
+            if (self.lines == 0) return;
             var normalized: codec_abi.Normalized = .{};
-            if (lines == 1) {
+            if (self.lines == 1) {
+                const first_line = window.range(self.first_line.start, self.first_line.start + self.first_line.length);
                 if (first_line.len == 0) return error.EmptySseData;
-                codecs.normalize(stream, &storage.scratch, first_line, &normalized);
-                if (whole_start == event_data.length and normalized.whole and !normalized.discard and wholeVerbatim(&normalized, first_line.len)) {
+                codecs.normalize(stream, scratch, first_line, &normalized);
+                if (self.whole_start == event_data.length and normalized.whole and !normalized.discard and wholeVerbatim(&normalized, first_line.len)) {
                     if (event_data.length + first_line.len > limit) return error.EventDataScratchExhausted;
                     try event_data.charge(first_line.len);
-                    switch (try grammar.event(stream, &storage.scratch, first_line, whole_start, raw_start)) {
+                    switch (try grammar.event(stream, scratch, first_line, self.whole_start, self.raw_start)) {
                         .referenced => try event_data.writeCharged("", first_line),
                         .unreferenced => event_data.uncharge(first_line.len),
                     }
-                    whole_start = event_data.length;
-                    lines = 0;
-                    continue;
+                    self.whole_start = event_data.length;
+                    self.lines = 0;
+                    return;
                 }
-                if (normalized.discard) try event_data.truncate(whole_start);
+                if (normalized.discard) try event_data.truncate(self.whole_start);
                 try appendFragments(event_data, limit, first_line, &normalized);
             } else {
-                const staged = events[@intCast(staged_start)..@intCast(event_data.length)];
-                codecs.normalize(stream, &storage.scratch, staged, &normalized);
+                const staged = events[@intCast(self.staged_start)..@intCast(event_data.length)];
+                codecs.normalize(stream, scratch, staged, &normalized);
                 if (normalized.discard) {
                     if (wholeVerbatim(&normalized, staged.len)) {
-                        try event_data.shiftDown(whole_start, staged_start);
+                        try event_data.shiftDown(self.whole_start, self.staged_start);
                     } else {
                         if (copiesStaged(&normalized)) return error.UnsupportedNormalizedLayout;
-                        try event_data.truncate(whole_start);
+                        try event_data.truncate(self.whole_start);
                         try appendFragments(event_data, limit, staged, &normalized);
                     }
                 } else if (!wholeVerbatim(&normalized, staged.len)) {
-                    if (whole_start != staged_start) return error.UnsupportedNormalizedLayout;
-                    whole_start = event_data.length;
+                    if (self.whole_start != self.staged_start) return error.UnsupportedNormalizedLayout;
+                    self.whole_start = event_data.length;
                     try appendFragments(event_data, limit, staged, &normalized);
                 }
             }
             if (normalized.whole) {
-                _ = try grammar.event(stream, &storage.scratch, events[@intCast(whole_start)..@intCast(event_data.length)], whole_start, raw_start);
-                whole_start = event_data.length;
+                _ = try grammar.event(stream, scratch, events[@intCast(self.whole_start)..@intCast(event_data.length)], self.whole_start, self.raw_start);
+                self.whole_start = event_data.length;
             }
-            lines = 0;
-            continue;
+            self.lines = 0;
+            return;
         }
-        if (std.mem.eql(u8, line, "data") or std.mem.startsWith(u8, line, "data:")) {
-            var skip: usize = @min(line.len, "data:".len);
-            if (line.len > skip and line[skip] == ' ') skip += 1;
-            if (lines == 0) {
-                first_line = line[skip..];
-                raw_start = line_start + skip;
+        if (std.mem.eql(u8, bytes, "data") or std.mem.startsWith(u8, bytes, "data:")) {
+            var skip: usize = @min(bytes.len, "data:".len);
+            if (bytes.len > skip and bytes[skip] == ' ') skip += 1;
+            if (self.lines == 0) {
+                self.first_line = .{ .start = line_start + skip, .length = bytes.len - skip };
+                self.raw_start = line_start + skip;
             } else {
-                if (lines == 1) {
-                    staged_start = event_data.length;
+                if (self.lines == 1) {
+                    self.staged_start = event_data.length;
+                    const first_line = window.range(self.first_line.start, self.first_line.start + self.first_line.length);
                     if (first_line.len != 0) try event_data.append(false, first_line);
                 }
-                try event_data.append(true, line[skip..]);
+                try event_data.append(true, bytes[skip..]);
             }
-            lines = @min(lines + 1, 2);
+            self.lines = @min(self.lines + 1, 2);
         }
     }
-    if (lines != 0) return error.IncompleteSseEvent;
-    if (codecs.finish(stream)) |reason| return reasonError(reason);
-    if (whole_start != event_data.length) return error.IncompleteSseEvent;
-    try event_data.seal();
-    validated.source_length = event_data.length;
-    validated.item_count = grammar.item_count;
-    validated.call_count = grammar.call_count;
-    validated.answer_item_ordinal = grammar.answer.ordinal;
-    validated.answer_length = grammar.answer.length;
-    validated.answer_digest = grammar.answer.digest;
-}
+
+    /// The verdict once the reply's last byte has been fed.
+    pub fn finish(self: *Decoder, event_data: *EventData, validated: *Validated) !void {
+        if (self.lines != 0) return error.IncompleteSseEvent;
+        if (codecs.finish(&self.stream)) |reason| return reasonError(reason);
+        if (self.whole_start != event_data.length) return error.IncompleteSseEvent;
+        try event_data.seal();
+        const grammar = &self.grammar;
+        validated.source_length = event_data.length;
+        validated.item_count = grammar.item_count;
+        validated.call_count = grammar.call_count;
+        validated.answer_item_ordinal = grammar.answer.ordinal;
+        validated.answer_length = grammar.answer.length;
+        validated.answer_digest = grammar.answer.digest;
+    }
+};
 
 /// The index of the first CR or LF at or after `start`, or `bytes.len`.
 fn lineEnd(bytes: []const u8, start: usize) usize {
@@ -1027,7 +1129,7 @@ pub fn recordItemForTesting(metadata: *output_format.OutputMetadataWriter, sourc
     var used: std.atomic.Value(u64) = .init(0);
     var records: output_format.OutputMetadataWriter = .{ .io = io, .file = file, .budget = .{ .used = &used, .limit = std.math.maxInt(u64) } };
     var rejection: Rejection = .{};
-    const grammar = &testing_interpret.grammar;
+    const grammar = &testing_interpret.decoder.grammar;
     var evidence: Evidence = .{ .response_id = .{ .len = 0 }, .served_model = .{ .len = 0 } };
     grammar.begin(pinned, &records, operation, &rejection, testingProviderFailure(), &evidence);
     grammar.item_count = ordinal;
@@ -1072,13 +1174,82 @@ pub fn readUsageForTesting(io: std.Io, file: std.Io.File, start: u64, length: u6
 }
 
 var testing_interpretation: Interpretation = undefined;
+var testing_pieces_interpretation: Interpretation = undefined;
 
 fn validate(source: std.Io.File, source_length: u64, metadata: *output_format.OutputMetadataWriter, event_data: *EventData, codec: protocol.Codec, operation: output_format.ModelOperationKind) anyerror!Validated {
+    const charged: Charged = .{ .records = metadata.budget.used.load(.acquire), .events = event_data.budget.used.load(.acquire) };
     interpret(&testing_interpret, codec, std.testing.io, source, source_length, metadata, event_data, operation, .{}, testingProviderFailure(), &testing_interpretation);
+    try expectSameInPieces(source, source_length, metadata, event_data, charged, codec, operation);
     return switch (testing_interpretation) {
         .accepted => |*accepted| accepted.output,
         .rejected => |*rejected| rejected.reason,
     };
+}
+
+/// Feeding the reply in pieces reaches the verdict, records and event data that feeding it whole did.
+const Charged = struct { records: u64, events: u64 };
+
+fn expectSameInPieces(source: std.Io.File, source_length: u64, metadata: *const output_format.OutputMetadataWriter, event_data: *const EventData, charged: Charged, codec: protocol.Codec, operation: output_format.ModelOperationKind) !void {
+    const io = std.testing.io;
+    const whole_records = try testingFileBytes(metadata.file);
+    defer std.testing.allocator.free(whole_records);
+    const whole_events = try testingFileBytes(event_data.file);
+    defer std.testing.allocator.free(whole_events);
+    for ([_]usize{ 1, 2, 7, 64 }) |piece| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        // A shared budget stays shared, and each starts where the whole run's did.
+        var records_used: std.atomic.Value(u64) = .init(charged.records);
+        var events_used: std.atomic.Value(u64) = .init(charged.events);
+        const shared = metadata.budget.used == event_data.budget.used;
+        var records: output_format.OutputMetadataWriter = .{
+            .io = io,
+            .file = try tmp.dir.createFile(io, "records", .{ .read = true }),
+            .budget = .{ .used = &records_used, .limit = metadata.budget.limit },
+        };
+        defer records.file.close(io);
+        var events: EventData = .{ .io = io, .file = try tmp.dir.createFile(io, "events", .{ .read = true }), .budget = .{ .used = if (shared) &records_used else &events_used, .limit = event_data.budget.limit } };
+        defer events.file.close(io);
+        var failure: ProviderFailure = undefined;
+        interpretInPieces(&testing_pieces_interpret, codec, io, source, source_length, &records, &events, operation, .{}, &failure, &testing_pieces_interpretation, piece);
+        try std.testing.expectEqual(std.meta.activeTag(testing_interpretation), std.meta.activeTag(testing_pieces_interpretation));
+        switch (testing_interpretation) {
+            .accepted => |*whole| {
+                const pieces = &testing_pieces_interpretation.accepted;
+                try std.testing.expectEqual(whole.output.source_length, pieces.output.source_length);
+                try std.testing.expectEqual(whole.output.item_count, pieces.output.item_count);
+                try std.testing.expectEqual(whole.output.call_count, pieces.output.call_count);
+                try std.testing.expectEqual(whole.output.answer_item_ordinal, pieces.output.answer_item_ordinal);
+                try std.testing.expectEqual(whole.output.answer_length, pieces.output.answer_length);
+                try std.testing.expectEqualSlices(u8, &whole.output.answer_digest, &pieces.output.answer_digest);
+                try std.testing.expectEqualStrings(whole.output.evidence.response_id.slice(), pieces.output.evidence.response_id.slice());
+                try std.testing.expectEqualStrings(whole.output.evidence.served_model.slice(), pieces.output.evidence.served_model.slice());
+                const piece_events = try testingFileBytes(events.file);
+                defer std.testing.allocator.free(piece_events);
+                try std.testing.expectEqualSlices(u8, whole_events, piece_events);
+            },
+            .rejected => |*whole| {
+                const pieces = &testing_pieces_interpretation.rejected;
+                try std.testing.expectEqual(whole.reason, pieces.reason);
+                try std.testing.expectEqualStrings(whole.code, pieces.code);
+                try std.testing.expectEqual(whole.location, pieces.location);
+            },
+        }
+        const piece_records = try testingFileBytes(records.file);
+        defer std.testing.allocator.free(piece_records);
+        try std.testing.expectEqualSlices(u8, whole_records, piece_records);
+    }
+}
+
+var testing_pieces_interpret: Interpret = undefined;
+
+fn testingFileBytes(file: std.Io.File) ![]u8 {
+    const io = std.testing.io;
+    const length: usize = @intCast(try file.length(io));
+    const bytes = try std.testing.allocator.alloc(u8, length);
+    errdefer std.testing.allocator.free(bytes);
+    _ = try file.readPositionalAll(io, bytes, 0);
+    return bytes;
 }
 
 fn testingObject(tmp: *std.testing.TmpDir, bytes: []const u8) !struct { file: std.Io.File } {
