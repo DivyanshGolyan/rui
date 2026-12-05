@@ -100,6 +100,9 @@ pub const Event = union(enum) {
     dialed: Dialed,
     /// The socket of this line closed (the shell reports it once, with the line's ticket).
     closed: Ticket,
+    /// A surface saw the Host gone before the line said so (a chat's read failed in transport).
+    /// The link drops any line and probes, so the read that shows the loss is the one that decides a restart.
+    lost,
     /// A re-read this machine issued finished. Failure does not change the phase.
     read_done: Ticket,
     read_failed: Ticket,
@@ -258,6 +261,8 @@ const LinkEvent = union(enum) {
     dialed_unreachable,
     /// The socket closed underneath the link.
     closed,
+    /// A surface reported the Host gone.
+    lost,
     holds,
     /// The open line has been silent past its grace.
     silenced,
@@ -283,7 +288,7 @@ const LineExit = enum { keep, close_line, line_gone };
 
 fn lineExit(link: Link, event: LinkEvent) LineExit {
     return switch (event) {
-        .no_targets, .holds => switch (link) {
+        .no_targets, .holds, .lost => switch (link) {
             .open, .dialing => .close_line,
             else => .keep,
         },
@@ -368,6 +373,12 @@ fn linkAfter(link: Link, event: LinkEvent, now_ms: u64) Link {
             .dialing => |dialing| .{ .probing = .{ .failures = dialing.failures +| 1 } },
             else => link,
         },
+        // As a closed line, and while polling as a failed read: the Host is probed at once.
+        .lost => switch (link) {
+            .open, .polling => .{ .probing = .{ .failures = 0 } },
+            .dialing => |dialing| .{ .probing = .{ .failures = dialing.failures +| 1 } },
+            .idle, .probing, .backoff, .held, .store_failed => link,
+        },
         .holds => .held,
         .store_retry_due => switch (link) {
             .store_failed => .{ .store_failed = .{} },
@@ -420,6 +431,7 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
         .frame => |arrived| if (admits(state, arrived.ticket)) onFrame(state, arrived.frame, now_ms, out),
         .dialed => |dialed| if (admits(state, dialed.ticket)) onDialed(state, dialed.outcome, now_ms, out),
         .closed => |ticket| if (admits(state, ticket)) move(state, .closed, now_ms, out),
+        .lost => move(state, .lost, now_ms, out),
         .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket, now_ms),
         .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, now_ms, out),
         .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
@@ -996,6 +1008,7 @@ test "every event over every link and target phase keeps the invariants" {
             .{ .dialed = .{ .ticket = stale_line, .outcome = .open } },
             .{ .closed = line_ticket },
             .{ .closed = stale_line },
+            .lost,
             .{ .read_done = target },
             .{ .read_done = stale_target },
             .{ .read_failed = target },
@@ -1404,4 +1417,66 @@ test "after a Store failure the Host is probed again until it is replaced, and a
     const replaced = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_b, .start_available = true } }, now);
     try std.testing.expectEqual(@as(usize, 1), countOf(replaced, .dial));
     try std.testing.expectEqual(@as(usize, 0), countOf(replaced, .start_host));
+}
+
+test "a reported loss probes the Host at once from a line, a dial or polling, and leaves every other state as it was" {
+    const Case = struct { link: Link, after: std.meta.Tag(Link), exit: LineExit };
+    const cases = [_]Case{
+        .{ .link = .idle, .after = .idle, .exit = .keep },
+        .{ .link = .{ .dialing = .{ .failures = 2 } }, .after = .probing, .exit = .close_line },
+        .{ .link = .{ .open = .{ .last_frame_ms = 0 } }, .after = .probing, .exit = .close_line },
+        .{ .link = .{ .probing = .{ .failures = 1 } }, .after = .probing, .exit = .keep },
+        .{ .link = .{ .backoff = .{ .until_ms = 50, .failures = 1 } }, .after = .backoff, .exit = .keep },
+        .{ .link = .{ .polling = .{ .retry_line_ms = null } }, .after = .probing, .exit = .keep },
+        .{ .link = .{ .polling = .{ .retry_line_ms = 30 } }, .after = .probing, .exit = .keep },
+        .{ .link = .held, .after = .held, .exit = .keep },
+        .{ .link = .{ .store_failed = .{} }, .after = .store_failed, .exit = .keep },
+        .{ .link = .{ .store_failed = .{ .probe_at_ms = 50 } }, .after = .store_failed, .exit = .keep },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("link {any}\n", .{case.link});
+        try std.testing.expectEqual(case.exit, lineExit(case.link, .lost));
+        try std.testing.expectEqual(case.after, std.meta.activeTag(linkAfter(case.link, .lost, 7)));
+        // With something watched, idle dials whatever happened; the table above is its whole answer.
+        if (case.link == .idle) continue;
+        var state: State = .{ .link = case.link, .instance = instance_a };
+        state.watched[0] = .{ .target = .list, .phase = .clean };
+        const line_ticket = state.tickets.issue(.line);
+        // Settle first, so a probe the state already owes is out before the loss.
+        _ = step(&state, .{ .interest = .{ .list = true } }, 0);
+        const probe_before = state.probe;
+        const lost = step(&state, .lost, 7);
+        try std.testing.expectEqual(case.after, std.meta.activeTag(state.link));
+        const entered = case.after == .probing and std.meta.activeTag(case.link) != .probing;
+        try std.testing.expectEqual(@as(usize, if (entered) 1 else 0), countOf(lost, .read_host));
+        try std.testing.expectEqual(@as(usize, if (case.exit == .close_line) 1 else 0), countOf(lost, .close_line));
+        try std.testing.expectEqual(@as(usize, 0), countOf(lost, .start_host));
+        // A line or dial it left answers nothing more.
+        if (case.exit == .close_line) try std.testing.expect(state.tickets.admit(line_ticket, .read) == .drop);
+        if (entered) {
+            // The one probe out is the one it just sent.
+            try std.testing.expectEqual(readHostTicket(lost), state.probe);
+        } else {
+            try std.testing.expectEqual(probe_before, state.probe);
+        }
+        if (case.link == .dialing) try std.testing.expectEqual(@as(u8, 3), state.link.probing.failures);
+    }
+}
+
+test "a loss reported before the line closes probes once, the late close is dropped, and a crash starts the Host once" {
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    var state: State = .{};
+    const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+    _ = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .open } }, 0);
+    _ = step(&state, .{ .frame = .{ .ticket = dial, .frame = .{ .hello = .{ .line = 1, .instance = instance_a } } } }, 0);
+
+    const lost = step(&state, .lost, 1);
+    try std.testing.expectEqual(@as(usize, 1), countOf(lost, .close_line));
+    const host = readHostTicket(lost) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), step(&state, .{ .closed = dial }, 2).len);
+    try std.testing.expectEqual(@as(usize, 0), step(&state, .lost, 2).len);
+
+    const answered = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = instance_a, .start_available = true } }, 3);
+    try std.testing.expectEqual(@as(usize, 1), countOf(answered, .start_host));
+    try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
 }

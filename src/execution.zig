@@ -322,15 +322,31 @@ pub const DispatchCapacity = packed struct(u3) {
 
 pub const CustodyPool = struct {
     records: []CustodyRecord,
+    /// How many records are in each state, moved with every transition so no reader walks the records.
+    /// A transition adds to its new state before leaving its old one, so a reader on another thread may briefly count a record twice but never misses one.
+    counts: std.EnumArray(State, std.atomic.Value(usize)),
 
     pub fn initialize(records: []CustodyRecord) CustodyPool {
         for (records) |*record| std.debug.assert(record.state.load(.monotonic) == .free);
-        return .{ .records = records };
+        var counts: std.EnumArray(State, std.atomic.Value(usize)) = .initFill(.init(0));
+        counts.set(.free, .init(records.len));
+        return .{ .records = records, .counts = counts };
+    }
+
+    fn moved(self: *CustodyPool, from: State, to: State) void {
+        _ = self.counts.getPtr(to).fetchAdd(1, .acq_rel);
+        _ = self.counts.getPtr(from).fetchSub(1, .acq_rel);
+    }
+
+    fn count(self: *const CustodyPool, state: State) usize {
+        return self.counts.getPtrConst(state).load(.acquire);
     }
 
     pub fn reserve(self: *CustodyPool) ?CustodyToken {
+        if (self.count(.free) == 0) return null;
         for (self.records, 0..) |*record, index| {
             if (record.state.cmpxchgStrong(.free, .reserved, .acq_rel, .acquire) != null) continue;
+            self.moved(.free, .reserved);
             const generation = record.generation.fetchAdd(1, .acq_rel) + 1;
             record.timing_operation.store(0, .release);
             record.timing.reset();
@@ -391,6 +407,7 @@ pub const CustodyPool = struct {
         if (record.binding == .model) record.timing_operation.store(record.binding.model.operation_id, .release);
         record.launch_available.store(true, .release);
         record.state.store(.attached, .release);
+        self.moved(.reserved, .attached);
         return attempt_binding;
     }
 
@@ -467,6 +484,7 @@ pub const CustodyPool = struct {
         if (record.state.cmpxchgStrong(from, to, .acq_rel, .acquire) != null) {
             return error.InvalidCustodyTransition;
         }
+        self.moved(from, to);
     }
 
     fn expectState(self: *CustodyPool, token: CustodyToken, state: State) !*CustodyRecord {
@@ -504,37 +522,19 @@ pub const CustodyPool = struct {
     }
 
     pub fn held(self: *const CustodyPool) usize {
-        var count: usize = 0;
-        for (self.records) |*record| {
-            switch (record.state.load(.acquire)) {
-                .attached, .detached => count += 1,
-                .free, .reserved => {},
-            }
-        }
-        return count;
+        return self.count(.attached) + self.count(.detached);
     }
 
     pub fn running(self: *const CustodyPool) usize {
-        var count: usize = 0;
-        for (self.records) |*record| {
-            switch (record.state.load(.acquire)) {
-                .attached, .reserved => count += 1,
-                .free, .detached => {},
-            }
-        }
-        return count;
+        return self.count(.attached) + self.count(.reserved);
     }
 
     pub fn dispatchCapacity(self: *const CustodyPool, mcp_open: bool) DispatchCapacity {
-        return .fromFree(self.records.len - self.occupied(), mcp_open);
+        return .fromFree(self.count(.free), mcp_open);
     }
 
     pub fn occupied(self: *const CustodyPool) usize {
-        var count: usize = 0;
-        for (self.records) |*record| {
-            if (record.state.load(.acquire) != .free) count += 1;
-        }
-        return count;
+        return self.count(.reserved) + self.count(.attached) + self.count(.detached);
     }
 
     fn current(self: *CustodyPool, token: CustodyToken) !*CustodyRecord {
@@ -544,6 +544,47 @@ pub const CustodyPool = struct {
         return record;
     }
 };
+
+test "state counts match a walk of the records through every transition" {
+    var records: [6]CustodyRecord = @splat(.{});
+    var pool = CustodyPool.initialize(&records);
+    var tokens: [6]?CustodyToken = @splat(null);
+    var prng: std.Random.DefaultPrng = .init(0x5107);
+    const random = prng.random();
+    var operation: u64 = 1;
+    for (0..2_000) |_| {
+        const index = random.uintLessThan(usize, records.len);
+        if (tokens[index]) |token| {
+            switch (records[token.index].state.load(.acquire)) {
+                .reserved => if (random.boolean()) {
+                    try pool.releaseUnused(token);
+                    tokens[index] = null;
+                } else {
+                    var permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 } };
+                    operation += 1;
+                    _ = try pool.attach(token, &permit);
+                },
+                .attached => try pool.detach(token),
+                .detached => {
+                    try pool.cleanupComplete(token);
+                    tokens[index] = null;
+                },
+                .free => unreachable,
+            }
+        } else if (pool.reserve()) |token| {
+            for (&tokens) |*slot| if (slot.* == null) {
+                slot.* = token;
+                break;
+            };
+        }
+        var walked: std.EnumArray(State, usize) = .initFill(0);
+        for (&records) |*record| walked.getPtr(record.state.load(.acquire)).* += 1;
+        try std.testing.expectEqual(walked.get(.attached) + walked.get(.detached), pool.held());
+        try std.testing.expectEqual(walked.get(.attached) + walked.get(.reserved), pool.running());
+        try std.testing.expectEqual(records.len - walked.get(.free), pool.occupied());
+        try std.testing.expectEqual(walked.get(.free) != 0, pool.dispatchCapacity(true).hasCredit());
+    }
+}
 
 test "custody remains occupied through detachment and rejects late delivery after reuse" {
     var records: [1]CustodyRecord = @splat(.{});

@@ -18,6 +18,7 @@ const DatabaseNames = struct {
     fresh: []const u8 = "rui_migration_fresh",
     offer: []const u8 = "rui_offer_migration",
     effort: []const u8 = "rui_effort_migration",
+    effort_base: []const u8 = "rui_effort_base",
     projection: []const u8 = "rui_obligation_projection_parity",
     history: []const u8 = "rh",
     history_fresh: []const u8 = "rh_fresh",
@@ -1397,16 +1398,20 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
     defer mutex.unlock(io);
     _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
     defer restoreNamed("USE " ++ database_sql);
+    // Every case starts from the same seeded format-65 Store, so build it once and copy it.
+    const base = "{[effort_base]s}";
+    try setupNamed("DROP DATABASE IF EXISTS " ++ base ++ ";CREATE DATABASE " ++ base);
+    defer restoreNamed("DROP DATABASE IF EXISTS " ++ base);
+    try load(base, store_testing.baseline_mysql_ddl, false);
+    try load(base, store_testing.baseline_rows, true);
+    inline for (schema.migrations) |step| {
+        if (comptime step.from < 65) try load(base, schema.mysqlMigration(step.from), false);
+    }
+    try load(base, store_testing.operation_effort_migration_seed, false);
     inline for (std.enums.values(store_testing.EffortMigrationChoice)) |choice| inline for ([_]bool{ false, true }) |legacy_codec| {
         const name = "{[effort]s}";
-        try setupNamed("DROP DATABASE IF EXISTS " ++ name ++ ";CREATE DATABASE " ++ name);
+        try cloneInto(names.effort_base, names.effort, null);
         defer restoreNamed("DROP DATABASE IF EXISTS " ++ name);
-        try load(name, store_testing.baseline_mysql_ddl, false);
-        try load(name, store_testing.baseline_rows, true);
-        inline for (schema.migrations) |step| {
-            if (comptime step.from < 65) try load(name, schema.mysqlMigration(step.from), false);
-        }
-        try load(name, store_testing.operation_effort_migration_seed, false);
         try load(name, choice.sql(), false);
         if (legacy_codec) try load(name, "UPDATE session SET codec='openai-responses/1' WHERE session_ref='d8mv7p'", false);
         inline for (schema.migrations) |step| {
