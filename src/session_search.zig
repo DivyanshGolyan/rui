@@ -27,6 +27,24 @@ pub const Start = struct {
     limit: u8 = max_hits,
 };
 
+/// Both the Host protocol and a model tool call decode into these fields.
+pub const Arguments = struct {
+    pub const Key = enum { query, cursor, kinds, archive, limit };
+    seen: std.enums.EnumSet(Key) = .empty,
+    start: Start = .{ .query = .{} },
+    cursor: Cursor = .{},
+
+    pub fn request(self: *const Arguments) error{ InvalidQuery, InvalidCursor }!Request {
+        if (self.seen.contains(.cursor)) {
+            if (self.seen.count() != 1 or self.cursor.len == 0) return error.InvalidCursor;
+            return .{ .continue_from = self.cursor };
+        }
+        if (!self.seen.contains(.query) or self.start.query.len == 0 or self.start.kinds.count() == 0 or
+            self.start.limit == 0 or self.start.limit > max_hits) return error.InvalidQuery;
+        return .{ .start = self.start };
+    }
+};
+
 pub const Field = enum { text, name, description };
 
 pub const Highlight = struct {

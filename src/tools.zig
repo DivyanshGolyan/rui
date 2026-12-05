@@ -127,7 +127,7 @@ test "a call is checked against the offered records before its arguments" {
 }
 
 test "a frozen function keeps its owner when its public name becomes built in" {
-    for ([_][]const u8{ "read_transcript", "bash", "web_search" }) |public_name| {
+    for ([_][]const u8{ "read_transcript", "search_sessions", "bash", "web_search" }) |public_name| {
         for ([_]Owner{ .mcp, .app }) |owner| {
             const offer: Offered = switch (owner) {
                 .mcp => .{ .mcp = public_name },
