@@ -15,8 +15,9 @@ pub const Stage = union(enum) {
     finished: Operation,
 };
 
-/// What the shell must do after a step. `finish` ends a run whose worker is not running;
-/// `abandon` stops the running worker, waits for it, then ends the run.
+/// What the shell must do after a step. `finish` ends the run. `abandon` stops the running
+/// worker and waits for it, then steps `joined`: the stage stays `running` until the worker joins,
+/// because the worker reads it.
 pub const Effect = enum { none, start_check, start_install, cancel_worker, finish, abandon };
 
 pub const Lifecycle = struct {
@@ -62,7 +63,6 @@ pub const Lifecycle = struct {
             .settle => {
                 if (self.stage != .running) return .none;
                 self.cancelling = true;
-                self.stage = .{ .finished = self.operation() };
                 return .abandon;
             },
         }
@@ -131,6 +131,9 @@ test "an Upgrade run's lifecycle over every stage, stop and event" {
             .settle => if (stage == .running) {
                 try std.testing.expectEqual(Effect.abandon, effect);
                 try std.testing.expect(life.cancelling);
+                // The worker still runs and reads the stage: it moves only once the worker joins.
+                try std.testing.expectEqual(stage, life.stage);
+                try std.testing.expectEqual(Effect.finish, life.step(.{ .joined = .{ .installs = true } }));
                 try std.testing.expectEqual(Stage{ .finished = stage.running }, life.stage);
             } else {
                 try std.testing.expectEqual(Effect.none, effect);

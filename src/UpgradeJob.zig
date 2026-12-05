@@ -50,7 +50,7 @@ fn run(self: *Self, effect: lifecycle.Effect, worker: ClientTask.Run) !void {
         .abandon => {
             self.task.cancel();
             self.joinWorker();
-            self.finish();
+            try self.run(self.life.step(.{ .joined = .{ .installs = false } }), worker);
         },
     }
 }
@@ -339,10 +339,12 @@ test "Esc and publication race on one gate: whichever comes first holds" {
         try std.testing.expectEqual(upgrade.Phase.preparing, job.phase.load(.acquire));
     }
     {
+        // Leaving is not Esc: it stops the run even after publication won the gate.
         var job: Self = .{ .life = .{ .stage = .{ .running = .install } } };
         progress(&job, .publishing);
         job.settle();
-        try std.testing.expect(job.life.cancelling);
+        try std.testing.expect(job.life.cancelling and job.life.finished());
+        try std.testing.expect(job.task.cancellation.stopped.load(.acquire));
     }
 }
 
