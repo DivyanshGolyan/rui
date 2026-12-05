@@ -1,4 +1,4 @@
-name: Compare the Linux x64 release backends
+name: Compare mixed Linux x64 release backends
 on: workflow_dispatch
 
 permissions:
@@ -45,7 +45,21 @@ jobs:
           git show "$BASE:build/product.zig" > "$RUNNER_TEMP/llvm-product.zig"
           cp build/product.zig "$RUNNER_TEMP/native-product.zig"
           failed=0
-          for arm in llvm native; do
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          temporary = Path(os.environ['RUNNER_TEMP'])
+          baseline = (temporary / 'llvm-product.zig').read_text()
+          begin = baseline.index('pub fn addSplitReleaseRui(')
+          end = baseline.index('fn addActorObject(', begin)
+          split = baseline[begin:end]
+          for mode in ('cli', 'host'):
+              old = f'.split_{mode}, false)'
+              assert split.count(old) == 1
+              variant = split.replace(old, f'.split_{mode}, true)')
+              (temporary / f'native-{mode}-product.zig').write_text(baseline[:begin] + variant + baseline[end:])
+          PYTHON
+          for arm in llvm native-cli native-host; do
             printf '\n## %s\n' "$arm"
             cp "$RUNNER_TEMP/$arm-product.zig" build/product.zig
             name="rui-$VERSION-linux-x86_64"
@@ -83,6 +97,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: linux-x64-release-backend-results
+          name: linux-x64-mixed-release-backend-results
           path: ${{ runner.temp }}/results
           if-no-files-found: warn
