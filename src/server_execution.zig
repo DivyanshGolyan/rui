@@ -185,13 +185,19 @@ const CallRegions = struct {
     slots: Reserved(SlotTable.Entry) = .{ .items = &.{} },
     bash_work: Reserved(BashWork) = .{ .items = &.{} },
     bash_places: Reserved(bash_paths.Places) = .{ .items = &.{} },
+    /// One region per served name, in the order the names were given to `turn_states.init`; the first `served` are reserved.
+    turn_states: [connection.max_served]Reserved(turn_states_module.TurnStates.Entry) = @splat(.{ .items = &.{} }),
+    served: usize = 0,
 
-    fn reserve(calls: usize) !CallRegions {
+    fn reserve(calls: usize, served: usize) !CallRegions {
+        std.debug.assert(served <= connection.max_served);
         var regions: CallRegions = .{};
         errdefer regions.release();
         regions.slots = try .reserve(calls);
         regions.bash_work = try .reserve(calls);
         regions.bash_places = try .reserve(calls);
+        for (regions.turn_states[0..served]) |*region| region.* = try .reserve(calls);
+        regions.served = served;
         return regions;
     }
 
@@ -199,6 +205,7 @@ const CallRegions = struct {
         self.slots.release();
         self.bash_work.release();
         self.bash_places.release();
+        for (&self.turn_states) |*region| region.release();
     }
 };
 
@@ -209,13 +216,16 @@ fn coverNextCall(run: *Run) bool {
     // A run with no reserved regions was handed its arrays whole, sized for its fixed custody.
     if (run.calls.slots.items.len == 0) return true;
     const wanted = run.custody.grown();
-    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len)) return true;
+    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len, run.turn_states.capacity())) return true;
     run.calls.slots.grow(wanted) catch return false;
     run.calls.bash_work.grow(wanted) catch return false;
     run.calls.bash_places.grow(wanted) catch return false;
+    const turn_states = run.calls.turn_states[0..run.calls.served];
+    for (turn_states) |*region| region.grow(wanted) catch return false;
     run.slots.extend(run.calls.slots.usable());
     run.bash_work = run.calls.bash_work.usable();
     run.bash_places = run.calls.bash_places.usable();
+    for (turn_states, 0..) |*region, index| run.turn_states.extend(index, region.usable());
     return true;
 }
 
@@ -852,7 +862,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.auth_worker = null;
         auth_worker.?.stop(thread);
     };
-    run.calls = CallRegions.reserve(run.custody.records.len) catch |err| {
+    const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
+    run.calls = CallRegions.reserve(run.custody.records.len, served_names.len) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
     };
@@ -864,16 +875,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.calls.release();
     }
     const call_capacity = run.calls.slots.items.len;
-    const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
-    const turn_states = mapZeroed(turn_states_module.TurnStates.Entry, call_capacity * served_names.len) catch |err| {
-        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
-        return;
-    };
-    run.turn_states.init(served_names, turn_states, run.shared.usage);
-    defer {
-        run.turn_states.deinit();
-        unmapZeroed(turn_states);
-    }
+    run.turn_states.init(served_names, run.shared.usage);
+    defer run.turn_states.deinit();
     const history_memos = mapZeroed(model_adapter.HistoryMemos.Entry, call_capacity) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
@@ -1689,8 +1692,11 @@ test "call state covers every token custody hands out as both grow, after a part
     var custody = try execution.CustodyPool.growing(2 * execution.CustodyPool.growth_step + 1);
     defer custody.deinit();
     var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody };
-    run.calls = try .reserve(custody.records.len);
+    const names = [_]connection.Name{connection.Name.parse("work").?};
+    run.calls = try .reserve(custody.records.len, names.len);
     defer run.calls.release();
+    run.turn_states.init(&names, null);
+    defer run.turn_states.deinit();
     run.slots = .init(run.calls.slots.usable());
     // As if the Bash work region failed to grow after the slot region and custody had grown.
     try custody.growWhenFull();
@@ -1699,6 +1705,7 @@ test "call state covers every token custody hands out as both grow, after a part
         try std.testing.expect(coverNextCall(&run));
         const token = custody.reserve().?;
         try std.testing.expect(token.index < run.slots.entries.len and token.index < run.bash_work.len and token.index < run.bash_places.len);
+        try std.testing.expect(token.index < run.turn_states.get(names[0]).entries.len);
         try std.testing.expect(run.slots.at(token.index).* == .free);
     }
     try std.testing.expect(coverNextCall(&run));
@@ -1849,7 +1856,6 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
     defer unmapZeroed(entries);
     for (entries) |entry| {
         try std.testing.expectEqual(@as(?turn_states_module.TurnStates.Held, null), entry.held);
-        try std.testing.expectEqual(@as(u64, 0), entry.used);
     }
     var states: turn_states_module.TurnStates = .{ .entries = entries };
     defer states.deinit();
