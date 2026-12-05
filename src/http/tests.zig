@@ -1653,8 +1653,13 @@ test "exchange: loopback and NO_PROXY hosts connect directly" {
         defer peer.stop();
         try std.testing.expectEqual(@as(u16, 200), (try proxiedExchange(&peer, peer.peer.url(), url, "")).answered.status);
     }
-    const outcome = try proxiedExchange(null, "https://proxied.test/v1", url, "example.com, .test");
-    try std.testing.expectEqual(http.Cause.resolve_failed, outcome.failed.cause);
+    // The name goes to the runner's own resolver, which may answer "no such name" or not answer in time;
+    // either way the claim is that Rui never asked the proxy for a tunnel.
+    switch (try proxiedExchange(null, "https://proxied.test/v1", url, "example.com, .test")) {
+        .failed => |end| try std.testing.expectEqual(http.End{ .cause = .resolve_failed, .request_sent = false }, end),
+        .timed_out => |timed_out| try std.testing.expect(!timed_out.request_sent),
+        .answered => return error.TestUnexpectedResult,
+    }
     try std.testing.expectEqual(@as(?[]const u8, null), proxy.firstRequest());
 }
 
