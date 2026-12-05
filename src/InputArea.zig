@@ -8,7 +8,8 @@ const Self = @This();
 const empty: vxfw.Text = .{ .text = "" };
 const status_lines = @import("slash_commands.zig").short_result_lines;
 
-pub const Panel = union(enum) { inline_panel: vxfw.Widget, full: vxfw.Widget };
+/// What the box shows besides the draft: a panel above it, a full page, or a panel `instead` of the draft, which stays as it was.
+pub const Panel = union(enum) { inline_panel: vxfw.Widget, full: vxfw.Widget, instead: vxfw.Widget };
 
 composer: Composer,
 permission: ?*PermissionCard = null,
@@ -32,7 +33,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const layout = @import("draft_layout.zig");
     const permission = if (self.panel) |panel| switch (panel) {
         .inline_panel => self.permission,
-        .full => null,
+        .full, .instead => null,
     } else self.permission;
     // The box sits on `column`, holding the draft or a permission card's choices; the footer sits on its bottom edge
     // and the box keeps min_rule_height rows under any status.
@@ -56,8 +57,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1 + @as(usize, @intFromBool(facts_drawn)) + @as(usize, @intFromBool(status != null)));
     const room = size.height - footer_rows;
     const composer = self.composer.frame(if (self.panel) |panel| switch (panel) {
-        .inline_panel, .full => |widget_| widget_,
+        .inline_panel, .full, .instead => |widget_| widget_,
     } else null, self.marker, size.height);
+    self.composer.instead = self.panel != null and self.panel.? == .instead;
     const content = if (permission) |card|
         try card.drawInput(ctx.withConstraints(.{}, .{ .width = at.width, .height = room }), if (card.consent.row == .draft) composer else null)
     else

@@ -250,7 +250,7 @@ pub const Job = struct {
     watch_status: bool = false,
     status_shown: ?*const status_page.Session = null,
     status_taken: ?*status_page.Session = null,
-    /// The composer's background list is open, so each read also takes the running tools' rows.
+    /// The composer's background list is open, so each read takes the running tools' rows, not only reads after a change.
     read_tools: bool = false,
     status_actions: std.Io.File = undefined,
     line_read: ?Moment = null,
@@ -601,7 +601,8 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         if (job.open_status or job.watch_status or line_stale or job.read_tools) {
             const current = try View.currentWith(reads, job.files.scratch);
             if (line_stale or job.open_status) Line.take(&job.result.line, &current, .{ .revision = page.facts.work.revision, .end = page.facts.end });
-            if (job.read_tools) job.result.tools = try readTools(task.io, &current, job.files.scratch);
+            // The rows follow every change to the chat, and every read while the list is open.
+            if (line_stale or job.read_tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.files.scratch);
             if (job.status_taken) |taken| {
                 if (job.open_status or job.watch_status) {
                     job.result.status = try job.status(task.io, &current, job.files.scratch, taken, if (job.open_status) null else job.status_shown, job.status_actions);

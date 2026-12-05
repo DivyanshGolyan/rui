@@ -25,6 +25,8 @@ caret: bool = true,
 title: []const u8 = "",
 legend: vaxis.Style = .{},
 panel: ?vxfw.Widget = null,
+/// The panel takes the draft's place: the text, its caret and placeholder are not drawn, and the draft stays as it was.
+instead: bool = false,
 /// A control centred on the top edge, such as the way back to the feed's end; it takes the centre from the hidden-lines label.
 marker: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
@@ -93,10 +95,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const rule: u16 = @intFromBool(boxed);
     const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
-    const image_rows: u16 = @intFromBool(self.image_attached and height > 2 * rule + 1);
+    const image_rows: u16 = @intFromBool(!self.instead and self.image_attached and height > 2 * rule + 1);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
-    const text = text_drawn.surface;
-    const shown = text_drawn.shown;
+    const text = if (self.instead) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
+    const shown = if (self.instead) @TypeOf(text_drawn.shown){} else text_drawn.shown;
     const panel = if (self.panel) |child| try child.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = height - text.size.height - 2 * rule - image_rows })) else null;
     const panel_rows: u16 = if (panel) |drawn_panel| drawn_panel.size.height else 0;
     const text_row = rule + panel_rows + image_rows;
@@ -162,8 +164,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = @import("part_text.zig").first_image, .style = self.quiet }, .{ .wrap = .none });
-    if (!self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
-    if (self.caret) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
+    if (!self.instead and !self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
+    if (self.caret and !self.instead) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
     var children: [2]vxfw.SubSurface = undefined;
     var count: usize = 0;
     if (panel) |drawn| {
