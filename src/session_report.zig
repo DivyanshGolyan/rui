@@ -17,6 +17,8 @@ pub const Execution = struct {
 
 pub const Content = struct { length: u64, digest: [32]u8 };
 
+const Available = @import("content_value.zig").Available;
+
 pub const Current = struct {
     reference: []const u8,
     parent: ?[]const u8,
@@ -35,8 +37,8 @@ pub const Current = struct {
     loaded_tools: []const []const u8,
     app_tools: []const []const u8 = &.{},
     permission_mode: cli_value.PermissionMode,
-    instructions: Content,
-    output_schema: ?Content,
+    instructions: Available,
+    output_schema: ?Available,
     label: ?[]const u8,
     created_at: u64,
     archive_state: session_archive.State,
@@ -50,7 +52,7 @@ pub const Current = struct {
     rejected_calls: u64,
 };
 
-pub const Outcome = struct { code: []const u8, content: ?Content };
+pub const Outcome = struct { code: []const u8, content: ?Available };
 
 pub const List = enum { recent_messages, unresolved_actions, resolved_actions, rejected_calls, actionable_permissions, background_actions };
 
@@ -137,13 +139,22 @@ pub const FullList = enum {
 
 pub const Text = struct { id: u64, length: u64, digest: [32]u8 };
 
-pub const Stored = union(enum) { text: Text, parts: @import("content_value.zig").Value.Parts };
+/// Text a row stores, or `unavailable` once a database team deleted it (#2371).
+pub const AvailableText = union(enum) { text: Text, unavailable };
+
+/// Content a row stores, or `unavailable` once a database team deleted it (#2371).
+pub const Stored = union(enum) { text: Text, parts: @import("content_value.zig").Value.Parts, unavailable };
 
 pub const RevisionField = enum { instructions, output_schema };
 
 pub const Owner = struct { revision: u64, field: RevisionField };
 
-pub const RevisionContent = struct { text: Text, owner: ?Owner };
+/// A revision's own content inline, a reference to the earlier revision that owns it, or `unavailable` once deleted.
+pub const RevisionContent = union(enum) {
+    text: Text,
+    owned_by: struct { text: Text, owner: Owner },
+    unavailable,
+};
 
 pub const FullRow = union(enum) {
     revision: Revision,
@@ -203,7 +214,7 @@ pub const Conversation = struct {
     source_catalog_position: ?u64,
     source_skill_position: ?u64,
     source_operation: ?u64,
-    content: @import("content_value.zig").Value,
+    content: Available,
 };
 
 pub const Turn = struct {
@@ -225,7 +236,7 @@ pub const Operation = struct {
     reasoning_effort: ?model_capability.ReasoningEffort,
 };
 
-pub const Resolution = struct { code: []const u8, content: ?Text };
+pub const Resolution = struct { code: []const u8, content: ?AvailableText };
 
 pub const Call = struct {
     operation: u64,

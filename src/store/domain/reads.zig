@@ -459,13 +459,14 @@ pub fn publicEntryRead(comptime columns: []const u8, comptime also: []const u8, 
     return "SELECT " ++ columns ++ "," ++ publicEntryColumns(also) ++ " FROM conversation_entry e @index(conversation_entry_history) " ++ public_entry_joins ++ " " ++ rest;
 }
 
+/// `consistent`, for an entry of any kind: its content is public or a database team deleted it.
 pub fn publicEntryColumns(comptime also: []const u8) []const u8 {
-    return "CASE WHEN " ++ also ++ "(t.session_ref=e.session_ref AND " ++
-        "((e.entry_kind=1 AND (c.content_id IS NULL OR c.private=0) AND m.session_ref=e.session_ref AND admitted.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
-        "(e.entry_kind=3 AND c.content_id IS NOT NULL AND c.private=0 AND o.purpose=0 AND o.session_ref=e.session_ref AND o.turn_id=e.turn_id " ++
+    return "CASE WHEN (c.content_id IS NULL OR c.private=0) AND (" ++ also ++ "(t.session_ref=e.session_ref AND " ++
+        "((e.entry_kind=1 AND m.session_ref=e.session_ref AND admitted.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
+        "(e.entry_kind=3 AND o.purpose=0 AND o.session_ref=e.session_ref AND o.turn_id=e.turn_id " ++
         "AND item.item_kind=2 AND item.message_content_id=e.content_id AND item.session_ref=e.session_ref " ++
         "AND item.session_position=e.session_position AND item.attempt_ordinal=o.attempt_ordinal " ++
-        "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ "))) THEN 1 ELSE 0 END AS consistent";
+        "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ ")))) THEN 1 ELSE 0 END AS consistent";
 }
 
 pub const public_entry_joins = "LEFT JOIN turn t ON t.turn_id=e.turn_id " ++
@@ -474,10 +475,10 @@ pub const public_entry_joins = "LEFT JOIN turn t ON t.turn_id=e.turn_id " ++
     "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
     "LEFT JOIN content c ON c.content_id=e.content_id";
 
-const instruction_entry_consistent = "(e.entry_kind=2 AND c.content_id IS NOT NULL AND c.private=0 AND ((e.source_catalog_position IS NULL AND e.turn_id IS NOT NULL AND t.session_ref=e.session_ref AND " ++
+const instruction_entry_consistent = "(e.entry_kind=2 AND ((e.source_catalog_position IS NULL AND e.turn_id IS NOT NULL AND t.session_ref=e.session_ref AND " ++
     "EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=e.session_ref AND r.revision=e.source_revision AND r.instructions_content_id=e.content_id)) OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR ";
 
-pub const skill_entry_consistent = "(e.entry_kind=4 AND c.content_id IS NOT NULL AND c.private=0 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM message_skill skill " ++
+pub const skill_entry_consistent = "(e.entry_kind=4 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM message_skill skill " ++
     "JOIN session_admission owner ON owner.admission_id=skill.admission_id WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position " ++
     "AND skill.content_id=e.content_id AND owner.session_ref=e.session_ref AND owner.turn_id=e.turn_id)) OR ";
 

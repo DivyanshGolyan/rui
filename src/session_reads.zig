@@ -75,7 +75,10 @@ pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Cu
     };
     taken.tools = settings.tools.names;
     taken.loaded_tools = settings.loaded_tools.names;
-    taken.instructions = settings.instructions.value.identity().length != 0;
+    taken.instructions = switch (settings.instructions.value) {
+        .value => |value| value.identity().length != 0,
+        .unavailable => true,
+    };
     taken.compaction_trigger = if (settings.compaction_trigger) |tokens| tokens.value else null;
     taken.compaction_override = settings.compaction_trigger_override != null;
     taken.context_estimate = if (settings.context_estimate.value orelse null) |estimate| estimate.value else null;
@@ -131,7 +134,7 @@ pub const Line = struct {
     archive_state: protocol.SessionArchiveState = .active,
     background: u64 = 0,
 
-    pub const First = struct { position: u64, content: content_value.Value };
+    pub const First = struct { position: u64, content: content_value.Available };
 
     fn stale(read: ?Moment, page: *const protocol.ActivityFacts) bool {
         const moment = read orelse return true;
@@ -187,7 +190,11 @@ pub const Hint = union(enum) {
 };
 
 fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !Hint {
-    const line = try readFirstLine(reads, job, first.position, first.content, .absent) orelse return .absent;
+    const value = switch (first.content) {
+        .value => |value| value,
+        .unavailable => return .absent,
+    };
+    const line = try readFirstLine(reads, job, first.position, value, .absent) orelse return .absent;
     return if (line.len == 0) .absent else .{ .line = line };
 }
 
@@ -1230,6 +1237,7 @@ test "session_reads the Session line takes archive and other facts from Current 
         .{ .label = "\"Fix \\u001b[31mtests\"", .mode = "ask", .effort = "\"low\"", .trigger = "\"1000\"", .estimate = "\"310\"", .first = "null", .name = "Fix \\x1b[31mtests", .left = 69 },
         .{ .label = "null", .mode = "bypass", .effort = "null", .trigger = "null", .estimate = "null", .first = "null", .name = "k7m2qx", .left = null },
         .{ .label = "null", .mode = "bypass", .effort = "\"high\"", .trigger = "\"1000\"", .estimate = "\"1000\"", .first = "{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1\",\"sender\":null,\"content\":" ++ reference ++ "}", .name = "k7m2qx", .left = 0 },
+        .{ .label = "null", .mode = "bypass", .effort = "\"high\"", .trigger = "\"1000\"", .estimate = "\"1000\"", .first = "{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1\",\"sender\":null,\"content\":{\"type\":\"unavailable\"}}", .name = "k7m2qx", .left = 0 },
     }) |case| {
         for ([_]protocol.SessionArchiveState{ .active, .archiving, .archived }) |archive| {
             var bytes: [4096]u8 = undefined;
@@ -1862,7 +1870,7 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
 test "session_reads optional first message hint reads separately and tolerates refusal" {
     for ([_]bool{ false, true }) |refuse| {
         var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1, .refuse_content = refuse };
-        var job: Job = .{ .hint_first = .{ .position = 1, .content = FakeHost.textValue() } };
+        var job: Job = .{ .hint_first = .{ .position = 1, .content = .{ .value = FakeHost.textValue() } } };
         try host.readWith(&job, readTitleHint);
         try std.testing.expectEqual(@as(usize, 0), host.pages);
         try std.testing.expectEqual(@as(usize, 1), host.contents);
@@ -1872,11 +1880,18 @@ test "session_reads optional first message hint reads separately and tolerates r
             try std.testing.expectEqualStrings("please wait", job.result.hint.?.line.slice());
         }
     }
+    {
+        var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1 };
+        var job: Job = .{ .hint_first = .{ .position = 1, .content = .unavailable } };
+        try host.readWith(&job, readTitleHint);
+        try std.testing.expectEqual(@as(usize, 0), host.contents);
+        try std.testing.expect(job.result.hint.? == .absent);
+    }
     const Canonical = struct {
         pub fn run(_: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
             const file = try dir.createFile(std.testing.io, "hint-parts", .{ .read = true });
             defer file.close(std.testing.io);
-            var job: Job = .{ .store = root, .session = "k7m2qx", .hint_first = .{ .position = 1, .content = FakeHost.textValue() } };
+            var job: Job = .{ .store = root, .session = "k7m2qx", .hint_first = .{ .position = 1, .content = .{ .value = FakeHost.textValue() } } };
             job.files.parts = file;
             var task: Task = .{ .io = std.testing.io };
             try std.testing.expectError(error.CanonicalStoreFailure, readTitleHint(&job, &task));
@@ -1889,7 +1904,7 @@ test "session_reads optional first message hint reads separately and tolerates r
         pub fn run(_: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
             const file = try dir.createFile(std.testing.io, "hint-parts", .{ .read = true });
             defer file.close(std.testing.io);
-            var job: Job = .{ .store = root, .session = "k7m2qx", .hint_first = .{ .position = 1, .content = FakeHost.textValue() } };
+            var job: Job = .{ .store = root, .session = "k7m2qx", .hint_first = .{ .position = 1, .content = .{ .value = FakeHost.textValue() } } };
             job.files.parts = file;
             var task: Task = .{ .io = std.testing.io };
             try std.testing.expectError(error.TruncatedResponse, readTitleHint(&job, &task));

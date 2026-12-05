@@ -685,7 +685,7 @@ const WindowFirst = struct {
     admission: u64,
     admitted_at: u64,
     sender: ?@FieldType(session_list.FirstMessage, "sender"),
-    content: content_value.Value,
+    content: content_value.Available,
     has_prefix: bool,
     prefix_buf: [session_list.max_first_prefix_bytes]u8 = undefined,
     prefix_len: ?usize = null,
@@ -773,7 +773,7 @@ test "Archived window carries the first Message's position, admission and conten
                 const first = row.first orelse return error.TestUnexpectedResult;
                 try std.testing.expect(first.position != 0 and first.admission != 0 and first.admitted_at != 0);
                 const is_parts = std.mem.eql(u8, &row.reference, parts.slice()[0..6]);
-                switch (first.content) {
+                switch (first.content.value) {
                     .parts => |value| {
                         try std.testing.expect(is_parts);
                         try std.testing.expect(value.identity.length != 0);
@@ -786,6 +786,46 @@ test "Archived window carries the first Message's position, admission and conten
                 }
                 try std.testing.expectEqual(!is_parts, first.has_prefix);
             }
+        }
+    }.run);
+}
+
+test "Archived window reads a first Message whose content a database team deleted as unavailable, with no line" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try testing.configureTestSession(&storage, "window-gone-first");
+            try testing.submitTestMessage(&storage, &tmp, "window-gone-a", "window-gone-a", session.slice(), "deleted words");
+            try testing.submitTestMessage(&storage, &tmp, "window-gone-b", "window-gone-b", session.slice(), "kept words");
+            var archive = try archiveCommand("window-gone-archive", session.slice(), true);
+            try std.testing.expectEqual(protocol.SessionStopCompletion.completed, storage.archiveSession(&archive, .{}).accepted.completion);
+
+            var before: WindowVisitor = .{};
+            try readWindow(&storage, .head, &before);
+            try std.testing.expectEqual(@as(usize, 1), before.count);
+            const was = before.rows[0].first orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u64, "deleted words".len), was.content.value.text.length);
+            try std.testing.expectEqualStrings("deleted words", was.prefix_buf[0 .. was.prefix_len orelse return error.TestUnexpectedResult]);
+
+            try testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
+            var after: WindowVisitor = .{};
+            try readWindow(&storage, .head, &after);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(usize, 1), after.count);
+            const now = after.rows[0].first orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(content_value.Available.unavailable, now.content);
+            try std.testing.expect(!now.has_prefix);
+            try std.testing.expectEqual(@as(?usize, null), now.prefix_len);
+            try std.testing.expectEqual(was.position, now.position);
+            try std.testing.expectEqual(was.admission, now.admission);
+            try std.testing.expectEqual(was.admitted_at, now.admitted_at);
+            try std.testing.expectEqualDeep(was.sender, now.sender);
+            try std.testing.expectEqualDeep(before.rows[0].reference, after.rows[0].reference);
+            try std.testing.expectEqual(before.rows[0].key, after.rows[0].key);
         }
     }.run);
 }
@@ -1080,7 +1120,7 @@ test "SL-11: an Archived window row's first Message is its list row's first Mess
                     try std.testing.expectEqualDeep(want.content, got.content);
                     try std.testing.expectEqualDeep(want.sender, got.sender);
                     if (shapes[shape_at].mark == .peer) try std.testing.expect(got.sender != null);
-                    switch (got.content) {
+                    switch (got.content.value) {
                         .text => try std.testing.expect(got.has_prefix),
                         .parts => try std.testing.expect(!got.has_prefix),
                     }

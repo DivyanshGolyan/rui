@@ -2,6 +2,7 @@ const std = @import("std");
 const first_line = @import("first_line.zig");
 const built_in_tool = @import("built_in_tool.zig");
 const cli_value = @import("cli_value.zig");
+const content_value = @import("content_value.zig");
 const idempotency_key = @import("idempotency_key.zig");
 const model_capability = @import("model_capability.zig");
 const mutation_answer = @import("mutation_answer.zig");
@@ -62,8 +63,8 @@ pub fn Reply(comptime Capture: type) type {
             try reply.appendTools(values.app_tools);
             try appendShape(reply.capture, CurrentJson.Settings.tail, .{
                 values.permission_mode,
-                reference(values.instructions),
-                if (values.output_schema) |content| reference(content) else null,
+                available(values.instructions),
+                if (values.output_schema) |content| available(content) else null,
                 values.label,
                 values.created_at,
             });
@@ -71,7 +72,7 @@ pub fn Reply(comptime Capture: type) type {
             const work: protocol.SessionWork = .fromCore(values.work);
             try appendShape(reply.capture, CurrentJson.Work.head, work.args());
             if (values.latest_outcome) |outcome| {
-                try appendShape(reply.capture, CurrentJson.Outcome.json_shape, .{ outcome.code, if (outcome.content) |content| reference(content) else null });
+                try appendShape(reply.capture, CurrentJson.Outcome.json_shape, outcomeArgs(outcome));
             } else try reply.capture.append("null");
             try reply.capture.append(CurrentJson.Work.tail);
             const peers: protocol.PeerFacts = .{ .from_person_at = values.peers.from_person_at };
@@ -217,7 +218,7 @@ pub fn Reply(comptime Capture: type) type {
             try appendShape(reply.capture, shape.head, .{ operation.operation, operation.turn });
             if (operation.resolution) |resolution| {
                 try appendShape(reply.capture, FullJson.Resolution.head, .{resolution.code});
-                try writeOptionalText(reply.capture, resolution.content, text);
+                try writeAvailableText(reply.capture, resolution.content, text);
                 try reply.capture.append(FullJson.Resolution.tail);
             } else try reply.capture.append("null");
             try appendShape(reply.capture, shape.tail, .{ operation.interrupted_by, operation.settings_revision, operation.request_id, operation.reasoning_effort });
@@ -262,8 +263,11 @@ fn writeRevisionContents(capture: anytype, contents: *const session_report.Revis
 }
 
 inline fn writeRevisionContent(capture: anytype, content: *const session_report.RevisionContent, text: anytype) !void {
-    const owner = content.owner orelse return writeText(capture, content.text, text);
-    try writeOwnedReference(capture, content.text, owner);
+    switch (content.*) {
+        .text => |value| try writeText(capture, value, text),
+        .owned_by => |owned| try writeOwnedReference(capture, owned.text, owned.owner),
+        .unavailable => try appendShape(capture, protocol.AvailableContentJson.unavailable_shape, .{}),
+    }
 }
 
 noinline fn writeOwnedReference(capture: anytype, value: session_report.Text, owner: session_report.Owner) !void {
@@ -280,10 +284,18 @@ fn writeOptionalText(capture: anytype, value: ?session_report.Text, text: anytyp
     if (value) |content| try writeText(capture, content, text) else try capture.append("null");
 }
 
+fn writeAvailableText(capture: anytype, value: ?session_report.AvailableText, text: anytype) !void {
+    switch (value orelse return capture.append("null")) {
+        .text => |content| try writeText(capture, content, text),
+        .unavailable => try appendShape(capture, protocol.AvailableContentJson.unavailable_shape, .{}),
+    }
+}
+
 fn writeStored(capture: anytype, value: session_report.Stored, text: anytype) !void {
     switch (value) {
         .text => |content| try writeText(capture, content, text),
         .parts => |parts| try appendShape(capture, .{H{ .json = Reference }}, .{Reference{ .value = .{ .parts = parts } }}),
+        .unavailable => try appendShape(capture, protocol.AvailableContentJson.unavailable_shape, .{}),
     }
 }
 
@@ -308,7 +320,7 @@ fn writeMessage(capture: anytype, message: *const session_report.Message, text: 
         .applied => |applied| {
             try appendShape(capture, shape.application, .{ applied.turn, session_report.Application.applied, @as(?FullJson.Exclusion, null) });
             if (applied.outcome) |outcome| {
-                try appendShape(capture, FullJson.Outcome.json_shape, .{ outcome.code, if (outcome.content) |content| reference(content) else null });
+                try appendShape(capture, FullJson.Outcome.json_shape, outcomeArgs(outcome));
             } else try capture.append("null");
         },
         .pending => try appendShape(capture, shape.application ++ .{"null"}, .{ @as(?u64, null), session_report.Application.pending, @as(?FullJson.Exclusion, null) }),
@@ -328,14 +340,14 @@ fn writeConversation(capture: anytype, entry: *const session_report.Conversation
         entry.source_catalog_position,
         entry.source_skill_position,
         entry.source_operation,
-        Reference{ .value = entry.content },
+        protocol.AvailableContentJson{ .value = entry.content },
     });
 }
 
 fn writeTurn(capture: anytype, turn: *const session_report.Turn) !void {
     try appendShape(capture, FullJson.Turn.head, .{ turn.turn, turn.first_admission, turn.input_cutoff, turn.operation });
     if (turn.outcome) |outcome| {
-        try appendShape(capture, FullJson.Outcome.json_shape, .{ outcome.code, if (outcome.content) |content| reference(content) else null });
+        try appendShape(capture, FullJson.Outcome.json_shape, outcomeArgs(outcome));
     } else try capture.append("null");
     try capture.append("}");
 }
@@ -377,6 +389,14 @@ fn status(accepted: bool) Status {
 
 fn reference(content: session_report.Content) Reference {
     return .text(.{ .length = content.length, .digest = content.digest });
+}
+
+fn available(content: content_value.Available) protocol.AvailableContentJson {
+    return .{ .value = content };
+}
+
+fn outcomeArgs(outcome: session_report.Outcome) struct { []const u8, ?protocol.AvailableContentJson } {
+    return .{ outcome.code, if (outcome.content) |content| available(content) else null };
 }
 
 fn presentation(value: tool_presentation.ToolPresentation) protocol.ToolPresentationJson {
@@ -458,8 +478,8 @@ pub const CurrentJson = struct {
         const loaded_tools = ",\"loaded_tools\":";
         const tail = .{
             ",\"permission_mode\":\"", H{ .tag = cli_value.PermissionMode },
-            "\",\"instructions\":",    H{ .json = Reference },
-            ",\"output_schema\":",     H{ .optional_json = Reference },
+            "\",\"instructions\":",    H{ .json = protocol.AvailableContentJson },
+            ",\"output_schema\":",     H{ .optional_json = protocol.AvailableContentJson },
             ",\"label\":",             H{ .optional_string = tool_presentation.max_label_bytes },
             ",\"created_at\":\"",      H.decimal,
             "\"}",
@@ -469,7 +489,7 @@ pub const CurrentJson = struct {
     };
     pub const Outcome = struct {
         pub const openapi_name = "domainreportCurrentJsonOutcome";
-        pub const json_shape = .{ "{\"code\":", H{ .string = outcome_code.max_bytes }, ",\"content\":", H{ .optional_json = Reference }, "}" };
+        pub const json_shape = .{ "{\"code\":", H{ .string = outcome_code.max_bytes }, ",\"content\":", H{ .optional_json = protocol.AvailableContentJson }, "}" };
     };
     pub const Work = struct {
         pub const openapi_name = "domainreportCurrentJsonWork";
@@ -588,16 +608,20 @@ pub const FullJson = struct {
         const tail = "\"}";
         pub const json_shape = .{ "{\"type\":\"text\",\"bytes\":\"", H.decimal, "\",\"sha256\":\"", H{ .hex = 32 }, "\",\"text\":", Text, "}" };
     };
+    pub const AvailableInline = struct {
+        pub const openapi_name = "domainreport_full_shapeFullAvailableInline";
+        pub const openapi_shapes = .{ Inline.json_shape, protocol.AvailableContentJson.unavailable_shape };
+    };
     pub const OwnedReference = struct {
         pub const json_shape = .{ "{\"bytes\":\"", H.decimal, "\",\"sha256\":\"", H{ .hex = 32 }, "\",\"owner\":{\"revision\":\"", H.decimal, "\",\"field\":\"", H{ .tag = session_report.RevisionField }, "\"}}" };
     };
     pub const RevisionContent = struct {
         pub const openapi_name = "domainreport_full_shapeFullRevisionContent";
-        pub const openapi_shapes = .{ Inline.json_shape, OwnedReference.json_shape };
+        pub const openapi_shapes = .{ Inline.json_shape, OwnedReference.json_shape, protocol.AvailableContentJson.unavailable_shape };
     };
     pub const Stored = struct {
         pub const openapi_name = "domainreport_full_shapeFullStored";
-        pub const openapi_shapes = .{ Inline.json_shape, protocol.ContentValueJson.parts_shape };
+        pub const openapi_shapes = .{ Inline.json_shape, protocol.ContentValueJson.parts_shape, protocol.AvailableContentJson.unavailable_shape };
     };
     pub const Revision = struct {
         pub const openapi_name = "domainreport_full_shapeFullRevision";
@@ -621,13 +645,13 @@ pub const FullJson = struct {
     };
     pub const Outcome = struct {
         pub const openapi_name = "domainreport_full_shapeFullOutcome";
-        pub const json_shape = .{ "{\"code\":", H{ .string = outcome_code.max_bytes }, ",\"content\":", H{ .optional_json = Reference }, "}" };
+        pub const json_shape = .{ "{\"code\":", H{ .string = outcome_code.max_bytes }, ",\"content\":", H{ .optional_json = protocol.AvailableContentJson }, "}" };
     };
     pub const Resolution = struct {
         pub const openapi_name = "domainreport_full_shapeFullResolution";
         const head = .{ "{\"code\":", H{ .string = outcome_code.max_bytes }, ",\"content\":" };
         const tail = "}";
-        pub const json_shape = head ++ .{ H{ .optional_json = Inline }, tail };
+        pub const json_shape = head ++ .{ H{ .optional_json = AvailableInline }, tail };
     };
     pub const Exclusion = struct {
         command_key: []const u8,
@@ -648,7 +672,7 @@ pub const FullJson = struct {
     };
     pub const Conversation = struct {
         pub const openapi_name = "domainreport_full_shapeFullConversation";
-        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"position\":\"", H.decimal, "\",\"kind\":\"", H{ .tag = session_report.EntryKind }, "\",\"turn\":", H.optional_id, ",\"source_admission\":", H.optional_id, ",\"source_revision\":", H.optional_id, ",\"source_catalog_position\":", H.optional_id, ",\"source_skill_position\":", H.optional_id, ",\"source_operation\":", H.optional_id, ",\"content\":", H{ .json = Reference }, "}" };
+        pub const json_shape = .{ "{\"ordinal\":\"", H.decimal, "\",\"position\":\"", H.decimal, "\",\"kind\":\"", H{ .tag = session_report.EntryKind }, "\",\"turn\":", H.optional_id, ",\"source_admission\":", H.optional_id, ",\"source_revision\":", H.optional_id, ",\"source_catalog_position\":", H.optional_id, ",\"source_skill_position\":", H.optional_id, ",\"source_operation\":", H.optional_id, ",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
     };
     pub const Turn = struct {
         pub const openapi_name = "domainreport_full_shapeFullTurn";
@@ -736,13 +760,13 @@ test "CM-84 report lists put a comma between rows, none before a list's first ro
     const execution: session_report.Execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 };
     const recent: session_report.Row = .{ .recent_messages = .{ .turn = 1, .message = "m", .outcome = "o" } };
     const decision: session_report.FullRow = .{ .decision = .{ .command_key = "k", .action = "a", .decision = .deny, .accepted = true, .code = "c" } };
-    const owned: session_report.RevisionContent = .{ .text = .{ .id = 1, .length = 0, .digest = @splat(0) }, .owner = .{ .revision = 1, .field = .instructions } };
-    const contents: session_report.FullRow = .{ .revision_contents = .{ .instructions = owned, .output_schema = null } };
+    const owned: session_report.RevisionContent = .{ .owned_by = .{ .text = .{ .id = 1, .length = 0, .digest = @splat(0) }, .owner = .{ .revision = 1, .field = .instructions } } };
+    const contents: session_report.FullRow = .{ .revision_contents = .{ .instructions = owned, .output_schema = .unavailable } };
     const recent_json = "{\"turn\":\"1\",\"message\":\"m\",\"outcome\":\"o\"}";
     const decision_json = "{\"command_key\":\"k\",\"action\":\"a\",\"decision\":\"deny\",\"status\":\"accepted\",\"code\":\"c\"}";
     // Revision contents continue the row before them, so they start with their own comma.
-    const contents_json = ",\"instructions\":{\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"owner\":{\"revision\":\"1\",\"field\":\"instructions\"}},\"output_schema\":null}";
-    // Owned revision contents carry no inline text, so no text is ever streamed.
+    const contents_json = ",\"instructions\":{\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"owner\":{\"revision\":\"1\",\"field\":\"instructions\"}},\"output_schema\":{\"type\":\"unavailable\"}}";
+    // Owned and unavailable revision contents carry no inline text, so no text is ever streamed.
     const NoText = struct {
         pub fn stream(_: @This(), _: session_report.Text, _: anytype) !void {
             unreachable;
