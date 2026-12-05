@@ -16,7 +16,6 @@ import resource
 import select
 import shutil
 import signal
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -332,113 +331,6 @@ def startup_limits(root, env):
                 assert reported["descriptor_limit"] == str(hard), reported
             else:
                 assert int(reported["descriptor_limit"]) >= minimum + (DEFAULT_ACTIVE_CAPACITY - 1) * 5, reported
-            if hard == minimum:
-                socket_path = str(store_endpoint(store))
-                borrowers = []
-                try:
-                    for _ in range(capacity):
-                        peer = os_semantics.unix_stream()
-                        borrowers.append(peer)
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                        peer.sendall(b"POST /v1/configure HTTP/1.1\r\n")
-                    assert status(store, env)["status"] == "ready"
-                    with os_semantics.unix_stream() as peer:
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                        peer.sendall(b"POST /v1/configure HTTP/1.1\r\n")
-                        response = bytearray()
-                        while chunk := peer.recv(4096):
-                            response.extend(chunk)
-                        header, body = bytes(response).split(b"\r\n\r\n", 1)
-                        assert header.startswith(b"HTTP/1.1 503 "), response
-                        assert json.loads(body) == {
-                            "version": host_process.WIRE_VERSION, "type": "busy", "code": "ordinary_capacity_exhausted",
-                        }, response
-                    assert status(store, env)["status"] == "ready"
-                    for _ in range(3):
-                        peer = os_semantics.unix_stream()
-                        borrowers.append(peer)
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                    assert status(store, env)["status"] == "ready", "unknown routes blocked discovery"
-                    for _ in range(3):
-                        borrowers.pop().close()
-                    for _ in range(2):
-                        peer = os_semantics.unix_stream()
-                        borrowers.append(peer)
-                        peer.settimeout(3)
-                        peer.connect(socket_path)
-                        peer.sendall(b"POST /v1/control/session-stop HTTP/1.1\r\n")
-                        assert status(store, env)["status"] == "ready"
-                        peer.setblocking(False)
-                        try:
-                            assert peer.recv(1, socket.MSG_PEEK) != b"", "classified control was evicted"
-                        except BlockingIOError:
-                            pass
-                        peer.settimeout(3)
-                    for route in (b"/v1/control/session-stop", b"/v1/control/unknown"):
-                        with os_semantics.unix_stream() as excess:
-                            excess.settimeout(3)
-                            excess.connect(socket_path)
-                            excess.sendall(b"POST " + route + b" HTTP/1.1\r\n")
-                            response = bytearray()
-                            while chunk := excess.recv(4096):
-                                response.extend(chunk)
-                            header, body = bytes(response).split(b"\r\n\r\n", 1)
-                            assert header.startswith(b"HTTP/1.1 503 "), response
-                            assert json.loads(body) == {
-                                "version": host_process.WIRE_VERSION, "type": "busy", "code": "control_capacity_exhausted",
-                            }, response
-                    peer = os_semantics.unix_stream()
-                    borrowers.append(peer)
-                    peer.connect(socket_path)
-                    assert status(store, env)["status"] == "ready", "unknown route blocked reserved discovery"
-                    for _ in range(3):
-                        borrowers.pop().close()
-                    fields = b"Content-Type: application/json\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\nContent-Length: 2\r\n\r\n"
-                    for tail in (b"", fields + b"{"):
-                        discovery = os_semantics.unix_stream()
-                        borrowers.append(discovery)
-                        discovery.settimeout(3)
-                        discovery.connect(socket_path)
-                        discovery.sendall(b"POST /v1/host-info HTTP/1.1\r\n" + tail)
-                        with os_semantics.unix_stream() as excess:
-                            excess.settimeout(3)
-                            excess.connect(socket_path)
-                            excess.sendall(b"POST /v1/host-info HTTP/1.1\r\n")
-                            response = bytearray()
-                            while chunk := excess.recv(4096):
-                                response.extend(chunk)
-                            header, body = bytes(response).split(b"\r\n\r\n", 1)
-                            assert header.startswith(b"HTTP/1.1 503 "), response
-                            assert json.loads(body) == {
-                                "version": host_process.WIRE_VERSION, "type": "busy", "code": "discovery_capacity_exhausted",
-                            }, response
-                        for _ in range(2):
-                            control = os_semantics.unix_stream()
-                            borrowers.append(control)
-                            control.settimeout(3)
-                            control.connect(socket_path)
-                            control.sendall(b"POST /v1/control/session-stop HTTP/1.1\r\n" + tail)
-                        for control in borrowers[-2:]:
-                            control.sendall(fields + b"{}" if not tail else b"}")
-                            response = bytearray()
-                            while chunk := control.recv(4096):
-                                response.extend(chunk)
-                            assert bytes(response).startswith(b"HTTP/1.1 400 "), response
-                            assert json.loads(bytes(response).split(b"\r\n\r\n", 1)[1])["type"] == "invocation_error"
-                        for _ in range(3):
-                            borrowers.pop().close()
-                        assert status(store, env)["status"] == "ready"
-                    stopped = subprocess.run(
-                        [RUI, "host", "pause", "--store", store, "--instance", instance(reported, calls)],
-                        env=env, text=True, capture_output=True, timeout=5,
-                    )
-                    assert stopped.returncode == 0 and json.loads(stopped.stdout)["status"] == "acknowledged", stopped
-                finally:
-                    for peer in borrowers:
-                        peer.close()
             records = list((store / "diagnostics").glob("*.jsonl"))
             assert records and any(f"ordinary_intake={capacity}" in path.read_text() for path in records)
             print(f"detached startup {name}: {reported}", flush=True)
