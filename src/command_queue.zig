@@ -4,14 +4,7 @@
 //! `next` when its worker is idle, and runs it.
 
 const std = @import("std");
-
-/// What a queued Command is, for the decisions the queue makes about it.
-pub const Class = enum {
-    /// A read: a viewer that quiesces (for an upgrade) cancels a running one.
-    read,
-    /// A mutation: it always settles, so quiescence waits for it.
-    mutation,
-};
+const Class = @import("ticket_ledger.zig").Class;
 
 pub const Rule = struct {
     class: Class,

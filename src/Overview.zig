@@ -2301,7 +2301,7 @@ fn quiesceUpgrade(self: *Self) !bool {
     if (self.worker.thread != null) {
         switch (Commands.rule(self.job).class) {
             .read => self.worker.cancel(),
-            .mutation => {},
+            .mutation, .committed => {},
         }
         if (self.worker.completed()) {
             if (try self.complete()) |next| switch (next) {
