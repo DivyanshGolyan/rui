@@ -463,7 +463,7 @@ const Intake = struct {
                 error.HostInstanceChanged => "host_instance_changed",
                 error.ControlCapacity => "control_capacity_exhausted",
                 error.DiscoveryCapacity => "discovery_capacity_exhausted",
-                error.RequestTooLarge => if (self.route == .host_info) "DiscoveryRequestTooLarge" else if (self.route == .action_publish) "too_large" else "control_request_too_large",
+                error.RequestTooLarge => if (self.route == .host_info) "DiscoveryRequestTooLarge" else if (self.route == .action_publish or self.route == .session_search) "too_large" else "control_request_too_large",
                 error.ContentTooLarge => if (self.route == .action_publish) "too_large" else @errorName(err),
                 error.RequestIdentityExhausted => "request_identity_exhausted",
                 error.UnsupportedControl => "control_surface_enters_in_later_slice",
@@ -544,6 +544,7 @@ const Intake = struct {
                         .host_stop => protocol.max_host_stop_request_bytes,
                         .host_pause => protocol.max_host_pause_request_bytes,
                         .tools_reload => protocol.max_tools_reload_request_bytes,
+                        .session_search => protocol.max_session_search_request_bytes,
                         .action_publish => protocol.shapeBytes(protocol.action_publish_request),
                         inline else => |route| if (comptime route.commandKind()) |kind|
                             if (command_spec.spec(kind).is_control) command_spec.spec(kind).Request.maxBytes(protocol).? else std.math.maxInt(u64)
@@ -1650,6 +1651,7 @@ const Route = enum {
     read_action_arguments,
     inspect,
     list_sessions,
+    session_search,
     activity_page,
     activity_search,
     activity_content,
@@ -1777,6 +1779,8 @@ const HeaderReader = struct {
             .inspect
         else if (std.mem.eql(u8, path, "/v1/list-sessions"))
             .list_sessions
+        else if (std.mem.eql(u8, path, "/v1/session-search"))
+            .session_search
         else if (std.mem.eql(u8, path, "/v1/activity-search"))
             .activity_search
         else if (std.mem.eql(u8, path, "/v1/activity-page"))

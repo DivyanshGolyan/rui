@@ -505,6 +505,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -532,8 +533,19 @@ jobs:
           bash .github/scripts/install-actionlint.sh "$RUNNER_TEMP/actionlint"
           echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
       - uses: ./.github/actions/policy
+        id: policy
         with:
           skips: ${{ needs.plan.outputs.policy_skips }}
+          verified-formal: ${{ inputs.promotion && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'true' || 'false' }}
+      - name: Publish freshly verified formal results
+        if: ${{ steps.policy.outputs.formal-artifact != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.policy.outputs.formal-artifact }}
+          path: ${{ runner.temp }}/formal-result.json
+          if-no-files-found: error
+          retention-days: 7
   pr_linux:
     # Ready PRs and default diagnostics share one runner. Formatting,
     # compilation and policy must pass before the suites run.
