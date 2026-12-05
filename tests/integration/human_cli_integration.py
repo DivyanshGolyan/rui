@@ -1804,7 +1804,7 @@ def main(selected="all"):
     import tool_intent_cases
     from terminal_process_test import prove_terminal_process
     split_callers = selected == "callers"
-    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "session-retry", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
+    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "session-retry", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol", "diag3057"), selected
     if selected in ("all", "callers", "caller-core", "start-receipt"):
         start_receipt_cases.main()
         composer_first_send_cases.main()
@@ -1864,7 +1864,7 @@ def main(selected="all"):
     if selected == "all" and not split_callers:
         terminal_restoration_cases.main()
         canonical_failure_cases.main()
-    if selected == "caller-core":
+    if selected in ("caller-core", "diag3057"):
         selected = "all"
     state = screen_fixture_root("rui-human-cli.")
     home = state / "home"
@@ -2461,6 +2461,30 @@ def main(selected="all"):
             assert folder.endswith(workspace.resolve().name), binding
             assert folder.startswith(("…/", "~/", "/")), binding
             assert "gpt-6-sol" in binding and "asks before Bash/MCP" not in binding and permission_row(binding, "ask"), binding
+            _cap = terminal_capture(master)
+            _sent = []
+            _reply = _cap.reply
+            def _logged(data):
+                _sent.append((time.monotonic(), data))
+                _reply(data)
+            _cap.reply = _logged
+            for _i in range(int(os.environ.get("DIAG3057_LOOPS", "60"))):
+                for _w, _h, _ok in ((140, 50, lambda screen, x, y: "Settings" in screen and "first answer" in screen),
+                                    (80, 24, lambda screen, x, y: "Settings" not in screen and "first answer" in screen)):
+                    _sent.clear()
+                    _t0 = time.monotonic()
+                    terminal_capture(master).resize(_w, _h)
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", _h, _w, 0, 0))
+                    try:
+                        keyed_frame(master, b"", _ok)
+                    except AssertionError:
+                        import subprocess as _sp
+                        print(f"DIAG3057 iteration {_i} size {_w}x{_h} replies {[(round(t - _t0, 3), d) for t, d in _sent]}", file=sys.stderr, flush=True)
+                        for _argv in (["ps", "-M", "-o", "pid,stat,wchan,time,command", "-p", str(entered.pid)], ["sample", str(entered.pid), "3"]):
+                            _out = _sp.run(_argv, capture_output=True, text=True, timeout=60)
+                            print(f"DIAG3057 {_argv[0]}:\n{_out.stdout}{_out.stderr}", file=sys.stderr, flush=True)
+                        raise
+            print("DIAG3057 all resizes drew", file=sys.stderr, flush=True)
             terminal_capture(master).resize(140, 50)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 140, 0, 0))
             wide = keyed_frame(master, b"", lambda screen, x, y: "Settings" in screen and "first answer" in screen)
@@ -3097,4 +3121,4 @@ def main(selected="all"):
 
 if __name__ == "__main__":
     host_process.enter()
-    main(sys.argv[2] if len(sys.argv) == 3 else "all")
+    main("diag3057")
