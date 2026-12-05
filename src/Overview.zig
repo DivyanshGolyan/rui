@@ -375,9 +375,11 @@ search_worker: ?SearchWorker = null,
 /// Whether the last defaults save wrote them; null before the first one finishes.
 defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
-restart_shown: AppSettings.RestartView = .idle,
+/// How the last finished Host restart went; a queued or running one shows as running instead.
+restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
+/// What the last finished reorder came to; a queued or running one shows as moving instead.
 last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
 animation_time_ms: ?*const u64 = null,
@@ -1136,8 +1138,8 @@ fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     const job = &self.upgrade_job;
-    if (!job.started and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
-    const done = job.started and try job.advance();
+    if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
+    const done = job.life.started() and try job.advance();
     const stands = job.status();
     if (!std.meta.eql(stands, self.state.upgrade.run.?)) {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
@@ -1177,7 +1179,7 @@ fn conversationSettled(self: *const Self) bool {
 
 fn keepUpgrade(self: *Self) !void {
     const job = &self.upgrade_job;
-    if (!job.started) return;
+    if (!job.life.started()) return;
     self.upgrade_guidance = self.upgrade_guidance or job.hasWindowGuidance();
     if (self.relaunch_build) |build| self.init.gpa.free(build);
     self.relaunch_build = null;
@@ -1187,11 +1189,9 @@ fn keepUpgrade(self: *Self) !void {
         const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.unicode) .unicode else .ascii);
         self.relaunch_line_len = line.len;
     }
-    const detailed = job.failure != null or job.cleanup.any() or job.outcome == .incompatible;
-    if (detailed or job.result != null) {
+    if (job.reports()) {
         if (self.upgrade_report == null) self.upgrade_report = .init(self.init.gpa);
-        const writer = &self.upgrade_report.?.writer;
-        if (detailed) try job.writeReport(writer) else try job.writeReceipt(writer);
+        try job.writeAfter(&self.upgrade_report.?.writer);
     }
     job.deinit();
 }
@@ -1701,9 +1701,16 @@ pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
     self.queue(.{ .defaults = owned });
 }
 
+/// The queued or running Command of this kind, if any.
+fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
+    if (self.worker.thread != null and self.job == kind) return self.job;
+    for (self.commands.queued()) |job| if (job == kind) return job;
+    return null;
+}
+
 /// Pending while a save is queued or running; otherwise how the last one went.
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
-    if (self.commands.holds(.defaults) or (self.worker.thread != null and self.job == .defaults)) return .pending;
+    if (self.queuedOrRunning(.defaults) != null) return .pending;
     const written = self.defaults_written orelse return .idle;
     return if (written) .saved else .failed;
 }
@@ -1801,23 +1808,23 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn moveConnection(raw: *anyopaque, name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full()) return;
-            if (overview.last_move) |last| if (last.what == .moving) return;
+            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.move) != null) return;
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
-            overview.last_move = .{ .name = name, .what = .moving };
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full() or overview.restart_shown == .running) return;
+            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.restart) != null) return;
             overview.queue(.restart);
-            overview.restart_shown = .running;
         }
         fn restartOf(raw: *anyopaque) AppSettings.Restart {
             const overview = owner(raw);
-            return .{ .view = overview.restart_shown, .words = overview.restart_words.slice() };
+            const shown: AppSettings.RestartView = if (overview.queuedOrRunning(.restart) != null) .running else if (overview.restarted) |category| .{ .done = category } else .idle;
+            return .{ .view = shown, .words = overview.restart_words.slice() };
         }
         fn movedOf(raw: *anyopaque, name: @import("connection.zig").Name) ?@import("connections_panel.zig").Moved {
-            const last = owner(raw).last_move orelse return null;
+            const overview = owner(raw);
+            if (overview.queuedOrRunning(.move)) |job| return if (job.move.name.eql(name)) .moving else null;
+            const last = overview.last_move orelse return null;
             return if (last.name.eql(name)) last.what else null;
         }
         fn connectionCheck(raw: *anyopaque, name: @import("connection.zig").Name) Refresh.Check {
@@ -2099,9 +2106,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         } } }),
         .archive => |request| {
             const result = answer.reply.archive(request);
-            if (self.app_session) |attached| if (attached.frontend) |frontend| {
-                if (std.mem.eql(u8, &result.request.reference, &attached.session)) frontend.archiveAnswered(result);
-            };
+            if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
             return self.event(.{ .archive = result });
         },
 
@@ -2160,14 +2165,14 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .restart => {
             if (outcome) |_| {
                 self.restart_words = answer.restarted.words;
-                self.restart_shown = .{ .done = answer.restarted.category };
+                self.restarted = answer.restarted.category;
                 // The Host that answered before the restart is gone; read the one that is there now.
                 if (self.state.left) {
                     if (answer.restarted.failure) |err| return err;
                 } else self.queueHost(null);
             } else |err| {
                 self.restart_words.set("could not restart the Host") catch unreachable;
-                self.restart_shown = .{ .done = .failed };
+                self.restarted = .failed;
                 if (self.state.left) return err;
             }
         },
@@ -5513,7 +5518,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.appUpgrade(&ctx);
-    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.started);
+    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.life.started());
     try std.testing.expect(try rig.press("\x1b[27u") == null);
     Gate.release.store(true, .release);
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Gate.completed);
@@ -5615,7 +5620,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     try overview.startUpgrade();
     try std.testing.expect(overview.state.upgrading());
     for (0..3) |_| try overview.appUpgrade(&ctx);
-    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.started);
+    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.life.started());
     _ = try conversed(overview, .idle, .cancel_upgrade);
     frontend.reader.cancel();
     frontend.reader.join() catch {};
@@ -6986,7 +6991,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     overview.commands = .{};
     try overview.startUpgrade();
     try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
-    try std.testing.expect(!overview.upgrade_job.started);
+    try std.testing.expect(!overview.upgrade_job.life.started());
     try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
     try overview.startUpgrade();
@@ -6996,7 +7001,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try overview.root.openSettings(&ctx);
     ctx.phase = .capturing;
     try overview.root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(overview.upgrade_job.cancelling);
+    try std.testing.expect(overview.upgrade_job.life.cancelling);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     const page = overview.root.settings_page.widget();
     const selected = overview.state.cursor.selected;
@@ -7486,9 +7491,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     };
                     overview.upgrade_job = .{
                         .allocator = a,
-                        .started = true,
-                        .finished = true,
-                        .operation = .install,
+                        .life = .{ .stage = .{ .finished = .install } },
                         .outcome = outcome,
                         .failure = if (guidance) error.ConnectionRefused else null,
                         .checked = .{

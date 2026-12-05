@@ -277,14 +277,21 @@ pub fn readRaw(self: *Sqlite, content_id: u64, offset: u64, destination: []u8) F
     if (offset > std.math.maxInt(c_int)) return error.RangeOutOfBounds;
     const id: i64 = @intCast(content_id);
     const blob = &self.read_blob;
-    if (blob.handle == null) {
-        if (c.sqlite3_blob_open(self.database, "main", "content", "payload", id, 0, &blob.handle) != c.SQLITE_OK) return error.ContentReadFailed;
-        blob.content_id = id;
-    } else if (blob.content_id != id) {
-        if (c.sqlite3_blob_reopen(blob.handle, id) != c.SQLITE_OK) return error.ContentReadFailed;
+    if (blob.content_id != id) {
+        const opened = if (blob.handle) |handle| c.sqlite3_blob_reopen(handle, id) else c.sqlite3_blob_open(self.database, "main", "content", "payload", id, 0, &blob.handle);
+        if (opened != c.SQLITE_OK) {
+            const gone = self.rowGone();
+            blob.close();
+            return if (gone) error.ContentNotFound else error.ContentReadFailed;
+        }
         blob.content_id = id;
     }
     if (c.sqlite3_blob_read(blob.handle, destination.ptr, @intCast(destination.len), @intCast(offset)) != c.SQLITE_OK) return error.ContentReadFailed;
+}
+
+// A database team may delete a content row; SQLite names that case only in its message.
+fn rowGone(self: *Sqlite) bool {
+    return std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(self.database)), "no such rowid");
 }
 
 pub fn openSink(self: *Sqlite, content_id: u64, length: u64) Failure!ContentSink {

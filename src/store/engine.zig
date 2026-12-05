@@ -29,6 +29,7 @@ pub const Failure = error{
     CorruptStore,
     ContentWriteFailed,
     ContentReadFailed,
+    ContentNotFound,
     RangeOutOfBounds,
     SqliteExecFailed,
     ClockReadFailed,

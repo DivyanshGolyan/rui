@@ -359,7 +359,7 @@ fn readOwnedContentHeld(self: *Store, window: *ContentWindow, start: u64, destin
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();
-    try entry.finish(Ordinary.none, window.readHeld(&a, start, destination));
+    try entry.finish(Ordinary.content, window.readHeld(&a, start, destination));
     if (witness) |check| try entry.finish(Ordinary.none, check.verify(start, destination));
 }
 
