@@ -79,6 +79,8 @@ pub const Options = struct {
     selectors: new_session_selection.Intent = .{},
     open: ?view.Reference = null,
     restoration: ?*const handoff.Payload = null,
+    /// The start New Session already tried and the person can retry from the Host line.
+    launch: ?HostLaunch = null,
 };
 
 pub const Relaunch = struct {
@@ -1641,6 +1643,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     try self.state.init(init.gpa, .{ .cwd = options.workspace, .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
     errdefer self.state.deinit();
     self.state.search = &self.search;
+    if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
 }
 
@@ -2551,18 +2554,14 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const self: *Self = @ptrCast(@alignCast(raw));
     const state = self.hostState();
     const line = state.line();
-    const detail = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.launch;
-    const mark = marks.marks.get(if (detail != null and detail.? == .failed) .failed else line.mark);
-    const notice = if (detail) |value| value.words() else "";
+    const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else if (self.host.launch) |*launch| launch else null;
+    const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
-    const words = try std.fmt.allocPrint(ctx.arena, "{s} {s}{s}{s}{s}{s}", .{
-        if (self.caps.unicode) mark.unicode else mark.ascii,
-        line.words,
-        if (notice.len == 0) "" else " · ",
-        notice,
-        if (key.len == 0) "" else " · ",
-        key,
-    });
+    const parts = .{ if (self.caps.unicode) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
+    const full = try hostNoticeLine(ctx.arena, parts, if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "");
+    // A Host reason that would push the key off a narrow line gives way to the failure's short words.
+    const short = detail != null and detail.?.* == .failed and @import("display_text.zig").width(full, .terminal) > ctx.max.width.?;
+    const words = if (short) try hostNoticeLine(ctx.arena, parts, detail.?.failed.words()) else full;
     // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
     const room = ctx.max.width.? -| @import("display_text.zig").width(words, .terminal);
     const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
@@ -2584,6 +2583,26 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     }
     surface.widget = hostNotice(self).?;
     return surface;
+}
+
+fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else " · ", notice, parts[2], parts[3] });
+}
+
+/// The failed start's words; a settings refusal shows the Host's own reason on one line.
+fn hostNoticeWords(arena: std.mem.Allocator, launch: *const HostLaunch) std.mem.Allocator.Error![]const u8 {
+    const failure = switch (launch.*) {
+        .ready => return "",
+        .failed => |*failure| failure,
+    };
+    const reason = failure.reason() orelse return failure.words();
+    var line: std.ArrayList(u8) = try .initCapacity(arena, reason.len);
+    var scalars = (std.unicode.Utf8View.init(reason) catch return failure.words()).iterator();
+    while (scalars.nextCodepointSlice()) |scalar| {
+        const control = TerminalText.isControl(std.unicode.utf8Decode(scalar) catch unreachable);
+        line.appendSliceAssumeCapacity(if (control) " " else scalar);
+    }
+    return line.items;
 }
 
 fn startHost(self: *Self) HostLaunch {
@@ -4489,7 +4508,7 @@ test "Host recovery availability is independent of admission pause for the whole
             overview.disposeSession(overview.app_session.?);
             overview.app_session = null;
         }
-        frontend.reading.opening = false;
+        frontend.reading.opening.owed = false;
         frontend.poll_at = std.math.maxInt(i96);
         frontend.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
         frontend.live.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
@@ -4634,17 +4653,24 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
         fn summary(outcome: @import("host_activation.zig").Outcome) HostLaunch {
             return selectedSummary(.{ .outcome = outcome });
         }
+        fn refusal(failure: @import("start_report.zig").Failure) HostLaunch {
+            var result: @import("host_launch.zig").Result = .failed(.child_refused, error.HostStartupFailed);
+            result.outcome.failed.detail = .{ .refusal = failure };
+            return result.summary();
+        }
         fn selectedSummary(selected: @import("host_activation.zig").Selected) HostLaunch {
             var result: @import("host_launch.zig").Result = .failed(.setup, error.HostRestartFailed);
             result.outcome.failed.detail = .{ .handover = selected };
             return result.summary();
         }
     };
-    const Case = struct { launch: HostLaunch, words: []const u8, retry: bool = false };
+    const Case = struct { launch: HostLaunch, words: []const u8, retry: bool = false, narrow: ?[]const u8 = null };
     const cases = [_]Case{
         .{ .launch = .{ .ready = {} }, .words = "" },
         .{ .launch = .{ .failed = .{ .kind = .os_launch, .err = error.HostLaunchFailed } }, .words = "could not start", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed } }, .words = "refused to start", .retry = true },
+        .{ .launch = Handover.refusal(.init(.settings_invalid, "settings: must be\na JSON document")), .words = "settings: must be a JSON document", .retry = true, .narrow = "settings invalid" },
+        .{ .launch = Handover.refusal(.init(.store_locked, "another Host owns this Store")), .words = "refused to start", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .readiness_timeout, .err = error.HostReadinessUnconfirmed } }, .words = "start timed out", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } }, .words = "not the same Store" },
         .{ .launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } }, .words = "different Rui version" },
@@ -4698,7 +4724,8 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
                 while (lines.next()) |line| if (std.mem.indexOf(u8, line, " Host ") != null) break :clipped width < 100 and std.mem.indexOf(u8, line, "…") != null;
                 break :clipped false;
             };
-            if (case.words.len != 0 and !clipped) try std.testing.expectEqual(detail, std.mem.indexOf(u8, text, case.words) != null);
+            const words = if (width < 100) case.narrow orelse case.words else case.words;
+            if (words.len != 0 and !clipped) try std.testing.expectEqual(detail, std.mem.indexOf(u8, text, words) != null);
             try std.testing.expectEqual(next == .retry, std.mem.indexOf(u8, text, "· retry") != null);
             // `start` ends the Host line: only ground and the card's side follow it.
             const start_last = start: {
@@ -6628,7 +6655,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                         const frontend = if (overview.app_session) |left| left.frontend else null;
                         const same = retained and std.mem.eql(u8, &target, "k7m2qx");
                         if (frontend) |held| {
-                            held.reading.opening = false;
+                            held.reading.opening.owed = false;
                             switch (guard) {
                                 .allowed => {},
                                 .pending => {
@@ -7295,7 +7322,7 @@ fn sidebarLateListing() !void {
         overview.retired.deinit(std.testing.allocator);
         overview.retired = .empty;
     }
-    overview.app_session.?.frontend.?.reading.opening = false;
+    overview.app_session.?.frontend.?.reading.opening.owed = false;
     for ([_]bool{ false, true }) |listed| {
         if (listed) {
             Seen.now.listed = listed_references.len;
@@ -7798,7 +7825,7 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening = false;
+        frontend.reading.opening.owed = false;
         const backend = frontend.app_info.backend;
         _ = try backend.archive(backend.context);
         try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, backend.state(backend.context));
@@ -7843,7 +7870,7 @@ test "chat info Archive backend forwards exact core ledger admission through the
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening = false;
+        frontend.reading.opening.owed = false;
         frontend.line.archive_state = archive;
         if (held != .none) {
             overview.state.requests[0] = .{ .kind = .archive, .session = overview.opened, .status = if (held == .pending) .pending else .unknown };
@@ -8267,7 +8294,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
             overview.hooks.scratch = Nav.scratch;
             overview.ops.open = openSession;
             try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
-            overview.app_session.?.frontend.?.reading.opening = false;
+            overview.app_session.?.frontend.?.reading.opening.owed = false;
         }
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -8492,7 +8519,7 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening = false;
+        frontend.reading.opening.owed = false;
         frontend.poll_at = std.math.maxInt(i96);
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
@@ -8703,9 +8730,9 @@ const EmptySessionOwner = struct {
                 .at_end = true,
             },
         };
-        chat.reading.phase = .activity;
-        chat.reading.feed_read = .scan;
-        chat.reading.opening = false;
+        chat.job.phase = .activity;
+        chat.job.feed_read = .scan;
+        chat.reading.opening.owed = false;
         chat.screen.feed.at_start = true;
         chat.screen.feed.at_end = true;
         try chat.reader.start(std.testing.io, &chat.job, answer);
@@ -8970,7 +8997,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     _ = current.input.append("Retained draft");
     current.input.editors[current.input.active].setCursor(4);
     current.poll_at = std.math.maxInt(i96);
-    current.reading.phase = .permission;
+    current.job.phase = .permission;
     current.job.result.work.work.first_action = 17;
     current.job.result.action = 17;
     try current.files.action.writePositionalAll(std.testing.io, "$ echo safe\n", 0);
@@ -9674,7 +9701,7 @@ test "Option session navigation switches immediately and restores each sessions 
             .{ .text = "", .chord = "\x1b[1;3B", .destination = second, .restored = "second", .cursor = 5 },
         }) |case| {
             const frontend = overview.app_session.?.frontend.?;
-            frontend.reading.opening = false;
+            frontend.reading.opening.owed = false;
             frontend.poll_at = std.math.maxInt(i96);
             try app_events.send(&ctx, case.text, overview.root.widget(), frontend.widget());
             ctx.cmds.clearRetainingCapacity();
@@ -10317,7 +10344,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     try std.testing.expect(try rig.press("\x1b[H\r") == null);
     try std.testing.expect(try rig.settle() == null);
     const frontend = overview.app_session.?.frontend.?;
-    frontend.reading.opening = false;
+    frontend.reading.opening.owed = false;
     frontend.poll_at = std.math.maxInt(i96);
     frontend.line.read = .{ .revision = 1, .end = 0 };
     frontend.line.folder = .{};

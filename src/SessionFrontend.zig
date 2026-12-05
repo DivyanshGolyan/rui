@@ -132,10 +132,8 @@ poll_at: i96 = 0,
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
 answering_read: ?host_link.Ticket = null,
 reading: struct {
-    phase: ReadPhase = .activity,
-    opening: bool = true,
+    opening: feed_reads.Opening = .{},
     output_started: bool = false,
-    feed_read: feed_reads.Read = .opening,
     fills: FeedPolicy.Fills = .{},
     prepared_action: ?u64 = null,
     pending_diagnostic: ?struct { failure: protocol_reply.ReadFailure, phase: ReadPhase, recoverable: bool } = null,
@@ -210,11 +208,11 @@ test "a read freezes its viewport width method for live and historical answers" 
 fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
-    self.job = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening, .queued_line = if (self.live.queued_line) |shown| shown.admission else 0, .inspection_kind = self.inspection.kind, .interrupted = self.interrupted, .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened };
+    self.job = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owed, .queued_line = if (self.live.queued_line) |shown| shown.admission else 0, .inspection_kind = self.inspection.kind, .interrupted = self.interrupted, .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened };
 
     const job = &self.job;
     job.local_message_key = self.submission.messageKey() orelse self.submission.lastMessageKey();
-    if (phase == .activity and self.reading.opening) job.accepted = self.submission.acceptedProbe();
+    if (phase == .activity and self.reading.opening.owed) job.accepted = self.submission.acceptedProbe();
     if (phase == .inspection and self.inspection.kind == .requests) if (self.lender.configure_keys) |keys| {
         job.configure_count = keys(self.lender.context, &job.configure_keys);
     };
@@ -228,12 +226,12 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         job.status_actions = self.files.actions[taken];
     }
     if (phase == .activity or phase == .permission) {
-        self.reading.feed_read = if (self.reading.opening and phase == .activity) .opening else .scan;
-        job.feed_page = FeedPolicy.request(self.reading.feed_read, self.feedState());
+        job.feed_read = if (self.reading.opening.owed and phase == .activity) .opening else .scan;
+        job.feed_page = FeedPolicy.request(job.feed_read, self.feedState());
     }
     // A catch-up page reads only up to the end frozen when its sweep began, so it cannot answer
     // news that came after; the owed read waits for the sweep to finish and starts a fresh one.
-    if (phase == .activity and self.reading.feed_read == .scan and self.live.scan.catchup == null) {
+    if (phase == .activity and job.feed_read == .scan and self.live.scan.catchup == null) {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
@@ -335,7 +333,6 @@ fn dropSkills(self: *Self) ?anyerror {
 
 fn launch(self: *Self, job: *const Job, worker: Task.Run) !void {
     std.debug.assert(self.reader.thread == null and job == &self.job);
-    self.reading.phase = job.phase;
     self.reading.output_started = false;
     try self.reader.start(self.init.io, &self.job, worker);
 }
@@ -386,7 +383,7 @@ pub fn revealActivity(self: *Self, key: feed_window.Key) void {
 pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts.Draft) void {
     std.debug.assert(self.session.len == 0);
     self.prospective = creation;
-    self.reading.opening = false;
+    self.reading.opening.on(.draft);
     if (retained) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
         self.input.restoreWithImage(draft.snapshot, draft.image);
@@ -812,7 +809,7 @@ pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
 }
 
 fn infoMaySave(self: *const Self) !void {
-    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening, .command = self.commandActive(), .intent = self.submission.intent != null, .saving = info_save.saving(self.info_effect) });
+    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owed, .command = self.commandActive(), .intent = self.submission.intent != null, .saving = info_save.saving(self.info_effect) });
 }
 
 fn showSubmissionFailure(self: *Self) !void {
@@ -883,8 +880,8 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .saving = self.info_edit != null,
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
-        .opening = self.reading.opening or !self.firstReady(),
-        .preparing = self.reading.phase == .permission,
+        .opening = self.reading.opening.owed or !self.firstReady(),
+        .preparing = self.reading.prepared_action != null or (self.reader.thread != null and self.job.phase == .permission),
         .submitting = self.submission.intent != null or self.submission.messageHeld(),
     };
 }
@@ -1418,7 +1415,6 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
     const held = self.upgradeHeld() or self.hostHeld();
     if (held and self.reading.prepared_action != null) {
         self.reading.prepared_action = null;
-        if (self.reader.thread == null) self.reading.phase = .activity;
     }
     if (self.app_consent.request) |request| if (held or self.live.work.first_action != request) {
         self.app_consent.withdraw();
@@ -1432,7 +1428,6 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         if (blurred == .editor and blurred.editor == .refused) self.notice = refusedNotice(blurred.editor.refused);
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.reading.prepared_action = null;
-        self.reading.phase = .activity;
         self.app_consent.adopt(request);
         self.app_hooks.root.input.invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
@@ -1507,9 +1502,9 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_screen.style = normal;
     const pages = screen.frame();
     self.app_preview.present(.{ .caps = caps, .document = pages.preview });
-    const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
+    const original_presentation = session_notice.presentation(self.reading.opening.owed, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
-    const at_latest = screen.feed.at_end or (self.reading.opening and screen.anchor.following());
+    const at_latest = screen.feed.at_end or (self.reading.opening.owed and screen.anchor.following());
     const presentation = self.submission.queueView(self.queueFacts(), at_latest);
     const held_preview = presentation.held;
     const local_preview = held_preview and at_latest;
@@ -1656,7 +1651,7 @@ test "App Session retains the draft across a permission card arriving during pas
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
     var caps: Caps = .{ .depth = .none };
     const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
-    self.reading.opening = false;
+    self.reading.opening.owed = false;
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
     self.poll_at = std.math.maxInt(i96);
@@ -1943,7 +1938,7 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
         var caps: Caps = .{ .depth = .none };
         const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
-        self.reading.opening = false;
+        self.reading.opening.owed = false;
         self.screen.feed.at_end = true;
         self.screen.feed.at_start = true;
         self.poll_at = std.math.maxInt(i96);
@@ -2008,7 +2003,7 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
     var caps: Caps = .{ .depth = .none };
     const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
-    self.reading.opening = false;
+    self.reading.opening.owed = false;
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
     self.poll_at = std.math.maxInt(i96);
@@ -2141,7 +2136,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
     // would step the Overview, and start its jobs, while the chat is going away.
     self.answering_read = null;
     if (self.info_effect == .configure) {
-        if (reader != .absent and self.reading.phase == .inspection and self.configureJob()) {
+        if (reader != .absent and self.job.phase == .inspection and self.configureJob()) {
             self.settleConfigure() catch |err| {
                 if (skills_error == null) skills_error = err;
             };
@@ -2717,7 +2712,7 @@ test "a Session's /reload-skills drops the skills it listed, and the next read l
     defer reply.close(io);
     try reply.writePositionalAll(io, "Skills reloaded.\n", 0);
     held.self.files.inspection = reply;
-    held.self.reading.phase = .inspection;
+    held.self.job.phase = .inspection;
     held.self.inspection.kind = .command;
     held.self.inspection.command_running = true;
     const line = "/reload-skills";
@@ -2973,7 +2968,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     if (self.reader.thread == null and self.reading.prepared_action == null) {
         if (try self.takeReveal()) |key| {
             const job = self.freeze(.fill);
-            self.reading.feed_read = .fill_below;
+            job.feed_read = .fill_below;
             job.reveal = key;
             try self.launch(job, reads.reveal);
         }
@@ -2985,7 +2980,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
             job.target = request.target;
             try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
         }
-        if (self.reader.thread == null and !self.reading.opening) if (self.input.nextStep()) |recall| {
+        if (self.reader.thread == null and !self.reading.opening.owed) if (self.input.nextStep()) |recall| {
             const job = self.freeze(.recall);
             job.recall = recall;
             try self.launch(job, reads.recall);
@@ -3004,7 +2999,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 },
                 else => {
                     const job = self.freeze(if (read == .fill_above or read == .fill_below) .fill else .activity);
-                    self.reading.feed_read = read;
+                    job.feed_read = read;
                     job.feed_page = FeedPolicy.request(read, state);
                     try self.launch(job, reads.scan);
                 },
@@ -3015,7 +3010,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
 }
 
 fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
-    if (self.reading.opening or self.line.read == null) return null;
+    if (self.reading.opening.owed or self.line.read == null) return null;
     return self.line.archive_state;
 }
 
@@ -3075,7 +3070,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
 }
 
 fn refreshAcceptedMessage(self: *Self) void {
-    self.reading.opening = true;
+    self.reading.opening.on(.accepted_message);
     self.reading.fills = .{};
     self.poll_at = 0;
     self.notice = Say.quiet("Message accepted; refreshing conversation.");
@@ -3392,7 +3387,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         },
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.recover(null),
-        .stop => if (self.reading.opening) {
+        .stop => if (self.reading.opening.owed) {
             self.notice = Say.quiet("Session is opening.");
         } else try self.converse(.{ .stop = self.live.work.actions.stop }),
         .archive => _ = try self.archive(),
@@ -3400,7 +3395,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
 }
 
 fn archive(self: *Self) !overview_view.IntentAdmission {
-    if (self.reading.opening or self.prospective != null) {
+    if (self.reading.opening.owed or self.prospective != null) {
         self.notice = Say.quiet("Archive is available once the Session opens.");
         return .refused;
     }
@@ -3477,7 +3472,7 @@ fn pageAsked(self: *const Self) reader_policy.Asked {
 
 fn takeReveal(self: *Self) !?feed_window.Key {
     const key = self.reveal_queued orelse return null;
-    if (self.reading.opening or self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null) return null;
+    if (self.reading.opening.owed or self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null) return null;
     if (self.screen.view != .feed) try self.screen.latest();
     self.reveal_queued = null;
     self.reveal_asked = self.pageAsked();
@@ -3561,7 +3556,7 @@ fn feedState(self: *Self) FeedPolicy.State {
     return .{
         .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds,
         .scan_due_ns = self.scanDueNs(),
-        .opening = self.reading.opening,
+        .opening = self.reading.opening.owed,
         .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
         .hint_due = self.hint == .unread and self.line.read != null and self.line.label == null and self.line.first != null,
         .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
@@ -3582,9 +3577,9 @@ fn feedState(self: *Self) FeedPolicy.State {
 fn jumpToEnd(self: *Self) !void {
     try self.screen.latest();
     if (self.prospective != null) return;
-    switch (feed_reads.jumpToEnd(self.screen.feed.at_end)) {
+    switch (self.reading.opening.jumpToEnd(self.screen.feed.at_end)) {
         .follow => self.screen.anchor.follow(),
-        .opening_keep_frame => self.reading.opening = true,
+        .keep_frame => {},
     }
     self.new_below = 0;
     self.reading.fills = .{};
@@ -3753,7 +3748,7 @@ fn attachCreated(self: *Self, created: Created) !void {
     std.debug.assert(self.prospective != null and self.session.len == 0 and self.reader.thread == null);
     self.session = self.submission.sessionReference();
     self.prospective = null;
-    self.reading.opening = true;
+    self.reading.opening.on(.created);
     self.line.provider = created.route.connection;
     self.line.model = created.route.model;
     self.line.effort = created.route.effort;
@@ -3807,8 +3802,8 @@ fn settleReader(self: *Self) !void {
     else
         false;
     const lost = (fenced or (end == .failed and self.reader.result.failure_origin == .host_transport)) and self.hostFailure();
-    if (self.reading.phase == .recall and end != .complete) self.input.abandonStep();
-    const phase = self.reading.phase;
+    if (self.job.phase == .recall and end != .complete) self.input.abandonStep();
+    const phase = self.job.phase;
     const panel_copy = phase == .inspection and self.info_effect == .copy;
     if (phase == .inspection and self.info_effect == .configure and self.configureJob()) {
         try self.settleConfigure();
@@ -3893,7 +3888,7 @@ pub fn queuedRow(self: *const Self) ?struct { newest: u64, waiting: queued_line.
 fn showStaged(self: *Self) !void {
     defer self.observeFeed();
     const page = self.job.feed_page orelse return;
-    const read = self.reading.feed_read;
+    const read = self.job.feed_read;
     const window = &self.screen.feed;
     const provisional = window.firstProvisional();
     const edge = if (read == .fill_above) window.low else window.high;
@@ -4050,7 +4045,7 @@ test "Activity reveal pins the exact row and preserves the draft" {
     try seedFeed(held.screen, "old");
     try page.writePositionalAll(std.testing.io, "before\ntarget\nafter\n", 0);
     self.job = .{ .reveal = .{ .position = 20, .ordinal = 2 }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } };
-    self.reading.feed_read = .fill_below;
+    self.job.feed_read = .fill_below;
     self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = 7, .tight = false, .provisional = false };
     self.job.result.rows[1] = .{ .key = .{ .position = 20, .ordinal = 2 }, .offset = 7, .length = 7, .tight = false, .provisional = false };
     self.job.result.rows[2] = .{ .key = .{ .position = 30 }, .offset = 14, .length = 6, .tight = false, .provisional = false };
@@ -4079,7 +4074,7 @@ test "Activity reveal retains the exact folded row while surrounding rows exceed
     for (0..3) |i| try page.writePositionalAll(std.testing.io, &block, i * block.len);
     const key: feed_window.Key = .{ .position = 20 };
     self.job = .{ .reveal = key, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } };
-    self.reading.feed_read = .fill_below;
+    self.job.feed_read = .fill_below;
     for (0..3) |i| self.job.result.rows[i] = .{
         .key = .{ .position = 10 + @as(u64, @intCast(i)) * 10 },
         .offset = i * block.len,
@@ -4147,11 +4142,11 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
 fn joinReader(self: *Self) ReadEnd {
     if (self.reader.thread == null) return .absent;
     const joined = self.reader.joinRead();
-    const progress: ReadEnd.Progress = .{ .phase = self.reading.phase, .rendering = self.job.result.rendering };
+    const progress: ReadEnd.Progress = .{ .phase = self.job.phase, .rendering = self.job.result.rendering };
     const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
     if (joined.read_failure) |failure| {
         std.debug.assert(self.reading.pending_diagnostic == null);
-        self.reading.pending_diagnostic = .{ .failure = failure, .phase = self.reading.phase, .recoverable = end.preparationFailure() };
+        self.reading.pending_diagnostic = .{ .failure = failure, .phase = self.job.phase, .recoverable = end.preparationFailure() };
     }
     return end;
 }
@@ -4208,7 +4203,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
         }
         fn idle(_: *anyopaque, _: *Task) !void {}
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .reading = .{ .phase = .message } };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .job = .{ .phase = .message } };
     self.init.io = std.testing.io;
     self.input.init();
     try self.reader.start(std.testing.io, &self, Worker.fail);
@@ -4230,12 +4225,12 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
 
 fn applyReader(self: *Self, end: ReadEnd) !void {
     if (end.preparationFailure()) {
-        if (self.reading.phase == .fill) {
-            self.reading.fills = self.reading.fills.failed(self.reading.feed_read, self.job.feed_page.?);
+        if (self.job.phase == .fill) {
+            self.reading.fills = self.reading.fills.failed(self.job.feed_read, self.job.feed_page.?);
             self.observeFeed();
         }
         if (self.reading.pending_diagnostic == null)
-            self.notice = switch (reader_policy.unavailable(self.reading.phase, self.readInspection())) {
+            self.notice = switch (reader_policy.unavailable(self.job.phase, self.readInspection())) {
                 .say => |said| said,
                 .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
             };
@@ -4243,11 +4238,11 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
     }
     if (end != .complete) return;
     var observed: ?struct { snapshot: session_list.Snapshot, opening: bool } = null;
-    const phase = self.reading.phase;
+    const phase = self.job.phase;
     if (phase == .message or phase == .tool) {
         self.notice = null;
     } else if (phase == .activity or phase == .permission) {
-        const read = self.reading.feed_read;
+        const read = self.job.feed_read;
         if (read == .opening or read == .scan or phase == .permission) {
             const result = &self.job.result;
             observed = .{ .snapshot = .{ .read_version = result.work.read_version, .work = result.work.work }, .opening = read == .opening };
@@ -4265,13 +4260,12 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
             self.live.view = result.live;
             const cursor = result.cursor;
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
-            if (read == .opening) self.reading.opening = false;
+            self.reading.opening.on(.{ .landed = read });
             self.upgrade_activity_stale = false;
             self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.inspection.status_requested);
         }
         if (phase == .permission) {
             self.reading.prepared_action = self.job.result.action;
-            if (self.reading.prepared_action == null) self.reading.phase = .activity;
         }
     }
     if (phase == .hint and self.hint == .unread and self.line.label == null) {
@@ -4283,7 +4277,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
 }
 
 fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
-    if (end == .absent or self.reading.phase != .inspection or self.job.inspection_kind != .requests) return;
+    if (end == .absent or self.job.phase != .inspection or self.job.inspection_kind != .requests) return;
     const resolved = self.job.result.configure_resolved[0..self.job.result.configure_resolved_count];
     if (resolved.len == 0) return;
     self.info_effect = info_save.step(self.info_effect, .receipt_observed);
@@ -4321,8 +4315,7 @@ test "deferred hint settles only for the first message still shown" {
     for ([_]enum { same, absence, cancelled, position, content, missing, label, replaced }{ .same, .absence, .cancelled, .position, .content, .missing, .label, .replaced }) |case| {
         self.line = .{ .read = .{ .revision = 1, .end = 3 }, .first = first };
         self.hint = .unread;
-        self.reading.phase = .hint;
-        self.job = .{ .hint_first = first };
+        self.job = .{ .phase = .hint, .hint_first = first };
         var text: @import("bounded.zig").Bounded(@import("session_line.zig").max_line_bytes) = .{};
         try text.set("First message");
         self.job.result.hint = .{ .line = text };
@@ -4353,7 +4346,7 @@ test "archive badges follow only completed server snapshots and stay distinct fr
     self.line = .{ .read = .{ .revision = 1, .end = 1 } };
     self.live.work.state = .{ .working = .{ .since = 1 } };
     self.live.work.actions.stop = true;
-    self.reading.phase = .activity;
+    self.job.phase = .activity;
     var buffer: [status_capacity]u8 = undefined;
     for ([_]struct { archive: protocol.SessionArchiveState, work: protocol.WorkState, status: []const u8 }{
         .{ .archive = .archiving, .work = .{ .stopping = .{ .since = 1 } }, .status = "Command accepted\nStopping and archiving" },
@@ -4413,7 +4406,7 @@ fn queuedProjection() !void {
 
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
-    if (self.reading.phase == .inspection and self.inspection.kind == .command) {
+    if (self.job.phase == .inspection and self.inspection.kind == .command) {
         if (size == 0 and self.job.result.configure.outcome == .accepted) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
@@ -4557,7 +4550,7 @@ const HeldFrontend = struct {
         lender.context = held;
         lender.upgrade = shownUpgrade;
         held.self.begin(init, "unused", id, held.directory[0..directory], undefined, undefined, undefined, undefined, screen, &held.interrupted, lender);
-        held.self.reading.opening = false;
+        held.self.reading.opening.owed = false;
         screen.feed.at_end = true;
         screen.feed.at_start = true;
         held.self.poll_at = std.math.maxInt(i96);
@@ -5316,8 +5309,8 @@ const RowWorkers = struct {
 
 /// Sets the activity read a settled scan needs: `job.feed_page` is the page the scan lands on.
 fn armActivityRead(held: *HeldFrontend) void {
-    held.self.reading.phase = .activity;
-    held.self.reading.feed_read = .scan;
+    held.self.job.phase = .activity;
+    held.self.job.feed_read = .scan;
     held.self.job.feed_page = FeedPolicy.request(.scan, held.self.feedState());
 }
 
@@ -5421,7 +5414,7 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
             .reader_failed => {
                 // A preparation failure is recoverable: the tick presents the read diagnostic.
                 armActivityRead(held);
-                held.self.reading.phase = .fill;
+                held.self.job.phase = .fill;
                 try finishReader(held, &ctx, RowWorkers.fail);
             },
             .reader_cancelled => {
@@ -6369,7 +6362,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try std.testing.expect(self.reading.pending_diagnostic == null);
     try std.testing.expect(self.reading.prepared_action == null);
     try std.testing.expect(self.job.result.action == null);
-    try std.testing.expectEqual(ReadPhase.activity, self.reading.phase);
+    try std.testing.expect(!self.sendFacts().preparing);
     try std.testing.expect(held.self.app_consent.request == null);
     try std.testing.expectEqual(@as(u64, 0), try action.length(io));
     try std.testing.expectEqualStrings("draft retained", self.input.composition().bytes);
@@ -6485,7 +6478,7 @@ test "Ctrl-X stops the open Session through the overview at once, asking nothing
     try sendKeys(&held.self, "\x18");
     try std.testing.expectEqual(@as(usize, 1), overview.stops);
     overview = .{};
-    held.self.reading.opening = true;
+    held.self.reading.opening.owed = true;
     try sendKeys(&held.self, "\x18");
     try std.testing.expectEqual(@as(usize, 0), overview.stops);
     try std.testing.expect(try rowWith(held, "Session is opening.") != null);
@@ -6543,7 +6536,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
                 const held = cold.held;
                 held.size = case.size;
                 held.caps.unicode = case.unicode;
-                held.self.reading.opening = true;
+                held.self.reading.opening.owed = true;
                 try held.self.launch(held.self.freeze(.activity), fail);
                 try held.keys("\x1bi");
                 const waiting = try held.shown();
@@ -6562,7 +6555,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             held.caps.unicode = case.unicode;
             const self = &held.self;
             self.store = store;
-            self.reading.opening = true;
+            self.reading.opening.owed = true;
             try held.keys("draft");
             try self.launch(self.freeze(.activity), reads.scan);
             try self.settleReader();
@@ -7228,7 +7221,7 @@ test "Alt-A and Ctrl-X during opening forward no intent and keep the draft" {
         try sendKeys(&held.self, "keep draft\x1b[D");
         const revision = held.self.input.revision;
         const cursor = held.self.input.composition().cursor;
-        held.self.reading.opening = true;
+        held.self.reading.opening.owed = true;
         try sendKeys(&held.self, chord);
         try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
         try std.testing.expectEqual(@as(usize, 0), overview.archives);
@@ -7357,7 +7350,7 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
         try overview.init();
         defer overview.deinit();
         held.self.lender = overview.lender();
-        held.self.reading.opening = case.state == null;
+        held.self.reading.opening.owed = case.state == null;
         if (case.state) |state| {
             held.self.line.read = .{ .revision = 1, .end = 1 };
             held.self.line.archive_state = state;
@@ -7752,7 +7745,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         self.init.io = .{ .userdata = io.userdata, .vtable = &vtable };
         self.store = root;
         self.live.scan.cursor = .{ .position = 19 };
-        self.reading.opening = mode == .read_disconnect;
+        self.reading.opening.owed = mode == .read_disconnect;
         _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
         var discovery: Discovery = .{};
         self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.always, .start = Discovery.start, .notice = Discovery.notice };
@@ -7774,7 +7767,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         try std.testing.expectEqual(@as(usize, 1), peer.pages);
         try std.testing.expectEqual(@as(usize, @intFromBool(mode != .read_disconnect and mode != .command_disconnect and mode != .temporary)), peer.contents);
         try std.testing.expect(self.reader.thread == null and self.presence == .here);
-        try std.testing.expectEqual(mode == .read_disconnect, self.reading.opening);
+        try std.testing.expectEqual(mode == .read_disconnect, self.reading.opening.owed);
         try std.testing.expectEqual(@as(u64, 19), self.live.scan.cursor.?.position);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         if (transport) {
@@ -7959,14 +7952,14 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
         for ([_]anyerror{ error.FileNotFound, error.ConnectionRefused, error.UnixConnectFailed, error.ConnectionResetByPeer, error.BrokenPipe, error.TruncatedResponse, error.ResponseInactive, error.HostNotServing, error.HostStopping }) |failure| {
             var fault: Fault = .{ .failure = failure, .origin = .host_transport };
             self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-            self.reading.phase = phase;
-            self.reading.opening = true;
+            self.job.phase = phase;
+            self.reading.opening.owed = true;
             self.inspection.command_running = phase == .inspection;
             try self.reader.start(std.testing.io, &fault, Fault.run);
             try self.settleReader();
             try std.testing.expectEqual(@as(usize, 1), fault.lost);
             try std.testing.expect(self.reader.thread == null);
-            try std.testing.expect(self.reading.opening);
+            try std.testing.expect(self.reading.opening.owed);
             try std.testing.expect(self.reading.pending_diagnostic == null);
             try std.testing.expect(self.presence == .here);
             try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
@@ -7976,10 +7969,10 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
         const key: feed_window.Key = .{ .position = 41, .ordinal = 1 };
         var fault: Fault = .{ .failure = error.ConnectionRefused, .origin = .host_transport };
         self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-        self.reading.opening = false;
+        self.reading.opening.owed = false;
         for (0..2) |round| {
             self.expansion.reading = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = self.pageAsked() };
-            self.reading.phase = .tool;
+            self.job.phase = .tool;
             try self.reader.start(std.testing.io, &fault, Fault.run);
             try self.settleReader();
             try std.testing.expectEqual(round + 1, fault.lost);
@@ -7989,21 +7982,21 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     }
     var fenced: Fault = .{ .failure = error.HostInvocationFailed, .fenced = true };
     self.app_hooks.host = .{ .context = &fenced, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-    self.reading.phase = .activity;
+    self.job.phase = .activity;
     try self.reader.start(std.testing.io, &fenced, Fault.run);
     try self.settleReader();
     try std.testing.expectEqual(@as(usize, 1), fenced.lost);
     try std.testing.expect(self.reading.pending_diagnostic == null);
     var cancelled: Fault = .{ .failure = error.Cancelled, .origin = .host_transport };
     self.app_hooks.host = .{ .context = &cancelled, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-    self.reading.phase = .activity;
+    self.job.phase = .activity;
     try self.reader.start(std.testing.io, &cancelled, Fault.run);
     try std.testing.expectError(error.Cancelled, self.settleReader());
     try std.testing.expectEqual(@as(usize, 0), cancelled.lost);
     for ([_]anyerror{ error.CanonicalStoreFailure, error.AccessDenied }) |failure| {
         var fault: Fault = .{ .failure = failure };
         self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
-        self.reading.phase = .activity;
+        self.job.phase = .activity;
         try self.reader.start(std.testing.io, &fault, Fault.run);
         try std.testing.expectError(failure, self.settleReader());
         try std.testing.expectEqual(@as(usize, 0), fault.lost);
@@ -8067,7 +8060,7 @@ const ChromeFixture = struct {
         fixture.self.begin(init_, "unused", "k7m2qx", "unused", .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page }, undefined, undefined, undefined, fixture.screen, &fixture.interrupted, lender);
         fixture.root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
         fixture.widget = fixture.self.attach(.{ .root = &fixture.root, .context = fixture.self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &fixture.caps });
-        fixture.self.reading.opening = false;
+        fixture.self.reading.opening.owed = false;
         fixture.screen.feed.at_end = true;
         fixture.screen.feed.at_start = true;
         fixture.self.poll_at = std.math.maxInt(i96);
@@ -8372,15 +8365,15 @@ test "App Session accepted message refresh keeps the next draft intact without p
     defer self.submission.disposeMessage();
     _ = self.input.append("next draft");
     self.screen.feed.at_end = false;
-    self.reading.opening = false;
+    self.reading.opening.owed = false;
     try fixture.press(.{ .codepoint = vaxis.Key.enter });
-    try std.testing.expect(self.reading.opening);
+    try std.testing.expect(self.reading.opening.owed);
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
     try std.testing.expectEqualStrings("accepted original", self.submission.messageText().?);
     try std.testing.expect(self.submission.intent == null and self.submission.task.thread == null);
-    self.reading.opening = false;
+    self.reading.opening.owed = false;
     try fixture.press(.{ .codepoint = 'r', .mods = .{ .ctrl = true } });
-    try std.testing.expect(self.reading.opening);
+    try std.testing.expect(self.reading.opening.owed);
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
     try std.testing.expectEqualStrings("accepted original", self.submission.messageText().?);
     try std.testing.expect(self.submission.retry == null);
@@ -8401,9 +8394,9 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         self.submission.holdAccepted(self.input.submitText("accepted original"), key, store);
         defer self.submission.disposeMessage();
         _ = self.input.append("next draft");
-        self.reading.opening = false;
+        self.reading.opening.owed = false;
         try std.testing.expect(self.freeze(.activity).accepted == null);
-        self.reading.opening = true;
+        self.reading.opening.owed = true;
         try std.testing.expectEqual(key, self.freeze(.activity).accepted.?.key);
         try std.testing.expectEqualStrings("/canonical-store", self.job.accepted.?.store.slice());
         self.notice = null;
@@ -8484,7 +8477,7 @@ test "SessionFrontend Ctrl-X opening notice overrides progress until next key wi
         try fixture.init();
         defer fixture.deinit();
         const self = fixture.self;
-        self.reading.opening = true;
+        self.reading.opening.owed = true;
         const opening = try fixture.rowsAtWidth(width);
         try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&opening, "Opening… ─╯"));
         try std.testing.expectEqualStrings("", self.chrome.status.bar.left.words);
@@ -8493,7 +8486,7 @@ test "SessionFrontend Ctrl-X opening notice overrides progress until next key wi
         try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&stopped, "Session is opening. ─╯"));
         for (stopped) |line| try std.testing.expect(std.mem.indexOf(u8, line, "Opening…") == null);
         for (opening[0..23], stopped[0..23]) |before, during| try std.testing.expectEqualStrings(before, during);
-        try std.testing.expect(self.reading.opening);
+        try std.testing.expect(self.reading.opening.owed);
         try std.testing.expect(!self.chrome.stoppable);
         try std.testing.expect(self.submission.intent == null and self.submission.task.thread == null);
         const retained = try fixture.rowsAtWidth(width);
@@ -8512,7 +8505,7 @@ test "SessionFrontend Ctrl-X opening notice overrides progress until next key wi
         try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, typing[0 .. typing.len - "│".len], " "), "a"));
         try std.testing.expectEqualStrings("a", self.input.composition().bytes);
         try std.testing.expect(self.shown_notice.current(self.nowMs()) == null);
-        try std.testing.expect(self.reading.opening);
+        try std.testing.expect(self.reading.opening.owed);
     }
 }
 
@@ -8872,7 +8865,7 @@ test "App Session shows a command's two-line result as a page, both lines whole"
     defer held.self.files.inspection.close(std.testing.io);
     try held.self.files.inspection.writePositionalAll(std.testing.io, "Rui: Saved defaults.\nrui: Host unavailable; the Session keeps its settings\n", 0);
     held.self.inspection.kind = .command;
-    held.self.reading.phase = .inspection;
+    held.self.job.phase = .inspection;
     try held.self.showInspection();
     try held.settle();
     try std.testing.expect((try rowWith(held, "Saved defaults.")) != null);
@@ -9089,14 +9082,14 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
         const text = try std.testing.allocator.dupe(u8, held.screen.feed.document.text());
         defer std.testing.allocator.free(text);
         const job = self.freeze(.fill);
-        self.reading.feed_read = read;
+        self.job.feed_read = read;
         job.feed_page = FeedPolicy.request(read, self.feedState());
         try self.launch(job, Worker.fail);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), self, Worker.complete);
         var ctx = held.context();
         try self.readerWake(&ctx);
         try std.testing.expect(ctx.redraw);
-        try std.testing.expectEqual(ReadPhase.fill, self.reading.phase);
+        try std.testing.expectEqual(ReadPhase.fill, self.job.phase);
         try std.testing.expectEqualDeep(cycle, self.live.scan);
         try std.testing.expectEqualStrings(text, held.screen.feed.document.text());
         try say_text.expect("! Messages unavailable; scroll to retry. HTTP 503; type: busy; code: feed_busy", self.shown_notice.current(self.nowMs()).?);
@@ -9246,9 +9239,9 @@ const FeedFixture = struct {
     fn pageWithQueue(self: FeedFixture, read: feed_reads.Read, rows: []const Row, start: bool, end: bool, snapshot: ?struct { queued: protocol.Queued, shown: queued_line.Shown }) !void {
         const frontend = &self.held.self;
         testEnsureQueue(frontend);
-        if (read == .opening) frontend.reading.opening = true;
+        if (read == .opening) frontend.reading.opening.owed = true;
         const job = frontend.freeze(if (read == .fill_above or read == .fill_below) .fill else .activity);
-        frontend.reading.feed_read = read;
+        frontend.job.feed_read = read;
         job.feed_page = FeedPolicy.request(read, frontend.feedState());
         frontend.job.result.row_count = rows.len;
         if (snapshot) |value| {
@@ -9307,8 +9300,8 @@ test "SUI-166 attached terminal rows fence older queue aggregates without losing
     try fixture.page(.fill_below, &.{.{ .key = 45, .text = "queued-19\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expect(std.mem.indexOf(u8, try fixture.held.shown(), "queued-19") != null);
-    self.reading.phase = .activity;
-    self.reading.feed_read = .scan;
+    self.job.phase = .activity;
+    self.job.feed_read = .scan;
     self.job.feed_page = FeedPolicy.request(.scan, self.feedState());
     self.job.result.queue_cutoff = 24;
     self.job.result.queued = .{ .count = 20, .oldest_position = 5, .newest_admission = 21, .newest_position = 24 };
@@ -9337,8 +9330,8 @@ test "SUI-166 a newer aggregate reuses its unchanged queued preview after anothe
     try fixture.page(.fill_below, &.{.{ .key = 45, .text = "taken earlier\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expectEqual(@as(u64, 22), self.live.queued_line.?.admission);
-    self.reading.phase = .activity;
-    self.reading.feed_read = .scan;
+    self.job.phase = .activity;
+    self.job.feed_read = .scan;
     self.job.feed_page = FeedPolicy.request(.scan, self.feedState());
     self.job.result.queue_cutoff = 50;
     self.job.result.queued = .{ .count = 1, .oldest_position = 24, .newest_admission = 22, .newest_position = 24 };
@@ -9941,7 +9934,7 @@ test "SessionFrontend feed jump after high eviction keeps old rows until the ope
     const old = try held.shown();
     const anchor = held.screen.anchor.anchor;
     try held.self.jumpToEnd();
-    try std.testing.expect(held.self.reading.opening);
+    try std.testing.expect(held.self.reading.opening.owed);
     try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
     try std.testing.expectEqual(feed_reads.Read.opening, FeedPolicy.nextRead(held.self.feedState(), .allow_margin).?);
     const opening = try held.shown();
@@ -10201,7 +10194,7 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     self.store = root;
     self.session = "k7m2qx";
     self.line.read = .{ .revision = 1, .end = 1 };
-    self.reading.opening = true;
+    self.reading.opening.owed = true;
     defer {
         self.reader.cancel();
         self.reader.join() catch |err| switch (err) {
@@ -10239,7 +10232,7 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     try std.testing.expect(self.expansion.queued == .ready);
     try std.testing.expectEqualDeep(content_value.Value{ .text = reference }, self.expansion.queued.ready.target.message.content);
     _ = try self.update(.allow_margin);
-    try std.testing.expectEqual(ReadPhase.message, self.reading.phase);
+    try std.testing.expectEqual(ReadPhase.message, self.job.phase);
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", extra, source);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
     try self.settleReader();
@@ -10292,7 +10285,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     self.store = root;
     self.session = "k7m2qx";
     self.line.read = .{ .revision = 1, .end = 2 };
-    self.reading.opening = true;
+    self.reading.opening.owed = true;
     defer {
         self.reader.cancel();
         self.reader.join() catch |err| switch (err) {
@@ -10336,7 +10329,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
         }
         fn toggle(frontend: *Self, server: *std.Io.net.Server, page: []const u8, body: ?struct { extra: []const u8, bytes: []const u8 }) !void {
             _ = try frontend.update(.allow_margin);
-            try std.testing.expectEqual(ReadPhase.tool, frontend.reading.phase);
+            try std.testing.expectEqual(ReadPhase.tool, frontend.job.phase);
             try FakeHost.respond(server, "/v1/activity-page", "application/json", "", page);
             if (body) |reply| try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", reply.extra, reply.bytes);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), frontend, FakeHost.completed);
@@ -10378,7 +10371,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expect(std.mem.indexOf(u8, opened, "    README.md").? < std.mem.indexOf(u8, opened, answer).?);
     try std.testing.expect(held.screen.anchor.following());
     window.trim(window.count, 0);
-    self.reading.opening = true;
+    self.reading.opening.owed = true;
     try Step.open(self, &listener, opening.buffered(), saved_extra, answer_extra);
     try std.testing.expectEqualStrings(opened, try held.shown());
     try held.keys("\x0f");
@@ -10679,7 +10672,7 @@ fn paginatedReplayCount() !void {
                 item.* = .{ .position = position, .ordinal = 0, .at = 1, .value = if (position == 1) .{ .admission = .{ .admission = 1, .key = .{}, .turn = null, .state = .queued, .content = content, .admitted_at = 1 } } else .{ .received = .{ .admission = position, .key = .{}, .turn = null, .state = .queued, .content = content, .admitted_at = 1, .origin = .{ .peer = peer } } } };
             }
             const job = frontend.freeze(.activity);
-            frontend.reading.feed_read = read;
+            frontend.job.feed_read = read;
             job.feed_page = FeedPolicy.request(read, frontend.feedState());
             job.line_read = .{ .revision = 1, .end = end };
             job.queued_line = 1;
@@ -10716,7 +10709,7 @@ fn paginatedReplayCount() !void {
         defer listener.deinit(io);
         self.store = root;
         self.session = "k7m2qx";
-        self.reading.opening = true;
+        self.reading.opening.owed = true;
         defer {
             self.reader.cancel();
             self.reader.join() catch |err| switch (err) {
@@ -10805,7 +10798,7 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     self.store = root;
     self.session = "k7m2qx";
     self.line.read = .{ .revision = 1, .end = 2 };
-    self.reading.opening = true;
+    self.reading.opening.owed = true;
     defer {
         self.reader.cancel();
         self.reader.join() catch |err| switch (err) {
@@ -10873,9 +10866,9 @@ test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen
             const frontend = &fixture.held.self;
             errdefer std.debug.print("boundary page {d} failed; rows {d}, targets {d}\n", .{ key, frontend.screen.feed.count, frontend.screen.feed.target_count });
             const read: feed_reads.Read = if (key == 1) .opening else .scan;
-            if (read == .opening) frontend.reading.opening = true;
+            if (read == .opening) frontend.reading.opening.owed = true;
             const job = frontend.freeze(.activity);
-            frontend.reading.feed_read = read;
+            frontend.job.feed_read = read;
             job.feed_page = FeedPolicy.request(read, frontend.feedState());
             var bytes: [2048]u8 = undefined;
             var out = std.Io.Writer.fixed(&bytes);
@@ -11106,8 +11099,8 @@ test "Enter while the Host line or opening holds sending keeps the draft, names 
         var host: Host = .{ .stopped = stopped };
         held.self.app_hooks.host = .{ .context = &host, .held = Host.held, .lost = Host.lost, .startable = TestHost.never, .start = Host.start, .notice = Host.notice };
         defer held.self.app_hooks.host = null;
-        held.self.reading.opening = opening;
-        defer held.self.reading.opening = false;
+        held.self.reading.opening.owed = opening;
+        defer held.self.reading.opening.owed = false;
         if (accepted) held.self.submission.holdAccepted(held.self.input.submitText("accepted earlier"), @splat('K'), .{});
         defer if (accepted) held.self.submission.disposeMessage();
         try held.keys("sent right after a restart\r");
@@ -11147,7 +11140,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             .upgrade_running => held.upgrade = .{ .run = .checking },
             .upgrade_blocked => held.upgrade = .{ .after = .blocked },
             .upgrade_reobserving => held.upgrade = .{ .after = .reobserving },
-            .opening => self.reading.opening = true,
+            .opening => self.reading.opening.owed = true,
             .queued_command => self.input.queueCommand("/requests"),
             .running_command => self.inspection.command_running = true,
             .typed_edit => {
