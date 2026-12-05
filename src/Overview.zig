@@ -352,9 +352,11 @@ search_worker: ?SearchWorker = null,
 /// Whether the last defaults save wrote them; null before the first one finishes.
 defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
-restart_shown: AppSettings.RestartView = .idle,
+/// How the last finished Host restart went; a queued or running one shows as running instead.
+restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
 /// The last reorder Settings asked for and what the saved document answered; one owner, so a second ask waits for the first.
+/// What the last finished reorder came to; a queued or running one shows as moving instead.
 last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
 animation_time_ms: ?*const u64 = null,
@@ -1659,9 +1661,16 @@ pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
     self.queue(.{ .defaults = owned });
 }
 
+/// The queued or running Command of this kind, if any.
+fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
+    if (self.worker.thread != null and self.job == kind) return self.job;
+    for (self.commands.queued()) |job| if (job == kind) return job;
+    return null;
+}
+
 /// Pending while a save is queued or running; otherwise how the last one went.
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
-    if (self.commands.holds(.defaults) or (self.worker.thread != null and self.job == .defaults)) return .pending;
+    if (self.queuedOrRunning(.defaults) != null) return .pending;
     const written = self.defaults_written orelse return .idle;
     return if (written) .saved else .failed;
 }
@@ -1725,23 +1734,23 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn moveConnection(raw: *anyopaque, name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full()) return;
-            if (overview.last_move) |last| if (last.what == .moving) return;
+            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.move) != null) return;
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
-            overview.last_move = .{ .name = name, .what = .moving };
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full() or overview.restart_shown == .running) return;
+            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.restart) != null) return;
             overview.queue(.restart);
-            overview.restart_shown = .running;
         }
         fn restartOf(raw: *anyopaque) AppSettings.Restart {
             const overview = owner(raw);
-            return .{ .view = overview.restart_shown, .words = overview.restart_words.slice() };
+            const shown: AppSettings.RestartView = if (overview.queuedOrRunning(.restart) != null) .running else if (overview.restarted) |category| .{ .done = category } else .idle;
+            return .{ .view = shown, .words = overview.restart_words.slice() };
         }
         fn movedOf(raw: *anyopaque, name: @import("connection.zig").Name) ?@import("connections_panel.zig").Moved {
-            const last = owner(raw).last_move orelse return null;
+            const overview = owner(raw);
+            if (overview.queuedOrRunning(.move)) |job| return if (job.move.name.eql(name)) .moving else null;
+            const last = overview.last_move orelse return null;
             return if (last.name.eql(name)) last.what else null;
         }
         fn connectionCheck(raw: *anyopaque, name: @import("connection.zig").Name) Refresh.Check {
@@ -2028,14 +2037,14 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .restart => {
             if (outcome) |_| {
                 self.restart_words = answer.restarted.words;
-                self.restart_shown = .{ .done = answer.restarted.category };
+                self.restarted = answer.restarted.category;
                 // The Host that answered before the restart is gone; read the one that is there now.
                 if (self.state.left) {
                     if (answer.restarted.failure) |err| return err;
                 } else self.queueHost(null);
             } else |err| {
                 self.restart_words.set("could not restart the Host") catch unreachable;
-                self.restart_shown = .{ .done = .failed };
+                self.restarted = .failed;
                 if (self.state.left) return err;
             }
         },
