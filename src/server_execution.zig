@@ -1896,7 +1896,7 @@ const QuietBash = struct {
 
     fn add(self: *QuietBash, slot: *ExecutionSlot, pipes: [2]?std.posix.fd_t) void {
         for (pipes) |pipe| if (pipe) |fd| {
-            self.descriptors[self.len] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+            self.descriptors[self.len] = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
             self.owners[self.len] = slot;
             self.len += 1;
         };
