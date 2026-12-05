@@ -104,6 +104,43 @@ pub const Upgrade = struct {
     }
 };
 
+/// What the open chat owes once an Upgrade ends: an Activity read under the new Rui, when it has one.
+pub const Chat = struct {
+    owes_read: bool = false,
+
+    pub const Event = union(enum) {
+        /// The chat let go of its work for an update. Only a chat with a Session owes a fresh read, and
+        /// only from here: an older read cannot attest to the Activity after the update.
+        quiesced: struct { addressed: bool },
+        /// An Activity read landed.
+        read_landed,
+    };
+
+    pub fn update(self: *Chat, event: Event) void {
+        self.owes_read = switch (event) {
+            .quiesced => |quiesced| quiesced.addressed,
+            .read_landed => false,
+        };
+    }
+
+    pub fn phase(self: Chat, upgrade: Upgrade) Phase {
+        return upgrade.phase(self.owes_read);
+    }
+
+    pub const Reader = enum { idle, running, done };
+    pub const Reread = enum { none, settle, read };
+
+    /// While the chat reads itself again after an update: settle a finished read, start the owed one, or neither.
+    pub fn reread(self: Chat, upgrade: Upgrade, reader: Reader) Reread {
+        if (self.phase(upgrade) != .reobserving) return .none;
+        return switch (reader) {
+            .done => .settle,
+            .running => .none,
+            .idle => if (self.owes_read) .read else .none,
+        };
+    }
+};
+
 const ended_unchanged: upgrade_status.Run = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } };
 const ended_compatible: upgrade_status.Run = .{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 61, .patch = 0 }, .restarted = true } }, .outcome = .compatible } };
 const ended_incompatible: upgrade_status.Run = .{ .ended = .{ .how = .{ .incompatible = .{ .schema = 61, .patch = 0 } }, .outcome = .incompatible } };
@@ -180,4 +217,25 @@ test "an After takes only the allowed run, block and reobserve transitions" {
             try std.testing.expectEqual(to, from.next(event));
         }
     }
+}
+
+test "after an update an addressed chat reads itself once, settling a finished read first, and only while it rereads" {
+    const Reader = Chat.Reader;
+    for ([_]bool{ false, true }) |addressed| for ([_]After{ .open, .reobserving, .blocked }) |after| for ([_]bool{ false, true }) |going| for (std.enums.values(Reader)) |reader| {
+        errdefer std.debug.print("addressed={} after={s} going={} reader={s}\n", .{ addressed, @tagName(after), going, @tagName(reader) });
+        var chat: Chat = .{};
+        chat.update(.{ .quiesced = .{ .addressed = addressed } });
+        const upgrade: Upgrade = .{ .after = after, .run = if (going) .checking else null };
+        const phase = chat.phase(upgrade);
+        try std.testing.expectEqual(upgrade.phase(addressed), phase);
+        const want: Chat.Reread = if (phase != .reobserving) .none else switch (reader) {
+            .done => .settle,
+            .running => .none,
+            .idle => if (addressed) .read else .none,
+        };
+        try std.testing.expectEqual(want, chat.reread(upgrade, reader));
+        chat.update(.read_landed);
+        try std.testing.expectEqual(upgrade.phase(false), chat.phase(upgrade));
+        if (reader == .idle) try std.testing.expectEqual(Chat.Reread.none, chat.reread(upgrade, reader));
+    };
 }

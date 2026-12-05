@@ -137,7 +137,7 @@ menu: slash_menu.Menu = .{},
 skill_task: Task = .{},
 skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
-upgrade_activity_stale: bool = false,
+after_upgrade: session_upgrade.Chat = .{},
 job: Job = .{},
 poll_at: i96 = 0,
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
@@ -2782,7 +2782,12 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
 }
 
 fn upgradePhase(self: *const Self) session_upgrade.Phase {
-    return self.lender.upgrade(self.lender.context).phase(self.upgrade_activity_stale);
+    return self.after_upgrade.phase(self.lender.upgrade(self.lender.context));
+}
+
+fn reread(self: *Self) session_upgrade.Chat.Reread {
+    const reader: session_upgrade.Chat.Reader = if (self.reader.thread == null) .idle else if (self.reader.completed()) .done else .running;
+    return self.after_upgrade.reread(self.lender.upgrade(self.lender.context), reader);
 }
 
 fn upgradeHeld(self: *const Self) bool {
@@ -2803,7 +2808,7 @@ fn quiesceUpgrade(self: *Self) !void {
     // an Activity read as well. Set that debt after settling old work: a
     // completed first-send receipt can attach the chat here, and an old read
     // cannot attest to the post-upgrade Activity.
-    defer self.upgrade_activity_stale = self.session.len != 0;
+    defer self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
     self.submission.quiesce();
     if (self.submission.finished()) {
         const end = self.submission.join();
@@ -2872,7 +2877,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
         },
         .blocked => self.notice.update(.{ .offer = session_upgrade.refusal(self.upgradePhase()) }),
         .reobserving => {
-            if (self.reader.thread != null and self.reader.completed()) {
+            if (self.reread() == .settle) {
                 changed = true;
                 self.settleReader() catch |err| {
                     if (err == error.CanonicalStoreFailure) return err;
@@ -2883,7 +2888,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 };
                 self.withdrawDecided();
             }
-            if (self.upgrade_activity_stale and self.upgradePhase() == .reobserving and self.reader.thread == null) try self.launch(self.freeze(.activity), reads.scan);
+            if (self.reread() == .read) try self.launch(self.freeze(.activity), reads.scan);
         },
         .active => {},
     }
@@ -4208,7 +4213,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             const cursor = result.cursor;
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
             self.reading.opening.on(.{ .landed = read });
-            self.upgrade_activity_stale = false;
+            self.after_upgrade.update(.read_landed);
             self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
         }
         if (phase == .permission) {
