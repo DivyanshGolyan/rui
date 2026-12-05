@@ -120,7 +120,7 @@ pub fn writeDiagnostics(result: *const Result, writer: *std.Io.Writer, shown: us
                 },
                 .incompatible => try writer.writeAll("rui: the Host serving this Store does not speak this rui's protocol. Run rui host restart --all to hand over eligible managed Hosts, and follow its per-Host instructions.\n"),
                 .provider_unserved => try writer.writeAll("rui: the Host serving this Store does not serve the selected provider. Pause it with rui host pause, then start a Host serving that provider, or select a provider it serves; saved work is unchanged.\n"),
-                .setup, .worker, .store_access, .mysql_unavailable, .interrupted => {},
+                .setup, .worker, .store_access, .mysql_unavailable, .interrupted, .restore_failed => {},
             }
         },
     }

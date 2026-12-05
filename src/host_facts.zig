@@ -62,8 +62,10 @@ pub const Launch = union(enum) {
         /// The Host's own typed refusal, whose message says why it would not start.
         refusal: ?start_report.Failure = null,
         handover_words: ?[]const u8 = null,
+        /// Set when the Host's last applied settings document can be put back.
+        restorable: bool = false,
 
-        pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format };
+        pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format, restore_failed };
 
         pub fn words(self: Failure) []const u8 {
             if (self.handover_words) |words_for_handover| return words_for_handover;
@@ -81,6 +83,7 @@ pub const Launch = union(enum) {
                 .interrupted => "start interrupted",
                 .provider_unserved => "does not serve this provider",
                 .store_format => "needs a compatible Rui",
+                .restore_failed => "restore failed",
             };
         }
 
@@ -89,6 +92,11 @@ pub const Launch = union(enum) {
             if (self.handover_words != null) return null;
             if (self.refusal) |*refusal| if (refusal.code == .settings_invalid) return refusal.message.slice();
             return null;
+        }
+
+        /// Whether Restore can put back the settings that last started the Host: only for a settings refusal with an applied document.
+        pub fn restore(self: *const Failure) bool {
+            return self.restorable and self.reason() != null;
         }
 
         pub fn next(self: Failure) ?Launch.Next {
@@ -214,4 +222,19 @@ test "a start that failed for good offers no retry" {
     try std.testing.expect(facts.startable(false, false) == null);
     const retry: HostFacts = .{ .observation = .{ .stopped = .unasked }, .launch = retryable };
     try std.testing.expectEqual(Launch.Next.retry, retry.startable(false, false).?);
+}
+
+test "Host facts offer Restore only for a settings refusal with an applied document" {
+    const refused: start_report.Failure = .init(.settings_invalid, "settings: bad");
+    const restorable: Launch.Failure = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal = refused, .restorable = true };
+    try std.testing.expect(restorable.restore());
+    var without_document = restorable;
+    without_document.restorable = false;
+    try std.testing.expect(!without_document.restore());
+    var other_refusal = restorable;
+    other_refusal.refusal = .init(.store_fenced, "store: fenced");
+    try std.testing.expect(!other_refusal.restore());
+    var handover = restorable;
+    handover.handover_words = "failed at observation";
+    try std.testing.expect(!handover.restore());
 }
