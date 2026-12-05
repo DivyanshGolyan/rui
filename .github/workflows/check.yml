@@ -1,4 +1,4 @@
-name: Compare mixed Linux x64 release backends
+name: Compare right-sized Host startup under native Zig
 on: workflow_dispatch
 
 permissions:
@@ -11,12 +11,13 @@ jobs:
     timeout-minutes: 35
     env:
       BASE: f41dde484f0d7c292ce1082a0ce7544ac7c60e4f
-      SOURCE: ffbc0c30c80d82b67dfdad92eab41f167a4c0308
+      CONTROL: 19297d1d5f47adb4c61c84e78b1b5d040a718f92
+      CANDIDATE: 7bb578bc1486a4b8d99f7b8c6ebb731936c10401
       VERSION: 900.0.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.SOURCE }}
+          ref: ${{ env.CONTROL }}
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup
@@ -34,16 +35,15 @@ jobs:
           TRANSPORT_BUNDLE: ${{ steps.transport.outputs.bundle }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$CONTROL"
+          git cat-file -e "$CANDIDATE^{commit}"
           test -n "$TRANSPORT_BUNDLE"
           case "$(stat -fc %T "$RUNNER_TEMP")" in tmpfs|ramfs) exit 1;; esac
-          git tag "v$VERSION" "$SOURCE"
           evidence="$RUNNER_TEMP/results"
           mkdir "$evidence"
           lscpu | sed -n '/^CPU(s):/p;/^Model name:/p'
           uname -r
           git show "$BASE:build/product.zig" > "$RUNNER_TEMP/llvm-product.zig"
-          cp build/product.zig "$RUNNER_TEMP/native-product.zig"
           failed=0
           python3 - <<'PYTHON'
           import os
@@ -53,15 +53,20 @@ jobs:
           begin = baseline.index('pub fn addSplitReleaseRui(')
           end = baseline.index('fn addActorObject(', begin)
           split = baseline[begin:end]
-          for mode in ('cli', 'host'):
-              old = f'.split_{mode}, false)'
-              assert split.count(old) == 1
-              variant = split.replace(old, f'.split_{mode}, true)')
-              (temporary / f'native-{mode}-product.zig').write_text(baseline[:begin] + variant + baseline[end:])
+          old = '.split_host, false)'
+          assert split.count(old) == 1
+          variant = split.replace(old, '.split_host, true)')
+          (temporary / 'native-host-product.zig').write_text(baseline[:begin] + variant + baseline[end:])
           PYTHON
-          for arm in llvm native-cli native-host; do
+          for arm in control candidate; do
             printf '\n## %s\n' "$arm"
-            cp "$RUNNER_TEMP/$arm-product.zig" build/product.zig
+            SOURCE=$CONTROL
+            if [ "$arm" = candidate ]; then SOURCE=$CANDIDATE; fi
+            git restore -- build/product.zig
+            git checkout --detach "$SOURCE"
+            test "$(git rev-parse HEAD)" = "$SOURCE"
+            git tag -f "v$VERSION" "$SOURCE"
+            cp "$RUNNER_TEMP/native-host-product.zig" build/product.zig
             name="rui-$VERSION-linux-x86_64"
             build="$RUNNER_TEMP/$arm"
             mkdir -p "$build/debug/$name/bin"
@@ -97,6 +102,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: linux-x64-mixed-release-backend-results
+          name: linux-x64-host-startup-workspace-results
           path: ${{ runner.temp }}/results
           if-no-files-found: warn
