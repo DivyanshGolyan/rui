@@ -2,6 +2,7 @@ const std = @import("std");
 const Editor = @import("DraftEditor.zig");
 const keymap = @import("keymap.zig");
 const slash_commands = @import("slash_commands.zig").conversation;
+const draft_recall = @import("draft_recall.zig");
 const Self = @This();
 const media = @import("input_media.zig");
 const parts = @import("input_parts.zig");
@@ -44,20 +45,7 @@ pub const Snapshot = struct {
     anchor: ?Recalled = null,
     rejected: ?keymap.Refusal = null,
 };
-pub const Recalled = struct { position: u64, end: u64 };
-pub const Recall = struct {
-    shown: ?Recalled = null,
-    pending: i32 = 0,
-    reader: enum { idle, current, stale } = .idle,
-
-    fn moveReader(self: *Recall, cause: enum { invalidate, start, finish }) void {
-        self.reader = switch (cause) {
-            .invalidate => if (self.reader == .current) .stale else self.reader,
-            .start => .current,
-            .finish => .idle,
-        };
-    }
-};
+pub const Recalled = draft_recall.Recalled;
 pub const Step = struct { from: ?Recalled, older: bool, revision: u64 };
 pub const Found = struct { at: Recalled, length: usize, slash: bool };
 pub const Landing = union(enum) {
@@ -75,7 +63,7 @@ command_length: ?usize = null,
 active: u1 = 0,
 submitted: ?struct { bank: u1, literal: bool, length: usize, cursor: usize } = null,
 serial: u64 = 0,
-recall: Recall = .{},
+recall: draft_recall.Recall = .{},
 revision: u64 = 0,
 
 pub fn init(self: *Self) void {
@@ -167,11 +155,11 @@ pub fn restoreWithImage(self: *Self, draft: Snapshot, attachment: ?Image) void {
     self.images[self.active] = attachment;
     const editor = &self.editors[self.active];
     editor.restore(draft.bytes, draft.cursor, draft.rejected);
-    self.recall.shown = draft.anchor;
+    _ = self.recall.update(.{ .shows = draft.anchor });
 }
 
 pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, selected: bool) Event(@TypeOf(keys).Action) {
-    if (event == .paste_start) self.invalidateRecall();
+    if (event == .paste_start) _ = self.recall.update(.paste_started);
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
     if (outcome == .action and self.image() != null and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
         return .{ .editor = .none };
@@ -285,49 +273,40 @@ pub fn deinit(self: *Self) void {
 
 fn changed(self: *Self) void {
     self.revision +%= 1;
-    self.recall.shown = null;
-    self.invalidateRecall();
-}
-
-fn invalidateRecall(self: *Self) void {
-    self.recall.pending = 0;
-    self.recall.moveReader(.invalidate);
+    _ = self.recall.update(.edited);
 }
 
 pub fn press(self: *Self, older: bool) enum { queued, typed } {
-    if (self.isPasting() or (self.recall.shown == null and !self.draftEmpty())) return .typed;
-    self.recall.pending += if (older) -1 else 1;
-    return .queued;
+    return switch (self.recall.update(.{ .pressed = .{ .older = older, .typing = self.isPasting(), .draft_empty = self.draftEmpty() } })) {
+        .typed => .typed,
+        .queued => .queued,
+        else => unreachable,
+    };
 }
 
 pub fn nextStep(self: *Self) ?Step {
-    if (self.recall.reader != .idle or self.recall.pending == 0) return null;
-    const older = self.recall.pending < 0;
-    if (!older and self.recall.shown == null) {
-        self.recall.pending = 0;
-        return null;
-    }
-    self.recall.pending += if (older) 1 else -1;
-    self.recall.moveReader(.start);
-    return .{ .from = self.recall.shown, .older = older, .revision = self.revision };
+    return switch (self.recall.update(.poll)) {
+        .read => |read| .{ .from = read.from, .older = read.older, .revision = self.revision },
+        .none => null,
+        else => unreachable,
+    };
 }
 
 pub fn abandonStep(self: *Self) void {
-    self.recall.moveReader(.finish);
-    self.recall.pending = 0;
+    _ = self.recall.update(.abandoned);
 }
 
 pub fn land(self: *Self, step: Step, found: ?Found) Landing {
-    const current = self.recall.reader == .current;
-    self.recall.moveReader(.finish);
-    if (!current or step.revision != self.revision) return .stale;
-    if (found) |sent| return .{ .show = sent };
-    if (!step.older) {
-        self.clear();
-        return .emptied;
-    }
-    self.recall.pending = @max(self.recall.pending, 0);
-    return .oldest;
+    return switch (self.recall.update(.{ .landed = .{ .older = step.older, .same_draft = step.revision == self.revision, .found = found != null } })) {
+        .stale => .stale,
+        .show => .{ .show = found.? },
+        .oldest => .oldest,
+        .emptied => {
+            self.clear();
+            return .emptied;
+        },
+        else => unreachable,
+    };
 }
 
 pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
@@ -340,7 +319,7 @@ pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
     const length = start + found.length;
     std.debug.assert(editor.set(bank[0..length], length) == null);
     self.revision +%= 1;
-    self.recall.shown = found.at;
+    _ = self.recall.update(.{ .shows = found.at });
 }
 
 pub fn message(self: *const Self, ticket: Ticket) ![]const u8 {
