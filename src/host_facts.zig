@@ -59,13 +59,15 @@ pub const Launch = union(enum) {
     pub const Failure = struct {
         kind: Kind,
         err: anyerror,
-        refusal_code: ?start_report.StartError = null,
+        /// The Host's own typed refusal, whose message says why it would not start.
+        refusal: ?start_report.Failure = null,
         handover_words: ?[]const u8 = null,
 
         pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format };
 
         pub fn words(self: Failure) []const u8 {
             if (self.handover_words) |words_for_handover| return words_for_handover;
+            if (self.refusal) |refusal| if (refusal.code == .settings_invalid) return "settings invalid";
             return switch (self.kind) {
                 .setup, .worker, .os_launch => "could not start",
                 .child_refused => "refused to start",
@@ -80,6 +82,13 @@ pub const Launch = union(enum) {
                 .provider_unserved => "does not serve this provider",
                 .store_format => "needs a compatible Rui",
             };
+        }
+
+        /// Why a started Host refused its settings, in its own words; null for every other failure, a handover's included.
+        pub fn reason(self: *const Failure) ?[]const u8 {
+            if (self.handover_words != null) return null;
+            if (self.refusal) |*refusal| if (refusal.code == .settings_invalid) return refusal.message.slice();
+            return null;
         }
 
         pub fn next(self: Failure) ?Launch.Next {
