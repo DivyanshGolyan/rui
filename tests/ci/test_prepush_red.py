@@ -313,7 +313,7 @@ AssertionError
         actual_run = subprocess.run
         commands = []
         def execute(command, **kwargs):
-            if command[0] == "gh":
+            if command[0] in ("gh", "git"):
                 return actual_run(command, **kwargs)
             commands.append(command)
             return subprocess.CompletedProcess(command, 1)
@@ -344,7 +344,7 @@ AssertionError
         actual_run = subprocess.run
         commands = []
         def execute(command, **kwargs):
-            if command[0] == "gh":
+            if command[0] in ("gh", "git"):
                 return actual_run(command, **kwargs)
             commands.append(command)
             return subprocess.CompletedProcess(command, 0)
