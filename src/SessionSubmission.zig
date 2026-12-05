@@ -1057,7 +1057,7 @@ fn resend(raw: *anyopaque, task: *Task) !void {
         };
         const expected: client.Binding = .{ .store = self.store, .session = self.sessionReference(), .key = &self.key, .target = original };
         if (!self.captured.?.matchesBinding(expected)) return error.OriginalBindingMismatch;
-        self.progress.publication = .published;
+        self.markPublished();
     }
     self.reply = try task.requests().sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();
 }
