@@ -1184,6 +1184,9 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
         .first_pending = self.firstPending(),
+        .image_attached = self.input.image() != null,
+        .caret_at_start = self.input.composition().cursor == 0,
+        .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
     }, input);
     switch (take) {
@@ -1243,11 +1246,13 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             self.notice.update(.withdraw);
             try self.takeRow(self.menu.accept(source, accepted.?));
         },
+        .drop_image => {
+            self.notice.update(.withdraw);
+            self.input.setImage(null);
+        },
         .edit => |edit| {
             self.notice.update(.withdraw);
-            if (!delivery.pasted and event == .key_press and event.key_press.matchExact(vaxis.Key.backspace, .{}) and self.input.composition().cursor == 0 and self.input.image() != null and self.input.insertionTarget() != null) {
-                self.input.setImage(null);
-            } else switch (self.input.appEvent(conversation_keys, event, delivery.pasted, edit.send)) {
+            switch (self.input.appEvent(conversation_keys, event, delivery.pasted, edit.send)) {
                 .message => |ticket| try self.beginMessage(.{ .message = ticket }),
                 .command => try self.runLine(),
                 .busy => self.sayBusy(null, false),
@@ -1383,7 +1388,7 @@ fn sessionKey(event: vxfw.Event) session_keys.Key {
     return switch (event) {
         .paste_start => .paste_start,
         .paste_end => .paste_end,
-        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else switch (keypress.selectKey(conversation_keys, key)) {
+        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else switch (keypress.selectKey(conversation_keys, key)) {
             .text => .text,
             else => .other,
         },
