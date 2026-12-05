@@ -12,8 +12,9 @@ pub fn expectToolSetNames(storage: *Store, set: u64, names: []const []const u8) 
 
 pub fn testingHostToolRecords(comptime extras: []const tool_defs.Record) [tool_defs.built_in_tool_set.records.len + extras.len]tool_defs.Record {
     var records = tool_defs.built_in_tool_set.records[0..tool_defs.built_in_tool_set.records.len].* ++ extras[0..extras.len].*;
-    const heap_levels: usize = std.math.log2_int_ceil(usize, records.len);
-    @setEvalBranchQuota(1000 + records.len * heap_levels * tool_defs.max_name_bytes);
+    const count: u32 = @intCast(records.len);
+    const heap_levels = comptime std.math.log2_int_ceil(u32, count);
+    @setEvalBranchQuota(comptime 1000 + count * heap_levels * tool_defs.max_name_bytes);
     std.sort.heap(tool_defs.Record, &records, {}, struct {
         fn lessThan(_: void, left: tool_defs.Record, right: tool_defs.Record) bool {
             return std.mem.lessThan(u8, left.name, right.name);
