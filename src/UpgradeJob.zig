@@ -5,10 +5,11 @@ const caller_error = @import("caller_error.zig");
 const ClientTask = @import("ClientTask.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const upgrade_run = @import("upgrade_run.zig");
+const lifecycle = @import("upgrade_lifecycle.zig");
 const Self = @This();
 
 pub const Outcome = @import("session_upgrade.zig").Outcome;
-const Operation = enum { check, install };
+const Operation = lifecycle.Operation;
 
 init: std.process.Init = undefined,
 store: []const u8 = "",
@@ -16,34 +17,47 @@ allocator: std.mem.Allocator = undefined,
 task: ClientTask = .{},
 phase: std.atomic.Value(upgrade.Phase) = .init(.checking),
 gate: std.atomic.Value(enum(u8) { open, cancelled, committed }) = .init(.open),
-operation: Operation = .check,
+life: lifecycle.Lifecycle = .{},
 checked: ?upgrade.Check = null,
 result: ?upgrade.Result = null,
 cleanup: upgrade.CleanupReceipts = .{},
 download: upgrade.Download = .{},
 failure: ?anyerror = null,
 outcome: Outcome = .unchanged,
-cancelling: bool = false,
-started: bool = false,
-finished: bool = false,
 
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8) !void {
-    std.debug.assert(!self.started and self.task.thread == null);
+    std.debug.assert(self.task.thread == null);
     self.init = init;
     self.store = store;
     self.allocator = init.gpa;
-    self.started = true;
-    if (self.cancelling) return self.finish();
-    self.task.start(init.io, self, work) catch |err| {
-        self.failure = err;
-        self.finish();
-        return err;
-    };
+    try self.run(self.life.step(.begin), work);
+}
+
+/// Runs what the lifecycle asked for. A worker that cannot start ends the run with that failure.
+fn run(self: *Self, effect: lifecycle.Effect, worker: ClientTask.Run) !void {
+    switch (effect) {
+        .none => {},
+        .start_check, .start_install => {
+            if (effect == .start_install) self.phase.store(.preparing, .release);
+            self.task.start(self.init.io, self, worker) catch |err| {
+                self.failure = err;
+                try self.run(self.life.step(.start_failed), worker);
+                return err;
+            };
+        },
+        .cancel_worker => self.task.cancel(),
+        .finish => self.finish(),
+        .abandon => {
+            self.task.cancel();
+            self.joinWorker();
+            self.finish();
+        },
+    }
 }
 
 fn work(raw: *anyopaque, task: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    switch (self.operation) {
+    switch (self.life.operation()) {
         .check => self.checked = try upgrade.check(self.init, self.allocator, self.store, task.readContext().cancellation, &self.download),
         .install => self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download),
     }
@@ -51,7 +65,7 @@ fn work(raw: *anyopaque, task: *ClientTask) !void {
 
 fn progress(raw: *anyopaque, phase: upgrade.Phase) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    std.debug.assert(!self.finished);
+    std.debug.assert(!self.life.finished());
     if (phase == .publishing) {
         if (self.gate.cmpxchgStrong(.open, .committed, .acq_rel, .acquire) != null) {
             self.task.cancel();
@@ -66,24 +80,13 @@ pub fn advance(self: *Self) !bool {
 }
 
 fn advanceWith(self: *Self, worker: ClientTask.Run) !bool {
-    std.debug.assert(self.started);
-    if (self.finished) return true;
+    std.debug.assert(self.life.started());
+    if (self.life.finished()) return true;
     if (!self.task.completed()) return false;
     self.joinWorker();
-    if (self.operation == .check and self.failure == null and !self.cancelling) {
-        if (self.checked) |*checked| if (upgrade_run.next(resumed(checked)) != .end) {
-            self.operation = .install;
-            self.phase.store(.preparing, .release);
-            self.task.start(self.init.io, self, worker) catch |err| {
-                self.failure = err;
-                self.finish();
-                return true;
-            };
-            return false;
-        };
-    }
-    self.finish();
-    return true;
+    const installs = self.failure == null and if (self.checked) |*checked| upgrade_run.next(resumed(checked)) != .end else false;
+    self.run(self.life.step(.{ .joined = .{ .installs = installs } }), worker) catch {};
+    return self.life.finished();
 }
 
 fn joinWorker(self: *Self) void {
@@ -96,26 +99,22 @@ fn finish(self: *Self) void {
     std.debug.assert(self.task.thread == null);
     self.outcome = upgrade_run.outcome(self.facts());
     self.phase.store(.finished, .release);
-    self.finished = true;
 }
 
+/// Esc. Publication already under way wins the gate, and then the run is not stopped.
 pub fn cancel(self: *Self) void {
-    if (self.finished) return;
+    if (self.life.finished()) return;
     if (self.gate.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire)) |gate| if (gate == .committed) return;
-    self.abandon();
-}
-
-fn abandon(self: *Self) void {
-    if (self.finished) return;
-    self.cancelling = true;
-    if (self.started) self.task.cancel();
+    self.run(self.life.step(.cancel), work) catch unreachable;
 }
 
 pub fn settle(self: *Self) void {
-    if (!self.started or self.finished) return;
-    self.abandon();
-    self.joinWorker();
-    self.finish();
+    self.run(self.life.step(.settle), work) catch unreachable;
+}
+
+/// What the finished run leaves to show after it.
+pub fn report(self: *const Self) lifecycle.Report {
+    return lifecycle.report(self.failure != null, self.cleanup.any(), self.outcome == .incompatible, self.result != null);
 }
 
 pub fn deinit(self: *Self) void {
@@ -131,9 +130,9 @@ fn resumed(checked: *const upgrade.Check) upgrade_run.Facts {
 }
 
 fn facts(self: *const Self) upgrade_run.Facts {
-    const is_install = self.operation == .install;
+    const is_install = self.life.operation() == .install;
     var value: upgrade_run.Facts = .{ .mode = .install, .resumed = is_install };
-    if (self.operation == .install or self.task.thread == null) {
+    if (is_install or self.task.thread == null) {
         if (self.checked) |*check| value = check.facts(.install, is_install);
     }
     if (self.task.thread == null) {
@@ -153,22 +152,22 @@ fn facts(self: *const Self) upgrade_run.Facts {
 }
 
 pub fn status(self: *const Self) upgrade_status.Run {
-    return upgrade_run.run(self.facts(), self.cancelling, self.finished, self.phase.load(.acquire));
+    return upgrade_run.run(self.facts(), self.life.cancelling, self.life.finished(), self.phase.load(.acquire));
 }
 
 fn ending(self: *const Self) upgrade_status.Ended {
-    return upgrade_run.ending(self.facts(), self.cancelling);
+    return upgrade_run.ending(self.facts(), self.life.cancelling);
 }
 
 pub fn writeReceipt(self: *const Self, writer: *std.Io.Writer) !void {
-    std.debug.assert(!self.started or self.finished);
+    std.debug.assert(!self.life.started() or self.life.finished());
     if (self.result) |*result| try upgrade.writeResult(writer, result);
     if (self.checked) |*checked| try installation_path.write(writer, &checked.path, checked.home);
     try self.cleanup.write(writer);
 }
 
 pub fn relaunchBuild(self: *const Self) ?[]const u8 {
-    std.debug.assert(!self.started or self.finished);
+    std.debug.assert(!self.life.started() or self.life.finished());
     const result = &(self.result orelse return null);
     const selected = result.installation.receipt().selected_after;
     if (upgrade_run.installed(self.facts())) return selected;
@@ -187,7 +186,7 @@ pub fn hasWindowGuidance(self: *const Self) bool {
 }
 
 pub fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
-    std.debug.assert(!self.started or self.finished);
+    std.debug.assert(!self.life.started() or self.life.finished());
     if (self.checked) |*checked| try upgrade.writeCheck(writer, checked);
     if (self.result) |*result| {
         try writer.writeAll("\n");
@@ -196,9 +195,9 @@ pub fn writeReport(self: *const Self, writer: *std.Io.Writer) !void {
     if (self.result == null and !upgrade_run.failedBeyondCancel(self.facts()) and std.meta.activeTag(self.ending()) == .cancelled) {
         try writer.writeAll("\nUpgrade cancelled; nothing changed.\n");
     } else if (self.failure) |err| {
-        try writer.print("\nUpgrade {s} failed: {s}\n", .{ if (self.operation == .check) "check" else "installation", failureWords(err) });
+        try writer.print("\nUpgrade {s} failed: {s}\n", .{ if (self.life.operation() == .check) "check" else "installation", failureWords(err) });
         try self.download.write(writer);
-        if (self.operation == .install and self.result == null) try writer.writeAll("No completed installation receipt; inspect the selected command and Host before retrying.\n");
+        if (self.life.operation() == .install and self.result == null) try writer.writeAll("No completed installation receipt; inspect the selected command and Host before retrying.\n");
     }
     try self.cleanup.write(writer);
     if (self.outcome == .incompatible) try writer.writeAll("\nThis client cannot safely resume Host requests. Keep the draft and recovery handles; use the selected Rui in a new terminal. Do not resend indeterminate work.\n");
@@ -218,7 +217,7 @@ const test_result: upgrade.Result = .{
 };
 
 test "joined installation cancellation retains the actual publication receipt" {
-    var job: Self = .{ .started = true, .operation = .install, .result = test_result, .cancelling = true };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .install }, .cancelling = true }, .result = test_result };
     job.finish();
     try std.testing.expectEqual(Outcome.compatible, job.outcome);
     var buffer: [4096]u8 = undefined;
@@ -242,7 +241,7 @@ test "a failed run says why in plain words, not an error name" {
         .{ .check, error.ConnectionRefused, "Upgrade check failed: Rui could not finish it." },
     };
     for (cases) |case| {
-        const job: Self = .{ .started = true, .finished = true, .operation = case[0], .failure = case[1] };
+        const job: Self = .{ .life = .{ .stage = .{ .finished = case[0] } }, .failure = case[1] };
         var buffer: [4096]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try job.writeReport(&writer);
@@ -253,7 +252,7 @@ test "a failed run says why in plain words, not an error name" {
 
 test "a failed download report retains curl's last stderr line" {
     const allocator = std.testing.allocator;
-    var job: Self = .{ .allocator = allocator, .started = true, .finished = true, .failure = error.ReleaseDownloadFailed };
+    var job: Self = .{ .allocator = allocator, .life = .{ .stage = .{ .finished = .check } }, .failure = error.ReleaseDownloadFailed };
     defer job.deinit();
     job.download.stderr = try allocator.dupe(u8, "earlier diagnostic\ncurl: (22) The requested URL returned error: 403\n");
     var buffer: [1024]u8 = undefined;
@@ -264,7 +263,7 @@ test "a failed download report retains curl's last stderr line" {
 }
 
 test "cleanup report retains copied paths and the worker error" {
-    var job: Self = .{ .started = true, .finished = true, .operation = .install, .failure = error.ReleaseChecksumMismatch };
+    var job: Self = .{ .life = .{ .stage = .{ .finished = .install } }, .failure = error.ReleaseChecksumMismatch };
     var source = "/synthetic/retained-stage".*;
     const reporter = job.cleanup.reporter(.preparation);
     reporter.report(reporter.context, .{ .primary = error.ReleaseChecksumMismatch, .secondary = error.AccessDenied, .retained_path = &source });
@@ -289,7 +288,7 @@ test "settle requests cancellation and joins before returning the failure" {
         }
     };
     var gate: Gate = .{};
-    var job: Self = .{ .started = true };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .check } } };
     try job.task.start(std.testing.io, &gate, Gate.run);
     defer {
         gate.released.set(std.testing.io);
@@ -297,39 +296,39 @@ test "settle requests cancellation and joins before returning the failure" {
     }
     gate.entered.waitUncancelable(std.testing.io);
     job.cancel();
-    try std.testing.expect(job.cancelling);
+    try std.testing.expect(job.life.cancelling);
     try std.testing.expect(job.task.thread != null);
     gate.released.set(std.testing.io);
     job.settle();
-    try std.testing.expect(job.finished and job.task.thread == null);
+    try std.testing.expect(job.life.finished() and job.task.thread == null);
     try std.testing.expectEqual(error.Cancelled, job.failure.?);
     job.deinit();
 }
 
 test "Esc and publication race on one gate: whichever comes first holds" {
     {
-        var job: Self = .{ .started = true, .operation = .install };
+        var job: Self = .{ .life = .{ .stage = .{ .running = .install } } };
         progress(&job, .preparing);
         progress(&job, .publishing);
         job.cancel();
-        try std.testing.expect(!job.cancelling);
+        try std.testing.expect(!job.life.cancelling);
         try std.testing.expect(!job.task.cancellation.stopped.load(.acquire));
         try std.testing.expectEqual(upgrade.Phase.publishing, job.phase.load(.acquire));
     }
     {
-        var job: Self = .{ .started = true, .operation = .install };
+        var job: Self = .{ .life = .{ .stage = .{ .running = .install } } };
         progress(&job, .preparing);
         job.cancel();
-        try std.testing.expect(job.cancelling);
+        try std.testing.expect(job.life.cancelling);
         progress(&job, .publishing);
         try std.testing.expect(job.task.cancellation.stopped.load(.acquire));
         try std.testing.expectEqual(upgrade.Phase.preparing, job.phase.load(.acquire));
     }
     {
-        var job: Self = .{ .started = true, .operation = .install };
+        var job: Self = .{ .life = .{ .stage = .{ .running = .install } } };
         progress(&job, .publishing);
-        job.abandon();
-        try std.testing.expect(job.cancelling);
+        job.settle();
+        try std.testing.expect(job.life.cancelling);
     }
 }
 
@@ -339,7 +338,7 @@ test "a cancel before the worker starts ends the run cancelled without checking"
     init.gpa = std.testing.allocator;
     var job: Self = .{};
     job.cancel();
-    try std.testing.expect(job.cancelling);
+    try std.testing.expect(job.life.cancelling);
     try job.begin(init, "/store");
     try std.testing.expect(try job.advance());
     try std.testing.expect(job.task.thread == null and job.checked == null and job.result == null);
@@ -351,7 +350,7 @@ test "a successful receipt keeps the check's PATH advice: a shadowed or missing 
     for ([_]@FieldType(@FieldType(upgrade.Check, "path"), "state"){ .shadowed, .missing, .selected }) |state| {
         var checked = news_check;
         checked.path = .{ .state = state, .other = if (state == .selected) null else "/usr/bin/rui" };
-        const job: Self = .{ .started = true, .finished = true, .operation = .install, .checked = checked, .result = test_result };
+        const job: Self = .{ .life = .{ .stage = .{ .finished = .install } }, .checked = checked, .result = test_result };
         var bytes: [4096]u8 = undefined;
         var writer = std.Io.Writer.fixed(&bytes);
         try job.writeReceipt(&writer);
@@ -369,7 +368,7 @@ test "a job cancelled before its worker starts is marked finished at begin" {
     var job: Self = .{};
     job.cancel();
     try job.begin(init, "/store");
-    try std.testing.expect(job.finished);
+    try std.testing.expect(job.life.finished());
     try std.testing.expect(job.task.thread == null);
     try std.testing.expect(try job.advance());
     job.deinit();
@@ -381,10 +380,10 @@ test "failed check finishes without installation" {
             return error.ReleaseChecksumMismatch;
         }
     };
-    var job: Self = .{ .started = true };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .check } } };
     try job.task.start(std.testing.io, &job, Worker.run);
     while (!try job.advance()) std.Thread.yield() catch {};
-    try std.testing.expect(job.operation == .check);
+    try std.testing.expect(job.life.operation() == .check);
     try std.testing.expectEqual(error.ReleaseChecksumMismatch, job.failure.?);
     try std.testing.expectEqual(Outcome.unchanged, job.outcome);
     job.deinit();
@@ -402,25 +401,25 @@ test "completed check starts install automatically only when eligible and not ca
     const Worker = struct {
         fn run(raw: *anyopaque, _: *ClientTask) !void {
             const job: *Self = @ptrCast(@alignCast(raw));
-            if (job.operation == .install) job.result = test_result;
+            if (job.life.operation() == .install) job.result = test_result;
         }
     };
     for (0..3) |case| {
         var init: std.process.Init = undefined;
         init.io = std.testing.io;
-        var job: Self = .{ .init = init, .started = true, .checked = check };
+        var job: Self = .{ .init = init, .life = .{ .stage = .{ .running = .check } }, .checked = check };
         if (case == 1) job.checked.?.selected = .absent;
         try job.task.start(init.io, &job, Worker.run);
         while (!job.task.completed()) std.Thread.yield() catch {};
         if (case == 2) job.cancel();
         const finished = try job.advanceWith(Worker.run);
         if (case == 0) {
-            try std.testing.expect(!finished and job.operation == .install);
+            try std.testing.expect(!finished and job.life.operation() == .install);
             while (!try job.advanceWith(Worker.run)) std.Thread.yield() catch {};
             try std.testing.expect(job.result != null);
             try std.testing.expectEqual(Outcome.compatible, job.outcome);
         } else {
-            try std.testing.expect(finished and job.operation == .check);
+            try std.testing.expect(finished and job.life.operation() == .check);
             try std.testing.expect(job.result == null);
         }
         job.checked = null;
@@ -439,9 +438,9 @@ const news_check: upgrade.Check = .{
 };
 
 test "the run's status: checking, the release found, each restart step, then how it ended" {
-    var job: Self = .{ .started = true, .checked = news_check };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .check } }, .checked = news_check };
     try std.testing.expectEqual(upgrade_status.Run.checking, job.status());
-    job.operation = .install;
+    job.life.stage = .{ .running = .install };
     job.phase.store(.preparing, .release);
     const found: upgrade_status.Found = .{ .host = .none };
     try std.testing.expectEqualDeep(upgrade_status.Run{ .installing = .{ .found = found } }, job.status());
@@ -466,12 +465,12 @@ test "a stop asked for shows until the run ends, before the worker starts and wh
     try std.testing.expectEqual(upgrade_status.Run.checking, waiting.status());
     waiting.cancel();
     try std.testing.expectEqual(upgrade_status.Run.cancelling, waiting.status());
-    var preparing: Self = .{ .started = true, .operation = .install, .checked = news_check };
+    var preparing: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
     progress(&preparing, .preparing);
     preparing.cancel();
     try std.testing.expectEqual(upgrade_status.Run.cancelling, preparing.status());
     preparing.checked = null;
-    var published: Self = .{ .started = true, .operation = .install, .checked = news_check };
+    var published: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
     progress(&published, .publishing);
     published.cancel();
     try std.testing.expectEqual(upgrade_status.Step.publishing, published.status().installing.step);
@@ -479,7 +478,7 @@ test "a stop asked for shows until the run ends, before the worker starts and wh
 }
 
 test "a selected release still shows the census while its Hosts are checked for restart" {
-    var job: Self = .{ .started = true, .operation = .install, .checked = news_check };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
     job.checked.?.selected = .{ .released = .{ .build = "/synthetic/build", .version = .{ .schema = 60, .patch = 1 } } };
     job.checked.?.hosts = .{ .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .not_needed } }}) };
     job.phase.store(.stopping, .release);
@@ -488,7 +487,7 @@ test "a selected release still shows the census while its Hosts are checked for 
 }
 
 test "a newer build already selected installs quietly: no older release found, then superseded" {
-    var job: Self = .{ .started = true, .operation = .install, .checked = news_check };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
     job.checked.?.selected.released.version = .{ .schema = 60, .patch = 2 };
     job.phase.store(.publishing, .release);
     try std.testing.expectEqual(upgrade_status.Run.checking, job.status());
@@ -500,7 +499,7 @@ test "a newer build already selected installs quietly: no older release found, t
 }
 
 test "the selected build already current installs quietly: no found release, then up to date" {
-    var job: Self = .{ .started = true, .operation = .install, .checked = news_check };
+    var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check };
     job.checked.?.selected.released.version = .{ .schema = 60, .patch = 1 };
     job.phase.store(.publishing, .release);
     try std.testing.expectEqual(upgrade_status.Run.checking, job.status());
@@ -515,7 +514,7 @@ test "relaunch uses only an installed receipt selection and keeps every guidance
     const Installation = @import("Installation.zig");
     const receipt: Installation.Receipt = .{ .operation_build = "/downloaded/target", .selected_after = "/published/selection", .selected_version = .{ .schema = 60, .patch = 1 } };
     for ([_]bool{ false, true }) |installed| {
-        var job: Self = .{ .finished = true, .result = .{ .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = .not_needed } }}) }, .store = "/store" } };
+        var job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .result = .{ .installation = if (installed) .{ .installed = receipt } else .{ .unchanged = receipt }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/store", .state = .{ .outcome = .not_needed } }}) }, .store = "/store" } };
         if (installed) try std.testing.expectEqualStrings("/published/selection", job.relaunchBuild().?) else try std.testing.expect(job.relaunchBuild() == null);
         try std.testing.expect(!job.hasWindowGuidance());
         job.failure = error.ConnectionRefused;
@@ -573,7 +572,7 @@ test "window guidance ignores only other Store warnings after selected Host read
             .hosts = .{ .entries = entries[0..if (warning.entry == null) 1 else 2], .failure = warning.failure },
             .store = "/store",
         };
-        const job: Self = .{ .finished = true, .result = result };
+        const job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .result = result };
         try std.testing.expectEqual(row.guidance or warning.scope != .none, upgrade.hasGuidance(&result));
         const expect_guidance = row.guidance or switch (warning.scope) {
             .none => false,
@@ -585,21 +584,21 @@ test "window guidance ignores only other Store warnings after selected Host read
 }
 
 test "a failed release check never offers a relaunch" {
-    const job: Self = .{ .started = true, .finished = true, .failure = error.ReleaseDownloadFailed };
+    const job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .failure = error.ReleaseDownloadFailed };
     try std.testing.expect(job.relaunchBuild() == null);
     try std.testing.expect(job.hasWindowGuidance());
     try std.testing.expectEqualDeep(upgrade_status.Ended{ .failed = .download }, job.ending());
 }
 
 test "#1792 Esc while preparing ends cancelled without failure guidance" {
-    const job: Self = .{ .started = true, .finished = true, .operation = .install, .failure = error.Cancelled, .cancelling = true };
+    const job: Self = .{ .life = .{ .stage = .{ .finished = .install }, .cancelling = true }, .failure = error.Cancelled };
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try job.writeReport(&writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Upgrade cancelled; nothing changed.") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "failed") == null);
     try std.testing.expect(!job.hasWindowGuidance());
-    const raced: Self = .{ .started = true, .finished = true, .operation = .install, .failure = error.ReleaseChecksumMismatch, .cancelling = true };
+    const raced: Self = .{ .life = .{ .stage = .{ .finished = .install }, .cancelling = true }, .failure = error.ReleaseChecksumMismatch };
     writer = std.Io.Writer.fixed(&buffer);
     try raced.writeReport(&writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Upgrade installation failed:") != null);
@@ -612,7 +611,7 @@ test "the Upgrade ending uses every Host result not the selected Store supersess
         .{ .socket = "", .store = "/selected", .state = .{ .outcome = .superseded } },
         .{ .socket = "", .store = "/other", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 42 } } } },
     };
-    const job: Self = .{ .finished = true, .checked = news_check, .result = .{
+    const job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .checked = news_check, .result = .{
         .installation = .{ .installed = .{ .operation_build = "/build", .selected_after = "/build", .selected_version = .{ .schema = 60, .patch = 1 } } },
         .hosts = .{ .entries = &entries, .version = .{ .schema = 60, .patch = 1 } },
         .store = "/selected",
@@ -622,7 +621,7 @@ test "the Upgrade ending uses every Host result not the selected Store supersess
 
 test "Upgrade publication version survives cancellation and restart discovery or transport failure" {
     for ([_]anyerror{ error.Cancelled, error.HostRestartFailed, error.AccessDenied }) |failure| {
-        var job: Self = .{ .started = true, .operation = .install, .checked = news_check, .result = .{
+        var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .checked = news_check, .result = .{
             .installation = .{ .installed = .{ .operation_build = "/operation", .selected_after = "/pinned/target", .selected_version = .{ .schema = 61, .patch = 2 } } },
             .hosts = .{ .failure = failure },
             .store = "/store",
@@ -643,14 +642,14 @@ test "SH-76 Upgrade job adapts joined errors and receipts through the shared own
         .{ error.AccessDenied, .other },
     };
     for (cases) |row| for ([_]bool{ false, true }) |has_check| {
-        const job: Self = .{ .operation = .install, .checked = if (has_check) news_check else null, .failure = row[0] };
+        const job: Self = .{ .life = .{ .stage = .{ .finished = .install } }, .checked = if (has_check) news_check else null, .failure = row[0] };
         const value = job.facts();
         try std.testing.expectEqual(row[1], if (has_check) value.prepared.?.failed else value.selection.?.failed);
     };
     for ([_]bool{ false, true }) |changed| for ([_]bool{ false, true }) |has_check| {
         var result = test_result;
         if (!changed) result.installation = .{ .unchanged = result.installation.receipt() };
-        const job: Self = .{ .operation = .install, .checked = if (has_check) news_check else null, .result = result };
+        const job: Self = .{ .life = .{ .stage = .{ .finished = .install } }, .checked = if (has_check) news_check else null, .result = result };
         const value = job.facts();
         try std.testing.expectEqualDeep(upgrade_run.Published{ .changed = changed, .selected = .{ .schema = 60, .patch = 1 } }, value.published.?.ok);
         try std.testing.expectEqual(@as(usize, 1), value.hosts.?.ok.counts.failed);
