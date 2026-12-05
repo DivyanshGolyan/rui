@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "background-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "140x40",
+        "files": {
+          "png": "background-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0302224d981ed630754bda170063f27257bca78a",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "ab703338a454bbc66cf03d0c82863289bd68894dc4e41f2e33c5365c954317a0"
+      }
+    },
+    {
+      "name": "background-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "background-list",
+        "size": "46x30",
+        "files": {
+          "png": "background-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0302224d981ed630754bda170063f27257bca78a",
+        "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+        "cells_sha256": "157ccfa3d4c5f2e8150a4dd9cfa2984ffb38de3634b250f3921c01d175fc2c9e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
