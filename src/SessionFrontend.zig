@@ -442,7 +442,7 @@ fn hiddenFrame(raw: *anyopaque) void {
 fn focusChanged(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     _ = self.cancelSelections(.selection);
-    self.footer.pending = null;
+    _ = self.footer.update(.drop);
     self.notice.update(.dismiss);
 }
 
@@ -552,15 +552,11 @@ fn closeStandaloneChoice(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
-    const field = self.footer.pending orelse return;
-    if (self.prospective == null and !self.app_info.ready) return;
-    if (self.firstPending()) {
-        self.footer.pending = null;
-        return;
-    }
-    if (field == .model) if (self.lender.models) |snapshot| {
-        if (!snapshot(self.lender.context).ready) return;
-    };
+    const field = self.footer.update(.{ .settle = .{
+        .info_read = self.prospective != null or self.app_info.ready,
+        .busy = self.firstPending(),
+        .models_ready = if (self.lender.models) |snapshot| snapshot(self.lender.context).ready else true,
+    } }) orelse return;
     const choice_was_open = self.app_info.standaloneOpen();
     defer if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
     try self.app_info.openStandaloneChoice(ctx, switch (field) {
@@ -568,7 +564,6 @@ fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
         .model => .model,
         .effort => .effort,
     });
-    self.footer.pending = null;
 }
 
 fn servedConnections(self: *const Self) @import("connection_names.zig").NameSet {
@@ -12171,30 +12166,7 @@ test "chat footer pending save retains the original choice owner when another wo
     try std.testing.expect(self.app_info.failures[4] == null);
 }
 
-test "chat footer unread choice waits for the existing status read and Escape leaves draft intact" {
-    for ([_]bool{ false, true }) |cancel| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        try held.keys("kept draft\x1b[D");
-        const cursor = self.input.composition().cursor;
-        var ctx = held.context();
-        try chromeClick(.{ .footer = .effort })(self, &ctx);
-        try std.testing.expectEqual(@as(?session_chrome.FooterField, .effort), self.footer.pending);
-        try std.testing.expect(self.panel.status.owed and !self.panel.open);
-        try std.testing.expect(!self.app_info.standaloneOpen());
-        if (cancel) try held.keys("\x07");
-        try captureInfo(held, "Chat");
-        try self.openFooterChoice(&ctx);
-        try std.testing.expectEqual(!cancel, self.app_info.standaloneOpen());
-        try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
-        try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, self.input.composition().cursor);
-        try std.testing.expect(held.left == null);
-    }
-}
-
-test "chat footer model waits for the borrowed source readiness and Escape cancels the deferred choice" {
+test "a deferred footer choice opens when the footer settles it, and Escape cancels it without touching the draft" {
     const Source = struct {
         ready: bool = false,
         fn snapshot(raw: *anyopaque) ModelChoice.Snapshot {
@@ -12202,31 +12174,37 @@ test "chat footer model waits for the borrowed source readiness and Escape cance
             return .{ .ready = self.ready, .revision = 1 };
         }
     };
-    for ([_]bool{ false, true }) |cancel| {
+    // Each run waits for one thing: the model list when chat info read the page first, else the page.
+    for ([_]bool{ false, true }) |read_first| for ([_]bool{ false, true }) |cancel| {
+        errdefer std.debug.print("read_first={} cancel={}\n", .{ read_first, cancel });
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
-        try captureInfo(held, "Chat");
+        if (read_first) try captureInfo(held, "Chat");
         try held.keys("draft\x1b[D");
         const cursor = self.input.composition().cursor;
-        var source: Source = .{};
+        var source: Source = .{ .ready = !read_first };
         self.lender = quiet_overview;
         self.lender.context = &source;
         self.lender.models = Source.snapshot;
         var ctx = held.context();
         try chromeClick(.{ .footer = .model })(self, &ctx);
+        try self.openFooterChoice(&ctx);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, .model), self.footer.pending);
+        try std.testing.expect(self.panel.status.owed and !self.panel.open);
         try std.testing.expect(!self.app_info.standaloneOpen() and !self.app_info.model_choice.active);
         if (cancel) try held.keys("\x07");
+        if (!read_first) try captureInfo(held, "Chat");
         source.ready = true;
         try self.openFooterChoice(&ctx);
+        try std.testing.expect(held.left == null);
         try std.testing.expectEqual(!cancel, self.app_info.standaloneOpen());
         try std.testing.expectEqual(!cancel, self.app_info.model_choice.active);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
-    }
+    };
     const held = try HeldFrontend.create();
     defer held.destroy();
     try captureInfo(held, "Chat");
