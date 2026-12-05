@@ -171,9 +171,9 @@ const MenuTest = struct {
 
     fn load(self: *MenuTest, entries_: []const @import("skill_suggestions.zig").Entry) void {
         _ = self.reads.reset();
-        const asked = self.reads.ask("").?;
-        const unheld = self.reads.answer(asked.read, .{ .entries = entries_, .total = entries_.len }, "");
-        std.debug.assert(unheld == null);
+        const asked = self.reads.next("", false).?;
+        const unheld = self.reads.end(asked.read, .{ .answered = .{ .entries = entries_, .total = entries_.len } }, "");
+        std.debug.assert(unheld == .none);
     }
 
     fn draft(self: *const MenuTest, bytes: []const u8, caret: usize, revision: u64) Source {
@@ -602,8 +602,8 @@ test "slash_menu every caret and skill preview preserves rows whenever drawn aut
                 _ = held.reads.reset();
                 switch (preview) {
                     .absent => {},
-                    .pending => _ = held.reads.ask(""),
-                    .failed => held.reads.fail(held.reads.ask("").?.read),
+                    .pending => _ = held.reads.next("", false),
+                    .failed => _ = held.reads.end(held.reads.next("", false).?.read, .{ .failed = .{} }, null),
                     .held => held.load(&entries),
                 }
                 held.source = held.draft(draft, from, 7);

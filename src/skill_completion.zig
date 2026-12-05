@@ -953,7 +953,9 @@ test "a skill read that ends retries only when the Host's line dropped under it,
         var reads: Reads = .{};
         const first = reads.next("re", false).?;
         const lost = !cancelled and transport and host_linked;
-        try std.testing.expectEqual(if (lost) Reads.Settled.host_lost else Reads.Settled.none, reads.end(first.read, .{ .failed = .{ .cancelled = cancelled, .transport = transport, .host_linked = host_linked } }, "re"));
+        const settled = reads.end(first.read, .{ .failed = .{ .cancelled = cancelled, .transport = transport, .host_linked = host_linked } }, "re");
+        try std.testing.expectEqual(lost, settled == .host_lost);
+        try std.testing.expectEqual(!lost, settled == .none);
         try std.testing.expectEqual(lost, reads.next("re", false) != null);
         try std.testing.expect(reads.failed == null or !lost);
     };
@@ -961,7 +963,7 @@ test "a skill read that ends retries only when the Host's line dropped under it,
     try std.testing.expectEqual(@as(?Ask, null), reads.next("re", true));
     try std.testing.expectEqual(@as(?Ask, null), reads.next(null, false));
     const asked = reads.next("re", false).?;
-    try std.testing.expectEqual(Reads.Settled.none, reads.end(asked.read, .{ .answered = .{} }, "re"));
+    try std.testing.expect(reads.end(asked.read, .{ .answered = .{} }, "re") == .none);
     const broader = reads.next("r", false).?;
     try std.testing.expect(reads.end(broader.read, .{ .answered = .{} }, "r") == .free);
 }
