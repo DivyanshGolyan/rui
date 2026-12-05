@@ -31,6 +31,13 @@ pub fn stopWords(unicode: bool) []const u8 {
     return if (unicode) "▪ stop" else "# stop";
 }
 
+/// The list as this frame draws it: the terminal's caps and the time each row's age counts to.
+pub fn frame(self: *Self, caps: Caps, now_s: u64) vxfw.Widget {
+    self.caps = caps;
+    self.now_s = now_s;
+    return self.widget();
+}
+
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
