@@ -1113,8 +1113,8 @@ fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     const job = &self.upgrade_job;
-    if (!job.started and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
-    const done = job.started and try job.advance();
+    if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
+    const done = job.life.started() and try job.advance();
     const stands = job.status();
     if (!std.meta.eql(stands, self.state.upgrade.run.?)) {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
@@ -1154,7 +1154,7 @@ fn conversationSettled(self: *const Self) bool {
 
 fn keepUpgrade(self: *Self) !void {
     const job = &self.upgrade_job;
-    if (!job.started) return;
+    if (!job.life.started()) return;
     self.upgrade_guidance = self.upgrade_guidance or job.hasWindowGuidance();
     if (self.relaunch_build) |build| self.init.gpa.free(build);
     self.relaunch_build = null;
@@ -1164,11 +1164,9 @@ fn keepUpgrade(self: *Self) !void {
         const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.unicode) .unicode else .ascii);
         self.relaunch_line_len = line.len;
     }
-    const detailed = job.failure != null or job.cleanup.any() or job.outcome == .incompatible;
-    if (detailed or job.result != null) {
+    if (job.reports()) {
         if (self.upgrade_report == null) self.upgrade_report = .init(self.init.gpa);
-        const writer = &self.upgrade_report.?.writer;
-        if (detailed) try job.writeReport(writer) else try job.writeReceipt(writer);
+        try job.writeAfter(&self.upgrade_report.?.writer);
     }
     job.deinit();
 }
@@ -5383,7 +5381,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.appUpgrade(&ctx);
-    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.started);
+    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.life.started());
     try std.testing.expect(try rig.press("\x1b[27u") == null);
     Gate.release.store(true, .release);
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Gate.completed);
@@ -5485,7 +5483,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     try overview.startUpgrade();
     try std.testing.expect(overview.state.upgrading());
     for (0..3) |_| try overview.appUpgrade(&ctx);
-    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.started);
+    try std.testing.expect(overview.state.upgrading() and !overview.upgrade_job.life.started());
     _ = try conversed(overview, .idle, .cancel_upgrade);
     frontend.reader.cancel();
     frontend.reader.join() catch {};
@@ -6856,7 +6854,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     overview.commands = .{};
     try overview.startUpgrade();
     try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
-    try std.testing.expect(!overview.upgrade_job.started);
+    try std.testing.expect(!overview.upgrade_job.life.started());
     try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
     try overview.startUpgrade();
@@ -6866,7 +6864,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try overview.root.openSettings(&ctx);
     ctx.phase = .capturing;
     try overview.root.widget().captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
-    try std.testing.expect(overview.upgrade_job.cancelling);
+    try std.testing.expect(overview.upgrade_job.life.cancelling);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     const page = overview.root.settings_page.widget();
     const selected = overview.state.cursor.selected;
@@ -7325,9 +7323,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     };
                     overview.upgrade_job = .{
                         .allocator = a,
-                        .started = true,
-                        .finished = true,
-                        .operation = .install,
+                        .life = .{ .stage = .{ .finished = .install } },
                         .outcome = outcome,
                         .failure = if (guidance) error.ConnectionRefused else null,
                         .checked = .{
