@@ -94,6 +94,7 @@ const cores = .{
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
     .{ "host_drain.zig", @import("host_drain.zig") },
+    .{ "host_facts.zig", @import("host_facts.zig") },
     .{ "host_link.zig", @import("host_link.zig") },
     .{ "host_reply.zig", @import("host_reply.zig") },
     .{ "host_restart.zig", @import("host_restart.zig") },
