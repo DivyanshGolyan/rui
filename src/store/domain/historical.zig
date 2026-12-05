@@ -750,24 +750,20 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
 }
 
 const historical_settings = rsql.Read(.{
-    .sql = "SELECT r.model,baseline.instructions_content_id,r.output_schema_content_id,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
+    .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         "(SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='provider') AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
         operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
         "(SELECT first.reasoning_effort FROM model_operation first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
         "WHERE first.session_ref=o.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("r")) ++ " ORDER BY first.admission_position LIMIT 1) AS starting_effort," ++ skills_domain.sourcesConsistentSql("o.session_ref", "catalog_required.position<o.admission_position") ++ " AS catalogs_consistent," ++
-        "instructions.byte_length AS instructions_length,instructions.digest AS instructions_digest,instructions.private AS instructions_private," ++
-        pageBytesSql("instructions", "instructions_bytes") ++ "," ++
-        "output_schema.byte_length AS output_schema_length,output_schema.digest AS output_schema_digest,output_schema.private AS output_schema_private " ++
+        content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
+        content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ " " ++
         "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
-        "JOIN content instructions ON instructions.content_id=baseline.instructions_content_id " ++
-        "LEFT JOIN content output_schema ON output_schema.content_id=r.output_schema_content_id WHERE o.operation_id=?1",
+        content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
         model: *Bounded(model_capability.max_model_bytes),
-        instructions_content_id: rsql.Positive,
-        output_schema_content_id: ?rsql.Positive,
         tool_set_id: rsql.Positive,
         member_count: u64,
         provider_count: u64,
@@ -785,13 +781,17 @@ const historical_settings = rsql.Read(.{
         purpose: u8,
         starting_effort: ?model_capability.ReasoningEffort,
         catalogs_consistent: bool,
-        instructions_length: u64,
-        instructions_digest: [32]u8,
-        instructions_private: bool,
+        instructions_ref: rsql.Positive,
+        instructions_length: ?u64,
+        instructions_digest: ?[32]u8,
+        instructions_private: ?bool,
+        instructions_form: ?u8,
         instructions_bytes: ?Page.Bytes,
+        output_schema_ref: ?rsql.Positive,
         output_schema_length: ?u64,
         output_schema_digest: ?[32]u8,
         output_schema_private: ?bool,
+        output_schema_form: ?u8,
     },
     .cardinality = .each,
 });
@@ -916,22 +916,21 @@ pub const SettingsRead = struct {
         const out = read.out;
         const page = view.page.?;
         if (!row.catalogs_consistent) return error.CorruptStore;
-        page.keep(.batch, row.instructions_content_id, &row.instructions_bytes);
+        page.keep(.batch, row.instructions_ref, &row.instructions_bytes);
         if (row.member_count > @import("../../tool_name.zig").max_offered_tools or row.provider_count > row.member_count) return error.CorruptStore;
         view.tool_set_id = row.tool_set_id.get();
         view.tool_count = row.member_count;
         view.provider_tool_count = row.provider_count;
         view.next_tool = 0;
         out.tool_count = row.member_count;
-        const instructions: content_metadata.Row = .{ .byte_length = row.instructions_length, .digest = row.instructions_digest, .private = row.instructions_private };
-        out.baseline_instructions = try viewContent(view, row.instructions_content_id.get(), &instructions, false);
-        out.output_schema = if (row.output_schema_content_id) |id| schema: {
-            const output_schema: content_metadata.Row = .{
-                .byte_length = row.output_schema_length orelse return error.CorruptStore,
-                .digest = row.output_schema_digest orelse return error.CorruptStore,
-                .private = row.output_schema_private orelse return error.CorruptStore,
-            };
-            break :schema try viewContent(view, id.get(), &output_schema, false);
+        // A Turn runs without instructions or an output schema a database team deleted.
+        out.baseline_instructions = switch (try content_domain.Field.of(row, "instructions")) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+            .unavailable => .{ .view = view, .content_id = 0, .length = 0, .digest = content_string.digest(""), .verified = true },
+        };
+        out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+            .unavailable => null,
         } else null;
         out.store = read.selector.*;
         out.parent = row.parent_ref;
