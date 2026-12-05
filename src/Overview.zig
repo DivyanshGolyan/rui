@@ -7055,7 +7055,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                 .allowed => {},
                                 .pending => {
                                     held.submission.intent = .{ .message = held.input.submitText("pending message") };
-                                    held.submission.state = .submitting;
+                                    held.submission.progress.state = .submitting;
                                 },
                                 .action => held.reading.prepared_action = 42,
                                 .command => held.inspection.command_running = true,
@@ -7114,7 +7114,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                             switch (guard) {
                                 .allowed => {},
                                 .pending => {
-                                    try std.testing.expectEqual(.submitting, held.submission.state);
+                                    try std.testing.expectEqual(.submitting, held.submission.progress.state);
                                     try std.testing.expectEqualStrings("pending message", try held.input.message(held.submission.intent.?.message));
                                 },
                                 .action => try std.testing.expectEqual(@as(?u64, 42), held.reading.prepared_action),
@@ -7793,7 +7793,7 @@ fn sidebarLateListing() !void {
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
             frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
-            frontend.submission.state = if (mode == .rejected) .rejected else .unconfirmed;
+            frontend.submission.progress.state = if (mode == .rejected) .rejected else .unconfirmed;
             frontend.submission.key = @splat('K');
         }
         var shown = try rig.shown(width, 30);
@@ -7818,7 +7818,7 @@ fn sidebarLateListing() !void {
     frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
         frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .decision = .allow_once } } else null;
-        frontend.submission.state = .unconfirmed;
+        frontend.submission.progress.state = .unconfirmed;
         frontend.submission.key = @splat('K');
         const height: u16 = @intCast(h);
         var shown = try rig.shown(140, height);
@@ -9420,7 +9420,7 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
         if (held == .unsafe_draft) frontend.app_hooks.drafts = null;
         if (held == .submitting or held == .not_started) {
             frontend.submission.intent = .{ .message = frontend.input.submitText("pending message") };
-            frontend.submission.state = if (held == .submitting) .submitting else .not_started;
+            frontend.submission.progress.state = if (held == .submitting) .submitting else .not_started;
         }
         {
             var shown = try fixture.rig.shown(width, 30);
