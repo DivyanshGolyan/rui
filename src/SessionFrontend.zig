@@ -162,11 +162,7 @@ new_below: usize = 0,
 reveal_queued: ?feed_window.Key = null,
 reveal_asked: ?reader_policy.Asked = null,
 open_group: @import("activity_group.zig").OpenGroup = .{},
-expansion: struct {
-    queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
-    reading: ?OpenRequest = null,
-    generation: u64 = 0,
-} = .{},
+expansion: Expansion = .{},
 presence: departure.Presence = .here,
 notice: ?Say = null,
 notice_buffer: [notice_capacity]u8 = undefined,
@@ -2978,9 +2974,8 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
             try self.launch(job, reads.reveal);
         }
         if (self.reader.thread == null and self.expansion.queued == .ready) {
-            const request = self.expansion.queued.ready;
-            self.expansion.queued = .none;
-            self.expansion.reading = request;
+            self.expansion.step(.launched);
+            const request = self.expansion.reading.?;
             const job = self.freeze(if (request.target == .tool) .tool else .message);
             job.target = request.target;
             try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
@@ -3388,7 +3383,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         },
         .expand => if (screen.view == .message) try screen.leaveMessage() else {
             self.dropMessageRequest();
-            self.expansion.queued = .after_frame;
+            self.expansion.step(.expand_asked);
         },
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.recover(null),
@@ -3464,6 +3459,41 @@ fn settledView(self: *const Self) bool {
 
 const OpenRequest = struct { target: reads.Target, asked: reader_policy.Asked };
 
+/// A message or tool output the user asked to open, from the ask to the read that fetches it.
+const Expansion = struct {
+    queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
+    reading: ?OpenRequest = null,
+    generation: u64 = 0,
+
+    const Event = union(enum) {
+        /// A newer ask supersedes the queued one and any read still under way.
+        dropped,
+        /// The expand key opens what is in view once the next frame has drawn it.
+        expand_asked,
+        expand_ran,
+        opened: OpenRequest,
+        launched,
+        read_ended,
+    };
+
+    fn step(self: *Expansion, event: Event) void {
+        switch (event) {
+            .dropped => {
+                self.generation += 1;
+                self.queued = .none;
+            },
+            .expand_asked => self.queued = .after_frame,
+            .expand_ran => self.queued = .none,
+            .opened => |request| self.queued = .{ .ready = request },
+            .launched => {
+                self.reading = self.queued.ready;
+                self.queued = .none;
+            },
+            .read_ended => self.reading = null,
+        }
+    }
+};
+
 fn pagePlace(self: *const Self) reader_policy.Place {
     return switch (self.screen.view) {
         .feed => .feed,
@@ -3485,13 +3515,12 @@ fn takeReveal(self: *Self) !?feed_window.Key {
 }
 
 fn dropMessageRequest(self: *Self) void {
-    self.expansion.generation += 1;
-    self.expansion.queued = .none;
+    self.expansion.step(.dropped);
     self.reveal_queued = null;
 }
 
 fn expand(self: *Self) !?[session_id.bytes]u8 {
-    self.expansion.queued = .none;
+    self.expansion.step(.expand_ran);
     if (self.app_consent.request != null and self.screen.view == .action) {
         if (self.app_preview.continuation()) |next| self.screen.continuePreview(next);
         return null;
@@ -3538,12 +3567,12 @@ fn toggleTool(self: *Self, key: feed_window.Key) void {
         self.notice = Say.attention("64 tool rows are open; close one to open another.");
         return;
     };
-    self.expansion.queued = .{ .ready = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } };
+    self.expansion.step(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
     if (open) self.notice = Say.quiet("Opening tool output…");
 }
 
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
-    self.expansion.queued = .{ .ready = .{ .target = .{ .message = target }, .asked = self.pageAsked() } };
+    self.expansion.step(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice = Say.quiet("Opening message…");
 }
 
@@ -3816,7 +3845,7 @@ fn settleReader(self: *Self) !void {
         self.info_effect = info_save.step(self.info_effect, .{ .worker_done = .{ .kind = .copy, .ok = end == .complete and self.job.result.copied == .clipboard } });
     }
     try self.settleConfigureObservations(end);
-    if (end != .complete and (phase == .message or phase == .tool)) self.expansion.reading = null;
+    if (end != .complete and (phase == .message or phase == .tool)) self.expansion.step(.read_ended);
     if (end == .failed and (phase == .activity or phase == .permission) and (self.job.opening or self.job.open_status or self.job.watch_status))
         self.app_info.capture(.failed);
     if (lost) {
@@ -3839,12 +3868,12 @@ fn settleReader(self: *Self) !void {
         .none => {},
         .tool => {
             const request = self.expansion.reading.?;
-            self.expansion.reading = null;
+            self.expansion.step(.read_ended);
             if (reader_policy.messageShows(request.asked, self.pageAsked())) try self.showTool(request.target.tool.key, request.target.tool.open);
         },
         .message => {
             const request = self.expansion.reading.?;
-            self.expansion.reading = null;
+            self.expansion.step(.read_ended);
             if (reader_policy.messageShows(request.asked, self.pageAsked())) try self.screen.showMessage(self.init.io, self.files.inspection);
         },
         .recalled => try self.showRecalled(),
