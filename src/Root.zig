@@ -78,10 +78,6 @@ input: app_input.State = .{},
 frames: u64 = 0,
 size: vxfw.Size = .{},
 
-pub fn deinit(self: *Self) void {
-    self.settings_page.closeConnectionEditor();
-}
-
 const ClipboardTarget = struct {
     generation: u64,
     insertion: Input.Insertion,
@@ -186,23 +182,12 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .open_settings);
 }
 
-pub const ConnectionUpdate = union(enum) {
-    saved: ?@import("host_start.zig").SavedConnections,
-    detail: struct { request: AppSettings.DetailRequest, result: AppSettings.DetailRead },
-    checked: struct { ticket: u64, result: anyerror!AppSettings.DraftCheckOutcome },
-    edited: struct {
-        kind: std.meta.Tag(@import("host_start.zig").ConnectionChange),
-        result: @import("connection_edit_job.zig").Result,
-    },
-};
+pub fn closeSettingsReference(self: *Self) void {
+    self.settings_page.closeReference();
+}
 
-pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
-    switch (update) {
-        .saved => |saved| self.settings_page.showSavedConnections(saved),
-        .detail => |detail| self.settings_page.connectionDetail(detail.request, detail.result),
-        .checked => |check| self.settings_page.connectionDraftChecked(check.ticket, check.result),
-        .edited => |edit| self.settings_page.connectionEdited(edit.kind, edit.result),
-    }
+pub fn updateConnections(self: *Self, update: AppSettings.ConnectionUpdate) void {
+    self.settings_page.updateConnections(update);
 }
 
 pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import("connection.zig").Name) !void {
@@ -247,11 +232,11 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
 fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, routed: ?vxfw.Event) !void {
     switch (effects.page) {
         .keep => {},
-        .close_reference => self.settings_page.closeReference(),
+        .close_reference => self.closeSettingsReference(),
         .cancel_choice => self.settings_page.cancelChoice(),
         .reset => {
             self.closePresentations();
-            self.settings_page.closeReference();
+            self.closeSettingsReference();
         },
     }
     if (effects.field != null or effects.focus != null) if (self.session_focus) |owner| {

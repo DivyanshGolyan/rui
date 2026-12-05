@@ -60,6 +60,12 @@ pub const Backend = struct {
 
 pub const DetailRequest = struct { ticket: u64, target: ConnectionEditor.Target };
 pub const DetailRead = union(enum) { found: ?host_settings.SavedConnectionDetail, failed: connection_edit_job.EditError };
+pub const ConnectionUpdate = union(enum) {
+    saved: ?host_settings.SavedConnections,
+    detail: struct { request: DetailRequest, result: DetailRead },
+    checked: struct { ticket: u64, result: anyerror!DraftCheckOutcome },
+    edited: struct { kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result },
+};
 
 pub const ConnectionBackend = struct {
     allocator: std.mem.Allocator,
@@ -565,22 +571,35 @@ fn sameSavedConnections(a: *const host_settings.SavedConnections, b: *const host
     return true;
 }
 
-fn invalidateConnections(self: *Self, changed: bool) void {
-    if (changed) self.connection_dirty = true;
+pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
+    const changed = switch (update) {
+        .saved => |saved| self.showSavedConnections(saved),
+        .detail => |detail| changed: {
+            if (self.connection_detail_pending != detail.request.ticket) break :changed false;
+            self.connection_detail_pending = null;
+            self.connectionDetail(detail.request, detail.result);
+            break :changed true;
+        },
+        .checked => |check| self.connectionDraftChecked(check.ticket, check.result),
+        .edited => |edit| changed: {
+            self.connectionEdited(edit.kind, edit.result);
+            break :changed true;
+        },
+    };
+    self.connection_dirty = self.connection_dirty or changed;
 }
 
-pub fn showSavedConnections(self: *Self, saved: ?host_settings.SavedConnections) void {
+fn showSavedConnections(self: *Self, saved: ?host_settings.SavedConnections) bool {
     const loaded = if (self.connection_facts) |*snapshot| snapshot.facts.slice() else &.{};
     const changed = if (saved) |*next| if (self.saved_connections) |*prior| !sameSavedConnections(next, prior, loaded) else true else self.saved_connections != null;
-    self.invalidateConnections(changed or self.connection_list_unreadable != (saved == null));
+    const unreadable = saved == null;
+    const availability_changed = self.connection_list_unreadable != unreadable;
     self.saved_connections = saved;
-    self.connection_list_unreadable = saved == null;
+    self.connection_list_unreadable = unreadable;
+    return changed or availability_changed;
 }
 
-pub fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) void {
-    if (self.connection_detail_pending != request.ticket) return;
-    self.connection_detail_pending = null;
-    self.invalidateConnections(true);
+fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) void {
     switch (result) {
         .failed => self.connection_notice = "Could not read the connection.",
         .found => |maybe| {
@@ -606,9 +625,8 @@ pub fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead)
     }
 }
 
-pub fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
+fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
     self.connection_edit_pending = false;
-    self.invalidateConnections(true);
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
@@ -651,7 +669,7 @@ fn openConnectionEditor(self: *Self, screen: ConnectionEditor.Screen) void {
     self.connection_notice = null;
 }
 
-pub fn closeConnectionEditor(self: *Self) void {
+fn closeConnectionEditor(self: *Self) void {
     if (self.connection_editor) |editor| editor.destroy(self.backend.?.edit_connections.?.allocator);
     self.connection_editor = null;
     self.connection_editor_cancelled = false;
@@ -681,12 +699,12 @@ fn cancelConnectionCheck(raw: *anyopaque) void {
     backend.edit_connections.?.check.?.cancel(backend.context, ticket);
 }
 
-pub fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckOutcome) void {
-    if (self.connection_check_pending != ticket) return;
+fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckOutcome) bool {
+    if (self.connection_check_pending != ticket) return false;
     self.connection_check_pending = null;
-    const form = self.connection_editor orelse return;
+    const form = self.connection_editor orelse return false;
     form.checked(draftCheckWords(result));
-    self.invalidateConnections(true);
+    return true;
 }
 
 fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
@@ -2040,14 +2058,21 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     const saved: host_settings.SavedConnection = .{ .name = connection.Name.parse("edge").?, .label = try .from("Gateway"), .revision = @splat(42), .credential = .keyless };
     var snapshot: host_settings.SavedConnections = .{ .len = 1 };
     snapshot.entries[0] = saved;
-    page.showSavedConnections(snapshot);
+    page.updateConnections(.{ .saved = snapshot });
     _ = try page.widget().draw(frame);
     try press(&page, &events, 'e');
     const request = fixture.requested_detail.?;
     try std.testing.expectEqualDeep(saved.revision, request.target.revision);
     // Leaving the reference cancels which detail may open a form, even if its read has completed.
     page.closeReference();
-    page.connectionDetail(request, .{ .found = .{ .name = saved.name, .label = saved.label.slice(), .base_url = "http://localhost:8700/v1", .revision = saved.revision, .credential = .keyless } });
+    page.updateConnections(.{ .detail = .{ .request = request, .result = .{ .found = .{
+        .name = saved.name,
+        .label = saved.label.slice(),
+        .base_url = "http://localhost:8700/v1",
+        .responses_path = try .from(connection.Family.responses.defaultPath()),
+        .revision = saved.revision,
+        .credential = .keyless,
+    } } } });
     try std.testing.expectEqual(null, page.connection_editor);
 
     page.select(.connections);
@@ -2056,7 +2081,7 @@ test "Connections Settings actions use the drawn saved revision across a refresh
     try press(&page, &events, 'x');
     try std.testing.expectEqual(null, fixture.removed);
     snapshot.entries[0].revision = @splat(43);
-    page.showSavedConnections(snapshot);
+    page.updateConnections(.{ .saved = snapshot });
     _ = try page.widget().draw(frame);
     try press(&page, &events, vaxis.Key.tab);
     _ = try page.widget().draw(frame);
@@ -2067,9 +2092,9 @@ test "Connections Settings actions use the drawn saved revision across a refresh
 
 test "Connection draft Test settlement preserves the current form ticket" {
     var page: Self = .{ .connection_check_pending = 2 };
-    page.connectionDraftChecked(1, .{ .observed = .available });
+    page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .available } } });
     try std.testing.expectEqual(@as(?u64, 2), page.connection_check_pending);
-    page.connectionDraftChecked(2, error.Cancelled);
+    page.updateConnections(.{ .checked = .{ .ticket = 2, .result = error.Cancelled } });
     try std.testing.expectEqual(@as(?u64, null), page.connection_check_pending);
     try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .unlisted }).?);
     try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .failed = .unauthorized } }).?);
