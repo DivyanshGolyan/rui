@@ -1,6 +1,7 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
+const content_value = @import("../../content_value.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const content_domain = @import("../domain/content.zig");
@@ -158,6 +159,84 @@ test "the newest queued Message whose content a database team deleted reads as u
                 try std.testing.expectEqualDeep(was, now);
             }
             try std.testing.expectEqual(@as(usize, 1), unavailable);
+        }
+    }.run);
+}
+
+test "a Turn answer a database team deleted reads as unavailable on its assistant and turn_ended rows, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Damage = enum { deleted, private };
+        const Kinds = enum { full, assistant, turn_ended };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]Damage{ .deleted, .private }) |damage| for (std.enums.values(Kinds)) |kinds| damaged(case, damage, kinds) catch |err| {
+                std.debug.print("{s} answer on the {s} activity page\n", .{ @tagName(damage), @tagName(kinds) });
+                return err;
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, damage: Damage, kinds: Kinds) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "damaged-outcome");
+            try submitTestMessage(&storage, &tmp, "damaged-outcome-message", "damaged-outcome-message", session.slice(), "question");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"n\":0}]}"};
+            try settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
+            var request: protocol.ActivityPage = .{ .kinds = switch (kinds) {
+                .full => .full,
+                .assistant => .initOne(.assistant),
+                .turn_ended => .initOne(.turn_ended),
+            } };
+            try request.session.set(session.slice());
+            const before = try store_core.activityPageForTesting(&storage, request);
+            const answer: content_value.Available = .{ .value = .{ .text = .{ .length = 6, .digest = protocol.contentDigest("answer") } } };
+            var answers: usize = 0;
+            for (before.items[0..before.count]) |item| switch (item.value) {
+                .assistant => |assistant| {
+                    try std.testing.expectEqualDeep(answer, assistant.content);
+                    answers += 1;
+                },
+                .turn_ended => |ended| {
+                    try std.testing.expectEqualDeep(@as(?content_value.Available, answer), ended.content);
+                    answers += 1;
+                },
+                else => {},
+            };
+            try std.testing.expectEqual(@as(usize, if (kinds == .full) 2 else 1), answers);
+            // The answer's one content row is the Turn's outcome and its assistant entry's content.
+            const content_id = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{});
+            switch (damage) {
+                .private => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                    try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
+                    try std.testing.expect(storage.isFenced());
+                },
+                .deleted => {
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                    const after = try store_core.activityPageForTesting(&storage, request);
+                    try std.testing.expect(!storage.isFenced());
+                    try std.testing.expectEqual(before.count, after.count);
+                    for (before.items[0..before.count], after.items[0..after.count]) |was, *now| {
+                        var expected = was;
+                        switch (expected.value) {
+                            .assistant => |*assistant| assistant.content = .unavailable,
+                            .turn_ended => |*ended| ended.content = .unavailable,
+                            else => {
+                                try std.testing.expectEqualDeep(was, now.*);
+                                continue;
+                            },
+                        }
+                        try std.testing.expectEqualDeep(expected, now.*);
+                        try std.testing.expect(now.body() == .unavailable);
+                        try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = request.session, .position = now.position, .ordinal = now.ordinal }));
+                        try std.testing.expect(!storage.isFenced());
+                    }
+                },
+            }
         }
     }.run);
 }

@@ -4747,7 +4747,7 @@ test "read_transcript uses the frozen configured offer and returns one provider 
     try settleItemsForTesting(&setup, binding, "read-transcript-call", &.{
         "{\"type\":\"function_call\",\"id\":\"read-item\",\"call_id\":\"read-call\",\"name\":\"read_transcript\",\"arguments\":\"{}\"}",
     });
-    const read = (try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+    const read = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
     try std.testing.expect(read.tool == .read_transcript);
     try @import("read_transcript.zig").run(&setup.storage, arena.allocator(), &read, .{});
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
@@ -4767,7 +4767,7 @@ test "read_transcript uses the frozen configured offer and returns one provider 
     try settleItemsForTesting(&setup, binding, "read-transcript-unoffered", &.{
         "{\"type\":\"function_call\",\"id\":\"excluded-item\",\"call_id\":\"excluded-call\",\"name\":\"read_transcript\",\"arguments\":\"{}\"}",
     });
-    try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false }) == null);
+    try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false }) == null);
     try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{binding.operation_id}));
 }
 
@@ -4791,7 +4791,7 @@ test "core reader failures retain exact bytes in provider continuation" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for (0..2) |_| {
-        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
         switch (action.tool) {
             .read_transcript => try @import("read_transcript.zig").run(&setup.storage, arena.allocator(), &action, .{}),
             .stop_action => try @import("stop_action_tool.zig").run(&setup.storage, arena.allocator(), &action, .{}),
@@ -7131,7 +7131,7 @@ test "search_sessions delivers a continuation and an exact transcript address fr
     });
     while (try setup.storage.catchUpCorpus()) {}
     for (0..3) |_| {
-        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
         try std.testing.expect(action.tool == .search_sessions);
         try @import("search_sessions_tool.zig").run(&setup.storage, arena, &action, .{});
     }
@@ -7159,7 +7159,7 @@ test "search_sessions delivers a continuation and an exact transcript address fr
         try Output.call(arena, "open", "read_transcript", .{ .id = hit.get("session").?.string, .full = full }),
     });
     for (0..2) |_| {
-        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+        const action = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
         switch (action.tool) {
             .search_sessions => try @import("search_sessions_tool.zig").run(&setup.storage, arena, &action, .{}),
             .read_transcript => try @import("read_transcript.zig").run(&setup.storage, arena, &action, .{}),
@@ -7182,6 +7182,6 @@ test "search_sessions delivers a continuation and an exact transcript address fr
     const opened = try std.fmt.allocPrint(arena, "Entry {s} assistant, bytes 0 to {d} of {d}:\n{s}", .{ full, "parser regression fixed".len, "parser regression fixed".len, "parser regression fixed" });
     try std.testing.expectEqualStrings(opened, try Output.get(final_request, "open"));
     try settleItemsForTesting(&setup, last, "index-unloaded-call", &.{"{\"type\":\"function_call\",\"id\":\"unloaded-item\",\"call_id\":\"unloaded\",\"name\":\"search_sessions\",\"arguments\":\"{}\"}"});
-    try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .none, .mcp_open = false }) == null);
+    try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false }) == null);
     try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{last.operation_id}));
 }
