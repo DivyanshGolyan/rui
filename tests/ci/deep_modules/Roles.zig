@@ -27,16 +27,19 @@ const lists = [_]struct { name: []const u8, role: Role }{
 };
 
 /// Reads every `"*.zig"` string inside the top-level `cores`, `shells` and `per_client`
-/// declarations of `text`, relative to src/. A file named in two lists is refused.
-pub fn parse(arena: Allocator, text: [:0]const u8) error{ OutOfMemory, Duplicate }!Roles {
+/// declarations of `text`, relative to src/. A file named in two lists is refused, and so is text
+/// that lacks one of the lists, so a renamed list cannot turn the lints off.
+pub fn parse(arena: Allocator, text: [:0]const u8) error{ OutOfMemory, Duplicate, Missing }!Roles {
     const ast = try Ast.parse(arena, text, .{});
     var roles: Roles = .{};
+    var found: std.EnumSet(Role) = .empty;
     for (ast.rootDecls()) |decl| {
         const var_decl = ast.fullVarDecl(decl) orelse continue;
         const name = ast.tokenSlice(var_decl.ast.mut_token + 1);
         const role = for (lists) |list| {
             if (std.mem.eql(u8, list.name, name)) break list.role;
         } else continue;
+        found.insert(role);
         const init = var_decl.ast.init_node.unwrap() orelse continue;
         var token = ast.firstToken(init);
         while (token <= ast.lastToken(init)) : (token += 1) {
@@ -49,6 +52,7 @@ pub fn parse(arena: Allocator, text: [:0]const u8) error{ OutOfMemory, Duplicate
             slot.value_ptr.* = role;
         }
     }
+    if (found.count() != lists.len) return error.Missing;
     return roles;
 }
 
@@ -81,5 +85,16 @@ test "a file in two lists is refused" {
     try std.testing.expectError(error.Duplicate, parse(arena.allocator(),
         \\const cores = .{ .{ "a.zig", @import("a.zig") } };
         \\const shells = .{ "a.zig" };
+        \\const per_client = .{};
+    ));
+}
+
+test "text without one of the lists is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.Missing, parse(arena.allocator(),
+        \\const cores = .{};
+        \\const shell_files = .{ "a.zig" };
+        \\const per_client = .{};
     ));
 }

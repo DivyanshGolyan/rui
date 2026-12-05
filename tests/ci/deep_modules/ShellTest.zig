@@ -36,12 +36,21 @@ const core_text =
     \\pub fn view(state: *const State) View {
     \\    return .{ .title = .{ .len = 0 }, .count = state.count };
     \\}
+    \\pub const Group = struct {
+    \\    open: bool = false,
+    \\    pub fn clicked(self: Group) Group {
+    \\        return .{ .open = !self.open };
+    \\    }
+    \\};
+    \\pub const Bare = struct { n: u8 = 0 };
     \\
 ;
 
 const other_text =
     \\pub const Phase = enum { a, b };
     \\pub const Job = struct { phase: Phase = .a };
+    \\pub const Flags = struct { dirty: bool = false };
+    \\pub const Holder = struct { state: @import("core.zig").State = .{}, text: [8]u8 = undefined };
     \\
 ;
 
@@ -49,6 +58,7 @@ const store_text = "pub const Store = struct { text: [64]u8 = undefined, len: us
 
 fn entries(arena: Allocator, members: []const u8, functions: []const u8) ![]const Sources.Memory.Entry {
     const shell = try std.fmt.allocPrint(arena,
+        \\const std = @import("std");
         \\const core = @import("core.zig");
         \\const other = @import("other.zig");
         \\const store = @import("store.zig");
@@ -94,7 +104,7 @@ fn expectKeys(want: []const []const u8, got: []const Diagnostic.Diagnostic) !voi
     for (want, keys.items) |expected, actual| try testing.expectEqualStrings(expected, actual);
 }
 
-test "a shell keeps no primitive, number buffer, or enum or union of its own, at any depth" {
+test "a shell keeps no primitive, number buffer, or enum, union or error set outside a core or store, at any depth" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const got = try checked(arena.allocator(),
@@ -107,34 +117,52 @@ test "a shell keeps no primitive, number buffer, or enum or union of its own, at
         \\    step: enum { a, b } = .a,
         \\    choice: union(enum) { none, some: u8 } = .none,
         \\    nested: struct { seen: bool = false } = .{},
-    , "");
+        \\    flags: other.Flags = .{},
+        \\    job: other.Job = .{},
+        \\    pending: std.ArrayList(u64) = .empty,
+        \\    ready: std.atomic.Value(bool) = .init(false),
+        \\    flag: Flag = false,
+        \\    last: ?error{ A, B } = null,
+    , "    const Flag = bool;");
     try expectKeys(&.{
         "shell.Shell.choice",
         "shell.Shell.dirty",
+        "shell.Shell.flag",
+        "shell.Shell.flags",
+        "shell.Shell.job",
+        "shell.Shell.last",
         "shell.Shell.len",
         "shell.Shell.marks",
         "shell.Shell.nested.seen",
+        "shell.Shell.pending",
         "shell.Shell.phase",
+        "shell.Shell.ready",
         "shell.Shell.step",
         "shell.Shell.ticket",
     }, got.state);
+    const job = for (got.state) |d| {
+        if (std.mem.eql(u8, d.key, "shell.Shell.job")) break d;
+    } else unreachable;
+    try testing.expectEqualStrings("shell `Shell` keeps `Shell.job`, which holds `Job.phase`, which holds an enum or union declared outside a core", job.message);
     for (got.state) |d| try testing.expectEqual(Diagnostic.Lint.@"shell-state", d.lint);
     const dirty = for (got.state) |d| {
         if (std.mem.eql(u8, d.key, "shell.Shell.dirty")) break d;
     } else unreachable;
     try testing.expectEqualStrings("shell `Shell` keeps `Shell.dirty`, which holds bool", dirty.message);
     try testing.expectEqualStrings("src/shell.zig", dirty.location.?.file);
-    try testing.expectEqual(@as(u32, 6), dirty.location.?.line);
+    try testing.expectEqual(@as(u32, 7), dirty.location.?.line);
 }
 
-test "a shell may hold bytes, core state, per-client stores, structs from elsewhere and handles" {
+test "a shell may hold bytes, core types, per-client stores, structs that hold only those, and handles" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const got = try checked(arena.allocator(),
         \\    mode: core.Mode = .idle,
         \\    text: [64]u8 = undefined,
         \\    line: ?[]const u8 = null,
-        \\    job: other.Job = .{},
+        \\    lines: std.ArrayList(u8) = .empty,
+        \\    holder: other.Holder = .{},
+        \\    allocator: std.mem.Allocator = undefined,
         \\    kept: store.Store = .{},
         \\    context: *anyopaque = undefined,
         \\    nothing: void = {},
@@ -155,10 +183,13 @@ test "a container only tests reach keeps what it likes" {
     try expectKeys(&.{}, got.state);
 }
 
-test "a shell may not look inside the state its core works on, may use the values it hands out, and test code is not a shell" {
+test "a shell may not look inside a core type it keeps, may use the values a core hands out, and test code is not a shell" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const got = try checked(arena.allocator(), "",
+    const got = try checked(arena.allocator(),
+        \\    group: core.Group = .{},
+        \\    bare: core.Bare = .{},
+    ,
         \\    pub fn draw(self: *Shell) u32 {
         \\        const shown = core.view(&self.state);
         \\        return shown.count + shown.title.len;
@@ -176,19 +207,22 @@ test "a shell may not look inside the state its core works on, may use the value
         \\    pub fn force(self: *Shell) void {
         \\        self.state.mode = .busy;
         \\    }
+        \\    pub fn open(self: *Shell) bool {
+        \\        return self.group.open or self.bare.n == 0;
+        \\    }
         \\    test "a test may look inside" {
         \\        var s: Shell = .{};
         \\        _ = s.state.count;
         \\    }
     );
-    try expectKeys(&.{ "core.State.count", "core.State.mode" }, got.read);
+    try expectKeys(&.{ "core.Bare.n", "core.Group.open", "core.State.count", "core.State.mode" }, got.read);
     for (got.read) |d| try testing.expectEqual(Diagnostic.Lint.@"core-read", d.lint);
     const count = for (got.read) |d| {
         if (std.mem.eql(u8, d.key, "core.State.count")) break d;
     } else unreachable;
     try testing.expectEqualStrings("a shell reads `State.count`, which its core works on: 1 place", count.message);
     try testing.expectEqual(@as(usize, 1), count.notes.len);
-    try testing.expectEqualStrings("src/shell.zig:19:27: `shell.Shell.peek` reads `count`", count.notes[0]);
+    try testing.expectEqualStrings("src/shell.zig:21:27: `shell.Shell.peek` reads `count`", count.notes[0]);
 }
 
 test "a file outside the shells list may keep state and read a core" {
@@ -196,7 +230,7 @@ test "a file outside the shells list may keep state and read a core" {
     defer arena.deinit();
     const a = arena.allocator();
     const loaded = try Fixture.load(a, try entries(a, "    dirty: bool = false,", "    pub fn peek(self: *Shell) u32 {\n        return self.state.count;\n    }"), "src/main.zig");
-    const roles = try Roles.parse(a, "const cores = .{ .{ \"core.zig\", 0 } };\n");
+    const roles = try Roles.parse(a, "const cores = .{ .{ \"core.zig\", 0 } };\nconst shells = .{};\nconst per_client = .{};\n");
     const refs = try References.collect(a, &loaded.sources, &loaded.items);
     try testing.expectEqual(@as(usize, 0), (try Shell.state(a, &loaded.sources, &loaded.items, refs, &roles, null)).len);
     try testing.expectEqual(@as(usize, 0), (try Shell.read(a, &loaded.sources, &loaded.items, refs, &roles, null)).len);

@@ -11,6 +11,7 @@ const Ast = std.zig.Ast;
 const Circle = @import("Circle.zig");
 const Diagnostic = @import("Diagnostic.zig");
 const Items = @import("Items.zig");
+const Names = @import("Names.zig");
 const References = @import("References.zig");
 const Roles = @import("Roles.zig");
 const Sources = @import("Sources.zig");
@@ -22,6 +23,11 @@ const NodeId = Sources.NodeId;
 /// Primitive types that name no state: a field of these holds a handle or nothing.
 const handles = [_][]const u8{ "void", "anyopaque", "noreturn", "type" };
 
+/// Primitive values, which a generic type may take as an argument without naming a type.
+const values = [_][]const u8{ "true", "false", "null", "undefined" };
+
+const Set = std.AutoHashMapUnmanaged(ItemId, void);
+
 fn roleOf(sources: *const Sources, roles: *const Roles.Roles, file: Sources.FileId) ?Roles.Role {
     return roles.of(sources.files[@backingInt(file)].path);
 }
@@ -31,29 +37,33 @@ fn inScope(sources: *const Sources, scope: ?NodeId, node: NodeId) bool {
     return sources.isWithin(node, within);
 }
 
-/// `shell-state`: a field declared in a shell whose type is a primitive other than a run of bytes,
-/// an enum or union declared in place, or an enum or union declared outside a core. Such a field
-/// is a flag, a counter, a mode or an id the shell remembers, and a later branch on it is a decision.
-pub fn state(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
-    var named: std.AutoHashMapUnmanaged(ItemId, void) = .empty;
+/// What one shell field keeps that a shell may not.
+const Kept = struct { field: ItemId, what: []const u8 };
+
+/// What every production field of every shell keeps: the fields that keep state, and every core
+/// type the shells keep at any depth.
+const Holdings = struct { state: []const Kept, cores: Set };
+
+fn holdings(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles) Allocator.Error!Holdings {
+    var named: Set = .empty;
     for (refs) |reference| try named.put(arena, reference.item, {});
-    var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
+    var walk: Walk = .{ .arena = arena, .sources = sources, .items = items, .roles = roles };
+    var kept: std.ArrayList(Kept) = .empty;
     for (items.list, 0..) |item, index| {
         if (item.kind != .field or item.holds_nothing) continue;
         const parent = item.parent orelse continue;
         if (items.get(parent).kind != .type) continue;
-        if (roleOf(sources, roles, item.file) != .shell or !inScope(sources, scope, item.home)) continue;
-        if (!inProduction(items, &named, parent)) continue;
+        if (roleOf(sources, roles, item.file) != .shell or !inProduction(items, &named, parent)) continue;
         const field: ItemId = @fromBackingInt(@intCast(index));
-        const kept = keptState(sources, items, roles, field) orelse continue;
-        try found.append(arena, try stateDiagnostic(arena, sources, items, field, kept));
+        walk.entered.clearRetainingCapacity();
+        if (try walk.field(field)) |what| try kept.append(arena, .{ .field = field, .what = what });
     }
-    return found.items;
+    return .{ .state = kept.items, .cores = walk.cores };
 }
 
 /// Whether production code can reach the container: the file's own struct, a type production
 /// code names, or a field's own struct type inside one.
-fn inProduction(items: *const Items.Items, named: *const std.AutoHashMapUnmanaged(ItemId, void), container: ItemId) bool {
+fn inProduction(items: *const Items.Items, named: *const Set, container: ItemId) bool {
     var current = container;
     while (true) {
         const item = items.get(current);
@@ -63,31 +73,116 @@ fn inProduction(items: *const Items.Items, named: *const std.AutoHashMapUnmanage
     }
 }
 
-/// What kind of state the field keeps, or null when it holds bytes, or its type is a core's, a
-/// per-client store's, a struct (whose own fields are checked) or a type the lint cannot resolve.
-/// Bytes are text and I/O buffers the shell keeps for drawing and running effects; their length,
-/// like any other count, is state.
-fn keptState(sources: *const Sources, items: *const Items.Items, roles: *const Roles.Roles, field: ItemId) ?[]const u8 {
-    const item = items.get(field);
-    const ast = &sources.files[@backingInt(item.file)].ast;
-    const declared = item.type_expr orelse return null;
-    const node = syntax.elementType(ast, declared);
-    if (holdsBytes(ast, declared)) return null;
-    if (ast.nodeTag(node) == .identifier) {
-        const name = ast.tokenSlice(ast.nodeMainToken(node));
-        if (std.zig.primitives.isPrimitive(name)) {
-            for (handles) |handle| if (std.mem.eql(u8, handle, name)) return null;
-            return name;
-        }
+/// Follows a shell field's type through every struct it holds. A core's or a per-client store's
+/// type keeps what it likes; a shell's own types are checked where they are declared; anything
+/// else is checked field by field. A type outside the loaded sources (std's, for one) is a handle,
+/// but the arguments of a generic type and the target of an alias are checked like a field's type.
+const Walk = struct {
+    arena: Allocator,
+    sources: *const Sources,
+    items: *const Items.Items,
+    roles: *const Roles.Roles,
+    /// The containers entered for the current field, so a type that holds itself ends.
+    entered: Set = .empty,
+    /// Every core type kept at any depth: its fields are closed to shells.
+    cores: Set = .empty,
+
+    /// What the field keeps that a shell may not, or null.
+    fn field(self: *Walk, id: ItemId) Allocator.Error!?[]const u8 {
+        const item = self.items.get(id);
+        return self.typeAt(item.file, item.parent orelse return null, item.type_expr orelse return null);
     }
-    if (syntax.isEnumOrUnion(ast, node)) return "an enum or union declared here";
-    const container_id = Types.fieldType(items, sources, field).container orelse return null;
-    const container = items.get(container_id);
-    if (container.kind != .type or roleOf(sources, roles, container.file) == .core) return null;
-    const container_ast = &sources.files[@backingInt(container.file)].ast;
-    const decl = container_ast.fullVarDecl(container.decl) orelse return null;
-    if (!syntax.isEnumOrUnion(container_ast, decl.ast.init_node.unwrap() orelse return null)) return null;
-    return "an enum or union declared outside a core";
+
+    fn typeAt(self: *Walk, file: Sources.FileId, scope: ItemId, declared: Ast.Node.Index) Allocator.Error!?[]const u8 {
+        const ast = &self.sources.files[@backingInt(file)].ast;
+        if (holdsBytes(ast, declared)) return null;
+        const node = syntax.elementType(ast, declared);
+        switch (ast.nodeTag(node)) {
+            .identifier => {
+                const name = ast.tokenSlice(ast.nodeMainToken(node));
+                if (std.zig.primitives.isPrimitive(name)) {
+                    for (handles ++ values) |handle| if (std.mem.eql(u8, handle, name)) return null;
+                    return name;
+                }
+            },
+            .error_set_decl, .merge_error_sets => return "an error set declared here",
+            .call_one, .call_one_comma, .call, .call_comma => return self.generic(file, scope, node),
+            else => {},
+        }
+        if (syntax.isEnumOrUnion(ast, node)) return "an enum or union declared here";
+        if (self.items.fieldType(file, node)) |own| return self.container(own);
+        const target = Names.resolveToLastAlias(self.items, self.sources, scope, file, node) orelse return null;
+        const item = self.items.get(target);
+        return switch (item.kind) {
+            .alias => self.typeAt(item.file, item.parent orelse return null, item.alias_of orelse return null),
+            .type => self.container(target),
+            else => null,
+        };
+    }
+
+    /// A generic type keeps what its own container keeps and what each type argument keeps; an
+    /// argument of `u8` is a run of bytes.
+    fn generic(self: *Walk, file: Sources.FileId, scope: ItemId, node: Ast.Node.Index) Allocator.Error!?[]const u8 {
+        const ast = &self.sources.files[@backingInt(file)].ast;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = ast.fullCall(&buffer, node) orelse return null;
+        var first: ?[]const u8 = null;
+        if (Types.ofTypeExpr(self.items, self.sources, scope, file, node).container) |own| first = try self.container(own);
+        for (call.ast.params) |argument| {
+            if (ast.nodeTag(argument) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(argument)), "u8")) continue;
+            const kept = try self.typeAt(file, scope, argument);
+            first = first orelse kept;
+        }
+        return first;
+    }
+
+    fn container(self: *Walk, id: ItemId) Allocator.Error!?[]const u8 {
+        if ((try self.entered.getOrPut(self.arena, id)).found_existing) return null;
+        const item = self.items.get(id);
+        const role = roleOf(self.sources, self.roles, item.file);
+        if (role == .shell) return null;
+        if (role == .core) try self.cores.put(self.arena, rootType(self.items, id), {});
+        const inside = try self.fields(id);
+        if (role != null) return null;
+        if (isEnumOrUnionItem(self.sources, self.items, id)) return "an enum or union declared outside a core";
+        const found = inside orelse return null;
+        return try std.fmt.allocPrint(self.arena, "`{s}`, which holds {s}", .{ try Circle.itemName(self.arena, self.items, found.field), found.what });
+    }
+
+    /// Walks every field of the container, so every core type inside is recorded, and returns the
+    /// first that keeps state.
+    fn fields(self: *Walk, id: ItemId) Allocator.Error!?Kept {
+        var first: ?Kept = null;
+        for (self.items.children[@backingInt(id)]) |child| {
+            const item = self.items.get(child);
+            if (item.kind != .field or item.holds_nothing) continue;
+            const what = try self.field(child) orelse continue;
+            first = first orelse .{ .field = child, .what = what };
+        }
+        return first;
+    }
+};
+
+fn isEnumOrUnionItem(sources: *const Sources, items: *const Items.Items, id: ItemId) bool {
+    const item = items.get(id);
+    const ast = &sources.files[@backingInt(item.file)].ast;
+    if (item.unnamed) return syntax.isEnumOrUnion(ast, item.decl);
+    const decl = ast.fullVarDecl(item.decl) orelse return false;
+    return syntax.isEnumOrUnion(ast, decl.ast.init_node.unwrap() orelse return false);
+}
+
+/// `shell-state`: a field declared in a shell that keeps, at any depth, a primitive other than a
+/// run of bytes, or an enum, union or error set, unless a core's or a per-client store's type
+/// holds it. Such a field is a flag, a counter, a mode or an id the shell remembers, and a later
+/// branch on it is a decision.
+pub fn state(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
+    const held = try holdings(arena, sources, items, refs, roles);
+    var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
+    for (held.state) |kept| {
+        if (!inScope(sources, scope, items.get(kept.field).home)) continue;
+        try found.append(arena, try stateDiagnostic(arena, sources, items, kept.field, kept.what));
+    }
+    return found.items;
 }
 
 /// Whether the type is a run of bytes: an array, slice or many-pointer of `u8`, optionally
@@ -127,17 +222,17 @@ fn stateDiagnostic(arena: Allocator, sources: *const Sources, items: *const Item
     };
 }
 
-/// `core-read`: a shell's production code reads or writes a field of a type its core works on in
-/// place. The shell then decides from the core's insides instead of asking the core. Values the
-/// core takes or returns by value, such as Events, Effects, facts and views, are open.
+/// `core-read`: a shell's production code reads or writes a field of a core type that a shell
+/// keeps, at any depth. The shell then decides from the core's insides instead of asking the core.
+/// Values a shell only receives or passes on, such as Events, Effects, facts and views, are open.
 pub fn read(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, roles: *const Roles.Roles, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
-    const worked = try workedOn(arena, sources, items, roles);
+    const kept = (try holdings(arena, sources, items, refs, roles)).cores;
     var by_field: std.AutoArrayHashMapUnmanaged(ItemId, std.ArrayList(u32)) = .empty;
     for (refs, 0..) |reference, index| {
         const item = items.get(reference.item);
         if (item.kind != .field) continue;
         const owner = item.parent orelse continue;
-        if (items.get(owner).kind != .type or !worked.contains(rootType(items, owner))) continue;
+        if (items.get(owner).kind != .type or !kept.contains(rootType(items, owner))) continue;
         if (roleOf(sources, roles, item.file) != .core) continue;
         if (roleOf(sources, roles, reference.file) != .shell) continue;
         if (!inScope(sources, scope, reference.from)) continue;
@@ -157,28 +252,6 @@ fn rootType(items: *const Items.Items, container: ItemId) ItemId {
     var current = container;
     while (items.get(current).unnamed) current = items.get(current).parent.?;
     return current;
-}
-
-/// Every core type that a function in its own core takes by mutable pointer as its first
-/// parameter: the state the core works on in place. A later pointer parameter is an output, such as
-/// the Effects an update fills, and stays a value the shell may read.
-fn workedOn(arena: Allocator, sources: *const Sources, items: *const Items.Items, roles: *const Roles.Roles) Allocator.Error!std.AutoHashMapUnmanaged(ItemId, void) {
-    var worked: std.AutoHashMapUnmanaged(ItemId, void) = .empty;
-    for (items.list) |item| {
-        if (item.kind != .function or roleOf(sources, roles, item.file) != .core) continue;
-        const ast = &sources.files[@backingInt(item.file)].ast;
-        var buffer: [1]Ast.Node.Index = undefined;
-        const proto = ast.fullFnProto(&buffer, syntax.protoNode(ast, item.decl)) orelse continue;
-        const scope = item.parent orelse items.files[@backingInt(item.file)];
-        var params = proto.iterate(ast);
-        const first = params.next() orelse continue;
-        const pointer = ast.fullPtrType(first.type_expr orelse continue) orelse continue;
-        if (pointer.size != .one or pointer.const_token != null) continue;
-        const held = Types.ofTypeExpr(items, sources, scope, item.file, pointer.ast.child_type).container orelse continue;
-        if (items.get(held).kind != .type or roleOf(sources, roles, items.get(held).file) != .core) continue;
-        try worked.put(arena, rootType(items, held), {});
-    }
-    return worked;
 }
 
 fn readDiagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, field: ItemId, uses: []const u32) Allocator.Error!Diagnostic.Diagnostic {

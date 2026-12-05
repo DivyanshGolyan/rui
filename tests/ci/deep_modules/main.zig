@@ -16,7 +16,7 @@ pub const Options = struct {
     root: []const u8 = default_root,
     modules: []const Sources.NamedModule = &.{},
     allow: ?[]const u8 = null,
-    roles: ?[]const u8 = null,
+    roles: []const u8 = Roles.default_path,
     update_allow: ?[]const u8 = null,
     all: bool = false,
     scope: ?[]const u8 = null,
@@ -130,13 +130,11 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
         findNode(&sources, display) orelse return run.fail("no module named {s}", .{display})
     else
         null;
-    const roles: Roles.Roles = if (options.roles) |path|
-        Roles.parse(arena, try arena.dupeSentinel(u8, try run.readText(path), 0)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Duplicate => return run.fail("{s}: a file is named in two of cores, shells and per_client", .{path}),
-        }
-    else
-        .{};
+    const roles = Roles.parse(arena, try arena.dupeSentinel(u8, try run.readText(options.roles), 0)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Duplicate => return run.fail("{s}: a file is named in two of cores, shells and per_client", .{options.roles}),
+        error.Missing => return run.fail("{s}: one of cores, shells and per_client is missing", .{options.roles}),
+    };
     const diagnostics = try Lints.run(arena, &sources, &items, &roles, scope);
 
     if (options.update_allow) |path| {
@@ -246,7 +244,7 @@ test "parseArgs: the defaults and each option" {
             .want = .{ .modules = &.{ .{ .name = "os", .path = "src/os/os.zig" }, .{ .name = "tls_client", .path = "src/tls_client/tls_client.zig" } } },
         },
         .{ .args = &.{ "--update-allow", "a.allow" }, .want = .{ .update_allow = "a.allow" } },
-        .{ .args = &.{ "--roles", "src/logic_tests.zig" }, .want = .{ .roles = "src/logic_tests.zig" } },
+        .{ .args = &.{ "--roles", "other/lists.zig" }, .want = .{ .roles = "other/lists.zig" } },
         .{
             .args = &.{ "--allow", "b.allow", "--update-allow", "a.allow" },
             .want = .{ .allow = "b.allow", .update_allow = "a.allow" },
