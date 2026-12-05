@@ -15,6 +15,7 @@ const GroupedList = @import("GroupedList.zig");
 const Hover = @import("widgets/Hover.zig");
 const host_identity = @import("host_identity.zig");
 const platform = @import("platform.zig");
+const host_facts = @import("host_facts.zig");
 const host_restart = @import("host_restart.zig");
 const host_restart_all = @import("host_restart_all.zig");
 const host_link = @import("host_link.zig");
@@ -105,34 +106,10 @@ pub const Hooks = struct {
     start_host: *const fn (std.process.Init, []const u8) HostLaunch,
 };
 
-pub const HostLaunch = @import("host_launch.zig").Summary;
-
-const HostObservation = union(enum) {
-    unread,
-    ready: struct { facts: view.Host, paused: bool = false },
-    stopped: platform.StoreLease.LastStop,
-    unavailable,
-    incompatible,
-    unreadable,
-
-    fn facts(self: HostObservation) ?view.Host {
-        return switch (self) {
-            .ready => |ready| ready.facts,
-            else => null,
-        };
-    }
-
-    fn restartSeen(self: HostObservation) host_restart.Seen {
-        return switch (self) {
-            .unread, .ready => .up,
-            .stopped => |stop| .{ .stopped = stop },
-            .unavailable, .incompatible, .unreadable => .held,
-        };
-    }
-};
+pub const HostLaunch = host_facts.Launch;
 
 pub const HostRead = struct {
-    observation: HostObservation = .unavailable,
+    observation: host_facts.Observation = .unavailable,
     memory: ?view.Memory = null,
     connections: ?AppSettings.ConnectionsSnapshot = null,
 };
@@ -301,13 +278,9 @@ const Job = union(enum) {
     move: MoveRequest,
     restart,
 
-    const Quiescence = enum { cancel_read, settle_effect };
-
-    fn quiescence(self: Job) Quiescence {
-        return switch (self) {
-            .host, .dial, .list, .archived, .lines, .models => .cancel_read,
-            .start_host, .stop, .archive, .pin, .defaults, .move, .restart => .settle_effect,
-        };
+    /// A later Host read folds into the queued one; one host_link asked for keeps its ticket.
+    pub fn coalesce(queued: *Job, later: Job) void {
+        if (later.host) |ticket| queued.host = ticket;
     }
 
     fn deinit(self: Job, gpa: std.mem.Allocator) void {
@@ -342,7 +315,21 @@ const Answer = union(enum) {
     }
 };
 
-const max_jobs = 10 + view.max_requests;
+const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests, .{
+    .host = .{ .class = .read, .coalesces = true },
+    .start_host = .{ .class = .mutation },
+    .dial = .{ .class = .read },
+    .list = .{ .class = .read },
+    .archived = .{ .class = .read },
+    .lines = .{ .class = .read },
+    .stop = .{ .class = .mutation, .urgent = true },
+    .archive = .{ .class = .mutation },
+    .pin = .{ .class = .mutation },
+    .models = .{ .class = .read },
+    .defaults = .{ .class = .mutation, .saves = true },
+    .move = .{ .class = .mutation, .saves = true },
+    .restart = .{ .class = .mutation, .saves = true },
+});
 
 const background_wait_ms = 200;
 
@@ -358,7 +345,8 @@ signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
-defaults_save: AppSettings.SaveState = .idle,
+/// Whether the last defaults save wrote them; null before the first one finishes.
+defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
 restart_shown: AppSettings.RestartView = .idle,
 restart_words: protocol.Bounded(64) = .{},
@@ -390,9 +378,8 @@ upgrade_job: UpgradeJob = .{},
 release_watch: ReleaseWatch = .{},
 host_process: ?struct { started_at: u64, pid: i32 } = null,
 memory_override: ?view.Memory,
-host_observation: HostObservation = .unread,
+host: host_facts.HostFacts = .{},
 connections_seen: ?AppSettings.ConnectionsSnapshot = null,
-host_launch: ?HostLaunch = null,
 /// The live line host_link holds, and the ticket of the dial that opened it.
 line: ?line_client.Line = null,
 line_ticket: ?host_link.Ticket = null,
@@ -404,8 +391,7 @@ upgrade_guidance: bool = false,
 relaunch_line: [upgrade_status.max_line_bytes]u8 = undefined,
 relaunch_line_len: usize = 0,
 title: session_chrome.Title = .{},
-jobs: [max_jobs]Job = undefined,
-job_count: usize = 0,
+commands: Commands = .{},
 job: Job = .list,
 answer: Answer = .none,
 traversal: protocol_reply.SessionTraversal = .init(null),
@@ -587,7 +573,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             const revision = self.state.presentation_revision;
             const host_state = self.hostState();
-            const host_launch = self.host_launch;
+            const host_launch = self.host.launch;
             if (self.root.session != null) {
                 if (self.state.upgrading()) try self.appUpgrade(ctx) else {
                     _ = try service(self);
@@ -621,7 +607,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 ctx.redraw = true;
             }
             try self.root.tickHiddenSettings(ctx);
-            if (self.state.presentation_revision != revision or self.hostState() != host_state or !std.meta.eql(self.host_launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
+            if (self.state.presentation_revision != revision or self.hostState() != host_state or !std.meta.eql(self.host.launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.summary.counts.needs_you)) |text| try ctx.setTitle(text);
         },
@@ -1452,7 +1438,7 @@ fn closeMainPresentation(raw: *anyopaque) void {
 
 fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.sign_in.task.thread != null) return;
-    if (!view.admitsDefaultsEdit(&self.state) or self.defaults_save == .pending) return error.DefaultsUnavailable;
+    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending) return error.DefaultsUnavailable;
     var intent = self.options.selectors;
     intent.store = self.options.store;
     try self.sign_in.open(intent, self.options.store);
@@ -1493,10 +1479,16 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
 }
 
 pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
-    if (!view.admitsDefaultsEdit(&self.state) or self.defaults_save == .pending or self.job_count == max_jobs) return error.DefaultsUnavailable;
+    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending or self.commands.full()) return error.DefaultsUnavailable;
     const owned = try DefaultsEdit.init(self.init.gpa, edit);
     self.queue(.{ .defaults = owned });
-    self.defaults_save = .pending;
+}
+
+/// Pending while a save is queued or running; otherwise how the last one went.
+fn defaultsSave(self: *const Self) AppSettings.SaveState {
+    if (self.commands.holds(.defaults) or (self.worker.thread != null and self.job == .defaults)) return .pending;
+    const written = self.defaults_written orelse return .idle;
+    return if (written) .saved else .failed;
 }
 
 pub fn startUpgrade(self: *Self) !void {
@@ -1527,7 +1519,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).saveDefaults(edit);
         }
         fn saveState(raw: *anyopaque) AppSettings.SaveState {
-            return owner(raw).defaults_save;
+            return owner(raw).defaultsSave();
         }
         fn upgrade(raw: *anyopaque) !void {
             return owner(raw).startUpgrade();
@@ -1558,14 +1550,14 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn moveConnection(raw: *anyopaque, name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.job_count == max_jobs) return;
+            if (overview.state.left or overview.commands.full()) return;
             if (overview.last_move) |last| if (last.what == .moving) return;
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
             overview.last_move = .{ .name = name, .what = .moving };
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.job_count == max_jobs or overview.restart_shown == .running) return;
+            if (overview.state.left or overview.commands.full() or overview.restart_shown == .running) return;
             overview.queue(.restart);
             overview.restart_shown = .running;
         }
@@ -1594,7 +1586,7 @@ fn destroy(self: *Self) void {
     if (self.relaunch_build) |build| self.init.gpa.free(build);
     if (self.upgrade_report) |*report| report.deinit();
     self.job.deinit(self.init.gpa);
-    for (self.jobs[0..self.job_count]) |job| job.deinit(self.init.gpa);
+    for (self.commands.queued()) |job| job.deinit(self.init.gpa);
     self.closeLine();
     if (self.scratch) |file| file.close(self.init.io);
     self.state.deinit();
@@ -1616,7 +1608,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
     const effects = try view.step(&self.state, value);
     if (held_host and !self.state.holdsHost()) {
-        self.host_observation = .unavailable;
+        self.host.apply(.released);
         self.queueHost(null);
     }
     return self.runEffects(effects);
@@ -1671,36 +1663,21 @@ fn sendStatuses(self: *Self) void {
     }
 }
 
-fn take(self: *Self, index: usize) Job {
-    const job = self.jobs[index];
-    std.mem.copyForwards(Job, self.jobs[index .. self.job_count - 1], self.jobs[index + 1 .. self.job_count]);
-    self.job_count -= 1;
-    return job;
-}
-
+/// Callers that a person drives check `commands.full()` first; the rest stay far below capacity.
 fn queue(self: *Self, job: Job) void {
-    std.debug.assert(self.job_count < max_jobs);
-    self.jobs[self.job_count] = job;
-    self.job_count += 1;
+    self.commands.add(job) catch unreachable;
 }
 
 fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
-    const queued = self.jobs[0..self.job_count];
-    const at: ?usize = switch (jobs) {
-        .all => if (queued.len == 0) null else 0,
-        .lent => for (queued, 0..) |job, index| {
-            if (job == .stop) break index;
-        } else if (queued.len == 0) null else 0,
-    };
     const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
-    const refresh = self.state.modelRefreshOpportunity(now, at != null or self.worker.thread != null);
+    const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
     if (self.worker.thread != null) return;
-    const next: Job = if (at) |index| self.take(index) else if (refresh) |value| .{ .models = .{ .refresh = value } } else return;
+    const next: Job = self.commands.next(jobs == .lent) orelse if (refresh) |value| .{ .models = .{ .refresh = value } } else return;
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
         if (next != .start_host) return err;
-        self.host_launch = .{ .failed = .{ .kind = .worker, .err = err } };
+        self.host.apply(.{ .worker_failed = err });
     };
 }
 
@@ -1778,11 +1755,9 @@ fn flushSaves(self: *Self) !void {
     var origin: client.FailureOrigin = .local;
     const requests: client.ReadContext = .{ .io = self.init.io, .origin = &origin };
     var failure: ?anyerror = null;
-    while (for (self.jobs[0..self.job_count], 0..) |job, index| {
-        if (job == .defaults or job == .move or job == .restart) break index;
-    } else null) |index| {
+    while (self.commands.nextSave()) |save| {
         self.job.deinit(self.init.gpa);
-        self.job = self.take(index);
+        self.job = save;
         _ = self.deliver(self.runJob(requests)) catch |err| {
             if (failure == null) failure = err;
         };
@@ -1804,15 +1779,11 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     switch (self.job) {
         .start_host => {
             outcome catch |err| {
-                self.host_launch = .{ .failed = .{ .kind = .worker, .err = err } };
+                self.host.apply(.{ .worker_failed = err });
                 return null;
             };
-            const launch = answer.start_host.launch;
             const next = try self.takeHostRead(answer.start_host.read, null);
-            self.host_launch = switch (launch) {
-                .ready => null,
-                .failed => if (self.host_observation == .ready) null else launch,
-            };
+            self.host.apply(.{ .launched = answer.start_host.launch });
             return next;
         },
         .host => |ticket| return self.takeHostRead(answer.host, ticket),
@@ -1913,12 +1884,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
             const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            if (outcome) |_| {
-                self.defaults_save = .saved;
-            } else |err| {
-                self.defaults_save = .failed;
-                if (self.state.left) return err;
-            }
+            self.defaults_written = if (outcome) |_| true else |_| false;
+            outcome catch |err| if (self.state.left) return err;
         },
     }
     return null;
@@ -2001,9 +1968,9 @@ fn service(raw: *anyopaque) !bool {
 fn quiesceUpgrade(self: *Self) !bool {
     if (self.worker.thread == null) try self.dispatch(.all);
     if (self.worker.thread != null) {
-        switch (self.job.quiescence()) {
-            .cancel_read => self.worker.cancel(),
-            .settle_effect => {},
+        switch (Commands.rule(self.job).class) {
+            .read => self.worker.cancel(),
+            .mutation => {},
         }
         if (self.worker.completed()) {
             if (try self.complete()) |next| switch (next) {
@@ -2013,7 +1980,7 @@ fn quiesceUpgrade(self: *Self) !bool {
             };
         }
     }
-    return self.worker.thread == null and self.job_count == 0;
+    return self.worker.thread == null and self.commands.empty();
 }
 
 fn memoryValue(raw: *anyopaque) ?view.Memory {
@@ -2104,9 +2071,8 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !
 /// Applies a Host read. Only a read host_link asked for (`asked`) answers it, so a read already
 /// under way when host_link asked cannot answer for a Host that changed since.
 fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
-    self.host_observation = read.observation;
+    self.host.apply(.{ .read = read.observation });
     self.connections_seen = read.connections;
-    if (read.observation == .ready) self.host_launch = null;
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
     // host_link decides whether to start the Host, from what this read says.
@@ -2115,7 +2081,7 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
         .ticket = ticket,
         .seen = read.observation.restartSeen(),
         .instance = if (read.observation.facts()) |host| host.instance else null,
-        .start_available = !self.hostStarting() and self.launchNext() != null,
+        .start_available = !self.hostStarting() and self.host.launchNext() != null,
     } });
 }
 
@@ -2187,8 +2153,7 @@ fn refuseLine(_: *Self, _: client.Requests, _: ?*const [16]u8) !Dialed {
 
 fn hostStarting(self: *const Self) bool {
     if (self.worker.thread != null and self.job == .start_host) return true;
-    for (self.jobs[0..self.job_count]) |job| if (job == .start_host) return true;
-    return false;
+    return self.commands.holds(.start_host);
 }
 
 const HostState = enum {
@@ -2214,7 +2179,7 @@ const HostState = enum {
 fn hostState(self: *const Self) HostState {
     if (self.state.upgrading()) return .paused;
     if (self.hostStarting()) return .starting;
-    return switch (self.host_observation) {
+    return switch (self.host.observation) {
         .unread => .ready,
         .ready => |ready| if (ready.paused) .paused else .ready,
         .unavailable => .paused,
@@ -2226,43 +2191,28 @@ fn hostState(self: *const Self) HostState {
 
 fn hostHeld(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return switch (self.host_observation) {
-        .unread, .ready => false,
-        .stopped, .unavailable, .incompatible, .unreadable => true,
-    };
+    return self.host.observation.held();
 }
 
 fn hostLost(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (!hostHeld(self)) self.host_observation = .unavailable;
+    self.host.apply(.lost);
     if (self.state.upgrading()) return;
     if (self.worker.thread != null and self.job == .host) return;
     self.queueHost(null);
 }
 
-/// Queues a Host read, or lets one already queued (not yet started) carry host_link's ticket.
+/// Queues a Host read; one already queued (not yet started) folds this in and carries host_link's ticket.
 fn queueHost(self: *Self, asked: ?host_link.Ticket) void {
-    for (self.jobs[0..self.job_count]) |*job| if (job.* == .host) {
-        if (asked) |ticket| job.host = ticket;
-        return;
-    };
     self.queue(.{ .host = asked });
 }
 
 fn hostNext(self: *const Self) ?HostLaunch.Next {
-    if (self.state.holdsHost() or self.hostStarting() or self.host_observation != .stopped) return null;
-    return self.launchNext();
-}
-
-fn launchNext(self: *const Self) ?HostLaunch.Next {
-    return if (self.host_launch) |launch| switch (launch) {
-        .failed => |cause| cause.next(),
-        .ready => .start,
-    } else .start;
+    return self.host.startable(self.state.holdsHost(), self.hostStarting());
 }
 
 fn queueHostStart(self: *Self) void {
-    self.host_launch = null;
+    self.host.apply(.start_asked);
     self.queue(.start_host);
 }
 
@@ -2286,7 +2236,7 @@ fn requestedHostStart(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn hostNotice(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.hostState() == .ready and self.host_launch == null) {
+    if (self.hostState() == .ready and self.host.launch == null) {
         self.app_host_hover.targets = &.{};
         return null;
     }
@@ -2309,7 +2259,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const self: *Self = @ptrCast(@alignCast(raw));
     const state = self.hostState();
     const line = state.line();
-    const detail = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host_launch;
+    const detail = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.launch;
     const mark = marks.marks.get(if (detail != null and detail.? == .failed) .failed else line.mark);
     const notice = if (detail) |value| value.words() else "";
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
@@ -2351,7 +2301,7 @@ fn startHost(self: *Self) HostLaunch {
 fn hostFacts(self: *Self) HostRead {
     const status = client.hostStatus(self.init.io, self.options.store);
     const seen: ?@TypeOf(status.ready) = if (status == .ready) status.ready else null;
-    const observation: HostObservation = switch (status) {
+    const observation: host_facts.Observation = switch (status) {
         .ready => |host| .{ .ready = .{
             .facts = .{ .instance = host.instance, .started_at = host.started_at, .slots = host.active_capacity, .slots_in_use = host.custody_occupied, .served = servedNames(host.capabilities.connections), .limited = @import("connection_limits.zig").limitedNames(host.capabilities.connections.slice(), @intCast(@max(std.Io.Clock.real.now(self.init.io).toSeconds(), 0))) },
             .paused = host.paused,
@@ -2798,7 +2748,7 @@ const Rig = struct {
     fn untilListQueued(rig: *Rig) !void {
         const overview = rig.overview;
         for (0..8) |_| {
-            if (overview.job_count != 0 and overview.jobs[0] == .list) return;
+            if (overview.commands.queued().len != 0 and overview.commands.queued()[0] == .list) return;
             try overview.dispatch(.all);
             if (overview.worker.thread == null) return error.TestUnexpectedResult;
             try rig.answered();
@@ -2820,7 +2770,7 @@ const Rig = struct {
         const overview = rig.overview;
         for (0..100) |_| {
             _ = try service(overview);
-            const queued = overview.job_count != 0;
+            const queued = overview.commands.queued().len != 0;
             if (overview.worker.thread == null and !queued) return;
             if (overview.worker.thread != null) try rig.answered();
         }
@@ -2866,9 +2816,9 @@ test "the first tick dials the live line, and without one the roster is read onc
     defer rig.close();
     _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
     // The dial goes first; the Host facts read follows and also answers host_link once the line is refused.
-    try std.testing.expectEqual(Job.dial, std.meta.activeTag(rig.overview.jobs[0]));
-    try std.testing.expectEqual(Job.host, std.meta.activeTag(rig.overview.jobs[1]));
-    try std.testing.expectEqual(@as(usize, 2), rig.overview.job_count);
+    try std.testing.expectEqual(Job.dial, std.meta.activeTag(rig.overview.commands.queued()[0]));
+    try std.testing.expectEqual(Job.host, std.meta.activeTag(rig.overview.commands.queued()[1]));
+    try std.testing.expectEqual(@as(usize, 2), rig.overview.commands.queued().len);
     try rig.untilListQueued();
     try std.testing.expectEqual(@as(usize, 1), Seen.now.hosts);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.lists);
@@ -3200,7 +3150,7 @@ test "idle overview polls real Host reads without requesting unchanged frames" {
                 var minute = try rig.shown(80, 24);
                 minute.deinit();
             }
-            if (overview.worker.thread == null and overview.job_count == 0) break;
+            if (overview.worker.thread == null and overview.commands.queued().len == 0) break;
         }
     }
     try std.testing.expectEqual(lists + 3, Seen.now.lists);
@@ -3216,7 +3166,7 @@ test "idle overview polls real Host reads without requesting unchanged frames" {
         ctx.redraw = false;
         try overview.root.widget().handleEvent(&ctx, .tick);
         changed = changed or ctx.redraw;
-        if (overview.worker.thread == null and overview.job_count == 0) break;
+        if (overview.worker.thread == null and overview.commands.queued().len == 0) break;
     }
     try std.testing.expect(changed);
     try std.testing.expect(overview.state.presentation_revision != memory_revision);
@@ -3471,7 +3421,7 @@ test "while a conversation holds the terminal its stop goes first, the listing g
     try std.testing.expect(overview.job != .stop);
     try rig.lend();
     try std.testing.expect(Seen.now.hosts >= 1 and Seen.now.lists >= 1);
-    try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+    try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
 
     var ops = fake_operations;
     ops.list = struct {
@@ -3955,7 +3905,7 @@ test "Host line and Settings tail show together without overlap at wide and narr
         }
     };
     HostRecovery.availability = .ready;
-    overview.host_observation = .unread;
+    overview.host.observation = .unread;
     var shown = try rig.shown(46, 12);
     defer shown.deinit();
     const at = view.layout(&overview.state);
@@ -4166,7 +4116,7 @@ test "Host recovery paused shutting down and upgrading offer no start gesture" {
         overview.queue(.{ .host = null });
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expect(hostNotice(overview) == null);
-        overview.host_observation = .{ .stopped = .asked };
+        overview.host.observation = .{ .stopped = .asked };
         overview.state.upgrade.after = .blocked;
         try std.testing.expectEqual(HostState.stopped, overview.hostState());
         try std.testing.expect(!try requestHostStart(overview, &ctx));
@@ -4282,7 +4232,7 @@ test "Host recovery waits across upgrade swap and reobservation before offering 
     HostRecovery.availability = .stopping;
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expect(hostHeld(overview));
-    try std.testing.expectEqual(std.meta.Tag(HostObservation).unavailable, std.meta.activeTag(overview.host_observation));
+    try std.testing.expectEqual(std.meta.Tag(host_facts.Observation).unavailable, std.meta.activeTag(overview.host.observation));
     try std.testing.expectEqual(HostState.paused, overview.hostState());
     try std.testing.expect(!try requestHostStart(overview, &ctx));
     HostRecovery.availability = .ready;
@@ -4442,15 +4392,15 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
 /// queued but not run.
 fn readHostOnce(rig: *Rig) !void {
     const overview = rig.overview;
-    std.debug.assert(overview.job_count == 0 and overview.worker.thread == null);
+    std.debug.assert(overview.commands.queued().len == 0 and overview.worker.thread == null);
     overview.queue(.{ .host = null });
     try overview.dispatch(.all);
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
-    if (overview.host_observation == .ready) return;
+    if (overview.host.observation == .ready) return;
     try walkSoon(overview);
     for (0..6) |_| {
-        if (overview.job_count == 0 or overview.jobs[0] == .start_host) return;
+        if (overview.commands.queued().len == 0 or overview.commands.queued()[0] == .start_host) return;
         try overview.dispatch(.all);
         try rig.answered();
         try std.testing.expect(try rig.next(try overview.complete()) == null);
@@ -4473,19 +4423,19 @@ test "only the Host read host_link asked for answers it; a facts read that says 
     try std.testing.expect(overview.job == .list);
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expect(overview.jobs[0].host != null);
+    try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
+    try std.testing.expect(overview.commands.queued()[0].host != null);
     // A read taken before host_link asked (here, while the Host was up) shows its facts and answers nothing.
     HostRecovery.availability = .ready;
     try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview), null) == null);
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expect(overview.jobs[0] == .host);
+    try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
+    try std.testing.expect(overview.commands.queued()[0] == .host);
     // The asked read sees the Host stopped unasked, and host_link starts it.
     HostRecovery.availability = .stopped;
     try overview.dispatch(.all);
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
-    try std.testing.expect(overview.job_count == 1 and overview.jobs[0] == .start_host);
+    try std.testing.expect(overview.commands.queued().len == 1 and overview.commands.queued()[0] == .start_host);
 }
 
 test "a Host that stopped unasked starts again once by itself; any other stop waits for a click" {
@@ -4596,7 +4546,7 @@ test "the automatic start is spent once per run: a second crash and a failed sta
         var shown = try rig.shown(46, 26);
         defer shown.deinit();
         const text = try shown.text();
-        try std.testing.expectEqual(HostLaunch.Failure.Kind.child_refused, overview.host_launch.?.failed.kind);
+        try std.testing.expectEqual(HostLaunch.Failure.Kind.child_refused, overview.host.launch.?.failed.kind);
         try std.testing.expect(std.mem.indexOf(u8, text, "× Host stopped · ") != null and std.mem.indexOf(u8, text, " · retry") != null);
     }
 }
@@ -4606,11 +4556,11 @@ test "Host recovery retains a worker failure in the same typed launch result" {
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, HostRecovery.operations(), &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    overview.host_observation = .{ .stopped = .asked };
+    overview.host.observation = .{ .stopped = .asked };
     overview.job = .start_host;
     try std.testing.expect(try overview.deliver(error.SystemResources) == null);
-    try std.testing.expectEqual(HostLaunch.Failure.Kind.worker, overview.host_launch.?.failed.kind);
-    try std.testing.expectEqual(error.SystemResources, overview.host_launch.?.failed.err);
+    try std.testing.expectEqual(HostLaunch.Failure.Kind.worker, overview.host.launch.?.failed.kind);
+    try std.testing.expectEqual(error.SystemResources, overview.host.launch.?.failed.err);
     var shown = try rig.shown(46, 26);
     defer shown.deinit();
     try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Host stopped · could not start · retry") != null);
@@ -4621,7 +4571,7 @@ test "before the first Host read the screen says nothing about the Host and hold
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, HostRecovery.operations(), &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    overview.host_observation = .unread;
+    overview.host.observation = .unread;
     try std.testing.expectEqual(HostState.ready, overview.hostState());
     try std.testing.expect(hostNotice(overview) == null);
     try std.testing.expect(!hostHeld(overview));
@@ -5151,7 +5101,7 @@ test "upgrade quiescence settles accepted queued and running archive mutations b
         defer Gate.release.store(true, .release);
         const overview = rig.overview;
         _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = if (archived) .{ .archive = .active } else .unarchive } });
-        try std.testing.expectEqual(@as(usize, 1), overview.job_count);
+        try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
         if (running) try overview.dispatch(.all);
         try overview.startUpgrade();
         try std.testing.expect(overview.state.upgrading());
@@ -5162,7 +5112,7 @@ test "upgrade quiescence settles accepted queued and running archive mutations b
         try std.testing.expectEqual(@as(@FieldType(view.Request, "status"), .pending), overview.state.requests[0].status);
         _ = try overview.event(.{ .conversed = .{ .reference = "b4n8wd".*, .work = .idle, .input = if (archived) .unarchive else .{ .archive = .active } } });
         try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
-        try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+        try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
         Gate.release.store(true, .release);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Gate.completed);
         try std.testing.expect(try overview.quiesceUpgrade());
@@ -5503,7 +5453,7 @@ test "upgrade quiescence cancels read jobs rather than granting them mutation cu
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), rig.overview, Read.settled);
     try std.testing.expect(Read.cancelled);
     try std.testing.expect(rig.overview.worker.thread == null);
-    try std.testing.expectEqual(@as(usize, 0), rig.overview.job_count);
+    try std.testing.expectEqual(@as(usize, 0), rig.overview.commands.queued().len);
 }
 
 test "SUI-29 overview top space and drawn controls accept clicks" {
@@ -6618,7 +6568,7 @@ test "startup model survives unrelated Settings saves before and after choice" {
         for (unrelated) |edit| {
             try overview.saveDefaults(edit);
             try overview.flushSaves();
-            try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaults_save);
+            try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaultsSave());
             try std.testing.expect(pending.eql(&overview.state.nextStart().?));
             if (chosen) {
                 const draft = overview.app_session.?.frontend.?.draftCreation().?;
@@ -6650,7 +6600,7 @@ test "App settings typed worker failure reaches its row and a later save recover
     obstruction.close(std.testing.io);
     try std.testing.expect(try rig.settle() == null);
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(overview.defaults_save == .failed);
+    try std.testing.expect(overview.defaultsSave() == .failed);
     try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(.notifications).?);
     try std.testing.expect(!overview.state.left);
     try tmp.dir.deleteFile(std.testing.io, ".config");
@@ -6660,7 +6610,7 @@ test "App settings typed worker failure reaches its row and a later save recover
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(!page.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
-    try std.testing.expect(overview.defaults_save == .saved);
+    try std.testing.expect(overview.defaultsSave() == .saved);
 }
 
 test "App settings typed admission and Upgrade stay within the Overview owner" {
@@ -6674,16 +6624,15 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     const refused = overview.saveDefaults(.{ .model = .{ .set = "example-chat" } });
     overview.init.gpa = gpa;
     try std.testing.expectError(error.OutOfMemory, refused);
-    try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+    try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     try std.testing.expectEqual(AppSettings.SaveState.idle, backend.save_state(backend.context));
-    @memset(&overview.jobs, .{ .host = null });
-    overview.job_count = overview.jobs.len;
+    while (!overview.commands.full()) try overview.commands.add(.list);
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
-    overview.job_count = 0;
+    overview.commands = .{};
     try overview.startUpgrade();
     try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
     try std.testing.expect(!overview.upgrade_job.started);
-    try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+    try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
     try overview.startUpgrade();
     try std.testing.expectEqual(@as(?upgrade_status.Run, .checking), backend.run(backend.context));
@@ -6728,9 +6677,9 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, moved));
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, other));
     // A second ask while the first is being written is not queued: a retry of a non-idempotent move would move twice.
-    const queued = overview.job_count;
+    const queued = overview.commands.queued().len;
     backend.move_connection.?(backend.context, other, .up);
-    try std.testing.expectEqual(queued, overview.job_count);
+    try std.testing.expectEqual(queued, overview.commands.queued().len);
     try std.testing.expect(try rig.settle() == null);
     // The store has no settings document, so there is nothing to move.
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .absent), backend.moved_of.?(backend.context, moved));
@@ -6758,9 +6707,9 @@ test "Settings' restart of the Host runs off the event loop, shows running until
     backend.restart_host.?(backend.context);
     try std.testing.expect(backend.restart_of.?(backend.context).view == .running);
     // A second ask while the first runs is not queued.
-    const queued = overview.job_count;
+    const queued = overview.commands.queued().len;
     backend.restart_host.?(backend.context);
-    try std.testing.expectEqual(queued, overview.job_count);
+    try std.testing.expectEqual(queued, overview.commands.queued().len);
     try std.testing.expect(try rig.settle() == null);
     const shown = backend.restart_of.?(backend.context);
     try std.testing.expect(shown.view == .done);
@@ -6862,13 +6811,13 @@ test "App settings typed queued saves settle on departure and retain failures" {
         _ = try overview.event(.leave);
         if (fail) {
             try std.testing.expectError(error.UnsupportedPreferenceProvider, overview.flushSaves());
-            try std.testing.expect(overview.defaults_save == .failed);
+            try std.testing.expect(overview.defaultsSave() == .failed);
         } else {
             try overview.flushSaves();
             try std.testing.expect(!(try preferences.load(home)).notifications);
-            try std.testing.expect(overview.defaults_save == .saved);
+            try std.testing.expect(overview.defaultsSave() == .saved);
         }
-        try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+        try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     }
 }
 
@@ -7315,7 +7264,7 @@ test "App settings Model borrow rebinds on every Overview menu replacement and e
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(!page.hasChoice());
         // Released: no row is chosen, so nothing saves. Replaced: the retained focused row (gpt-5.5) is chosen and saves.
-        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaults_save);
+        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaultsSave());
         try std.testing.expect(overview.root.input.layer.settingsOpen());
     }
 }
@@ -7376,7 +7325,7 @@ fn sui4ModelFilter() !void {
         try std.testing.expect(initial.menu == null);
         _ = modelsSnapshot(overview);
         try std.testing.expect((try overview.event(.{ .clicked = .{ .target = .settings } })).? == .open_settings);
-        try std.testing.expectEqual(@as(usize, 1), overview.job_count);
+        try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.model_lists);
         _ = try overview.event(.{ .input = .{ .key = .{ .action = .first } } });
@@ -7398,7 +7347,7 @@ fn sui4ModelFilter() !void {
         try std.testing.expect(std.mem.indexOf(u8, try filtered.text(), id) != null);
         try app_events.send(&ctx, "\r", overview.root.widget(), page.widget());
         try std.testing.expect(!page.hasChoice());
-        try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaults_save);
+        try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaultsSave());
         try std.testing.expect(try rig.settle() == null);
         try page.widget().handleEvent(&ctx, .tick);
         const saved = try preferences.load(home);
@@ -7549,7 +7498,7 @@ test "chat info Archive backend forwards exact core ledger admission through the
             try std.testing.expectEqual(before, overview.state.request_count);
             try std.testing.expectEqualDeep(retained[0..before], overview.state.requests[0..before]);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
-            try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+            try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
         } else {
             try std.testing.expectEqual(view.IntentAdmission.admitted, try backend.archive(backend.context));
             try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, backend.state(backend.context));
@@ -7700,8 +7649,8 @@ test "Overview mouse Host line without a start or retry has no hover or click ac
         switch (case) {
             .upgrading => overview.state.upgrade.after = .blocked,
             .starting => overview.queue(.start_host),
-            .incompatible => overview.host_launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } },
-            .store_identity => overview.host_launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } },
+            .incompatible => overview.host.launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } },
+            .store_identity => overview.host.launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } },
             else => {},
         }
         try std.testing.expectEqual(null, overview.hostNext());
@@ -7779,7 +7728,7 @@ test "App settings Sign-in Enter and click use the Overview owner and return to 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         _ = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
-        if (busy) overview.defaults_save = .pending;
+        if (busy) try overview.saveDefaults(.{ .notifications = true });
         ctx.cmds.clearRetainingCapacity();
         if (click) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 3, .row = @intCast(page.panel.body.top + @as(u16, @backingInt(AppSettings.Row.sign_in))), .button = .left, .type = .press, .mods = .{} } });
@@ -7861,7 +7810,7 @@ test "Sign-in admission waits for every pending default writer and Host upgrade"
     const Busy = enum { defaults_pending, departed, upgrade_checking, upgrade_reobserving, upgrade_blocked };
     for (std.enums.values(Busy)) |busy| {
         switch (busy) {
-            .defaults_pending => overview.defaults_save = .pending,
+            .defaults_pending => try overview.saveDefaults(.{ .notifications = true }),
             .departed => overview.state.left = true,
             .upgrade_checking => overview.state.upgrade = .{ .run = .checking },
             .upgrade_reobserving => overview.state.upgrade = .{ .after = .reobserving },
@@ -7870,7 +7819,7 @@ test "Sign-in admission waits for every pending default writer and Host upgrade"
         try std.testing.expectError(error.DefaultsUnavailable, overview.openSignIn(&ctx));
         try std.testing.expect(!overview.root.input.layer.signInOpen());
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
-        overview.defaults_save = .idle;
+        if (overview.commands.nextSave()) |held| held.deinit(std.testing.allocator);
         overview.state.left = false;
         overview.state.upgrade = .{};
     }
@@ -7996,7 +7945,7 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
         defer before.deinit();
         const selected = rig.overview.state.cursor.selected;
         const count = rig.overview.state.order.items.len;
-        const jobs = rig.overview.job_count;
+        const jobs = rig.overview.commands.queued().len;
         for ([_][]const u8{
             " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
             "α你好🙂",
@@ -8009,7 +7958,7 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
             try std.testing.expect(try rig.press(bytes) == null);
             try std.testing.expectEqualDeep(selected, rig.overview.state.cursor.selected);
             try std.testing.expectEqual(count, rig.overview.state.order.items.len);
-            try std.testing.expectEqual(jobs, rig.overview.job_count);
+            try std.testing.expectEqual(jobs, rig.overview.commands.queued().len);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
@@ -8348,9 +8297,9 @@ const EmptySessionOwner = struct {
     fn joinRead(self: *EmptySessionOwner) !void {
         try wait(&self.frontend().reader);
         const overview = self.rig.overview;
-        const observation = overview.host_observation;
-        overview.host_observation = .unavailable;
-        defer overview.host_observation = observation;
+        const observation = overview.host.observation;
+        overview.host.observation = .unavailable;
+        defer overview.host.observation = observation;
         try self.tick();
         try std.testing.expect(self.frontend().reader.thread == null);
         self.frontend().poll_at = std.math.maxInt(i96);
@@ -8811,10 +8760,10 @@ test "historical empty Session promotes the same row only after a canonical firs
     };
     try chat.submission.task.start(std.testing.io, &chat.submission, EmptySessionOwner.answer);
     try EmptySessionOwner.wait(&chat.submission.task);
-    const observation = fixture.rig.overview.host_observation;
-    fixture.rig.overview.host_observation = .unavailable;
+    const observation = fixture.rig.overview.host.observation;
+    fixture.rig.overview.host.observation = .unavailable;
     try fixture.tick();
-    fixture.rig.overview.host_observation = observation;
+    fixture.rig.overview.host.observation = observation;
     chat.poll_at = std.math.maxInt(i96);
     try std.testing.expect(chat.submission.intent == null);
     try fixture.refresh();
@@ -8993,7 +8942,7 @@ fn sui4CapturedPaste() !void {
 
     overview.root.input.layer = .main;
     try appKey(overview, &ctx, enter, .{ .under = .settings, .pasted = false });
-    try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+    try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
     try std.testing.expectEqualStrings(text, overview.state.notice.?.bytes[0..overview.state.notice.?.len]);
 
@@ -9001,7 +8950,7 @@ fn sui4CapturedPaste() !void {
     for ([_]vxfw.Event{ enter, exit }) |input| {
         try appKey(overview, &ctx, input, .{ .under = .main, .pasted = true });
         try std.testing.expect(!ctx.quit);
-        try std.testing.expectEqual(@as(usize, 0), overview.job_count);
+        try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
         try std.testing.expectEqualStrings(text, overview.state.notice.?.bytes[0..overview.state.notice.?.len]);
     }
 
@@ -9009,13 +8958,13 @@ fn sui4CapturedPaste() !void {
     overview.root.input.pasting = true;
     try appKey(overview, &ctx, enter, .{ .under = .main, .pasted = false });
     try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
+    try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
     try std.testing.expect(!overview.root.input.layer.settingsOpen());
 
     try appKey(overview, &ctx, exit, .{ .under = .settings, .pasted = false });
     try std.testing.expect(ctx.quit);
     try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
+    try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
 }
 
 test "typed model and footer picker configure the same Session owner and show Current in the footer" {
@@ -9587,7 +9536,7 @@ test "upgrade attempt presentation domain ends synthetic pause and publishing wi
     const overview = rig.overview;
     for (runs) |attempt| for (std.enums.values(session_upgrade.After)) |after| for ([_]bool{ false, true }) |observed_paused| {
         overview.state.upgrade = .{ .run = attempt, .after = after };
-        overview.host_observation = .{ .ready = .{ .facts = .{ .started_at = 1, .slots = 4, .slots_in_use = 0 }, .paused = observed_paused } };
+        overview.host.observation = .{ .ready = .{ .facts = .{ .started_at = 1, .slots = 4, .slots_in_use = 0 }, .paused = observed_paused } };
         const paused = attempt.going() or observed_paused;
         try std.testing.expectEqual(paused, overview.hostState() == .paused);
         try std.testing.expectEqual(attempt.going() or after != .open, overview.state.holdsHost());
@@ -10096,12 +10045,12 @@ fn pollIntoArchived(rig: *Rig) !void {
     try std.testing.expect(overview.job == .list);
     try rig.answered();
     try std.testing.expect(try overview.event(.{ .clicked = .{ .target = .archived } }) == null);
-    try std.testing.expectEqual(@as(usize, 2), overview.job_count);
-    try std.testing.expect(overview.jobs[0] == .host);
-    try std.testing.expect(overview.jobs[1] == .archived);
+    try std.testing.expectEqual(@as(usize, 2), overview.commands.queued().len);
+    try std.testing.expect(overview.commands.queued()[0] == .host);
+    try std.testing.expect(overview.commands.queued()[1] == .archived);
     try std.testing.expect(try overview.complete() == null);
     try std.testing.expectEqual(@as(usize, 8), overview.state.walk.pending.items.len);
-    try std.testing.expect(overview.jobs[2] == .list);
+    try std.testing.expect(overview.commands.queued()[2] == .list);
 
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .host);

@@ -169,9 +169,23 @@ pub const EventData = struct {
 
     pub fn append(self: *EventData, newline: bool, bytes: []const u8) !void {
         const separator: []const u8 = if (newline) "\n" else "";
-        const total = separator.len + bytes.len;
+        try self.charge(separator.len + bytes.len);
+        try self.writeCharged(separator, bytes);
+    }
+
+    /// Charges bytes the caller will either write with `writeCharged` or return with `uncharge`.
+    fn charge(self: *EventData, total: u64) !void {
         if (!self.budget.allocate(total)) return error.EventDataScratchExhausted;
         self.charged += total;
+    }
+
+    fn uncharge(self: *EventData, total: u64) void {
+        self.budget.release(total);
+        self.charged -= total;
+    }
+
+    fn writeCharged(self: *EventData, separator: []const u8, bytes: []const u8) !void {
+        const total = separator.len + bytes.len;
         var written: usize = 0;
         while (written < total) {
             const header = separator[@min(written, separator.len)..];
@@ -368,7 +382,7 @@ fn read(
     while (position < capture.len) {
         rejection.* = .{ .byte_offset = position };
         const line_start = position;
-        const line_end = std.mem.indexOfAnyPos(u8, capture, position, "\r\n") orelse capture.len;
+        const line_end = lineEnd(capture, position);
         position = line_end;
         if (position < capture.len) {
             position += 1;
@@ -381,6 +395,17 @@ fn read(
             if (lines == 1) {
                 if (first_line.len == 0) return error.EmptySseData;
                 codecs.normalize(stream, first_line, &normalized);
+                if (whole_start == event_data.length and normalized.whole and !normalized.discard and wholeVerbatim(&normalized, first_line.len)) {
+                    if (event_data.length + first_line.len > limit) return error.EventDataScratchExhausted;
+                    try event_data.charge(first_line.len);
+                    switch (try grammar.event(stream, &storage.scratch, first_line, whole_start, raw_start)) {
+                        .referenced => try event_data.writeCharged("", first_line),
+                        .unreferenced => event_data.uncharge(first_line.len),
+                    }
+                    whole_start = event_data.length;
+                    lines = 0;
+                    continue;
+                }
                 if (normalized.discard) try event_data.truncate(whole_start);
                 try appendFragments(event_data, limit, first_line, &normalized);
             } else {
@@ -401,7 +426,7 @@ fn read(
                 }
             }
             if (normalized.whole) {
-                try grammar.event(stream, &storage.scratch, events[@intCast(whole_start)..@intCast(event_data.length)], whole_start, raw_start);
+                _ = try grammar.event(stream, &storage.scratch, events[@intCast(whole_start)..@intCast(event_data.length)], whole_start, raw_start);
                 whole_start = event_data.length;
             }
             lines = 0;
@@ -433,6 +458,38 @@ fn read(
     validated.answer_item_ordinal = grammar.answer.ordinal;
     validated.answer_length = grammar.answer.length;
     validated.answer_digest = grammar.answer.digest;
+}
+
+/// The index of the first CR or LF at or after `start`, or `bytes.len`.
+fn lineEnd(bytes: []const u8, start: usize) usize {
+    const lanes = std.simd.suggestVectorLength(u8) orelse 16;
+    const Chunk = @Vector(lanes, u8);
+    var at = start;
+    while (at + lanes <= bytes.len) : (at += lanes) {
+        const chunk: Chunk = bytes[at..][0..lanes].*;
+        const ends = (chunk == @as(Chunk, @splat('\r'))) | (chunk == @as(Chunk, @splat('\n')));
+        const mask: @Int(.unsigned, lanes) = @bitCast(ends);
+        if (mask != 0) return at + @ctz(mask);
+    }
+    return std.mem.indexOfAnyPos(u8, bytes, at, "\r\n") orelse bytes.len;
+}
+
+test "a line ends where the byte-by-byte scan finds the next CR or LF, from every start" {
+    var bytes: [200]u8 = undefined;
+    const stops = [_]u8{ '\r', '\n' };
+    for ([_]usize{ 0, 5, 15, 16, 63, 64, 130, 190, 199 }) |first| {
+        for ([_]usize{ 1, 7, 16, 40, 70 }) |gap| {
+            for (stops) |one| for (stops) |two| {
+                for (&bytes, 0..) |*byte, index| byte.* = ([_]u8{ 'a', 0x0b, 0x0c, 0x0e, 0xff })[index % 5];
+                bytes[first] = one;
+                if (first + gap < bytes.len) bytes[first + gap] = two;
+                for (0..bytes.len + 1) |start| {
+                    const expected = std.mem.indexOfAnyPos(u8, &bytes, start, "\r\n") orelse bytes.len;
+                    try std.testing.expectEqual(expected, lineEnd(&bytes, start));
+                }
+            };
+        }
+    }
 }
 
 fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, normalized: *const codec_abi.Normalized) !void {
@@ -633,17 +690,24 @@ const Grammar = struct {
         self.base = 0;
     }
 
-    fn event(self: *Grammar, stream: *codecs.Stream, scratch: *codecs.InterpretScratch, data: []const u8, base: u64, raw_start: u64) !void {
+    /// Whether metadata now points into `data`, so its bytes must stay in the event data at `base`.
+    const Reference = enum { referenced, unreferenced };
+
+    fn event(self: *Grammar, stream: *codecs.Stream, scratch: *codecs.InterpretScratch, data: []const u8, base: u64, raw_start: u64) !Reference {
         self.base = base;
         const answer = codecs.interpretEvent(stream, scratch, data);
         if (answer.at.stage != .stream) self.rejection.* = .{ .stage = answer.at.stage, .byte_offset = raw_start, .output_index = answer.at.output_index };
         switch (answer.what) {
-            .other, .done_marker => {},
-            .added => |added| self.added = .{ .kind = outputKind(added.kind), .id_digest = Decoded.of(data, added.id, null, null).digest },
+            .other, .done_marker => return .unreferenced,
+            .added => |added| {
+                self.added = .{ .kind = outputKind(added.kind), .id_digest = Decoded.of(data, added.id, null, null).digest };
+                return .unreferenced;
+            },
             .item => |*item| try self.closeItem(data, item),
             .completed => |*completed| try self.complete(data, completed),
             .failed => |*failed| return self.fail(data, failed),
         }
+        return .referenced;
     }
 
     fn supersede(self: *Grammar) !void {
@@ -972,7 +1036,7 @@ pub fn recordItemForTesting(metadata: *output_format.OutputMetadataWriter, sourc
         .assistant_response => .assistant_response,
         .compaction => .compaction,
     });
-    try grammar.event(&stream, &testing_interpret.scratch, data, 0, 0);
+    _ = try grammar.event(&stream, &testing_interpret.scratch, data, 0, 0);
     if (grammar.item_count != ordinal + 1) return error.TestUnexpectedResult;
     var reader = try output_format.OutputMetadataReader.init(io, file);
     while (try reader.next()) |record| {
@@ -1743,8 +1807,34 @@ test "an event's data is charged whole before its metadata from a shared budget"
     try data.init(std.testing.io, root, "data", budget, false, &retained);
     defer data.deinit();
     try std.testing.expectError(error.MetadataScratchExhausted, validate(source, raw.len, &metadata, &data, pinned, .assistant_response));
-    try std.testing.expectEqual(@as(u64, done.len), data.length);
+    try std.testing.expectEqual(budget.limit, used.load(.acquire));
     try std.testing.expectEqual(.item, testing_interpretation.rejected.location.stage);
+}
+
+test "the event data keeps only the events its metadata points into" {
+    const added = "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\"}}";
+    const delta = "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m\",\"content_index\":0,\"delta\":\"ok\"}";
+    const done = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}";
+    const completed = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}";
+    const raw = "data: " ++ added ++ "\n\ndata: " ++ delta ++ "\n\ndata: " ++ delta ++ "\n\ndata: " ++ done ++ "\n\ndata: " ++ completed ++ "\n\ndata: [DONE]\n\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try tmp.dir.createFile(std.testing.io, "raw", .{ .read = true });
+    defer source.close(std.testing.io);
+    try source.writeStreamingAll(std.testing.io, raw);
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const budget = ScratchBudget{ .used = &used, .limit = 64 * 1024 };
+    var retained: ?named_scratch.Owner = null;
+    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root, "metadata", budget, .{}, &retained);
+    defer metadata.deinit();
+    var data: EventData = undefined;
+    try data.init(std.testing.io, root, "data", budget, false, &retained);
+    defer data.deinit();
+    const validated = try validate(source, raw.len, &metadata, &data, pinned, .assistant_response);
+    try std.testing.expectEqual(@as(u64, done.len + completed.len), validated.source_length);
+    try std.testing.expectEqual(@as(u64, done.len + completed.len), data.charged);
 }
 
 test "a 4 MiB reasoning item interprets whole as one event" {

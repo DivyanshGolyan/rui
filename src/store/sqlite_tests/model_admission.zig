@@ -178,6 +178,51 @@ test "a stored continuation never names a later Operation than its Turn's" {
     try std.testing.expectEqual(ConstraintProbe.check_violation, try probeConstraint(storage.sqliteDatabase(), "UPDATE turn SET continuation_operation_id=operation_id+1"));
 }
 
+const survey_capacity: @import("../domain/action.zig").Capacity = .{ .free_credit = .one, .mcp_open = true };
+
+/// Two Sessions, each with an open Turn waiting on its model call; the first one's continuation marker is then set,
+/// which disagrees with its unresolved call.
+fn twoOpenTurns(storage: *Store, tmp: *std.testing.TmpDir) ![2]protocol.Bounded(protocol.max_session_bytes) {
+    const sessions: [2]protocol.Bounded(protocol.max_session_bytes) = .{ try configureTestSession(storage, "marked-config"), try configureTestSession(storage, "other-config") };
+    try submitTestMessage(storage, tmp, "marked-start", "marked-start", sessions[0].slice(), "start");
+    try submitTestMessage(storage, tmp, "other-start", "other-start", sessions[1].slice(), "start");
+    _ = (try storage.admitModelAttempt(.message, .{})).?;
+    _ = (try storage.admitModelAttempt(.message, .{})).?;
+    return sessions;
+}
+
+fn markContinuation(storage: *Store, session: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref='{s}'", .{session}, 0));
+}
+
+test "a Host's first survey reads every open Turn's continuation marker" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const sessions = try twoOpenTurns(&storage, &tmp);
+    try markContinuation(&storage, sessions[0].slice());
+    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
+    try std.testing.expect(storage.isFenced());
+}
+
+test "after a clean survey, a survey reads the continuation markers of the Sessions written since" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const sessions = try twoOpenTurns(&storage, &tmp);
+    _ = try storage.dispatchWork(false, survey_capacity);
+    try markContinuation(&storage, sessions[0].slice());
+    try submitTestMessage(&storage, &tmp, "other-more", "other-more", sessions[1].slice(), "more");
+    try std.testing.expect((try storage.dispatchWork(false, survey_capacity)).tool_continuation);
+    try submitTestMessage(&storage, &tmp, "marked-more", "marked-more", sessions[0].slice(), "more");
+    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
+}
+
 test "tool continuation selection never visits a Turn waiting for its tool results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

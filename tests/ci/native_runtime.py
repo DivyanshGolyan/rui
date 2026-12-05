@@ -136,9 +136,9 @@ def unpack(zipped, scratch, binaries, binding):
     (binaries / PLAN).write_text(json.dumps(receipt["plans"], sort_keys=True))
 
 
-def restore(artifact_id, release_id, version):
+def restore(artifact_id, release_id, version, destination=None):
     start = time.monotonic()
-    binaries = compiled.roots()["binaries"]
+    binaries = destination or compiled.roots()["binaries"]
     binaries.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rui-runtime-restore-", dir=binaries.parent) as temporary:
         staged = Path(temporary)
@@ -201,6 +201,7 @@ def main():
     restore_command.add_argument("artifact_id")
     restore_command.add_argument("release_id")
     restore_command.add_argument("version")
+    restore_command.add_argument("--destination", type=Path)
     run_command = operations.add_parser("run")
     run_command.add_argument("plan", type=Path)
     run_command.add_argument("part", choices=PARTS)
@@ -209,7 +210,7 @@ def main():
         if args.operation == "pack":
             pack(args.binaries, args.destination)
         elif args.operation == "restore":
-            restore(args.artifact_id, args.release_id, args.version)
+            restore(args.artifact_id, args.release_id, args.version, args.destination)
         else:
             raise SystemExit(run(args.plan, args.part))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
