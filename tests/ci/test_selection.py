@@ -959,6 +959,11 @@ class SelectionTest(unittest.TestCase):
             self.assertNotIn("check", result[family])
         self.assertTrue(result["upgrade_required"])
 
+    def test_host_launch_and_start_run_the_launch_fixture_on_every_pr(self):
+        for path in ("src/host_launch.zig", "src/host_start.zig"):
+            with self.subTest(path=path):
+                self.assertIn("host-launch-integration", select([path], "review", AVAILABLE)["fast_targets"])
+
     def test_upgrade_run_core_selects_logic_and_the_upgrade_fixture(self):
         result = select(["src/upgrade_run.zig"], "review", AVAILABLE)
         for family in ("targets", "native_targets"):

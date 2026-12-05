@@ -815,6 +815,22 @@ class TerminalProcessTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             human.keyed_frame(master, b"", lambda screen, x, y: True, timeout=.2, chat="Lead: check")
 
+    def test_silent_keyed_frame_reports_where_the_foreground_program_waits(self):
+        import contextlib
+        import io
+        import human_cli_fixture as human
+
+        master, slave = open_pty()
+        process = spawn(["sleep", "30"], stdin=slave, stdout=slave, stderr=slave)
+        self.addCleanup(stop_process, process, timeout=5)
+        human.terminal_capture(master)
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed), self.assertRaises(AssertionError):
+            human.keyed_frame(master, b"", lambda screen, x, y: False, timeout=.3)
+        header, report = printed.getvalue().split("\n", 1)
+        self.assertEqual(header, f"terminal stall: foreground process {process.pid}")
+        self.assertIn(str(process.pid), report)
+
     def test_failed_launch_closes_terminal(self):
         with self.assertRaises(FileNotFoundError):
             with terminal_process(["/nonexistent/rui-terminal-test"], env=os.environ):
