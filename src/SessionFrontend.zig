@@ -72,6 +72,7 @@ const queued_line = @import("queued_line.zig");
 const QueueHorizon = @import("queue_horizon.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
 const status_page = @import("status_page.zig");
+const chat_status = @import("chat_status.zig");
 const ChatInfo = @import("chat_info.zig");
 const info_save = @import("chat_info_save.zig");
 const ModelChoice = @import("model_choice.zig");
@@ -142,11 +143,9 @@ reading: struct {
 } = .{},
 inspection: struct {
     kind: Inspection = .requests,
-    status_requested: bool = false,
-    sessions: [2]status_page.Session = undefined,
-    status: ?u1 = null,
     command_running: bool = false,
 } = .{},
+info_page: chat_status.Status = .{},
 admission: struct {
     sent: u64 = 0,
 } = .{},
@@ -210,13 +209,12 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         job.configure_count = keys(self.lender.context, &job.configure_keys);
     };
     if (phase == .activity or phase == .permission) {
-        job.open_status = self.inspection.status_requested;
+        job.open_status = self.info_page.owed;
         job.watch_status = self.statusShown();
-        const shown = self.inspection.status;
-        const taken: u1 = if (shown) |index| ~index else 0;
-        job.status_shown = if (shown) |index| &self.inspection.sessions[index] else null;
-        job.status_taken = &self.inspection.sessions[taken];
-        job.status_actions = self.files.actions[taken];
+        const taken = self.info_page.taking();
+        job.status_shown = self.info_page.page();
+        job.status_taken = taken.page;
+        job.status_actions = self.files.actions[taken.index];
     }
     if (phase == .activity or phase == .permission) {
         job.feed_read = if (self.reading.opening.owed and phase == .activity) .opening else .scan;
@@ -499,22 +497,14 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
 
 /// Whether a chat-info status read is owed, decided here for every event that changes it.
 fn owesStatus(self: *Self, event: enum { ask, served, command_started, message_sent }) void {
-    const waited_for = info_save.awaitingCurrent(self.info_effect);
-    switch (event) {
-        // Asking makes the next poll immediate.
-        .ask => {
-            self.inspection.status_requested = true;
-            self.poll_at = 0;
-        },
-        .served => self.inspection.status_requested = false,
-        // Starting work drops an ask that nothing still waits for; during a command, an open panel waits too.
-        .command_started => if (!self.info_open and !waited_for) {
-            self.inspection.status_requested = false;
-        },
-        .message_sent => if (!waited_for) {
-            self.inspection.status_requested = false;
-        },
-    }
+    const awaited = info_save.awaitingCurrent(self.info_effect);
+    const effect = self.info_page.update(switch (event) {
+        .ask => .ask,
+        .served => .served,
+        .command_started => .{ .command_started = .{ .panel_open = self.info_open, .awaited = awaited } },
+        .message_sent => .{ .message_sent = .{ .awaited = awaited } },
+    });
+    if (effect == .poll_now) self.poll_at = 0;
 }
 
 fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -522,7 +512,7 @@ fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
     self.closePresentation();
     self.info_open = true;
     self.app_hooks.root.input.invalidateClipboardDestination();
-    if (self.inspection.status != null) self.app_info.refresh();
+    if (self.info_page.page() != null) self.app_info.refresh();
     self.owesStatus(.ask);
     ctx.redraw = true;
 }
@@ -550,7 +540,7 @@ fn prepareFooterChoice(self: *Self) void {
         if (self.footer.pending == .model) if (self.lender.ask_models) |ask| ask(self.lender.context);
         return;
     }
-    if (self.inspection.status != null) self.app_info.refresh();
+    if (self.info_page.page() != null) self.app_info.refresh();
     self.owesStatus(.ask);
 }
 
@@ -695,8 +685,8 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
         }
         fn read(raw: *anyopaque, session: *status_page.Session) !void {
             const frontend = owner(raw);
-            const index = frontend.inspection.status orelse return error.Unread;
-            session.* = frontend.inspection.sessions[index];
+            const shown = frontend.info_page.page() orelse return error.Unread;
+            session.* = shown.*;
         }
         fn configure(raw: *anyopaque, edit: ChatInfo.Edit) !void {
             const frontend = owner(raw);
@@ -4247,7 +4237,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
             self.reading.opening.on(.{ .landed = read });
             self.upgrade_activity_stale = false;
-            self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.inspection.status_requested);
+            self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.info_page.owed);
         }
         if (phase == .permission) {
             self.reading.prepared_action = self.job.result.action;
@@ -4439,10 +4429,8 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
 }
 
 fn applyStatus(self: *Self) !void {
-    if (!self.job.result.status and self.inspection.status == null) return;
-    if (self.job.result.status) {
-        self.inspection.status = @intFromBool(self.job.status_taken == &self.inspection.sessions[1]);
-    }
+    if (!self.job.result.status and self.info_page.page() == null) return;
+    if (self.job.result.status) _ = self.info_page.update(.{ .stored = self.job.status_taken.? });
     if (self.job.open_status) {
         self.owesStatus(.served);
         self.info_effect = info_save.step(self.info_effect, .status_refreshed);
@@ -5675,11 +5663,11 @@ test "sending a Message drops a closed chat-info capture still waiting to start"
     const held = try HeldFrontend.create();
     defer held.destroy();
     try held.keys("\x1bi\x1b");
-    try std.testing.expect(!held.self.info_open and held.self.inspection.status_requested);
+    try std.testing.expect(!held.self.info_open and held.self.info_page.owed);
     try std.testing.expect(held.self.reader.thread == null);
     try held.keys("hello\r");
     try std.testing.expect(held.self.submission.intent.? == .message);
-    try std.testing.expect(!held.self.inspection.status_requested);
+    try std.testing.expect(!held.self.info_page.owed);
     try std.testing.expect(held.self.reader.thread == null);
 }
 
@@ -6480,7 +6468,7 @@ fn rowWith(held: *HeldFrontend, needle: []const u8) !?[]const u8 {
 
 fn captureInfo(held: *HeldFrontend, label: []const u8) !void {
     const self = &held.self;
-    const session = &self.inspection.sessions[if (self.inspection.status) |shown| ~shown else 0];
+    const session = self.info_page.taking().page;
     status_page.sample(session);
     session.tools = try @import("command_input.zig").ToolsField.of(&.{"bash"});
     try session.model.set("gpt-5.5");
@@ -6488,7 +6476,7 @@ fn captureInfo(held: *HeldFrontend, label: []const u8) !void {
     self.job.status_taken = session;
     self.job.result.status = true;
     try self.applyStatus();
-    try std.testing.expectEqual(session, &self.inspection.sessions[self.inspection.status.?]);
+    try std.testing.expectEqual(session, &self.info_page.pages[self.info_page.shown.?]);
     self.poll_at = std.math.maxInt(i96);
 }
 
@@ -6583,7 +6571,7 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         const before = held.self.input.composition();
         const cursor = before.cursor;
         try held.keys("\x1bi");
-        try std.testing.expect(held.self.info_open and held.self.inspection.status_requested);
+        try std.testing.expect(held.self.info_open and held.self.info_page.owed);
         try std.testing.expectEqual(Screen.ViewKind.feed, held.screen.view);
         const surface = try held.draw();
         try std.testing.expectEqual(@as(usize, 1), surface.children.len);
@@ -6643,7 +6631,7 @@ test "chat footer background click and Alt-I share natural panel opening and Esc
         var ctx = held.context();
         defer ctx.cmds.deinit(held.arena.allocator());
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, ordinary, .{ .row = row, .col = col, .button = .left, .mods = .{}, .type = kind });
-        try std.testing.expect(held.self.info_open and held.self.inspection.status_requested);
+        try std.testing.expect(held.self.info_open and held.self.info_page.owed);
         const clicked = try held.draw();
         const base = clicked.children[0].surface;
         const panel = try held.drawnPanel(base);
@@ -6822,7 +6810,7 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
         checkpoint = "open info";
         try captureInfo(held, "Before");
         try held.keys("\x1bi");
-        try std.testing.expect(self.info_open and self.inspection.status_requested);
+        try std.testing.expect(self.info_open and self.info_page.owed);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Copy last answer") != null);
 
         checkpoint = "freeze activity";
@@ -6850,7 +6838,7 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
         checkpoint = "keys after";
         const after = try Frame.keys(held);
         try std.testing.expectEqualStrings(before, after);
-        try std.testing.expectEqualStrings("Late inspection", self.inspection.sessions[self.inspection.status.?].label.slice());
+        try std.testing.expectEqualStrings("Late inspection", self.info_page.pages[self.info_page.shown.?].label.slice());
         const next = try Frame.keys(held);
         try std.testing.expectEqualStrings(before, next);
     }
@@ -11177,11 +11165,11 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     self.info_effect = .configure;
     try self.finishConfigure(.{ .outcome = .{ .unconfirmed = .{ .key = key, .store = try .from("/store-a") } } });
     try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
-    try std.testing.expect(info_save.awaitingCurrent(self.info_effect) and self.inspection.status_requested);
+    try std.testing.expect(info_save.awaitingCurrent(self.info_effect) and self.info_page.owed);
     try std.testing.expectEqual(ChatInfo.SaveState.unconfirmed, self.infoBackend().state(self.infoBackend().context));
     self.job.result.status = true;
     self.job.open_status = true;
-    self.job.status_taken = &self.inspection.sessions[1];
+    self.job.status_taken = &self.info_page.pages[1];
     try self.line.model.set("gpt-5.5");
     self.line.effort = .medium;
     try self.applyStatus();
@@ -12121,7 +12109,7 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         self.line.read = .{ .revision = 1, .end = 1 };
         try self.line.model.set("gpt-5.5");
         self.line.effort = .high;
-        self.inspection.sessions[self.inspection.status.?].effort_override = true;
+        self.info_page.pages[self.info_page.shown.?].effort_override = true;
         try held.keys("draft\x1b[D");
         const cursor = self.input.composition().cursor;
         var ctx = held.context();
@@ -12159,7 +12147,7 @@ test "chat footer facts use current Session permission and applied default or ex
         defer held.destroy();
         const self = &held.self;
         try captureInfo(held, "Chat");
-        const inspected = &self.inspection.sessions[self.inspection.status.?];
+        const inspected = &self.info_page.pages[self.info_page.shown.?];
         inspected.effort = if (explicit) .low else .high;
         inspected.effort_override = explicit;
         inspected.permission = if (ask) .bypass else .ask;
@@ -12210,7 +12198,7 @@ test "chat footer unread choice waits for the existing status read and Escape le
         var ctx = held.context();
         try chromeClick(.{ .footer = .effort })(self, &ctx);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, .effort), self.footer.pending);
-        try std.testing.expect(self.inspection.status_requested and !self.info_open);
+        try std.testing.expect(self.info_page.owed and !self.info_open);
         try std.testing.expect(!self.app_info.standaloneOpen());
         if (cancel) try held.keys("\x07");
         try captureInfo(held, "Chat");
@@ -12400,7 +12388,7 @@ test "chat footer permission transitions follow the current line with absent cur
         const self = &held.self;
         if (inspection != .absent) {
             try captureInfo(held, "Cached name");
-            const cached = &self.inspection.sessions[self.inspection.status.?];
+            const cached = &self.info_page.pages[self.info_page.shown.?];
             cached.permission = if (before) .ask else .bypass;
             try cached.model.set("cached-model");
             cached.effort = .high;
@@ -12413,7 +12401,7 @@ test "chat footer permission transitions follow the current line with absent cur
         self.line.context = session_line.Context.atLeft(62);
         for ([_]bool{ before, !before }) |ask| {
             self.line.read.?.revision += 1;
-            if (inspection == .current) self.inspection.sessions[self.inspection.status.?].permission = if (ask) .ask else .bypass;
+            if (inspection == .current) self.info_page.pages[self.info_page.shown.?].permission = if (ask) .ask else .bypass;
             const facts = self.line.facts(self.home).?;
             try std.testing.expectEqualStrings("Chat", self.titleName());
             try std.testing.expectEqualStrings("model", facts.model);
@@ -12426,7 +12414,7 @@ test "chat footer permission transitions follow the current line with absent cur
             }
         }
         self.line.read = null;
-        if (self.inspection.status) |index| self.inspection.sessions[index].permission = .ask;
+        if (self.info_page.shown) |index| self.info_page.pages[index].permission = .ask;
         try std.testing.expect(self.line.facts(self.home) == null);
         for ([_]u16{ 140, 46 }) |width| {
             var buffer: [session_chrome.facts_bytes]u8 = undefined;
@@ -12439,7 +12427,7 @@ test "chat footer permission transitions follow the current line with absent cur
         try held.frame();
         try std.testing.expect(std.mem.indexOfScalar(focus.Target, held.root.focus_frame.slice(), .effort) == null);
         self.line.read = .{ .revision = 4, .end = 1 };
-        if (self.inspection.status) |index| self.inspection.sessions[index].effort = null;
+        if (self.info_page.shown) |index| self.info_page.pages[index].effort = null;
         try held.frame();
         try std.testing.expect(std.mem.indexOfScalar(focus.Target, held.root.focus_frame.slice(), .effort) != null);
     };
