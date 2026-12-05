@@ -62,6 +62,17 @@ jobs:
             --release-artifact "$RELEASE_ARTIFACT" --release-version "$RELEASE_VERSION" | tee "$RUNNER_TEMP/rui-restore.log"
           grep -F "Using verified producer artifact $COMPILED_REST, $COMPILED_UNIT" "$RUNNER_TEMP/rui-restore.log"
           zig build --fetch=all
+      - name: Keep the isolated ProxySQL bind source with its host-visible socket
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tests/integration/store_rounds_cases.py")
+          source = path.read_text()
+          previous = '    config = tempfile.NamedTemporaryFile(prefix="rui-proxysql-", suffix=".cnf")'
+          assert source.count(previous) == 1
+          path.write_text(source.replace(previous,
+              '    config = tempfile.NamedTemporaryFile(dir=os.path.dirname(socket), prefix="rui-proxysql-", suffix=".cnf")'))
+          PY
       - name: Install the fixtures into a Python environment shared by the lanes
         run: |
           python3 -m venv "$RUNNER_TEMP/namespace-python"
