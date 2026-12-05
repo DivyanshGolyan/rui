@@ -586,7 +586,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
         .ordinal = ordinal.get(),
         .published_at = (row.latest_at orelse return error.CorruptStore).get(),
         .text = .{ .length = row.latest_length orelse return error.CorruptStore, .digest = row.latest_digest orelse return error.CorruptStore },
-        .line = first_line.cut(first_line.max_line_bytes, first_line.firstLine(head.slice())),
+        .line = first_line.cut(first_line.max_line_bytes, first_line.firstTextLine(head.slice())),
     } else null;
     return .{
         .background_actions = .{
