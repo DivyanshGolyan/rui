@@ -27,9 +27,46 @@ pub const Value = struct {
     }
 };
 
-pub fn valueColumnsSql(comptime alias: []const u8, comptime prefix: []const u8) []const u8 {
-    return alias ++ ".form AS " ++ prefix ++ "_form," ++ alias ++ ".byte_length AS " ++ prefix ++ "_length," ++ alias ++ ".digest AS " ++ prefix ++ "_digest";
-}
+/// Content a row names, which a database team may have deleted (#2371).
+/// A statement selects `columns` and adds `join`; `of` or `maybe` decodes the row's
+/// `<alias>_ref`, `_length`, `_digest`, `_private` and `_form` fields.
+pub const Field = union(enum) {
+    present: Present,
+    unavailable,
+
+    pub const Present = struct { content_id: u64, metadata: content_metadata.Row };
+
+    /// A LEFT JOIN, so the row stays when its content is gone.
+    pub fn join(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
+        return "LEFT JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
+    }
+
+    pub fn columns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
+        return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest," ++
+            alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
+    }
+
+    /// A reference column that is never NULL.
+    pub fn of(row: anytype, comptime alias: []const u8) error{CorruptStore}!Field {
+        return decode(@field(row, alias ++ "_ref").get(), row, alias);
+    }
+
+    /// A reference column that may be NULL, which names no content.
+    pub fn maybe(row: anytype, comptime alias: []const u8) error{CorruptStore}!?Field {
+        const reference = @field(row, alias ++ "_ref") orelse return null;
+        return try decode(reference.get(), row, alias);
+    }
+
+    fn decode(content_id: u64, row: anytype, comptime alias: []const u8) error{CorruptStore}!Field {
+        const length = @field(row, alias ++ "_length") orelse return .unavailable;
+        return .{ .present = .{ .content_id = content_id, .metadata = .{
+            .byte_length = length,
+            .digest = @field(row, alias ++ "_digest") orelse return error.CorruptStore,
+            .private = @field(row, alias ++ "_private") orelse return error.CorruptStore,
+            .form = @field(row, alias ++ "_form") orelse return error.CorruptStore,
+        } } };
+    }
+};
 
 pub const ContentLocation = struct {
     store: *Store,
