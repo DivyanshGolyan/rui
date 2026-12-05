@@ -1045,9 +1045,9 @@ test "Current lists each unresolved background Action with its start, value coun
             var input: ActionExecutionInput = undefined;
             try storage.readActionExecutionInput(.bash, running, &input);
             try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "one")) == .accepted);
-            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "  second value\nmore detail")) == .accepted);
+            try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "\r\n  second value\nmore detail")) == .accepted);
             try check.report(&storage, &tmp, session.slice(), &.{
-                .{ .action = running.action_id, .attempted = true, .values = 2, .latest = "  second value\nmore detail", .line = "second value" },
+                .{ .action = running.action_id, .attempted = true, .values = 2, .latest = "\r\n  second value\nmore detail", .line = "second value" },
                 .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
             });
 
