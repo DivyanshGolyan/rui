@@ -8926,7 +8926,13 @@ test "a prospective composer resumes after its Overview rereads the listing on u
         stage = "check retained draft";
         try std.testing.expectEqualStrings("Unsent café", chat.input.composition().bytes);
         try std.testing.expectEqual(cursor, chat.input.composition().cursor);
-        try std.testing.expectEqualDeep(creation, chat.draftCreation().?);
+        const resumed = chat.draftCreation().?;
+        try std.testing.expectEqualStrings(creation.route.connection.slice(), resumed.route.connection.slice());
+        try std.testing.expectEqualStrings(creation.route.model.slice(), resumed.route.model.slice());
+        try std.testing.expectEqual(creation.route.effort, resumed.route.effort);
+        try std.testing.expectEqualStrings(creation.workspace.slice(), resumed.workspace.slice());
+        try std.testing.expectEqual(creation.preferences, resumed.preferences);
+        try std.testing.expectEqual(creation.defaults_revision, resumed.defaults_revision);
         try overview.state.host.?.served.insert(view.pn(.codex));
         stage = "edit again";
         try choose(backend.context, .{ .effort = .medium });

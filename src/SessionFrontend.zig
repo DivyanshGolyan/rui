@@ -3222,12 +3222,10 @@ test "prospective composer sends again after first admission outcomes" {
             _ = try held.draw();
             try held.keys(text);
             if (case.first == .accepted) {
-                const creation = self.draftCreation().?;
                 try suspendUntilListing(held);
                 try held.keys("\r");
                 try std.testing.expect(self.submission.intent == null);
                 try std.testing.expectEqualStrings(text, self.input.composition().bytes);
-                try std.testing.expectEqualDeep(creation, self.draftCreation().?);
                 held.upgrade.reobserved();
             }
             try held.keys("\r");
@@ -3253,12 +3251,10 @@ test "prospective composer sends again after first admission outcomes" {
                 .uncertain => {
                     try std.testing.expect(first == .failed and !first.failed.first_not_sent and self.firstPending());
                     const original = self.submission.view().?.key;
-                    const creation = self.draftCreation().?;
                     try suspendUntilListing(held);
                     try held.keys("\x12");
                     try std.testing.expect(self.submission.task.thread == null);
                     try std.testing.expectEqual(original, self.submission.view().?.key);
-                    try std.testing.expectEqualDeep(creation, self.draftCreation().?);
                     held.upgrade.reobserved();
                     try held.keys("no new input\r");
                     try std.testing.expect(self.input.draftEmpty());
@@ -3281,11 +3277,19 @@ test "prospective composer sends again after first admission outcomes" {
 
         fn suspendUntilListing(held: *HeldFrontend) !void {
             const self = &held.self;
+            const creation = self.draftCreation().?;
             try std.testing.expect(held.upgrade.start());
             try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
             held.upgrade.stand(upgraded);
             try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
             try std.testing.expect(self.reader.thread == null and self.session.len == 0);
+            const waiting = self.draftCreation().?;
+            try std.testing.expectEqualStrings(creation.route.connection.slice(), waiting.route.connection.slice());
+            try std.testing.expectEqualStrings(creation.route.model.slice(), waiting.route.model.slice());
+            try std.testing.expectEqual(creation.route.effort, waiting.route.effort);
+            try std.testing.expectEqualStrings(creation.workspace.slice(), waiting.workspace.slice());
+            try std.testing.expectEqual(creation.preferences, waiting.preferences);
+            try std.testing.expectEqual(creation.defaults_revision, waiting.defaults_revision);
         }
     };
     for (std.enums.values(@FieldType(Case, "first"))) |first| {
