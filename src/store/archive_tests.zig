@@ -790,6 +790,46 @@ test "Archived window carries the first Message's position, admission and conten
     }.run);
 }
 
+test "Archived window reads a first Message whose content a database team deleted as unavailable, with no line" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try testing.configureTestSession(&storage, "window-gone-first");
+            try testing.submitTestMessage(&storage, &tmp, "window-gone-a", "window-gone-a", session.slice(), "deleted words");
+            try testing.submitTestMessage(&storage, &tmp, "window-gone-b", "window-gone-b", session.slice(), "kept words");
+            var archive = try archiveCommand("window-gone-archive", session.slice(), true);
+            try std.testing.expectEqual(protocol.SessionStopCompletion.completed, storage.archiveSession(&archive, .{}).accepted.completion);
+
+            var before: WindowVisitor = .{};
+            try readWindow(&storage, .head, &before);
+            try std.testing.expectEqual(@as(usize, 1), before.count);
+            const was = before.rows[0].first orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u64, "deleted words".len), was.content.value.text.length);
+            try std.testing.expectEqualStrings("deleted words", was.prefix_buf[0 .. was.prefix_len orelse return error.TestUnexpectedResult]);
+
+            try testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
+            var after: WindowVisitor = .{};
+            try readWindow(&storage, .head, &after);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(usize, 1), after.count);
+            const now = after.rows[0].first orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(content_value.Available.unavailable, now.content);
+            try std.testing.expect(!now.has_prefix);
+            try std.testing.expectEqual(@as(?usize, null), now.prefix_len);
+            try std.testing.expectEqual(was.position, now.position);
+            try std.testing.expectEqual(was.admission, now.admission);
+            try std.testing.expectEqual(was.admitted_at, now.admitted_at);
+            try std.testing.expectEqualDeep(was.sender, now.sender);
+            try std.testing.expectEqualDeep(before.rows[0].reference, after.rows[0].reference);
+            try std.testing.expectEqual(before.rows[0].key, after.rows[0].key);
+        }
+    }.run);
+}
+
 test "Archived window pages walk every archived Session once, newest archive first, in both directions" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {

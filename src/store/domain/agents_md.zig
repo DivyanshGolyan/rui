@@ -172,5 +172,5 @@ pub fn project(comptime last_ordinal: []const u8) type {
 }
 
 /// An `agents_md` entry shows exactly its capture's text in a Turn of the capture's Session.
-pub const entry_consistent_sql = "(e.entry_kind=5 AND c.content_id IS NOT NULL AND c.private=0 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM agents_md_capture capture " ++
+pub const entry_consistent_sql = "(e.entry_kind=5 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM agents_md_capture capture " ++
     "WHERE capture.session_ref=e.session_ref AND capture.sequence=e.source_capture_sequence AND capture.content_id=e.content_id)) OR ";
