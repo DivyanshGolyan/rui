@@ -382,7 +382,7 @@ fn read(
     while (position < capture.len) {
         rejection.* = .{ .byte_offset = position };
         const line_start = position;
-        const line_end = std.mem.indexOfAnyPos(u8, capture, position, "\r\n") orelse capture.len;
+        const line_end = lineEnd(capture, position);
         position = line_end;
         if (position < capture.len) {
             position += 1;
@@ -458,6 +458,31 @@ fn read(
     validated.answer_item_ordinal = grammar.answer.ordinal;
     validated.answer_length = grammar.answer.length;
     validated.answer_digest = grammar.answer.digest;
+}
+
+/// The index of the first CR or LF at or after `start`, or `bytes.len`.
+fn lineEnd(bytes: []const u8, start: usize) usize {
+    const lanes = std.simd.suggestVectorLength(u8) orelse 16;
+    const Chunk = @Vector(lanes, u8);
+    var at = start;
+    while (at + lanes <= bytes.len) : (at += lanes) {
+        const chunk: Chunk = bytes[at..][0..lanes].*;
+        const ends = (chunk == @as(Chunk, @splat('\r'))) | (chunk == @as(Chunk, @splat('\n')));
+        const mask: @Int(.unsigned, lanes) = @bitCast(ends);
+        if (mask != 0) return at + @ctz(mask);
+    }
+    return std.mem.indexOfAnyPos(u8, bytes, at, "\r\n") orelse bytes.len;
+}
+
+test "a line ends at the first CR or LF at every position" {
+    var bytes: [200]u8 = undefined;
+    for ([_]u8{ '\r', '\n' }) |stop| {
+        for (0..bytes.len + 1) |at| {
+            for (&bytes, 0..) |*byte, index| byte.* = ([_]u8{ 'a', 0x0b, 0x0c, 0x0e, 0xff })[index % 5];
+            if (at < bytes.len) bytes[at] = stop;
+            for (0..@as(usize, @min(at, 3)) + 1) |start| try std.testing.expectEqual(at, lineEnd(&bytes, start));
+        }
+    }
 }
 
 fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, normalized: *const codec_abi.Normalized) !void {
