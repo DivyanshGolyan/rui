@@ -473,8 +473,10 @@ class TerminalProcessTest(unittest.TestCase):
 
         self.allocation = patch("terminal_process.pty.openpty", side_effect=allocate)
         self.allocation.start()
+        # Cleanups run last-in first-out, so a test's own cleanups stop its processes before their terminal hangs up.
+        self.addCleanup(self.close_descriptors)
 
-    def tearDown(self):
+    def close_descriptors(self):
         self.allocation.stop()
         for fd in self.descriptors:
             try:
