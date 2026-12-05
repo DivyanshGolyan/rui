@@ -52,14 +52,27 @@ pub const HistoricalContent = struct {
     digest: [32]u8,
     verified: bool = false,
     text_start: ?u64 = null,
+    /// What the model reads in place of content a database team deleted.
+    stand_in: ?[]const u8 = null,
 
     pub fn belongsTo(self: HistoricalContent, view: *RequestPage) bool {
         return self.view == view and view.active;
     }
 
-    // The model sees content a database team deleted as empty: a Turn runs without it.
-    fn unavailable(view: *RequestPage) HistoricalContent {
-        return .{ .view = view, .content_id = 0, .length = 0, .digest = content_string.digest(""), .verified = true };
+    // The model reads content a database team deleted as `stand_in`: empty text, so a Turn runs
+    // without it, or the least valid JSON where the request needs JSON.
+    fn unavailable(view: *RequestPage, comptime stand_in: []const u8) HistoricalContent {
+        return .{ .view = view, .content_id = 0, .length = stand_in.len, .digest = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            break :blk content_string.digest(stand_in);
+        }, .verified = true, .stand_in = stand_in };
+    }
+
+    fn of(view: *RequestPage, field: content_domain.Field, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
+        return switch (field) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+            .unavailable => unavailable(view, stand_in),
+        };
     }
 };
 
@@ -364,11 +377,11 @@ pub const RequestPage = struct {
     }
 
     fn serveTool(self: *RequestPage, row: *const Page.Tool, out: *HistoricalTool) !bool {
-        if (row.description_private or row.schema_private) return self.corrupt();
         out.name = row.name;
         out.owner = row.owner;
-        out.description = .{ .view = self, .content_id = @intCast(row.description_content_id.get()), .length = row.description_length, .digest = row.description_digest };
-        out.input_schema = .{ .view = self, .content_id = @intCast(row.schema_content_id.get()), .length = row.schema_length, .digest = row.schema_digest };
+        // A tool whose description or schema a database team deleted is offered without it.
+        out.description = HistoricalContent.of(self, content_domain.Field.of(row, "description") catch return self.corrupt(), "") catch return self.corrupt();
+        out.input_schema = HistoricalContent.of(self, content_domain.Field.of(row, "input_schema") catch return self.corrupt(), "{\"type\":\"object\"}") catch return self.corrupt();
         return true;
     }
 
@@ -527,7 +540,7 @@ pub const RequestPage = struct {
             .window = .of(reference.content_id, .{ .length = first + reference.length, .digest = reference.digest }, .{ .stream = encoded_extent }),
         };
         if (reference.verified or reference.text_start != null) out.window.check.verdict = .verified;
-        if (self.pageBytes(reference)) |bytes| {
+        if (reference.stand_in orelse self.pageBytes(reference)) |bytes| {
             out.window.inline_bytes = bytes;
             self.inline_readers += 1;
         }
@@ -641,28 +654,28 @@ pub const HistoricalReader = struct {
 
 pub const OutputItemKind = output_format.OutputItemKind;
 
-const tool_columns = "member.ordinal,tool.name,tool.owner,tool.description_content_id,description.byte_length AS description_length," ++
-    "description.digest AS description_digest,description.private AS description_private," ++ pageBytesSql("description", "description_bytes") ++ "," ++
-    "tool.input_schema_content_id AS schema_content_id,input_schema.byte_length AS schema_length,input_schema.digest AS schema_digest," ++
-    "input_schema.private AS schema_private," ++ pageBytesSql("input_schema", "schema_bytes") ++ " ";
+const tool_columns = "member.ordinal,tool.name,tool.owner," ++ content_domain.Field.columns("description", "tool.description_content_id") ++ "," ++
+    pageBytesSql("description", "description_bytes") ++ "," ++ content_domain.Field.columns("input_schema", "tool.input_schema_content_id") ++ "," ++
+    pageBytesSql("input_schema", "input_schema_bytes") ++ " ";
 
-const tool_texts = "JOIN content description ON description.content_id=tool.description_content_id " ++
-    "JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id ";
+const tool_texts = content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id");
 
 const ToolRow = struct {
     ordinal: u64,
     name: Bounded(tool_defs.max_name_bytes),
     owner: tool_defs.Owner,
-    description_content_id: rsql.Positive,
-    description_length: u64,
-    description_digest: [32]u8,
-    description_private: bool,
+    description_ref: rsql.Positive,
+    description_length: ?u64,
+    description_digest: ?[32]u8,
+    description_private: ?bool,
+    description_form: ?u8,
     description_bytes: ?Page.Bytes,
-    schema_content_id: rsql.Positive,
-    schema_length: u64,
-    schema_digest: [32]u8,
-    schema_private: bool,
-    schema_bytes: ?Page.Bytes,
+    input_schema_ref: rsql.Positive,
+    input_schema_length: ?u64,
+    input_schema_digest: ?[32]u8,
+    input_schema_private: ?bool,
+    input_schema_form: ?u8,
+    input_schema_bytes: ?Page.Bytes,
 };
 
 const set_tools = rsql.Read(.{
@@ -929,7 +942,7 @@ pub const SettingsRead = struct {
         // A Turn runs without instructions or an output schema a database team deleted.
         out.baseline_instructions = switch (try content_domain.Field.of(row, "instructions")) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
-            .unavailable => HistoricalContent.unavailable(view),
+            .unavailable => HistoricalContent.unavailable(view, ""),
         };
         out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
@@ -1795,14 +1808,16 @@ const Page = struct {
         ordinal: u64,
         name: Bounded(tool_defs.max_name_bytes),
         owner: tool_defs.Owner,
-        description_content_id: rsql.Positive,
-        description_length: u64,
-        description_digest: [32]u8,
-        description_private: bool,
-        schema_content_id: rsql.Positive,
-        schema_length: u64,
-        schema_digest: [32]u8,
-        schema_private: bool,
+        description_ref: rsql.Positive,
+        description_length: ?u64,
+        description_digest: ?[32]u8,
+        description_private: ?bool,
+        description_form: ?u8,
+        input_schema_ref: rsql.Positive,
+        input_schema_length: ?u64,
+        input_schema_digest: ?[32]u8,
+        input_schema_private: ?bool,
+        input_schema_form: ?u8,
     };
 
     const Result = struct {
@@ -1828,7 +1843,8 @@ const Page = struct {
         }
         inline for (kept.field_names) |name| @field(out, name) = @field(row, name);
         inline for (columns.field_names, columns.field_types) |name, Field| if (Field == ?Bytes) {
-            const id = comptime if (std.mem.eql(u8, name, "bag_bytes")) "extras_content_id" else if (std.mem.eql(u8, name, "own_bytes")) "text_content_id" else name[0 .. name.len - "_bytes".len] ++ "_content_id";
+            const prefix = name[0 .. name.len - "_bytes".len];
+            const id = comptime if (std.mem.eql(u8, name, "bag_bytes")) "extras_content_id" else if (std.mem.eql(u8, name, "own_bytes")) "text_content_id" else if (@hasField(@TypeOf(row.*), prefix ++ "_ref")) prefix ++ "_ref" else prefix ++ "_content_id";
             page.keep(side, @field(row, id), &@field(row, name));
         };
     }
@@ -1998,7 +2014,7 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
     } else {
         if (row.consistent != true) return error.CorruptStore;
         switch (try content_domain.Field.maybe(row, "content") orelse return error.CorruptStore) {
-            .unavailable => content = HistoricalContent.unavailable(view),
+            .unavailable => content = HistoricalContent.unavailable(view, ""),
             .present => |found| {
                 const metadata = found.metadata;
                 if (metadata.private) return error.CorruptStore;
