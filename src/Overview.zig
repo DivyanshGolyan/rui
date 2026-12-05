@@ -1655,7 +1655,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 }
 
 fn destroy(self: *Self) void {
-    self.root.deinit();
+    self.root.closeSettingsReference();
     self.connection_failures.deinit(self.init.gpa);
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
@@ -1975,7 +1975,10 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             self.root.updateConnections(.{ .saved = if (outcome) |_| answer.saved_connections else |_| null });
         },
         .connection_detail => |request| {
-            self.root.updateConnections(.{ .detail = .{ .request = request, .result = if (outcome) |_| answer.connection_detail else |err| .{ .failed = .{ .cause = err } } } });
+            self.root.updateConnections(.{ .detail = .{
+                .request = request,
+                .result = if (outcome) |_| answer.connection_detail else |err| .{ .failed = .{ .cause = err } },
+            } });
         },
         .connection_check => |check| {
             check.request.clear();
@@ -1983,7 +1986,9 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
         .connection_edit => |edit| {
             const result = if (outcome) |_| answer.connection_edit.result else |err| @as(connection_editor.Result, .{ .failed = .{ .cause = err } });
-            if (outcome) |_| self.root.updateConnections(.{ .saved = answer.connection_edit.saved }) else |_| {}
+            if (outcome) |_| {
+                self.root.updateConnections(.{ .saved = answer.connection_edit.saved });
+            } else |_| {}
             if (result == .answered and result.answered == .failed) {
                 self.connection_failures.appendAssumeCapacity(result.answered.failed);
             }

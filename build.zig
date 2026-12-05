@@ -166,6 +166,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     product.configureTerminalEditor(b, terminal_notice);
+    product.configureSettingsImports(b, terminal_notice.root_module);
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
     const pr_actor_core: ?*std.Build.Step.Compile = shared: {
