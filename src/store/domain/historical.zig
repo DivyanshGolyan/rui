@@ -45,8 +45,6 @@ const accepted_resolutions = store_schema.accepted_resolutions;
 
 pub const PrefixSeal = prefix_seal.PrefixSeal;
 
-const historical_content_columns_sql = "content.byte_length,content.digest,content.private,content.form";
-
 pub const HistoricalContent = struct {
     view: *RequestPage,
     content_id: i64,
@@ -57,6 +55,11 @@ pub const HistoricalContent = struct {
 
     pub fn belongsTo(self: HistoricalContent, view: *RequestPage) bool {
         return self.view == view and view.active;
+    }
+
+    // The model sees content a database team deleted as empty: a Turn runs without it.
+    fn unavailable(view: *RequestPage) HistoricalContent {
+        return .{ .view = view, .content_id = 0, .length = 0, .digest = content_string.digest(""), .verified = true };
     }
 };
 
@@ -750,24 +753,20 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
 }
 
 const historical_settings = rsql.Read(.{
-    .sql = "SELECT r.model,baseline.instructions_content_id,r.output_schema_content_id,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
+    .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         "(SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='provider') AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
         operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
         "(SELECT first.reasoning_effort FROM model_operation first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
         "WHERE first.session_ref=o.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("r")) ++ " ORDER BY first.admission_position LIMIT 1) AS starting_effort," ++ skills_domain.sourcesConsistentSql("o.session_ref", "catalog_required.position<o.admission_position") ++ " AS catalogs_consistent," ++
-        "instructions.byte_length AS instructions_length,instructions.digest AS instructions_digest,instructions.private AS instructions_private," ++
-        pageBytesSql("instructions", "instructions_bytes") ++ "," ++
-        "output_schema.byte_length AS output_schema_length,output_schema.digest AS output_schema_digest,output_schema.private AS output_schema_private " ++
+        content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
+        content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ " " ++
         "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
-        "JOIN content instructions ON instructions.content_id=baseline.instructions_content_id " ++
-        "LEFT JOIN content output_schema ON output_schema.content_id=r.output_schema_content_id WHERE o.operation_id=?1",
+        content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
         model: *Bounded(model_capability.max_model_bytes),
-        instructions_content_id: rsql.Positive,
-        output_schema_content_id: ?rsql.Positive,
         tool_set_id: rsql.Positive,
         member_count: u64,
         provider_count: u64,
@@ -785,13 +784,17 @@ const historical_settings = rsql.Read(.{
         purpose: u8,
         starting_effort: ?model_capability.ReasoningEffort,
         catalogs_consistent: bool,
-        instructions_length: u64,
-        instructions_digest: [32]u8,
-        instructions_private: bool,
+        instructions_ref: rsql.Positive,
+        instructions_length: ?u64,
+        instructions_digest: ?[32]u8,
+        instructions_private: ?bool,
+        instructions_form: ?u8,
         instructions_bytes: ?Page.Bytes,
+        output_schema_ref: ?rsql.Positive,
         output_schema_length: ?u64,
         output_schema_digest: ?[32]u8,
         output_schema_private: ?bool,
+        output_schema_form: ?u8,
     },
     .cardinality = .each,
 });
@@ -916,22 +919,21 @@ pub const SettingsRead = struct {
         const out = read.out;
         const page = view.page.?;
         if (!row.catalogs_consistent) return error.CorruptStore;
-        page.keep(.batch, row.instructions_content_id, &row.instructions_bytes);
+        page.keep(.batch, row.instructions_ref, &row.instructions_bytes);
         if (row.member_count > @import("../../tool_name.zig").max_offered_tools or row.provider_count > row.member_count) return error.CorruptStore;
         view.tool_set_id = row.tool_set_id.get();
         view.tool_count = row.member_count;
         view.provider_tool_count = row.provider_count;
         view.next_tool = 0;
         out.tool_count = row.member_count;
-        const instructions: content_metadata.Row = .{ .byte_length = row.instructions_length, .digest = row.instructions_digest, .private = row.instructions_private };
-        out.baseline_instructions = try viewContent(view, row.instructions_content_id.get(), &instructions, false);
-        out.output_schema = if (row.output_schema_content_id) |id| schema: {
-            const output_schema: content_metadata.Row = .{
-                .byte_length = row.output_schema_length orelse return error.CorruptStore,
-                .digest = row.output_schema_digest orelse return error.CorruptStore,
-                .private = row.output_schema_private orelse return error.CorruptStore,
-            };
-            break :schema try viewContent(view, id.get(), &output_schema, false);
+        // A Turn runs without instructions or an output schema a database team deleted.
+        out.baseline_instructions = switch (try content_domain.Field.of(row, "instructions")) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+            .unavailable => HistoricalContent.unavailable(view),
+        };
+        out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+            .unavailable => null,
         } else null;
         out.store = read.selector.*;
         out.parent = row.parent_ref;
@@ -1361,11 +1363,11 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
 }
 
 const historical_entries = rsql.Read(.{
-    .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind,e.content_id," ++ historical_content_columns_sql ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,NULL AS item_id_digest,(e.source_catalog_position IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM message_admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
+    .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,NULL AS item_id_digest,(e.source_catalog_position IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM message_admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
         "(SELECT m.sender_session_ref FROM message_admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM message_admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ " " ++
         "FROM model_operation current JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
-        "LEFT JOIN content ON content.content_id=e.content_id " ++
+        content_domain.Field.join("content", "e.content_id") ++
         "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
         "AND e.entry_kind IN (1,2,4,5) AND (e.entry_kind IN (2,5) OR e.session_position>?3 OR e.session_position=?4" ++
         " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ") UNION ALL " ++
@@ -1393,11 +1395,11 @@ const historical_entries = rsql.Read(.{
     .Row = struct {
         session_position: rsql.Positive,
         entry_kind: u8,
-        content_id: ?rsql.Positive,
-        byte_length: ?u64,
-        digest: ?[32]u8,
-        private: ?bool,
-        form: ?u8,
+        content_ref: ?rsql.Positive,
+        content_length: ?u64,
+        content_digest: ?[32]u8,
+        content_private: ?bool,
+        content_form: ?u8,
         model: ?Bounded(model_capability.max_model_bytes),
         provider: ?connection.Name,
         codec: ?provider_name.Codec,
@@ -1464,7 +1466,7 @@ const EntryBatch = struct {
             return false;
         };
         view.entries_end += 1;
-        view.page.?.keep(.batch, row.content_id, &row.bytes);
+        view.page.?.keep(.batch, row.content_ref, &row.bytes);
         return true;
     }
 };
@@ -1995,20 +1997,18 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
         producer_wire = replay_wire.wireOf(row.provider orelse return error.CorruptStore, row.codec orelse return error.CorruptStore);
     } else {
         if (row.consistent != true) return error.CorruptStore;
-        const content_id = row.content_id orelse return error.CorruptStore;
-        content = .{
-            .view = view,
-            .content_id = @intCast(content_id.get()),
-            .length = row.byte_length orelse return error.CorruptStore,
-            .digest = row.digest orelse return error.CorruptStore,
-        };
-        if (row.private orelse return error.CorruptStore) return error.CorruptStore;
-        switch (try input_parts.Form.decode(row.form orelse return error.CorruptStore)) {
-            .bytes => {},
-            .parts => {
-                if (kind != .user) return error.CorruptStore;
-                input = .{ .view = view, .value = try content_domain.Value.of(content_id.get(), row.form.?, content.?.length, content.?.digest) };
-                content = null;
+        switch (try content_domain.Field.maybe(row, "content") orelse return error.CorruptStore) {
+            .unavailable => content = HistoricalContent.unavailable(view),
+            .present => |found| {
+                const metadata = found.metadata;
+                if (metadata.private) return error.CorruptStore;
+                switch (try input_parts.Form.decode(metadata.form)) {
+                    .bytes => content = .{ .view = view, .content_id = @intCast(found.content_id), .length = metadata.byte_length, .digest = metadata.digest },
+                    .parts => {
+                        if (kind != .user) return error.CorruptStore;
+                        input = .{ .view = view, .value = try content_domain.Value.of(found.content_id, metadata.form, metadata.byte_length, metadata.digest) };
+                    },
+                }
             },
         }
     }

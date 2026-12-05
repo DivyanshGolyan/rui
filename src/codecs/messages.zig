@@ -66,9 +66,6 @@ pub const Stream = struct {
         category: ?Buffer(max_category_bytes) = null,
         explanation: ?Buffer(max_explanation_bytes) = null,
     } = .{},
-    scan: Scan = .{},
-    reader: json.Reader = undefined,
-    tail: [max_completed_bytes]u8 = undefined,
 };
 
 pub fn begin(operation: codec_abi.Operation) Stream {
@@ -579,11 +576,6 @@ const Scan = struct {
     }
 };
 
-fn scanEvent(stream: *Stream, data: []const u8) anyerror!void {
-    stream.scan = .{};
-    try stream.reader.read(data, &stream.scan);
-}
-
 fn reasonError(reason: Reason) anyerror {
     @setEvalBranchQuota(100_000);
     return switch (reason) {
@@ -696,39 +688,41 @@ fn orderError(stream: *const Stream) anyerror {
 }
 
 // Each event reports whether it ends a unit the reader must emit alone; normalize records it once.
-pub fn normalize(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) void {
+pub fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) void {
     out.* = .{};
-    out.whole = normalizeEvent(stream, data, out) catch |err| blk: {
+    out.whole = normalizeEvent(stream, scratch, data, out) catch |err| blk: {
         violation(stream, out, reasonOf(err));
         break :blk true;
     };
 }
 
-fn normalizeEvent(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) anyerror!bool {
-    try scanEvent(stream, data);
-    const type_member = try required(&stream.scan, .type);
+fn normalizeEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) anyerror!bool {
+    scratch.scan = .{};
+    try scratch.reader.read(data, &scratch.scan);
+    const scan = &scratch.scan;
+    const type_member = try required(scan, .type);
     if (type_member.kind != .string) return reasonError(.expected_json_string);
     const event = std.meta.stringToEnum(EventType, type_member.decoded() orelse return false) orelse return false;
     switch (event) {
         .ping => return false,
         .message_start => {
-            try messageStart(stream, data);
+            try messageStart(stream, scan, data);
             return false;
         },
         .content_block_start => {
-            try blockStart(stream, data, out);
+            try blockStart(stream, scan, data, out);
             return false;
         },
         .content_block_delta => {
-            try blockDelta(stream, data, out);
+            try blockDelta(stream, scan, data, out);
             return false;
         },
-        .content_block_stop => return blockStop(stream, out),
+        .content_block_stop => return blockStop(stream, scan, out),
         .message_delta => {
-            try messageDelta(stream, data);
+            try messageDelta(stream, scan, data);
             return false;
         },
-        .message_stop => return messageStop(stream, out),
+        .message_stop => return messageStop(stream, &scratch.tail, out),
         .@"error" => {
             out.discard = stream.phase == .in_block;
             if (out.discard) stream.document = 0;
@@ -738,8 +732,7 @@ fn normalizeEvent(stream: *Stream, data: []const u8, out: *codec_abi.Normalized)
     }
 }
 
-fn messageStart(stream: *Stream, data: []const u8) anyerror!void {
-    const scan = &stream.scan;
+fn messageStart(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
     const next = stream.phase.next(.message_start) orelse return orderError(stream);
     const id = try contents(scan, .message_id);
     if (id.length == 0) return reasonError(.empty_provider_identity);
@@ -760,8 +753,7 @@ fn optionalCount(scan: *const Scan, slot: Slot) anyerror!?u64 {
     return member.plainCount();
 }
 
-fn blockStart(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
-    const scan = &stream.scan;
+fn blockStart(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
     const next = stream.phase.next(.content_block_start) orelse return orderError(stream);
     try expectIndex(scan, .index, stream.next_index);
     const block_member = try required(scan, .block_type);
@@ -802,8 +794,7 @@ fn blockStart(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) any
     _ = data;
 }
 
-fn blockDelta(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
-    const scan = &stream.scan;
+fn blockDelta(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
     stream.phase = stream.phase.next(.content_block_delta) orelse return orderError(stream);
     try expectIndex(scan, .index, stream.block_index);
     const type_member = try required(scan, .delta_type);
@@ -836,9 +827,9 @@ fn blockDelta(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) any
     _ = data;
 }
 
-fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!bool {
+fn blockStop(stream: *Stream, scan: *const Scan, out: *codec_abi.Normalized) anyerror!bool {
     const next = stream.phase.next(.content_block_stop) orelse return orderError(stream);
-    try expectIndex(&stream.scan, .index, stream.block_index);
+    try expectIndex(scan, .index, stream.block_index);
     switch (stream.block) {
         .text => emitLiteral(stream, out, "\"}"),
         .thinking => {
@@ -854,8 +845,7 @@ fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!bool {
     return true;
 }
 
-fn messageDelta(stream: *Stream, data: []const u8) anyerror!void {
-    const scan = &stream.scan;
+fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
     const next = stream.phase.next(.message_delta) orelse return orderError(stream);
     const stop_member = try required(scan, .delta_stop_reason);
     if (stop_member.kind != .string) return reasonError(.expected_json_string);
@@ -895,9 +885,9 @@ fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slo
     return copy;
 }
 
-fn messageStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!bool {
+fn messageStop(stream: *Stream, tail: *[max_completed_bytes]u8, out: *codec_abi.Normalized) anyerror!bool {
     const next = stream.phase.next(.message_stop) orelse return orderError(stream);
-    var writer: std.Io.Writer = .fixed(&stream.tail);
+    var writer: std.Io.Writer = .fixed(tail);
     writeCompleted(stream, &writer) catch return reasonError(.provider_value_too_long);
     out.literal(writer.buffered());
     stream.document = 0;
@@ -941,9 +931,11 @@ fn writeCount(writer: *std.Io.Writer, count: ?u64) std.Io.Writer.Error!void {
     if (count) |value| try writer.print("{d}", .{value}) else try writer.writeAll("null");
 }
 
+/// Per-event working space, shared by every stream: nothing in it outlives one event.
 pub const InterpretScratch = struct {
     reader: json.Reader = undefined,
     scan: Scan = .{},
+    tail: [max_completed_bytes]u8 = undefined,
 };
 
 const Verdict = @FieldType(codec_abi.Event, "what");
@@ -1181,9 +1173,10 @@ test "MSG-10 a block's fragments never exceed the raw events it came from" {
     var raw_bytes: usize = 0;
     var fragment_bytes: usize = 0;
     var stream = begin(.assistant_response);
+    var scratch: InterpretScratch = .{};
     for (events) |raw| {
         var normalized: codec_abi.Normalized = .{};
-        normalize(&stream, raw, &normalized);
+        normalize(&stream, &scratch, raw, &normalized);
         raw_bytes += raw.len;
         for (normalized.slice()) |fragment| fragment_bytes += switch (fragment) {
             .literal => |literal| literal.len,
@@ -1431,13 +1424,14 @@ test "CM-79 each stream event is accepted only in the phase that allows it, and 
     for (rows) |row| {
         for (row.expect, row.probes, 0..) |want, probe, column| {
             var stream = begin(.assistant_response);
+            var scratch: InterpretScratch = .{};
             for (row.prefix) |event| {
                 var out: codec_abi.Normalized = .{};
-                normalize(&stream, event, &out);
+                normalize(&stream, &scratch, event, &out);
                 try std.testing.expectEqualStrings(accepted, streamOutcome(&out));
             }
             var out: codec_abi.Normalized = .{};
-            normalize(&stream, probe, &out);
+            normalize(&stream, &scratch, probe, &out);
             std.testing.expectEqualStrings(want, streamOutcome(&out)) catch |err| {
                 std.debug.print("CM-79 row prefix={d} column={d}\n", .{ row.prefix.len, column });
                 return err;
@@ -1478,16 +1472,18 @@ test "CM-85 an event is whole, ready to emit alone, exactly when it closes a blo
     };
     for (sequences) |sequence| {
         var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
         for (sequence) |step_| {
             var out: codec_abi.Normalized = .{};
-            normalize(&stream, step_.data, &out);
+            normalize(&stream, &scratch, step_.data, &out);
             try std.testing.expectEqualStrings(step_.outcome, streamOutcome(&out));
             try std.testing.expectEqual(step_.whole, out.whole);
         }
     }
     var fault_stream = begin(.assistant_response);
+    var fault_scratch: InterpretScratch = .{};
     var fault: codec_abi.Normalized = .{};
-    normalize(&fault_stream, malformed, &fault);
+    normalize(&fault_stream, &fault_scratch, malformed, &fault);
     try std.testing.expect(!std.mem.eql(u8, accepted, streamOutcome(&fault)));
     try std.testing.expectEqual(true, fault.whole);
 }

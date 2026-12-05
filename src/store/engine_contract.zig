@@ -1252,6 +1252,46 @@ fn sh107_large_raw_content_opens_without_materializing_its(case: *store_testing.
     for (last) |byte| try std.testing.expectEqual(@as(u8, 'q'), byte);
 }
 
+fn sh189_a_byte_read_of_deleted_content_answers_not_found(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+    var command = try completeConfiguration("gone-bytes", "", workspace, "model-a");
+    const chunk = schema.content_chunk_bytes;
+    const length = 3 * chunk;
+    command.configuration.instructions = try testingContent(&tmp, "gone-source", 'q', length);
+    defer command.removeTemporaryContent(std.testing.io) catch unreachable;
+    const reference = ContentReference{
+        .length = command.configuration.instructions.length,
+        .digest = command.configuration.instructions.digest,
+    };
+    try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
+    var reader: ContentReader = undefined;
+    reader.open(try storage.openContent(reference));
+    defer reader.close();
+    const id = try store_testing.queryU64(&storage, "SELECT content_id FROM content WHERE byte_length=?1", .{length});
+    // A database team deletes rows directly: MySQL loses the first chunk, SQLite the row that holds the payload.
+    if (storage.engine == .mysql) {
+        try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1 AND chunk_index=0", .{id});
+    } else {
+        try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id});
+    }
+    var span: [ContentReader.content_window_bytes]u8 = undefined;
+    try std.testing.expectError(error.ContentNotFound, reader.read(chunk - 10, &span));
+    var last: [17]u8 = undefined;
+    if (storage.engine == .mysql) {
+        try std.testing.expectEqual(last.len, try reader.read(2 * chunk, &last));
+        for (last) |byte| try std.testing.expectEqual(@as(u8, 'q'), byte);
+    } else {
+        try std.testing.expectError(error.ContentNotFound, reader.read(2 * chunk, &last));
+    }
+    try std.testing.expect(!storage.isFenced());
+}
+
 fn sh108_every_round_of_a_write_access_dates(case: *store_testing.Case) !void {
     const Clock = struct {
         var ahead: std.Io.Duration = .zero;
@@ -2809,6 +2849,14 @@ test "SH-107 content reads back the bytes written, at every size and offset" {
             try sh107_a_content_sink_opens_only_on_a(case);
             try sh107_multiwindow_content_import_and_deduplication_preserve_all(case);
             try sh107_large_raw_content_opens_without_materializing_its(case);
+        }
+    }.run);
+}
+
+test "SH-189 a byte read of content a database team deleted answers ContentNotFound and leaves the Store serving" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try sh189_a_byte_read_of_deleted_content_answers_not_found(case);
         }
     }.run);
 }

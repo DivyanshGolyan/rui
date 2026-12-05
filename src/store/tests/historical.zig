@@ -1106,3 +1106,60 @@ test "historical compound action-final provenance fences a Message that differs 
         }
     }.run);
 }
+
+test "a Turn runs without instructions a database team deleted" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "gone-instructions");
+            try submitTestMessage(&storage, &tmp, "gone-instructions-one", "gone-instructions-one", session.slice(), "question");
+            const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const instructions = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session_revision WHERE session_ref=?1 AND revision=1", .{session.slice()});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{instructions});
+            var view: TestingPage = undefined;
+            view.open(&storage, attempt);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            try std.testing.expectEqual(@as(u64, 0), settings.baseline_instructions.length);
+            var rendered: [64]u8 = undefined;
+            var out = std.Io.Writer.fixed(&rendered);
+            try readTestingContent(&view, settings.baseline_instructions, &out);
+            try std.testing.expectEqual(@as(usize, 0), out.buffered().len);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "a Turn runs without a message a database team deleted" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "gone-message");
+            try submitTestMessage(&storage, &tmp, "gone-message-one", "gone-message-one", session.slice(), "question");
+            const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const message = try store_testing.queryU64(&storage, "SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{session.slice()});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{message});
+            var view: TestingPage = undefined;
+            view.open(&storage, attempt);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            try std.testing.expect(try view.validateOutputsStep());
+            _ = try view.coverage();
+            var cursor: TestingHistoryCursor = .{};
+            var rendered: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            try std.testing.expect((try cursor.next(&view)) == null);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
