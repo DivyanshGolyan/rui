@@ -6,7 +6,7 @@ export type Page = Extract<Reply, { delta: "full" }>;
 
 export const MAX_WATCHED_SESSIONS = 256;
 
-const SESSION_ID = /^[0-9a-hjkmnp-tv-z]{6}$/;
+export const SESSION_ID = /^[0-9a-hjkmnp-tv-z]{6}$/;
 
 export interface LineControl {
 	watch(sessions: readonly string[]): void;

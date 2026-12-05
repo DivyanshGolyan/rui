@@ -4,6 +4,16 @@ inputs:
   skips:
     description: JSON list of policy self-checks whose inputs are unchanged
     required: true
+  verified-results:
+    description: Allow the trusted Promote policy job to reuse verified policy results
+    default: 'false'
+outputs:
+  formal-artifact:
+    description: Name for the freshly verified formal result, if any
+    value: ${{ steps.policy.outputs.formal-artifact }}
+  typescript-artifact:
+    description: Name for the freshly verified TypeScript policy result, if any
+    value: ${{ steps.policy.outputs.typescript-artifact }}
 runs:
   using: composite
   steps:
@@ -23,7 +33,11 @@ runs:
         cold: 'true'
         publish-caches: 'false'
     - name: Run the policy checks
+      id: policy
       shell: bash
       env:
         SKIPS: ${{ inputs.skips }}
+        RUI_CI_VERIFIED_FORMAL: ${{ inputs.verified-results }}
+        RUI_CI_VERIFIED_TYPESCRIPT: ${{ inputs.verified-results }}
+        GH_TOKEN: ${{ inputs.verified-results == 'true' && github.token || '' }}
       run: bash .github/actions/policy/checks.sh

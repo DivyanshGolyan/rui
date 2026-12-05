@@ -48,3 +48,73 @@ fn saveHostToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, di
     self.adoptHostTools(.{ .host_tool_set = offered, .set_id = set_id });
     return set_id;
 }
+
+test "the Action runner follows the frozen offer across a built-in catalog addition" {
+    const testing = @import("testing.zig");
+    const fixtures = @import("tests.zig");
+    const protocol = @import("../protocol.zig");
+    const Cases = struct {
+        fn run(builtin: tool_record.Tool, engine: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+
+            // Persist the record an older Host advertised before Rui added the name to its catalog.
+            const external: tool_record.Record = .{ .name = @tagName(builtin), .owner = .mcp, .server = "notes", .description = "Read a note.", .input_schema = "{\"type\":\"object\"}" };
+            const historical: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
+            const digest = tool_set_domain.toolSetDigest(&historical);
+            _ = try storage.queue().write(saveHostToolSetHeld, .{ &storage, &historical, &digest, @as(?usize, 0) });
+            _ = (try storage.queue().write(saveHostToolSetHeld, .{ &storage, &historical, &digest, @as(?usize, 1) })).?;
+
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try testing.completeConfiguration("external-session", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            create.configuration.tools = try .of(&.{external.name});
+            try create.configuration.permission_mode.value.set("ask");
+            const first = (try storage.configure(&create, .{})).accepted.session;
+            try testing.submitTestMessage(&storage, &tmp, "old-input", "old-input", first.slice(), "Read a note");
+            const old = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try saveHostToolSet(&storage, &tool_record.built_in_tool_set);
+            var call: fixtures.TestingCall = .{
+                .item_id = "item-1",
+                .name = external.name,
+                .encoded_call_id = "call-1",
+                .decoded_call_id = "call-1",
+                .encoded_arguments = "{\\\"rui_call_description\\\":\\\"Investigate ticket\\\"}",
+                .decoded_arguments = "{\"rui_call_description\":\"Investigate ticket\"}",
+            };
+            try fixtures.settleCallsForTesting(&storage, &tmp, old, "old-call", &.{call});
+            if (builtin == .search_sessions) try expectLine(&storage, first, "Investigate ticket");
+            const action_id = try testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND approval_position IS NOT NULL AND authorized=0", .{old.operation_id});
+            var allow: protocol.PermissionDecisionCommand = .{ .session = first, .action_id = action_id, .decision = .allow_once };
+            try allow.key.set("old-allow");
+            try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+            try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })) == null);
+            const selected = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
+            try std.testing.expectEqual(action_id, selected.action_id);
+            try std.testing.expectEqualStrings(external.server, selected.server.slice());
+
+            try create.key.set("builtin-session");
+            const second = (try storage.configure(&create, .{})).accepted.session;
+            try testing.submitTestMessage(&storage, &tmp, "new-input", "new-input", second.slice(), "Read the public transcript");
+            const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            call.encoded_arguments = if (builtin == .search_sessions) "{\\\"query\\\":\\\"parser\\\"}" else "{}";
+            call.decoded_arguments = if (builtin == .search_sessions) "{\"query\":\"parser\"}" else "{}";
+            try fixtures.settleCallsForTesting(&storage, &tmp, current, "new-call", &.{call});
+            if (builtin == .search_sessions) try expectLine(&storage, second, "Search sessions");
+            const local = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
+            try std.testing.expectEqualStrings(@tagName(builtin), @tagName(local.tool));
+            try std.testing.expectEqual(current.operation_id, local.binding.parent_operation_id);
+            try std.testing.expect(try storage.succeedCoreCall(local.binding, "public transcript", .{}));
+        }
+
+        fn expectLine(storage: *Store, session: anytype, expected: []const u8) !void {
+            const page = try store_core.activityPageForTesting(storage, .{ .session = session });
+            const calls = page.aggregates.?.call_activity;
+            try std.testing.expectEqual(@as(usize, 1), calls.count);
+            try std.testing.expectEqualStrings(expected, calls.entries[0].presentation.line.?.words.slice());
+        }
+    };
+    for ([_]tool_record.Tool{ .read_transcript, .search_sessions }) |tool| try testing.forEachEngineWith(.{tool}, Cases.run);
+}

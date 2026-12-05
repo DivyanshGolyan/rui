@@ -421,9 +421,8 @@ class AdmissionTest(unittest.TestCase):
                  'python3 -B tests/ci/client_locality.py', 'python3 -B tests/ci/deep_modules_allowance.py',
                  'python3 -B tests/ci/policy_suite.py --skips ["test_unchanged"]',
                  'python3 -B tests/ci/rsql_table.py fingerprint', 'python3 -B tests/ci/link_table.py fingerprint',
-                 'python3 -m ruff check --select F821 tests', 'npm ci --ignore-scripts --no-audit --no-fund',
-                 'npm run check', 'npm test', 'actionlint -shellcheck= .github/workflows/check.yml']
-        last_of_each_check = [calls[index] for index in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11)]
+                 'python3 -m ruff check --select F821 tests', 'python3 -B tests/ci/typescript_policy.py',
+                 'actionlint -shellcheck= .github/workflows/check.yml']
         names = ['Check caller error coverage and shrink-only pending causes',
                  'Check flake sources and shrink-only allowances',
                  'Check client locality and shrink-only exceptions',
@@ -434,8 +433,8 @@ class AdmissionTest(unittest.TestCase):
                  'Reject undefined fixture names before native builds',
                  "Check the TypeScript client's generated wire types and type-check it",
                  'Validate workflows with pinned-linter compatibility exceptions']
-        cases = [(failing, []) for failing in [[]] + [[call] for call in last_of_each_check] + [last_of_each_check]]
-        cases.append(([last_of_each_check[0]], [last_of_each_check[2]]))
+        cases = [(failing, []) for failing in [[]] + [[call] for call in calls] + [calls]]
+        cases.append(([calls[0]], [calls[2]]))
         for failing, killed in cases:
             with self.subTest(failing=failing, killed=killed), tempfile.TemporaryDirectory() as root:
                 root = Path(root)
@@ -458,7 +457,7 @@ class AdmissionTest(unittest.TestCase):
                                                  KILLED=str(root / 'killed')))
                 self.assertEqual(sorted((root / 'calls').read_text().splitlines()), sorted(calls), result.stdout)
                 self.assertEqual(result.returncode, 1 if failing or killed else 0, result.stdout + result.stderr)
-                for name, call in zip(names, last_of_each_check):
+                for name, call in zip(names, calls):
                     group = result.stdout.split('::group::' + name + '\n', 1)[1].split('::endgroup::', 1)[0]
                     self.assertIn('output from ' + call, group)
                     self.assertEqual(('::error::' + name + ' failed') in result.stdout, call in failing + killed)

@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 cache-mode: read
 
@@ -53,6 +54,8 @@ jobs:
       - uses: ./.github/actions/setup/transport-cache
         id: transport
         if: ${{ inputs.platform == 'linux-x86_64' && runner.environment == 'github-hosted' }}
+        with:
+          durable: 'true'
       - name: Build and check the tagged release
         env:
           VERSION: ${{ inputs.version }}

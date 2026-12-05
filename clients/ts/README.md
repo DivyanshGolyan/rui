@@ -119,6 +119,24 @@ If every configured server has tools, an unknown name gets `unknown_tool` instea
 Saved tool copies remain usable in specs even when their server is unreachable; calling such a tool can still fail with `mcp_server_unavailable` as a tool result.
 A creating Message uses the same request rule, and `start_agent` reports it as a tool error naming `spec.tools` rather than starting an agent.
 
+## Search Sessions
+
+`rui.sessions.search` reads one page of public Activity across active and archived Sessions, newest first. Start with the words to find. Use `kinds` (`user`, `assistant`, or `call`), `archive` (`active`, `archived`, or `all`), and `limit` to narrow results.
+
+```ts
+const page = await rui.sessions.search({ query: "parser regression", kinds: ["user"], limit: 8 });
+if (page.status === "ready") {
+    for (const hit of page.hits) {
+        console.log(hit.sessionId, `${hit.position}.${hit.ordinal}`, hit.snippet);
+    }
+    if (page.next !== null) await rui.sessions.search({ cursor: page.next });
+}
+```
+
+An empty page can still carry a continuation. `catchingUp` means the Host is indexing newer Activity. When the status is `building`, retry the initial request later. `restart` asks you to repeat the original search. `unsupported` means this Store cannot search across Sessions. Pass `{ signal }` as the second argument to cancel an in-flight call.
+
+Each witness identifies the matching field and optional Text part. Its `byteOffset` gives the start of the snippet as a decimal string. Highlight ranges count UTF-8 bytes within that snippet. For an ordinary text hit, `rui.getSession(hit.sessionId).readContent(hit)` reads the whole entry. For a multipart entry, use the feed entry and witness part ordinal with `session.readPart`. The search excerpt for a tool call can quote its description. Opening the call reads its saved arguments.
+
 ## Session feed
 
 `session.listActivity()` reads to the current end. `session.watch({ after })` follows new entries; `listActivity({ follow: true })` is the same iterator.
