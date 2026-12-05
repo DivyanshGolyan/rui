@@ -154,10 +154,11 @@ def restrictions_and_resume(world, engine):
 def discovery(world, engine):
     allowed = DEFAULTS.tools.split(",")
     loaded = ["bash", "find_tools"]
+    loaded_after_discovery = set(loaded) | {"read_transcript", "search_sessions"}
     with world("tool-profile-discovery") as w:
         w.endpoint.responses_by_input = None
         for name, args, words, initial, final, offered, tools in (
-            ("subset", ["--loaded-tools", ",".join(loaded)], "read_transcript", loaded, sorted(set(loaded) | {"read_transcript"}), set(loaded) | {"read_transcript"}, allowed),
+            ("subset", ["--loaded-tools", ",".join(loaded)], "read_transcript", loaded, loaded_after_discovery, loaded_after_discovery, allowed),
             ("restricted", ["--tools", "find_tools"], "bash", ["find_tools"], ["find_tools"], {"find_tools"}, ["find_tools"]),
         ):
             session = w.session(*args)
