@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 
 from qualification import ISOLATED_MYSQL_TARGETS
 from steps import record_failure
@@ -63,7 +64,19 @@ def lanes(groups):
     return groups
 
 
-def run_group(group, temporary, root, runtime):
+def group_command(group, env):
+    processes = group['part'] == 'execution'
+    command = [sys.executable, '-B', 'tests/ci/run_selected.py', json.dumps(group['targets']),
+               '--check-part', 'processes' if processes else 'all', '--ci-artifacts', '.zig-cache/o/ci-compiled',
+               '--quarantine', env['QUARANTINE']]
+    if processes and env.get('RUNTIME_PLAN'):
+        command.extend(('--runtime-plan', env['RUNTIME_PLAN']))
+    if env.get('CLOCK_WITNESSES'):
+        command.append('--parallel-clock-witnesses')
+    return command
+
+
+def run_group(group, command, temporary, root):
     name = group['name']
     if not re.fullmatch(r'[a-z][a-z0-9+-]*', name):
         raise ValueError('invalid isolated group name')
@@ -84,13 +97,6 @@ def run_group(group, temporary, root, runtime):
     state = lane / 'env.json'
     with os.fdopen(os.open(state, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR), 'w') as output:
         json.dump(env, output)
-    command = [sys.executable, '-B', 'tests/ci/run_selected.py', json.dumps(group['targets']),
-               '--check-part', 'processes' if processes else 'all', '--ci-artifacts', '.zig-cache/o/ci-compiled',
-               '--quarantine', env['QUARANTINE']]
-    if processes and runtime:
-        command.extend(('--runtime-plan', runtime))
-    if env.get('CLOCK_WITNESSES'):
-        command.append('--parallel-clock-witnesses')
     invocation = ['sudo', '-n', 'unshare', '--mount', '--pid', '--fork', '--mount-proc', '--kill-child=TERM',
                   '/usr/bin/python3', '-B', SCRIPT, 'enter', str(os.getuid()), str(os.getgid()), temporary,
                   str(lane), sys.executable, *command]
@@ -101,36 +107,46 @@ def run_group(group, temporary, root, runtime):
                                   stdout=output, stderr=subprocess.STDOUT).returncode
     finally:
         state.unlink(missing_ok=True)
-    return name, command, code, log, lane / 'summary.md'
+    return code, log.read_text(errors='replace'), lane / 'summary.md'
+
+
+def report(pending, summary_path):
+    failed = False
+    for name, command, worker in pending:
+        try:
+            code, output, summary = worker.result()
+        except OSError:
+            # Failure to establish a lane is still a failed named gate.
+            code, output, summary = 1, traceback.format_exc(), None
+        print(f'::group::{name}: {shlex.join(command)}', flush=True)
+        print(output, end='', flush=True)
+        print('::endgroup::', flush=True)
+        if summary_path and summary is not None and summary.is_file():
+            with open(summary_path, 'a') as combined:
+                print(summary.read_text(), file=combined)
+        if code:
+            replay = command[:]
+            if '--runtime-plan' in replay:
+                index = replay.index('--runtime-plan')
+                del replay[index:index + 2]
+            record_failure(name, replay, output)
+            print(f'::error::{name} failed (exit {code})', flush=True)
+            failed = True
+    return int(failed)
 
 
 def main():
     env = os.environ
     groups = lanes(json.loads(env['PACKED_GROUPS']))
     temporary = str(Path(env['TMPDIR']).resolve(strict=True))
-    with tempfile.TemporaryDirectory(prefix='rui-isolated-', dir=env['RUNNER_TEMP']) as directory:
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            pending = [workers.submit(run_group, group, temporary, Path(directory), env.get('RUNTIME_PLAN'))
-                       for group in groups]
-        failed = False
-        for worker in pending:
-            name, command, code, log, summary = worker.result()
-            print(f'::group::{name}: {shlex.join(command)}', flush=True)
-            text = log.read_text(errors='replace')
-            print(text, end='', flush=True)
-            print('::endgroup::', flush=True)
-            if env.get('GITHUB_STEP_SUMMARY') and summary.is_file():
-                with open(env['GITHUB_STEP_SUMMARY'], 'a') as combined:
-                    print(summary.read_text(), file=combined)
-            if code:
-                replay = command[:]
-                if '--runtime-plan' in replay:
-                    index = replay.index('--runtime-plan')
-                    del replay[index:index + 2]
-                record_failure(name, replay, text)
-                print(f'::error::{name} failed (exit {code})', flush=True)
-                failed = True
-        return int(failed)
+    with (tempfile.TemporaryDirectory(prefix='rui-isolated-', dir=env['RUNNER_TEMP']) as directory,
+          ThreadPoolExecutor(max_workers=2) as workers):
+        pending = []
+        for group in groups:
+            command = group_command(group, env)
+            worker = workers.submit(run_group, group, command, temporary, Path(directory))
+            pending.append((group['name'], command, worker))
+        return report(pending, env.get('GITHUB_STEP_SUMMARY'))
 
 
 if __name__ == '__main__':
