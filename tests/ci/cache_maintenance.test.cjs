@@ -202,6 +202,9 @@ test('build restores keep each part apart and seed parts without snapshots from 
   const cacheAction = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
   assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.build-packages\.outputs\.present == 'true' \|\| steps\.packages-cache\.outputs\.cache-hit == 'true' \}\}/);
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
+  assert.doesNotMatch(cacheAction.match(/id: packages-cache\n +if: ([^\n]*)/)[1], /inputs\.cold/, 'cold setups restore main\'s package trees as sources');
+  assert.match(cacheAction, /PACKAGES_KEY: \$\{\{ inputs\.cold != 'true' && /, 'cold setups never publish the moved package trees');
+  assert.match(setupAction, /mv zig-pkg "\$root\/sources"\n +echo "RUI_PACKAGE_SOURCES=\$root\/sources" >> "\$GITHUB_ENV"/);
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
     const expression = guard.replace(/inputs\.(?:compiled|cold|packages-from-artifact)|steps\.caches\.outputs\.packages-hit/g, name => {
@@ -772,7 +775,10 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   assert.match(action, /JOB_SUCCESS: \$\{\{ job.status == 'success' \}\}/);
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
   assert.match(setup, /^    - name: Mark restored manifests unread for publication\n      if: .*inputs\.check-part == 'compiled-unit'/m);
-  assert.match(setup, /test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "RUI_CACHE_COMPILER_READY=true"/);
+  // The compiler is ready only once the pinned Zig action has verified its version, the step just before.
+  assert.match(setup, /- uses: \.\/\.github\/actions\/setup\/zig\n    - name: [^\n]+\n      shell: bash\n      run: \|\n        set -euo pipefail\n        echo "RUI_CACHE_COMPILER_READY=true"/);
+  const zig = readFileSync(`${__dirname}/../../.github/actions/setup/zig/action.yml`, 'utf8');
+  assert.match(zig, /set -euo pipefail\n[\s\S]*test "\$\("\$RUNNER_TEMP\/rui-zig\/zig" version\)" = 0\.17\.1\n        echo "\$RUNNER_TEMP\/rui-zig" >> "\$GITHUB_PATH"\n$/);
 });
 
 function publisherEnv(work = 'success') {

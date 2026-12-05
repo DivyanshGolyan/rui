@@ -4,9 +4,10 @@ import pathlib
 import subprocess
 
 import host_process
-from human_cli_fixture import open_new_chat, overview_frame, overview_title, terminal_exit
+from human_cli_fixture import overview_frame, overview_title, terminal_exit
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 import settings_fixture
+from settings_first_send_fixture import first_chat_message
 from typescript_configure_fixture import typescript_configure_witness
 from terminal_process import close_pty, open_pty, spawn
 
@@ -35,12 +36,15 @@ def empty_creation(binary, root, store_settings, env):
         "compaction_trigger": str(compaction_trigger(binding["connection"], binding["model"])),
     }
 
-    def check(report):
+    def check_defaults(report):
         saved = report["session"]
         assert {name: saved[name] for name in binding} == binding, saved
         assert {name: saved[name] for name in expected} == expected, saved
-        assert report["first_message"] is None and report["pending_messages"] == "0", report
         return {name: value for name, value in saved.items() if name not in ("reference", "created_at")}
+
+    def check_empty(report):
+        assert report["first_message"] is None and report["pending_messages"] == "0", report
+        return check_defaults(report)
 
     with host_process.short_interface_directory() as runtime:
         clean["RUI_RUNTIME_DIR"] = str(runtime)
@@ -60,7 +64,7 @@ def empty_creation(binary, root, store_settings, env):
             "empty-creation.ts", {"binary": str(binary), "settings": document, "binding": binding},
             env=clean, cwd=workspace, timeout=40)
         assert len(requests) == 1 and requests[0]["configuration"] == binding, requests
-        resolved = check(report)
+        resolved = check_empty(report)
 
         host = subprocess.Popen([str(binary), "host", "serve", "--settings", "-"], env=clean,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -91,10 +95,8 @@ def empty_creation(binary, root, store_settings, env):
             cli = invoke("session", "configure", "--store", store, "--record", record, "--key", "empty-creation:cli",
                          "--connection", binding["connection"], "--model", binding["model"], "--workspace", workspace)
             assert json.loads(record.read_text())["configuration"] == binding
-            assert check(inspect(cli["context"]["session"])) == resolved
+            assert check_empty(inspect(cli["context"]["session"])) == resolved
 
-            records = home / ".config/rui/requests"
-            before = set(records.glob("*.json"))
             master, slave = open_pty()
             caller = None
             try:
@@ -102,14 +104,12 @@ def empty_creation(binary, root, store_settings, env):
                                 "--model", binding["model"]], cwd=workspace, env=clean,
                                stdin=slave, stdout=slave, stderr=subprocess.PIPE)
                 overview_frame(master, overview_title)
-                open_new_chat(master)
-                captured = set(records.glob("*.json")) - before
-                assert len(captured) == 1, captured
-                tui = json.loads(captured.pop().read_text())
-                assert tui["kind"] == "configure" and tui["configuration"] == binding, tui
-                admission = invoke("request", "recover", tui["key"])
-                assert admission["answer"]["replayed"] is True, admission
-                assert check(inspect(admission["context"]["session"])) == resolved
+                configuration, session = first_chat_message(
+                    master, invoke, store, config / "requests")
+                assert configuration == binding, configuration
+                report = inspect(session)
+                assert report["pending_messages"] == "1", report
+                assert check_defaults(report) == resolved
                 os.write(master, b"\x04")
                 _, errors = terminal_exit(caller, master)
                 assert caller.wait(timeout=5) == 0, errors
@@ -119,4 +119,4 @@ def empty_creation(binary, root, store_settings, env):
                     lambda: close_pty(master), lambda: close_pty(slave))
         finally:
             host_process.dispose_all(close_host)
-    print("empty creation: CLI, TUI and TypeScript persist identical Host defaults for an explicit model")
+    print("creation defaults: CLI and TypeScript Configure match the TUI first Message")

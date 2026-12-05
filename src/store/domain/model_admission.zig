@@ -17,6 +17,7 @@ const turn_policy = @import("../../turn_policy.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const rsql = @import("../rsql.zig");
+const change_ring = @import("../../change_ring.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
@@ -419,14 +420,50 @@ pub fn contextChanged(context: *const context_changed.Row) error{CorruptStore}!b
     return (try currentRecipe(context, request)).frontier == 0 or context.changed;
 }
 
+fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
+    return "SELECT 1 AS disagrees FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+        "WHERE " ++ scope ++ "active.outcome_code IS NULL AND @same(active.continuation_operation_id,active.operation_id)<>" ++
+        "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1";
+}
+
+const Disagrees = struct { disagrees: u64 };
+
 const disagreeing_continuation = rsql.Read(.{
-    .sql = "SELECT 1 AS disagrees FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
-        "WHERE active.outcome_code IS NULL AND @same(active.continuation_operation_id,active.operation_id)<>" ++
-        "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1",
+    .sql = disagreeingContinuationSql(""),
     .Args = struct {},
-    .Row = struct { disagrees: u64 },
+    .Row = Disagrees,
     .cardinality = .optional,
 });
+
+const disagreeing_continuation_in = rsql.Read(.{
+    .sql = disagreeingContinuationSql("active.session_ref=?1 AND "),
+    .Args = struct { session: []const u8 },
+    .Row = Disagrees,
+    .cardinality = .optional,
+});
+
+/// The open Turns an idle check reads: every one, or only those of the Sessions a commit touched since the last clean check.
+/// A marker can only start to disagree in a commit that changes its Session's rows, and every such commit touches the Session.
+pub const IdleScope = union(enum) {
+    all,
+    sessions: Sessions,
+
+    pub const Sessions = struct {
+        ids: [max]change_ring.Id = undefined,
+        len: u8 = 0,
+
+        pub const max = 8;
+
+        /// Adds `id` unless it is already there; false when the set is full.
+        pub fn add(self: *Sessions, id: *const change_ring.Id) bool {
+            for (self.ids[0..self.len]) |*kept| if (std.mem.eql(u8, kept, id)) return true;
+            if (self.len == max) return false;
+            self.ids[self.len] = id.*;
+            self.len += 1;
+            return true;
+        }
+    };
+};
 
 fn appliedFrontierSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1)";
@@ -653,7 +690,7 @@ pub const PartsPressure = struct {
     /// Caller-owned continuation; neither an Entry nor an Access survives a
     /// step. The canonical Cursor certifies each manifest using bounded reads.
     pub const Read = struct {
-        session: @import("../../change_ring.zig").Id = undefined,
+        session: change_ring.Id = undefined,
         covered: u64 = 0,
         frontier: u64 = 0,
         results: u64 = 0,
@@ -969,16 +1006,29 @@ fn queueSelectedContext(reader: anytype, kind: ModelAdmissionKind, row: *Selecte
 }
 
 const IdleChecks = struct {
-    disagreeing: disagreeing_continuation.Result = undefined,
+    scope: IdleScope = .all,
+    disagreeing: [IdleScope.Sessions.max]?Disagrees = @splat(null),
     blocked: reads_domain.First(blocked_operation.Row) = .{},
 
-    fn queue(checks: *IdleChecks, reader: anytype) void {
-        reader.read(disagreeing_continuation, .{}, &checks.disagreeing);
+    /// `checks` must stay put until the reads run: they bind its copy of the scope's Sessions.
+    fn queue(checks: *IdleChecks, reader: anytype, scope: IdleScope) void {
+        checks.scope = scope;
+        switch (checks.scope) {
+            .all => reader.read(disagreeing_continuation, .{}, &checks.disagreeing[0]),
+            .sessions => |*sessions| for (sessions.ids[0..sessions.len], checks.disagreeing[0..sessions.len]) |*id, *found|
+                reader.read(disagreeing_continuation_in, .{ .session = id }, found),
+        }
         reader.readEach(blocked_operation, .{}, 1, &checks.blocked);
     }
 
+    /// Whether every Turn the scope covers was read and none disagrees.
+    pub fn clean(checks: *const IdleChecks) bool {
+        for (checks.disagreeing) |found| if (found != null) return false;
+        return true;
+    }
+
     fn settled(checks: *const IdleChecks) error{CorruptStore}!bool {
-        if (checks.disagreeing != null) return error.CorruptStore;
+        if (!checks.clean()) return error.CorruptStore;
         return checks.blocked.row == null;
     }
 };
@@ -1001,7 +1051,7 @@ pub const CheckIdle = struct {
 
     pub fn step(t: *CheckIdle, r: *transition.Round(CheckIdle), ran: ?rounds.At) !transition.Next(CheckIdle) {
         const at = ran orelse {
-            t.checks.queue(r);
+            t.checks.queue(r, .all);
             return .{ .round = .idle };
         };
         switch (at) {
@@ -1359,11 +1409,11 @@ pub const DispatchSurvey = struct {
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
-    pub fn queue(survey: *DispatchSurvey, reader: anytype, paused: bool, capacity: action_domain.Capacity) void {
+    pub fn queue(survey: *DispatchSurvey, reader: anytype, paused: bool, capacity: action_domain.Capacity, scope: IdleScope) void {
         survey.actions.queue(reader, capacity);
         queueSelection(reader, if (paused) .open_turn_message else .message, &survey.message);
         queueSelection(reader, .tool_continuation, &survey.continuation);
-        survey.idle.queue(reader);
+        survey.idle.queue(reader, scope);
         reader.read(retrying_attempt, .{}, &survey.retry);
     }
 
@@ -1390,12 +1440,15 @@ pub const DispatchSurvey = struct {
     }
 };
 
-pub fn dispatchWork(reader: anytype, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+/// The work a survey found, and whether its idle check read its whole scope clean.
+pub const Surveyed = struct { work: DispatchWork, clean: bool };
+
+pub fn dispatchWork(reader: anytype, paused: bool, capacity: action_domain.Capacity, scope: IdleScope) !Surveyed {
     var survey: DispatchSurvey = .{};
-    survey.queue(reader, paused, capacity);
+    survey.queue(reader, paused, capacity, scope);
     try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
     if (try survey.unsettled()) try validateBlockedToolCalls(reader);
-    return survey.found();
+    return .{ .work = survey.found(), .clean = survey.idle.clean() };
 }
 
 const retrying_attempt = rsql.Read(.{
@@ -1540,7 +1593,7 @@ const blocked_operation = rsql.Read(.{
 const blocked_tool_calls = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blocked_operations_sql, struct {}, false);
 
-pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls };
+pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls, disagreeing_continuation_in };
 
 fn validateBlockedToolCalls(reader: anytype) !void {
     var check: reads_domain.ToolOutcomeCheck = .{};
