@@ -107,7 +107,7 @@ test "search_sessions delivers the Store capability as a successful Action" {
                 .decoded_arguments = "{\"query\":\"nonexistent\"}",
             }});
             while (try database.catchUpCorpus()) {}
-            const action = (try database.nextCoreWork(.{ .free_credit = .none, .mcp_open = false })).?.action;
+            const action = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
             try std.testing.expect(action.tool == .search_sessions);
             try run(&database, arena.allocator(), &action, .{});
             const result = try arena.allocator().create(@import("action_read.zig").Read);

@@ -3,6 +3,7 @@ const attempt = @import("attempt.zig");
 const model_timing = @import("model_timing.zig");
 const failure_class = @import("failure_class.zig");
 const transport_policy = @import("transport_policy.zig");
+const Reserved = @import("os/reserved.zig").Reserved;
 
 const CaptureFailure = transport_policy.CaptureFailure;
 const TransferOutcome = transport_policy.TransferOutcome;
@@ -297,11 +298,21 @@ pub const CustodyRecord = struct {
     background_checked: bool = false,
     message_watch: ?attempt.MessageCutoff = null,
     message_checked_generation: ?u64 = null,
+    /// Place among launched Actions still owed a background check, oldest launch first.
+    started_link: Link = .{},
+    /// Place among Actions that watch for Messages.
+    watch_link: Link = .{},
 };
 
-pub const DispatchCapacity = packed struct(u3) {
+/// A record's place in one of the pool's lists; neighbours are record index + 1, so zero bytes mean unlinked.
+const Link = struct { previous: u32 = 0, next: u32 = 0, linked: bool = false };
+const Ends = struct { first: u32 = 0, last: u32 = 0 };
+
+pub const DispatchCapacity = packed struct(u4) {
     free_credit: enum(u2) { none, one, multiple },
     mcp_open: bool,
+    /// The Bash lane can take a call now: a slot is free and no Bash preparation holds the shared workspace.
+    bash_open: bool = true,
 
     pub fn fromFree(free: usize, mcp_open: bool) DispatchCapacity {
         return .{ .free_credit = if (free == 0) .none else if (free == 1) .one else .multiple, .mcp_open = mcp_open };
@@ -316,24 +327,97 @@ pub const DispatchCapacity = packed struct(u3) {
     }
 
     pub fn workInput(self: DispatchCapacity) DispatchCapacity {
-        return .{ .free_credit = self.free_credit, .mcp_open = self.includesMcp() };
+        return .{ .free_credit = self.free_credit, .mcp_open = self.includesMcp(), .bash_open = self.hasCredit() and self.bash_open };
     }
 };
 
 pub const CustodyPool = struct {
+    /// Room for every record the pool may hold; only the first `available` exist yet.
     records: []CustodyRecord,
+    /// Records in use so far. Only the reserving thread raises it, with a release store after
+    /// the new records exist; readers on other threads load it with acquire and never look past it.
+    available: std.atomic.Value(usize),
+    /// Address space the pool grows into, so records never move; null for a fixed caller-owned array.
+    region: ?Reserved(CustodyRecord) = null,
+    /// How many records are in each state, moved with every transition so no reader walks the records.
+    /// A transition adds to its new state before leaving its old one, so a reader on another thread may briefly count a record twice but never misses one.
+    counts: std.EnumArray(State, std.atomic.Value(usize)),
+    /// Launched Actions in launch order, so the oldest is the only one a background check reads.
+    /// The lists and the fields below belong to the thread that reserves.
+    started: Ends = .{},
+    watching: Ends = .{},
+    /// The Store generation every watch was last read through, so a pass with no new commit reads none.
+    watches_read_through: ?u64 = null,
+
+    /// Records are added this many at a time as running calls outgrow the ones in use.
+    pub const growth_step = 64;
 
     pub fn initialize(records: []CustodyRecord) CustodyPool {
         for (records) |*record| std.debug.assert(record.state.load(.monotonic) == .free);
-        return .{ .records = records };
+        return .{ .records = records, .available = .init(records.len), .counts = freeCounts(records.len) };
     }
 
+    /// A pool for up to `capacity` running calls that holds memory only for the records it has used.
+    pub fn growing(capacity: usize) !CustodyPool {
+        const region = try Reserved(CustodyRecord).reserve(capacity);
+        return .{ .records = region.items, .available = .init(0), .region = region, .counts = freeCounts(capacity) };
+    }
+
+    pub fn deinit(self: *CustodyPool) void {
+        if (self.region) |*region| region.release();
+    }
+
+    fn freeCounts(capacity: usize) std.EnumArray(State, std.atomic.Value(usize)) {
+        var counts: std.EnumArray(State, std.atomic.Value(usize)) = .initFill(.init(0));
+        counts.set(.free, .init(capacity));
+        return counts;
+    }
+
+    /// The records that exist; a reader on any thread sees each one whole.
+    fn used(self: *const CustodyPool) []CustodyRecord {
+        return self.records[0..self.available.load(.acquire)];
+    }
+
+    /// How many records exist, so per-call state kept elsewhere can cover every token index.
+    pub fn grown(self: *const CustodyPool) usize {
+        return self.available.load(.acquire);
+    }
+
+    /// Adds the next step of records when every existing one is taken, so the next reserve finds a free one.
+    pub fn growWhenFull(self: *CustodyPool) error{OutOfMemory}!void {
+        const region = if (self.region) |*region| region else return;
+        const existing = self.available.load(.monotonic);
+        const never_made = self.records.len - existing;
+        if (existing == self.records.len or self.count(.free) > never_made) return;
+        const next = @min(existing + growth_step, self.records.len);
+        try region.grow(next);
+        self.available.store(next, .release);
+    }
+
+    fn moved(self: *CustodyPool, from: State, to: State) void {
+        _ = self.counts.getPtr(to).fetchAdd(1, .acq_rel);
+        _ = self.counts.getPtr(from).fetchSub(1, .acq_rel);
+    }
+
+    fn count(self: *const CustodyPool, state: State) usize {
+        return self.counts.getPtrConst(state).load(.acquire);
+    }
+
+    /// Takes the lowest free record that exists. Only one thread reserves; it calls growWhenFull first.
     pub fn reserve(self: *CustodyPool) ?CustodyToken {
-        for (self.records, 0..) |*record, index| {
+        if (self.count(.free) == 0) return null;
+        return self.takeExisting();
+    }
+
+    fn takeExisting(self: *CustodyPool) ?CustodyToken {
+        for (self.used(), 0..) |*record, index| {
             if (record.state.cmpxchgStrong(.free, .reserved, .acq_rel, .acquire) != null) continue;
+            self.moved(.free, .reserved);
             const generation = record.generation.fetchAdd(1, .acq_rel) + 1;
             record.timing_operation.store(0, .release);
             record.timing.reset();
+            self.unlink("started", "started_link", index);
+            self.unlink("watching", "watch_link", index);
             record.action_started = null;
             record.background_checked = false;
             record.message_watch = null;
@@ -345,10 +429,16 @@ pub const CustodyPool = struct {
     }
 
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp, threshold_ms: u64) ?attempt.ActionAttemptBinding {
-        for (self.records) |*record| {
-            if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) continue;
-            const started = record.action_started orelse continue;
-            if (started.durationTo(observed).raw.nanoseconds < @as(i128, threshold_ms) * std.time.ns_per_ms) continue;
+        while (self.started.first != 0) {
+            const index = self.started.first - 1;
+            const record = &self.records[index];
+            if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) {
+                self.unlink("started", "started_link", index);
+                continue;
+            }
+            const started = record.action_started.?;
+            if (started.durationTo(observed).raw.nanoseconds < @as(i128, threshold_ms) * std.time.ns_per_ms) return null;
+            self.unlink("started", "started_link", index);
             record.background_checked = true;
             return record.binding.action;
         }
@@ -363,20 +453,50 @@ pub const CustodyPool = struct {
         if (record.state.load(.acquire) != .attached or record.binding != .action) return error.CustodyDetached;
         record.message_watch = watch;
         record.message_checked_generation = null;
+        self.link("watching", "watch_link", token.index);
+        self.watches_read_through = null;
     }
 
-    pub fn nextMessageWatch(self: *CustodyPool, cursor: *usize, generation: u64) ?MessageWatch {
-        while (cursor.* < self.records.len) {
-            const record = &self.records[cursor.*];
-            cursor.* += 1;
-            if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire)) continue;
-            const watch = record.message_watch orelse continue;
+    /// Where a walk of the watches stands: the next record to read, as index + 1.
+    pub const WatchCursor = struct { next: ?u32 = null };
+
+    pub fn nextMessageWatch(self: *CustodyPool, cursor: *WatchCursor, generation: u64) ?MessageWatch {
+        if (self.watches_read_through == generation) return null;
+        var next = cursor.next orelse self.watching.first;
+        while (next != 0) {
+            const index = next - 1;
+            const record = &self.records[index];
+            next = record.watch_link.next;
+            cursor.next = next;
+            if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire)) {
+                self.unlink("watching", "watch_link", index);
+                continue;
+            }
             const checked = record.message_checked_generation;
             if (checked == generation) continue;
             record.message_checked_generation = generation;
-            return .{ .binding = record.binding.action, .watch = watch, .checked = checked };
+            return .{ .binding = record.binding.action, .watch = record.message_watch.?, .checked = checked };
         }
+        self.watches_read_through = generation;
         return null;
+    }
+
+    fn link(self: *CustodyPool, comptime list: []const u8, comptime field: []const u8, index: usize) void {
+        const place = &@field(self.records[index], field);
+        if (place.linked) return;
+        const ends = &@field(self, list);
+        place.* = .{ .previous = ends.last, .next = 0, .linked = true };
+        if (ends.last != 0) @field(self.records[ends.last - 1], field).next = @intCast(index + 1) else ends.first = @intCast(index + 1);
+        ends.last = @intCast(index + 1);
+    }
+
+    fn unlink(self: *CustodyPool, comptime list: []const u8, comptime field: []const u8, index: usize) void {
+        const place = &@field(self.records[index], field);
+        if (!place.linked) return;
+        const ends = &@field(self, list);
+        if (place.previous != 0) @field(self.records[place.previous - 1], field).next = place.next else ends.first = place.next;
+        if (place.next != 0) @field(self.records[place.next - 1], field).previous = place.previous else ends.last = place.previous;
+        place.* = .{};
     }
 
     pub fn attach(
@@ -391,6 +511,7 @@ pub const CustodyPool = struct {
         if (record.binding == .model) record.timing_operation.store(record.binding.model.operation_id, .release);
         record.launch_available.store(true, .release);
         record.state.store(.attached, .release);
+        self.moved(.reserved, .attached);
         return attempt_binding;
     }
 
@@ -406,7 +527,7 @@ pub const CustodyPool = struct {
 
     fn readTiming(raw: *anyopaque, operation: u64, io: std.Io) model_timing.Values {
         const self: *CustodyPool = @ptrCast(@alignCast(raw));
-        for (self.records) |*record| {
+        for (self.used()) |*record| {
             const generation = record.generation.load(.acquire);
             if (record.state.load(.acquire) != .attached or record.timing_operation.load(.acquire) != operation) continue;
             const value = record.timing.snapshot(io);
@@ -429,7 +550,10 @@ pub const CustodyPool = struct {
         if (record.launch_available.cmpxchgStrong(true, false, .acq_rel, .acquire) != null) {
             return error.DispatchPermitConsumed;
         }
-        if (expected == .action) record.action_started = observed;
+        if (expected == .action) {
+            record.action_started = observed;
+            self.link("started", "started_link", token.index);
+        }
     }
 
     pub fn binding(self: *CustodyPool, token: CustodyToken) !CustodyBinding {
@@ -467,6 +591,7 @@ pub const CustodyPool = struct {
         if (record.state.cmpxchgStrong(from, to, .acq_rel, .acquire) != null) {
             return error.InvalidCustodyTransition;
         }
+        self.moved(from, to);
     }
 
     fn expectState(self: *CustodyPool, token: CustodyToken, state: State) !*CustodyRecord {
@@ -504,46 +629,92 @@ pub const CustodyPool = struct {
     }
 
     pub fn held(self: *const CustodyPool) usize {
-        var count: usize = 0;
-        for (self.records) |*record| {
-            switch (record.state.load(.acquire)) {
-                .attached, .detached => count += 1,
-                .free, .reserved => {},
-            }
-        }
-        return count;
+        return self.count(.attached) + self.count(.detached);
     }
 
     pub fn running(self: *const CustodyPool) usize {
-        var count: usize = 0;
-        for (self.records) |*record| {
-            switch (record.state.load(.acquire)) {
-                .attached, .reserved => count += 1,
-                .free, .detached => {},
-            }
-        }
-        return count;
+        return self.count(.attached) + self.count(.reserved);
     }
 
     pub fn dispatchCapacity(self: *const CustodyPool, mcp_open: bool) DispatchCapacity {
-        return .fromFree(self.records.len - self.occupied(), mcp_open);
+        return .fromFree(self.count(.free), mcp_open);
     }
 
     pub fn occupied(self: *const CustodyPool) usize {
-        var count: usize = 0;
-        for (self.records) |*record| {
-            if (record.state.load(.acquire) != .free) count += 1;
-        }
-        return count;
+        return self.count(.reserved) + self.count(.attached) + self.count(.detached);
     }
 
     fn current(self: *CustodyPool, token: CustodyToken) !*CustodyRecord {
-        if (token.index >= self.records.len) return error.ForeignCustody;
-        const record = &self.records[token.index];
+        const records = self.used();
+        if (token.index >= records.len) return error.ForeignCustody;
+        const record = &records[token.index];
         if (record.generation.load(.acquire) != token.generation) return error.StaleCustody;
         return record;
     }
 };
+
+test "a growing pool adds records only when every existing one is taken, and never moves one" {
+    var pool = try CustodyPool.growing(CustodyPool.growth_step + 1);
+    defer pool.deinit();
+    try std.testing.expectEqual(@as(usize, 0), pool.grown());
+    var tokens: [CustodyPool.growth_step + 1]CustodyToken = undefined;
+    for (&tokens, 0..) |*token, index| {
+        try pool.growWhenFull();
+        token.* = pool.reserve().?;
+        try std.testing.expectEqual(index, token.index);
+    }
+    try std.testing.expectEqual(tokens.len, pool.grown());
+    try pool.growWhenFull();
+    try std.testing.expect(pool.reserve() == null);
+    const first: *CustodyRecord = &pool.records[0];
+    try pool.releaseUnused(tokens[3]);
+    try pool.growWhenFull();
+    const again = pool.reserve().?;
+    try std.testing.expectEqual(@as(usize, 3), again.index);
+    try std.testing.expectEqual(first, &pool.records[0]);
+    try std.testing.expectError(error.ForeignCustody, pool.checkFree(.{ .index = tokens.len, .generation = 1 }));
+}
+
+test "state counts match a walk of the records through every transition" {
+    var records: [6]CustodyRecord = @splat(.{});
+    var pool = CustodyPool.initialize(&records);
+    var tokens: [6]?CustodyToken = @splat(null);
+    var prng: std.Random.DefaultPrng = .init(0x5107);
+    const random = prng.random();
+    var operation: u64 = 1;
+    for (0..2_000) |_| {
+        const index = random.uintLessThan(usize, records.len);
+        if (tokens[index]) |token| {
+            switch (records[token.index].state.load(.acquire)) {
+                .reserved => if (random.boolean()) {
+                    try pool.releaseUnused(token);
+                    tokens[index] = null;
+                } else {
+                    var permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 } };
+                    operation += 1;
+                    _ = try pool.attach(token, &permit);
+                },
+                .attached => try pool.detach(token),
+                .detached => {
+                    try pool.cleanupComplete(token);
+                    tokens[index] = null;
+                },
+                .free => unreachable,
+            }
+        } else if (pool.reserve()) |token| {
+            for (&tokens) |*slot| if (slot.* == null) {
+                slot.* = token;
+                break;
+            };
+        }
+        var walked: std.EnumArray(State, usize) = .initFill(0);
+        for (&records) |*record| walked.getPtr(record.state.load(.acquire)).* += 1;
+        try std.testing.expectEqual(walked.get(.attached) + walked.get(.detached), pool.held());
+        try std.testing.expectEqual(walked.get(.attached) + walked.get(.reserved), pool.running());
+        try std.testing.expectEqual(records.len - walked.get(.free), pool.occupied());
+        try std.testing.expectEqual(walked.get(.free) != 0, pool.dispatchCapacity(true).hasCredit());
+    }
+}
 
 test "custody remains occupied through detachment and rejects late delivery after reuse" {
     var records: [1]CustodyRecord = @splat(.{});
@@ -1178,6 +1349,32 @@ test "automatic background threshold covers launch timing terminal custody and r
     }
 }
 
+test "background checks come due in launch order, whatever the record index" {
+    var records: [4]CustodyRecord = @splat(.{});
+    var pool = CustodyPool.initialize(&records);
+    var tokens: [4]CustodyToken = undefined;
+    for (&tokens, 0..) |*token, i| {
+        token.* = pool.reserve().?;
+        var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = i } };
+        _ = try pool.attach(token.*, &permit);
+    }
+    const at = struct {
+        fn ms(value: i96) std.Io.Clock.Timestamp {
+            return .{ .clock = .awake, .raw = .{ .nanoseconds = value * std.time.ns_per_ms } };
+        }
+    }.ms;
+    for ([_]usize{ 3, 1, 0, 2 }, 0..) |index, order| {
+        try pool.consumeLaunchAuthority(tokens[index], .{ .action = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = index } }, at(@intCast(order * 10)));
+    }
+    try std.testing.expect(pool.claimTerminalDelivery(tokens[1]));
+    try std.testing.expect(pool.nextBackgroundDue(at(99), 100) == null);
+    try std.testing.expectEqual(@as(u64, 3), pool.nextBackgroundDue(at(125), 100).?.action_id);
+    try std.testing.expectEqual(@as(u64, 0), pool.nextBackgroundDue(at(125), 100).?.action_id);
+    try std.testing.expect(pool.nextBackgroundDue(at(125), 100) == null);
+    try std.testing.expectEqual(@as(u64, 2), pool.nextBackgroundDue(at(130), 100).?.action_id);
+    try std.testing.expect(pool.nextBackgroundDue(at(1_000), 100) == null);
+}
+
 test "interrupt regression: Message watches cover every running Action once per Store generation" {
     var records: [3]CustodyRecord = @splat(.{});
     var pool = CustodyPool.initialize(&records);
@@ -1188,18 +1385,22 @@ test "interrupt regression: Message watches cover every running Action once per 
         _ = try pool.attach(token.*, &permit);
         if (i < 2) try pool.watchMessages(token.*, .{ .cutoff = 7, .session = "abcdef".* });
     }
-    var cursor: usize = 0;
+    var cursor: CustodyPool.WatchCursor = .{};
     const first = pool.nextMessageWatch(&cursor, 10).?;
     try std.testing.expectEqual(@as(u64, 1), first.binding.action_id);
     try std.testing.expectEqual(@as(?u64, null), first.checked);
     try std.testing.expectEqual(@as(u64, 2), pool.nextMessageWatch(&cursor, 10).?.binding.action_id);
     try std.testing.expect(pool.nextMessageWatch(&cursor, 10) == null);
-    cursor = 0;
+    cursor = .{};
     try std.testing.expect(pool.nextMessageWatch(&cursor, 10) == null);
     try std.testing.expect(pool.claimTerminalDelivery(tokens[0]));
-    cursor = 0;
+    cursor = .{};
     const again = pool.nextMessageWatch(&cursor, 11).?;
     try std.testing.expectEqual(@as(u64, 2), again.binding.action_id);
     try std.testing.expectEqual(@as(?u64, 10), again.checked);
+    try std.testing.expect(pool.nextMessageWatch(&cursor, 11) == null);
+    try pool.watchMessages(tokens[2], .{ .cutoff = 7, .session = "abcdef".* });
+    cursor = .{};
+    try std.testing.expectEqual(@as(u64, 3), pool.nextMessageWatch(&cursor, 11).?.binding.action_id);
     try std.testing.expect(pool.nextMessageWatch(&cursor, 11) == null);
 }

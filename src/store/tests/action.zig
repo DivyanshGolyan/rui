@@ -1787,8 +1787,8 @@ test "background owed stop excludes person peer and previously admitted final in
                     try configure.configuration.parent.value.set(parent.slice());
                     const child = (try storage.configure(&configure, .{})).accepted.session;
                     const peer_send = if (source == .peer) try shared_fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "") else null;
-                    _ = try NativePromotion.promoted(&storage, &tmp, child.slice());
-                    const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                    const promoted = try NativePromotion.promoted(&storage, &tmp, child.slice());
+                    const binding = (try storage.admitActionAttempt(.{ .action_id = promoted, .runner = .bash, .background = true }, 30_000, .{})).?.permit.binding;
                     if (idle) {
                         const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                         try NativePromotion.finishModel(&storage, &tmp, continuation);
@@ -1974,7 +1974,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 try allow.key.set("allow-running");
                 allow.session = target;
                 try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
-                const running = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                const running = (try storage.admitActionAttempt(.{ .action_id = running_id, .runner = .bash }, 30_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(running_id, running.action_id);
                 var watch: MessageCutoff = undefined;
                 try storage.withActionLaunchHandoff(running, &watch, struct {
@@ -2512,7 +2512,7 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
             const peer = try shared_fixtures.configurePeerSender(&storage, "value-provenance-peer");
             const peer_send = try shared_fixtures.proposeMessageAgent(&storage, &tmp, peer.slice(), session.slice(), "");
             const action_id = try NativePromotion.promoted(&storage, &tmp, session.slice());
-            const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+            const binding = (try storage.admitActionAttempt(.{ .action_id = action_id, .runner = .bash, .background = true }, 30_000, .{})).?.permit.binding;
             var input: action_domain.ActionExecutionInput = undefined;
             try storage.readActionExecutionInput(.bash, binding, &input);
             for (0..20) |index| {

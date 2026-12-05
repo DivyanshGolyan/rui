@@ -50,6 +50,7 @@ test {
     _ = @import("OverviewLines.zig");
     _ = @import("overview_search_host.zig");
     _ = @import("Palette.zig");
+    _ = @import("BackgroundTools.zig");
     _ = @import("skill_palette_tests.zig");
     _ = @import("Composer.zig");
     _ = @import("DocumentView.zig");
@@ -97,6 +98,7 @@ test {
     _ = @import("descriptor_capacity.zig");
     _ = @import("os/descriptor_limit.zig");
     _ = @import("os/pages.zig");
+    _ = @import("os/reserved.zig");
     _ = @import("os/process.zig");
     _ = @import("os/system_path.zig");
     _ = @import("execution_turn.zig");

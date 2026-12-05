@@ -890,6 +890,21 @@ fn descriptorTransport(served: *const providers.Providers) descriptor_capacity.T
 
 extern "c" fn rui_write_readiness(fd: c_int, bytes: [*]const u8, length: usize) c_int;
 
+fn hostDescriptors(observation: descriptor_limit.Observation, calls: usize, line_capacity: usize, served: *const providers.Providers, http_servers: usize, stdio_servers: usize) !descriptor_capacity.Requirement {
+    var requirement = try descriptor_capacity.calculate(
+        observation.open_descriptors,
+        calls,
+        line_capacity,
+        product_defaults.intake_capacity,
+        3,
+        descriptorTransport(served),
+        served.anySignIn(),
+        os.tag,
+    );
+    try reserveMcpDescriptors(&requirement, http_servers, stdio_servers);
+    return requirement;
+}
+
 fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement, http_servers: usize, stdio_servers: usize) !void {
     const http_fds = if (http_servers == 0) 0 else @import("server_mcp.zig").capacity + 2 * http_servers;
     const stdio_fds = if (stdio_servers == 0) 0 else server_mcp_settings.pollfds_per_child * stdio_servers + server_mcp_settings.spawn_transient_fds;
@@ -921,7 +936,7 @@ pub noinline fn serve(
 ) !void {
     failure.* = null;
     const settings = prepared.get();
-    const active_capacity = settings.execution.active_capacity.value;
+    const wanted_capacity = settings.execution.active_capacity.value;
     const line_capacity = settings.interface.line_capacity.value;
     const limits = tuning.limits;
     const served_value = providers.fromSettings(settings, connected);
@@ -932,58 +947,35 @@ pub noinline fn serve(
     const stdio_servers = connections.stdioCount();
     const http_servers = mcp_servers.len - stdio_servers;
     var descriptor_observation = try descriptor_limit.observe(io);
-    var descriptor_requirement = try descriptor_capacity.calculate(
-        descriptor_observation.open_descriptors,
-        active_capacity,
-        line_capacity,
-        product_defaults.intake_capacity,
-        3,
-        descriptorTransport(served),
-        served.anySignIn(),
-        os.tag,
-    );
-    try reserveMcpDescriptors(&descriptor_requirement, http_servers, stdio_servers);
+    var descriptor_requirement = try hostDescriptors(descriptor_observation, wanted_capacity, line_capacity, served, http_servers, stdio_servers);
     if (descriptor_observation.soft_limit) |limit| {
         if (limit < descriptor_requirement.total) {
             descriptor_limit.raise(descriptor_requirement.total);
             descriptor_observation = try descriptor_limit.observe(io);
+            descriptor_requirement = try hostDescriptors(descriptor_observation, wanted_capacity, line_capacity, served, http_servers, stdio_servers);
         }
     }
-    const intake_capacity = descriptor_capacity.fitIntake(descriptor_requirement.total, descriptor_observation.soft_limit) catch |err| {
+    const descriptor_reserve = descriptor_requirement.total - try descriptor_capacity.callDescriptors(wanted_capacity);
+    const active_capacity = descriptor_capacity.fitCalls(wanted_capacity, descriptor_reserve, descriptor_observation.soft_limit) catch |err| {
         if (err == error.DescriptorCapacityInsufficient) {
+            const one = try hostDescriptors(descriptor_observation, 1, line_capacity, served, http_servers, stdio_servers);
             stderr.print(
-                "rui: Host cannot start: descriptor soft limit {d} is below the minimum intake requirement {d} (10 ordinary clients). Rui already tried raising it. Inspect limits with ulimit -Sn and ulimit -Hn; raise the hard limit in your system/session settings (ask your administrator if needed), then retry rui host start.\n",
-                .{ descriptor_observation.soft_limit.?, descriptor_requirement.total - descriptor_capacity.ordinary_exchange_descriptors * (product_defaults.intake_capacity - descriptor_capacity.minimum_intake) },
+                "rui: Host cannot start: descriptor soft limit {d} is below {d}, what the Store, {d} clients and one running call need. Rui already tried raising it. Inspect limits with ulimit -Sn and ulimit -Hn; raise the hard limit in your system/session settings (ask your administrator if needed), then retry rui host start.\n",
+                .{ descriptor_observation.soft_limit.?, one.total, product_defaults.intake_capacity },
             );
             stderr.print(
-                "rui: descriptor capacity insufficient: active_capacity={d} required={d} soft_limit={d} inherited={d} fixed_host={d} clients={d} execution={d} authentication={d} self_wake={d} lines={d} (required is for default intake; RLIMIT_NOFILE).\n",
+                "rui: descriptor capacity insufficient: active_capacity={d} required={d} soft_limit={d} inherited={d} fixed_host={d} clients={d} execution={d} authentication={d} self_wake={d} lines={d} (required is for one running call; RLIMIT_NOFILE).\n",
                 .{
-                    active_capacity,
-                    descriptor_requirement.total,
-                    descriptor_observation.soft_limit.?,
-                    descriptor_requirement.inherited,
-                    descriptor_requirement.fixed_host,
-                    descriptor_requirement.clients,
-                    descriptor_requirement.execution,
-                    descriptor_requirement.authentication,
-                    descriptor_requirement.self_wake,
-                    descriptor_requirement.lines,
+                    wanted_capacity, one.total,   descriptor_observation.soft_limit.?, one.inherited,
+                    one.fixed_host,  one.clients, one.execution,                       one.authentication,
+                    one.self_wake,   one.lines,
                 },
             );
         }
         return err;
     };
-    descriptor_requirement = try descriptor_capacity.calculate(
-        descriptor_observation.open_descriptors,
-        active_capacity,
-        line_capacity,
-        intake_capacity,
-        3,
-        descriptorTransport(served),
-        served.anySignIn(),
-        os.tag,
-    );
-    try reserveMcpDescriptors(&descriptor_requirement, http_servers, stdio_servers);
+    descriptor_requirement = try hostDescriptors(descriptor_observation, active_capacity, line_capacity, served, http_servers, stdio_servers);
+    const intake_capacity = product_defaults.intake_capacity;
     var descriptor_limit_buffer: [32]u8 = undefined;
     const descriptor_limit_text = if (descriptor_observation.soft_limit) |limit|
         try std.fmt.bufPrint(&descriptor_limit_buffer, "{d}", .{limit})
@@ -1013,7 +1005,7 @@ pub noinline fn serve(
     };
     defer if (diagnostics) |*writer| writer.close();
     if (diagnostics) |*writer| writer.record("begin", "lease_acquired");
-    if (diagnostics) |*writer| try recordCapacity(writer, intake_capacity, descriptor_requirement.total, descriptor_limit_text);
+    if (diagnostics) |*writer| try recordCapacity(writer, active_capacity, wanted_capacity, descriptor_requirement.total, descriptor_limit_text);
     var startup_failure: []const u8 = "startup_error";
     errdefer if (diagnostics) |*writer| writer.record("failed", startup_failure);
     const mcp_relist = try allocator.create(server_mcp_relist.Relist);
@@ -1148,8 +1140,6 @@ fn serveOpened(
     defer allocator.destroy(environments);
     try environments.init(io, allocator);
     defer environments.deinit();
-    const custody_records = try pages.mapZeroed(execution.CustodyRecord, active_capacity);
-    defer pages.unmapZeroed(custody_records);
     const retention_capacity = @min(
         default_retention_entry_capacity,
         limits.retention_entry_capacity orelse default_retention_entry_capacity,
@@ -1179,7 +1169,7 @@ fn serveOpened(
     defer if (comptime test_pause.enabled) {
         if (pause_adapter) |adapter| adapter.stop();
     };
-    execution_state.init(custody_records, mcp_relist, &lifecycle, &scratch_used, storage);
+    try execution_state.initGrowing(active_capacity, mcp_relist, &lifecycle, &scratch_used, storage);
     defer execution_state.deinit(storage);
     try probes.openObservation();
     defer probes.closeObservation();
@@ -1300,10 +1290,10 @@ fn finishServing(storage: *const store_module.Store, failure: *?start_report.Fai
     return result;
 }
 
-noinline fn recordCapacity(writer: *HostDiagnostics, intake_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
+noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, wanted_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
     var detail: [256]u8 = undefined;
-    writer.record("capacity", try std.fmt.bufPrint(&detail, "ordinary_intake={d} default_intake={d} minimum_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
-        intake_capacity,        product_defaults.intake_capacity, descriptor_capacity.minimum_intake,
+    writer.record("capacity", try std.fmt.bufPrint(&detail, "active_capacity={d} wanted_capacity={d} ordinary_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
+        active_capacity,        wanted_capacity,       product_defaults.intake_capacity,
         descriptor_requirement, descriptor_limit_text,
     }));
 }

@@ -728,7 +728,7 @@ pub const Store = struct {
             .reply = &reply,
             .receipt = receipt,
         }, faults) catch |err| {
-            stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
+            stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), self.engine.lastError() });
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => reply = .infrastructure_failure,
@@ -1724,9 +1724,7 @@ pub const Store = struct {
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, switch (runner) {
-            .bash => action_domain.nextAction(&access, .bash, capacity),
-            .mcp => action_domain.nextAction(&access, .mcp, capacity),
-            inline .read_image, .github_pr_watch, .timer => |local_runner| action_domain.nextAction(&access, local_runner, capacity),
+            inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| action_domain.nextAction(&access, action_runner, capacity),
             .core, .provider, .app => unreachable,
         });
     }
@@ -2369,7 +2367,7 @@ const BatchExecutor = struct {
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
         _ = @errorName(fence(executor.store, err));
-        stderr.print("rui: Store batch commit failed: {s}\n", .{@errorName(err)});
+        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), executor.store.engine.lastError() });
     }
 
     pub fn announce(executor: *BatchExecutor) void {
@@ -2632,7 +2630,7 @@ const Survey = packed struct(u16) {
     retry: bool = false,
     retry_waiting: bool = false,
     capacity: action_domain.Capacity = .{ .free_credit = .none, .mcp_open = false },
-    _: u2 = 0,
+    _: u1 = 0,
 };
 
 const Admitted = struct {

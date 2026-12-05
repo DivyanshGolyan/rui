@@ -37,6 +37,7 @@ const cores = .{
     .{ "app_input.zig", @import("app_input.zig") },
     .{ "attempt.zig", @import("attempt.zig") },
     .{ "attention.zig", @import("attention.zig") },
+    .{ "background_list.zig", @import("background_list.zig") },
     .{ "bash_action_text.zig", @import("bash_action_text.zig") },
     .{ "bash_paths.zig", @import("bash_paths.zig") },
     .{ "BashLifecycle.zig", @import("BashLifecycle.zig") },
@@ -302,6 +303,7 @@ test {
     _ = @import("github_discussion_fetch.zig");
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
+    _ = @import("slot_table.zig");
     _ = @import("history_memo.zig");
     _ = @import("named_scratch.zig");
     _ = @import("prefix_seal.zig");

@@ -12,8 +12,6 @@ const tool_result = @import("tool_result.zig");
 const image_intake = @import("image_intake.zig");
 const FileSource = @import("image_file_source.zig").FileSource;
 
-pub const capacity = 16;
-
 const labels: action_attempt.Labels = .{
     .admission = "image read admission",
     .custody = "image read custody",
@@ -59,7 +57,7 @@ const Active = struct {
 };
 
 pub const Calls = struct {
-    entries: [capacity]?*Active = @splat(null),
+    entries: []?*Active = &.{},
 
     pub fn any(self: *const Calls) bool {
         for (self.entries) |entry| if (entry != null) return true;
@@ -74,9 +72,10 @@ pub const Calls = struct {
     }
 
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, call: store.ReadyAction) @import("execution_turn.zig").Admission {
-        const entry = for (&self.entries) |*entry| {
-            if (entry.* == null) break entry;
-        } else return .retry_later;
+        if (self.entries.len == 0) {
+            self.entries = results.allocator.alloc(?*Active, parts.custody.records.len) catch return .retry_later;
+            @memset(self.entries, null);
+        }
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store };
         active.attempt = switch (action_attempt.admit(parts, call, 300_000, labels)) {
@@ -98,13 +97,15 @@ pub const Calls = struct {
             active.destroy(results);
             return .admitted;
         };
+        const entry = &self.entries[active.attempt.token.index];
+        std.debug.assert(entry.* == null);
         entry.* = active;
         return .admitted;
     }
 
     pub fn service(self: *Calls, results: tool_result.Results) bool {
         var progress = false;
-        for (&self.entries) |*entry| if (entry.*) |active| {
+        for (self.entries) |*entry| if (entry.*) |active| {
             switch (active.attempt.stopped()) {
                 .fenced => return progress,
                 .stopped => settleText(active, .cancelled, "Stopped before this image read completed."),
@@ -143,10 +144,9 @@ pub const Calls = struct {
     }
 
     pub fn shutdown(self: *Calls, results: tool_result.Results) void {
-        for (&self.entries) |*entry| if (entry.*) |active| {
-            active.destroy(results);
-            entry.* = null;
-        };
+        for (self.entries) |entry| if (entry) |active| active.destroy(results);
+        results.allocator.free(self.entries);
+        self.entries = &.{};
     }
 };
 
@@ -347,7 +347,7 @@ fn testReadImage(cases: []const TestCase) !void {
         var queue = retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = limit }, &retained);
         defer queue.cleanupAll();
         var records: [1]execution.CustodyRecord = @splat(.{});
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 2 });
         var host: Fixture = .{ .io = std.testing.io, .allocator = if (case == .result_allocation or case == .empty_allocation or case == .oversized_allocation) failing.allocator() else std.testing.allocator, .lease = undefined, .store = &storage, .retention = &queue };
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
