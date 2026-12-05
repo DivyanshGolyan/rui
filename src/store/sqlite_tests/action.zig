@@ -19,7 +19,6 @@ const ActionExecutionInput = action_domain.ActionExecutionInput;
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
 const configureTestSession = store_testing.configureTestSession;
-const next_action_attempt_sql = action_domain.next_action_attempt_sql;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
 const completeSessionStop = tests.completeSessionStop;
@@ -228,8 +227,9 @@ test "Action admission never visits an Action waiting for permission" {
         try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
         allowed_id.* = try store_testing.sqlite_only.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
 
-        const select = try sqlite.prepare(storage.sqliteDatabase(), next_action_attempt_sql);
+        const select = try sqlite.prepare(storage.sqliteDatabase(), action_domain.next_ready_action_sql);
         defer _ = c.sqlite3_finalize(select);
+        for (1..4) |parameter| try sqlite.bindI64(select, @intCast(parameter), 1);
         try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(select));
         cost.* = c.sqlite3_stmt_status(select, c.SQLITE_STMTSTATUS_VM_STEP, 0);
     }

@@ -461,7 +461,9 @@ const Recording = struct {
     }
 
     fn dispatchCapacity(self: *const Recording) DispatchCapacity {
-        return .fromFree(self.custody_free orelse self.free, self.mcp_open);
+        var capacity: DispatchCapacity = .fromFree(self.custody_free orelse self.free, self.mcp_open);
+        capacity.bash_open = self.bash_prep_open and self.free != 0;
+        return capacity;
     }
 
     fn freeSlots(self: *const Recording) usize {

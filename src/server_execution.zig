@@ -1190,7 +1190,9 @@ const NativeTurn = struct {
     }
 
     pub fn dispatchCapacity(self: *const NativeTurn) DispatchCapacity {
-        return self.run.custody.dispatchCapacity(!self.mcp.full());
+        var capacity = self.run.custody.dispatchCapacity(!self.mcp.full());
+        capacity.bash_open = capacity.bash_open and self.bashPreparationOpen();
+        return capacity;
     }
 
     pub fn freeSlots(self: *const NativeTurn) usize {
@@ -1254,11 +1256,11 @@ const NativeTurn = struct {
     }
 
     pub fn runCoreAction(self: *NativeTurn) execution_turn.Admission {
-        return runNextCoreAction(self.run, self.attempts, self.mcp, self.images, self.watches, self.timers);
+        return runNextCoreAction(self.run, self.dispatchCapacity(), self.attempts, self.mcp, self.images, self.watches, self.timers);
     }
 
     pub noinline fn admitBash(self: *NativeTurn) execution_turn.Admission {
-        return switch (admitBashAttempt(self.run, self.attempts, self.workspace)) {
+        return switch (admitBashAttempt(self.run, self.dispatchCapacity(), self.attempts, self.workspace)) {
             .admitted => .admitted,
             .no_work => .no_work,
             .retry_later => .retry_later,
@@ -1942,8 +1944,8 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
     return made_progress;
 }
 
-noinline fn runNextCoreAction(run: *Run, attempts: action_attempt.Parts, mcp: *server_mcp.Calls, images: ?*server_read_image.Calls, watches: ?*server_github_pr_watch.Calls, timers: ?*server_timer.Calls) execution_turn.Admission {
-    const work = (run.shared.store.nextCoreWork(run.custody.dispatchCapacity(!mcp.full())) catch |err| {
+noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: action_attempt.Parts, mcp: *server_mcp.Calls, images: ?*server_read_image.Calls, watches: ?*server_github_pr_watch.Calls, timers: ?*server_timer.Calls) execution_turn.Admission {
+    const work = (run.shared.store.nextCoreWork(capacity) catch |err| {
         run.shared.lifecycle.fenceDispatch("core tool selection", err);
         return .retry_later;
     }) orelse return .no_work;
@@ -2209,10 +2211,11 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
 
 fn admitBashAttempt(
     run: *Run,
+    capacity: DispatchCapacity,
     parts: action_attempt.Parts,
     workspace: *Workspace,
 ) AdmissionProgress {
-    const selected = (run.shared.store.nextAction(.bash, run.custody.dispatchCapacity(false)) catch |err| {
+    const selected = (run.shared.store.nextAction(.bash, capacity) catch |err| {
         run.shared.lifecycle.fenceDispatch("Bash Action selection", err);
         return .retry_later;
     }) orelse return .no_work;
@@ -4850,7 +4853,7 @@ test "no-work admission restores only its temporary custody reservation" {
             var retry_scanned = false;
             var retry_due_ms: ?u64 = null;
             const progress = switch (kind) {
-                .bash => admitBashAttempt(&run, .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, workspace.value),
+                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, workspace.value),
                 .retry => admitRetryAttempt(&run, store_module.ActiveOperationFilter.empty(), &model_preparation, &retry_scanned, &retry_due_ms),
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
@@ -4967,7 +4970,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             var retry_scanned = false;
             var retry_due_ms: ?u64 = null;
             const progress = switch (kind) {
-                .bash => admitBashAttempt(&run, .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, engine_workspace.value),
+                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, engine_workspace.value),
                 .retry => admitRetryAttempt(&run, store_module.ActiveOperationFilter.empty(), &model_preparation, &retry_scanned, &retry_due_ms),
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
