@@ -125,3 +125,20 @@ test "a flag inside a field's own struct type is set by hand like the owner's ow
     try testing.expectEqualStrings("`Q.reading.opening` is set by hand in 2 functions", got[0].message);
     try testing.expectEqual(@as(usize, 1), try count(a, try fixture(a, nested, "x.inner.dirty = true;", 0, 3, "")));
 }
+
+test "a flag counts inside every shape of field-owned struct: optional, array, slice, pointer and nested" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shapes = [_]struct { members: []const u8, stmt: []const u8 }{
+        .{ .members = "    held: ?struct { dirty: bool = false } = null,\n", .stmt = "x.held.?.dirty = true;" },
+        .{ .members = "    rows: [2]struct { dirty: bool = false } = undefined,\n", .stmt = "x.rows[0].dirty = true;" },
+        .{ .members = "    rows: []struct { dirty: bool = false } = &.{},\n", .stmt = "x.rows[0].dirty = true;" },
+        .{ .members = "    one: *struct { dirty: bool = false } = undefined,\n", .stmt = "x.one.dirty = true;" },
+        .{ .members = "    outer: struct { inner: ?struct { dirty: bool = false } = null } = .{},\n", .stmt = "x.outer.inner.?.dirty = true;" },
+    };
+    for (shapes) |shape| {
+        errdefer std.debug.print("shape: {s}", .{shape.members});
+        try testing.expectEqual(@as(usize, 1), try count(a, try fixture(a, shape.members, shape.stmt, 0, 2, "")));
+    }
+}

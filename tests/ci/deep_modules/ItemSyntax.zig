@@ -10,8 +10,15 @@ pub fn containerIn(ast: *const Ast, buffer: *[2]Ast.Node.Index, node: Ast.Node.I
     return .{ .members = decl.ast.members, .is_struct = ast.tokenTag(decl.ast.main_token) == .keyword_struct };
 }
 
-pub fn unwrapOptional(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
-    return if (ast.nodeTag(node) == .optional_type) ast.nodeData(node).node else node;
+/// The type an optional, array, slice or pointer type holds, through every such layer.
+pub fn elementType(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var current = node;
+    while (true) current = switch (ast.nodeTag(current)) {
+        .optional_type => ast.nodeData(current).node,
+        .array_type, .array_type_sentinel => (ast.fullArrayType(current) orelse return current).ast.elem_type,
+        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => (ast.fullPtrType(current) orelse return current).ast.child_type,
+        else => return current,
+    };
 }
 
 pub fn hasFields(ast: *const Ast, members: []const Ast.Node.Index) bool {

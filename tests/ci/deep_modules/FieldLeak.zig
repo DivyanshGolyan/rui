@@ -43,10 +43,13 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
 
     var found: std.ArrayList(Diagnostic.Diagnostic) = .empty;
     for (fields, working, 0..) |list, works, thing_index| {
-        if (!works or items.get(graph.things[thing_index].item).unnamed) continue;
+        if (!works) continue;
         const thing: ThingId = @fromBackingInt(@intCast(thing_index));
         const home = graph.things[thing_index].home;
         for (list) |field| {
+            // A field inside a field's own struct type is reached through that outer field,
+            // which carries the finding, so the inner field is not reported a second time.
+            if (inner(items, field)) continue;
             const uses = try leaking(arena, graph, outside.get(field) orelse continue);
             if (uses.len == 0) continue;
             if (!inScope(sources, scope, home) and !anyFromInScope(sources, refs, graph, uses, scope)) continue;
@@ -70,6 +73,10 @@ fn fieldsByThing(arena: Allocator, items: *const Items.Items, graph: *const Grap
     const out = try arena.alloc([]const ItemId, lists.len);
     for (lists, out) |list, *slot| slot.* = list.items;
     return out;
+}
+
+fn inner(items: *const Items.Items, field: ItemId) bool {
+    return items.get(items.get(field).parent.?).unnamed;
 }
 
 fn leaking(arena: Allocator, graph: *const Graph.Graph, indexes: std.ArrayList(u32)) Allocator.Error![]const u32 {
@@ -96,7 +103,7 @@ fn otherFields(arena: Allocator, items: *const Items.Items, graph: *const Graph.
     var known: std.ArrayList([]const u8) = .empty;
     var kept: std.ArrayList([]const u8) = .empty;
     for (fields) |other| {
-        if (other == field) continue;
+        if (other == field or inner(items, other)) continue;
         const name = items.get(other).name;
         const indexes = outside.get(other) orelse {
             try kept.append(arena, name);
