@@ -2785,7 +2785,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
         var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
-        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .state = case.state, .publication = .published, .key = key };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .key = key, .progress = .{ .state = case.state, .publication = .published } };
         const went = self.back(case.room);
         if (case.state == .rejected) {
             try std.testing.expectEqual(original_state.Recovery.none, went.overview);
@@ -8270,7 +8270,7 @@ fn optimisticInputRows() !void {
         const self = fixture.self;
         const idle = try fixture.rowsAtWidth(width);
         const original = self.input.submitText("original model input");
-        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .submitting, .key = @splat('K') };
+        self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .submitting } };
         defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
         const pending = try fixture.rowsAtWidth(width);
         try std.testing.expect(ChromeFixture.find(&pending, "(faded) original model input") != null);
@@ -8529,7 +8529,7 @@ test "App Session retains Permission Decision state past a key and five seconds"
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .state = .submitting, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
     self.submission.progress.state = .unconfirmed;
@@ -8547,7 +8547,7 @@ test "SessionFrontend names the unserved provider when the Host refuses a chat M
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     self.line.provider = @import("connection.zig").Name.parse("openai");
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
@@ -8565,7 +8565,7 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     defer fixture.deinit();
     const self = fixture.self;
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("message_too_long");
@@ -8840,7 +8840,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqualStrings("/effort low", self.input.composition().bytes);
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "! Command still running. ─╯") != null);
     const original = self.input.submitText("original model input");
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
