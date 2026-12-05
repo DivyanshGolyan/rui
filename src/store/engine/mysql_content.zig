@@ -8,11 +8,11 @@ pub const ContentSink = *SinkState;
 
 pub const Observer = struct {
     context: *anyopaque,
-    server_error: *const fn (*anyopaque, u16) void,
+    server_error: *const fn (*anyopaque, wire.mysql.ServerError) void,
     content_query: *const fn (*anyopaque) void,
 
-    fn report(self: Observer, code: u16) void {
-        self.server_error(self.context, code);
+    fn report(self: Observer, err: wire.mysql.ServerError) void {
+        self.server_error(self.context, err);
     }
 };
 
@@ -181,7 +181,7 @@ pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, o
                 }
             },
             .err => |err| {
-                observer.report(err.code);
+                observer.report(err);
                 failure = serverFailure(err.code);
             },
             .rows_end, .ready => {},

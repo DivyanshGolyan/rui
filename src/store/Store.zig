@@ -728,7 +728,7 @@ pub const Store = struct {
             .reply = &reply,
             .receipt = receipt,
         }, faults) catch |err| {
-            stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
+            stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), self.engine.lastError() });
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => reply = .infrastructure_failure,
@@ -2369,7 +2369,7 @@ const BatchExecutor = struct {
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
         _ = @errorName(fence(executor.store, err));
-        stderr.print("rui: Store batch commit failed: {s}\n", .{@errorName(err)});
+        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), executor.store.engine.lastError() });
     }
 
     pub fn announce(executor: *BatchExecutor) void {
