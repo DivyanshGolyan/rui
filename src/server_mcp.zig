@@ -66,6 +66,16 @@ pub const Calls = struct {
         return false;
     }
 
+    const Limits = struct { parts: action_attempt.Parts, timeout_ms: u64 };
+
+    /// The named server's own timeout and background threshold; an unknown server keeps the Host's.
+    fn callLimits(parts: action_attempt.Parts, servers: Servers, name: []const u8) Limits {
+        const server = servers.find(name) orelse return .{ .parts = parts, .timeout_ms = server_settings.default_timeout_ms };
+        var own = parts;
+        own.background_after_ms = server.background_after_ms;
+        return .{ .parts = own, .timeout_ms = server.timeout_ms };
+    }
+
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, servers: Servers, call: store.ReadyAction) @import("execution_turn.zig").Admission {
         var place: ?*?*Active = null;
         for (&self.entries) |*entry| if (entry.* == null) {
@@ -75,11 +85,8 @@ pub const Calls = struct {
         const entry = place orelse return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store, .arena = .init(results.allocator) };
-        const server = servers.find(call.server.slice());
-        const timeout_ms = if (server) |found| found.timeout_ms else server_settings.default_timeout_ms;
-        var server_parts = parts;
-        if (server) |found| server_parts.background_after_ms = found.background_after_ms;
-        active.attempt = switch (action_attempt.admit(server_parts, call, timeout_ms, labels)) {
+        const limits = callLimits(parts, servers, call.server.slice());
+        active.attempt = switch (action_attempt.admit(limits.parts, call, limits.timeout_ms, labels)) {
             .attempt => |attempt| attempt,
             .busy, .refused => {
                 active.freeLocal(results.allocator);
@@ -431,7 +438,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         execution_state.init(&custody_records, null, &host_parts.lifecycle, &host.scratch_used, null);
         var calls: Calls = .{};
         defer calls.shutdown(results);
-        try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, results, host.mcp_servers, selected));
+        try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
         const Drive = struct {
             calls: *Calls,
             results: tool_result.Results,
@@ -511,7 +518,7 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     execution_state.init(&custody_records, null, &host_parts.lifecycle, &host.scratch_used, null);
     var calls: Calls = .{};
     defer calls.shutdown(results);
-    try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, results, host.mcp_servers, selected));
+    try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
     const Drive = struct {
         calls: *Calls,
         results: tool_result.Results,
@@ -568,7 +575,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&custody_records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody };
+        const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
         if (case == .capacity_zero or case == .capacity_occupied or case == .capacity_detached) {
             if (case == .capacity_zero) execution_state.custody = execution.CustodyPool.initialize(&.{});
             const detached = if (case == .capacity_detached) detach: {
@@ -1038,7 +1045,7 @@ test "MCP retained response follows the actual delivery outcome" {
         host_parts.attach(host, undefined);
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&custody_records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        const parts: action_attempt.Parts = .{ .store = storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody };
+        const parts: action_attempt.Parts = .{ .store = storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
         const attempt = switch (action_attempt.admit(parts, selected, 30_000, labels)) {
             .attempt => |value| value,
             else => return error.TestUnexpectedResult,
@@ -1097,5 +1104,30 @@ test "MCP retained response follows the actual delivery outcome" {
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{selected.action_id}));
         }
+    }
+}
+
+test "an MCP call takes its server's background threshold, never included, and an unknown server keeps the Host's" {
+    var custody = execution.CustodyPool.initialize(&.{});
+    const host: action_attempt.Parts = .{ .store = undefined, .lifecycle = undefined, .probes = undefined, .custody = &custody, .background_after_ms = 30_000 };
+    var servers = [_]Server{
+        try .testingHttp("default", "http://127.0.0.1:9/mcp", "a", 11),
+        try .testingHttp("never", "http://127.0.0.1:9/mcp", "b", 12),
+        try .testingHttp("slow", "http://127.0.0.1:9/mcp", "c", 13),
+    };
+    servers[0].background_after_ms = 30_000;
+    servers[1].background_after_ms = null;
+    servers[2].background_after_ms = 120_000;
+    const connections: Servers = .{ .servers = &servers };
+    const cases = [_]struct { name: []const u8, after: ?u64, timeout: u64 }{
+        .{ .name = "default", .after = 30_000, .timeout = 11 },
+        .{ .name = "never", .after = null, .timeout = 12 },
+        .{ .name = "slow", .after = 120_000, .timeout = 13 },
+        .{ .name = "missing", .after = 30_000, .timeout = server_settings.default_timeout_ms },
+    };
+    for (cases) |case| {
+        const limits = Calls.callLimits(host, connections, case.name);
+        try std.testing.expectEqual(case.after, limits.parts.background_after_ms);
+        try std.testing.expectEqual(case.timeout, limits.timeout_ms);
     }
 }

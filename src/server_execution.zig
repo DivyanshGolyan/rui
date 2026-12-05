@@ -826,7 +826,7 @@ const ListingWork = struct {
 };
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
-    const parts = execution_state.attempts(shared.store, shared.probes);
+    const parts = execution_state.attempts(shared.store, shared.probes, settings.background_after_ms);
     var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .custody = parts.custody };
     const mapped_workspace = pages.Mapped(Workspace).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
@@ -984,8 +984,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     var mcp_calls: server_mcp.Calls = .{};
     var github_pr_watches: server_github_pr_watch.Calls = .{ .environment = run.shared.github_environment };
     github_pr_watches.useFixtureOrigin(run.shared.probes.githubFixtureOrigin());
-    var attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes);
-    attempts.background_after_ms = run.settings.background_after_ms;
+    const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     workspace.image_calls = .{};
     defer workspace.image_calls.shutdown(toolResults(&run));
     defer shutdownExecution(&run, workspace);
@@ -4789,7 +4788,7 @@ test "compound admission preflight releases transient custody and cancels its re
             .workspace = workspace,
             .measurement = &measurement,
             .mcp = &mcp,
-            .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody },
+            .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
             .fenced = false,
         };
         const generation = storage.commitGeneration();
@@ -4913,7 +4912,7 @@ test "no-work admission restores only its temporary custody reservation" {
             var retry_scanned = false;
             var retry_due_ms: ?u64 = null;
             const progress = switch (kind) {
-                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, workspace.value),
+                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, workspace.value),
                 .retry => admitRetryAttempt(&run, store_module.ActiveOperationFilter.empty(), &model_preparation, &retry_scanned, &retry_due_ms),
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
@@ -5034,7 +5033,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             var retry_scanned = false;
             var retry_due_ms: ?u64 = null;
             const progress = switch (kind) {
-                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, engine_workspace.value),
+                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, engine_workspace.value),
                 .retry => admitRetryAttempt(&run, store_module.ActiveOperationFilter.empty(), &model_preparation, &retry_scanned, &retry_due_ms),
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
@@ -6015,7 +6014,7 @@ test "Host resolves MCP calls without Bash admission and continues the Turn" {
         .reactor = null,
         .workspace = undefined,
         .measurement = undefined,
-        .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody },
+        .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
         .fenced = false,
     };
     try std.testing.expect(native.runCoreAction() == .admitted);
@@ -6547,7 +6546,7 @@ const PendingOverflowFixture = struct {
         self.host = .{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &self.lease, .store = &self.storage };
         self.parts.attach(&self.host, &self.lease);
         self.execution.init(&self.records, null, &self.parts.lifecycle, &self.host.scratch_used, null);
-        self.run = .{ .shared = testing_parts.sharedOf(&self.host), .settings = testing_parts.settingsOf(&self.host), .execution = &self.execution, .custody = self.execution.attempts(&self.storage, self.host.probes).custody };
+        self.run = .{ .shared = testing_parts.sharedOf(&self.host), .settings = testing_parts.settingsOf(&self.host), .execution = &self.execution, .custody = self.execution.attempts(&self.storage, self.host.probes, null).custody };
         self.retention = output_retention.Queue.initialize(std.testing.io, self.path(), self.budget(), &self.entries);
         self.run.shared.retention = &self.retention;
         self.run.slots = testSlots(&self.slot_entries, &.{});

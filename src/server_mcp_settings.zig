@@ -20,7 +20,7 @@ pub const Server = struct {
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
     /// How long a call runs before it is backgrounded; null keeps it in the foreground.
-    background_after_ms: ?u64 = hs.default_background_after_ms,
+    background_after_ms: ?u64,
     transport: union(enum) {
         http: Http,
         stdio: Stdio,
@@ -85,7 +85,7 @@ pub const Server = struct {
 
     pub fn testingHttp(name_: []const u8, url: []const u8, token: []const u8, timeout_ms: u64) !Server {
         if (!@import("builtin").is_test) @compileError("test-only MCP fixture");
-        var server: Server = .{ .timeout_ms = timeout_ms };
+        var server: Server = .{ .timeout_ms = timeout_ms, .background_after_ms = hs.default_background_after_ms };
         try server.label.set(name_);
         try server.transport.http.url.set(url);
         if (token.len > secret_value.max_key_bytes) return error.NoRoom;

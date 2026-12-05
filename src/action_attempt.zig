@@ -14,7 +14,7 @@ pub const Parts = struct {
     probes: *server_host.Probes,
     custody: *execution.CustodyPool,
     /// How long a call runs before it is backgrounded; null keeps it in the foreground.
-    background_after_ms: ?u64 = @import("host_settings.zig").default_background_after_ms,
+    background_after_ms: ?u64,
 };
 
 pub const Labels = struct {

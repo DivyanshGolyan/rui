@@ -354,7 +354,7 @@ fn testReadImage(cases: []const TestCase) !void {
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &queue };
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        const parts: action_attempt.Parts = execution_state.attempts(&storage, host.probes);
+        const parts: action_attempt.Parts = execution_state.attempts(&storage, host.probes, 30_000);
         var capture_vtable = std.testing.io.vtable.*;
         var calls: Calls = .{};
         defer calls.shutdown(results);
