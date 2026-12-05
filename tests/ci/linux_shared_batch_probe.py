@@ -34,7 +34,7 @@ def execute(targets, name, arm):
                '--ci-artifacts', '.zig-cache/o/ci-compiled', '--quarantine', 'off', '--parallel-clock-witnesses']
     namespace = ['sudo', '-n', 'unshare', '--mount', '--pid', '--fork', '--mount-proc', '--kill-child=TERM',
                  '/usr/bin/python3', '-B', CONTROLLER, 'enter', str(os.getuid()), str(os.getgid()),
-                 str(Path(env['TMPDIR']).resolve(strict=True)), str(lane), *command]
+                 str(Path(env['TMPDIR']).resolve(strict=True)), str(lane), sys.executable, *command]
     start = time.monotonic()
     output = lane / 'acceptance.log'
     try:
