@@ -44,6 +44,7 @@ const cores = .{
     .{ "codex_credential_policy.zig", @import("codex_credential_policy.zig") },
     .{ "codex_token_wire.zig", @import("codex_token_wire.zig") },
     .{ "command_input.zig", @import("command_input.zig") },
+    .{ "command_queue.zig", @import("command_queue.zig") },
     .{ "command_reply.zig", @import("command_reply.zig") },
     .{ "command_spec.zig", @import("command_spec.zig") },
     .{ "command_value.zig", @import("command_value.zig") },
@@ -93,6 +94,7 @@ const cores = .{
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
     .{ "host_drain.zig", @import("host_drain.zig") },
+    .{ "host_facts.zig", @import("host_facts.zig") },
     .{ "host_link.zig", @import("host_link.zig") },
     .{ "host_reply.zig", @import("host_reply.zig") },
     .{ "host_restart.zig", @import("host_restart.zig") },
@@ -171,7 +173,6 @@ const cores = .{
     .{ "queued_line.zig", @import("queued_line.zig") },
     .{ "read_image_arguments.zig", @import("read_image_arguments.zig") },
     .{ "release_schedule.zig", @import("release_schedule.zig") },
-    .{ "release_signature.zig", @import("release_signature.zig") },
     .{ "replay_binding.zig", @import("replay_binding.zig") },
     .{ "replay_recipe.zig", @import("replay_recipe.zig") },
     .{ "request_wait.zig", @import("request_wait.zig") },
@@ -307,7 +308,6 @@ test "positional I/O errors retain provenance across the whole domain" {
 }
 
 test "functional cores stay within the core boundary" {
-    @setEvalBranchQuota(cores.len * 10_000);
     var previous: ?[]const u8 = null;
     inline for (cores) |core| {
         if (previous) |path| {

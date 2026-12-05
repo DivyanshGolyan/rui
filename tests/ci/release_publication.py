@@ -52,7 +52,7 @@ def expected_assets(version):
         f"rui-{version}.tgz",
         *(f"rui-{platform}-{version}.tgz"
           for platform in ("linux-x64", "linux-arm64", "darwin-arm64")),
-        "SHA256SUMS", "SHA256SUMS.sig", "install.sh",
+        "SHA256SUMS", "install.sh",
     }
 
 

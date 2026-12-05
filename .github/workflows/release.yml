@@ -24,7 +24,7 @@ on:
 permissions:
   contents: read
 
-# Publication builds only the release signer (release/sign.zig) and restores no caches.
+# Publication builds nothing and restores no caches.
 cache-mode: read
 
 concurrency:
@@ -36,8 +36,6 @@ jobs:
   publish:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
-    # The release signing seed lives only in this environment, which only main may deploy.
-    environment: release
     # Publication only: the Host memory table comes from the promotion's qualification tier.
     timeout-minutes: 10
     permissions:
@@ -61,16 +59,13 @@ jobs:
           ref: ${{ inputs.sha }}
           path: .release-source
           persist-credentials: false
-      - uses: ./.github/actions/setup/zig
-        if: ${{ inputs.version != '' }}
-      - name: Resume and publish archives, digests, signature and installer
+      - name: Resume and publish archives, digests and installer
         if: ${{ inputs.version != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_RUN: ${{ inputs.artifact-run || github.run_id }}
           VERSION: ${{ inputs.version }}
           SHA: ${{ inputs.sha }}
-          SIGNING_SEED: ${{ secrets.RUI_RELEASE_SIGNING_SEED }}
         run: |
           set -euo pipefail
           for delay in 10 30 ''; do
@@ -89,11 +84,6 @@ jobs:
           cat dist/SHA256SUMS
           (cd dist && sha256sum --check --strict SHA256SUMS)
           test "$(wc -l < dist/SHA256SUMS)" = "$(find dist -name 'rui-*' | wc -l)"
-          # Signed by this workflow's own code at the main commit it runs from, never the release source.
-          public_key=$(RUI_RELEASE_SIGNING_SEED="$SIGNING_SEED" zig run -OReleaseSafe --dep release_signature \
-            -Mroot=release/sign.zig -Mrelease_signature=src/release_signature.zig -- dist)
-          { echo '### Release signing key'; echo; echo 'ML-DSA-87 public key (hex) that verified SHA256SUMS.sig:'; echo;
-            echo '```'; echo "$public_key"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           python3 -B tests/ci/release.py installer "$VERSION" dist/SHA256SUMS dist/install.sh --source-root .release-source
           schema=$(echo "$VERSION" | cut -d . -f 2)
           {
