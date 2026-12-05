@@ -56,6 +56,11 @@ pub const HistoricalContent = struct {
     pub fn belongsTo(self: HistoricalContent, view: *RequestPage) bool {
         return self.view == view and view.active;
     }
+
+    // The model sees content a database team deleted as empty: a Turn runs without it.
+    fn unavailable(view: *RequestPage) HistoricalContent {
+        return .{ .view = view, .content_id = 0, .length = 0, .digest = content_string.digest(""), .verified = true };
+    }
 };
 
 pub const ModelOperationKind = output_format.ModelOperationKind;
@@ -924,7 +929,7 @@ pub const SettingsRead = struct {
         // A Turn runs without instructions or an output schema a database team deleted.
         out.baseline_instructions = switch (try content_domain.Field.of(row, "instructions")) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
-            .unavailable => unavailableContent(view),
+            .unavailable => HistoricalContent.unavailable(view),
         };
         out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
@@ -1993,7 +1998,7 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
     } else {
         if (row.consistent != true) return error.CorruptStore;
         switch (try content_domain.Field.maybe(row, "content") orelse return error.CorruptStore) {
-            .unavailable => content = unavailableContent(view),
+            .unavailable => content = HistoricalContent.unavailable(view),
             .present => |found| {
                 const metadata = found.metadata;
                 if (metadata.private) return error.CorruptStore;
@@ -2492,11 +2497,6 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     page.results_next += 1;
     view.active_tool_group_count += 1;
     return .{ .call_id = call_id, .output = output, .input = input };
-}
-
-// The model sees content a database team deleted as empty: a Turn runs without it.
-fn unavailableContent(view: *RequestPage) HistoricalContent {
-    return .{ .view = view, .content_id = 0, .length = 0, .digest = content_string.digest(""), .verified = true };
 }
 
 fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: bool) error{CorruptStore}!HistoricalContent {
