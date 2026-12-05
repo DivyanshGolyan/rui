@@ -2262,18 +2262,14 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const self: *Self = @ptrCast(@alignCast(raw));
     const state = self.hostState();
     const line = state.line();
-    const detail = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.launch;
-    const mark = marks.marks.get(if (detail != null and detail.? == .failed) .failed else line.mark);
-    const notice = if (detail) |value| value.words() else "";
+    const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else if (self.host.launch) |*launch| launch else null;
+    const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
-    const words = try std.fmt.allocPrint(ctx.arena, "{s} {s}{s}{s}{s}{s}", .{
-        if (self.caps.unicode) mark.unicode else mark.ascii,
-        line.words,
-        if (notice.len == 0) "" else " · ",
-        notice,
-        if (key.len == 0) "" else " · ",
-        key,
-    });
+    const parts = .{ if (self.caps.unicode) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
+    const full = try hostNoticeLine(ctx.arena, parts, if (detail) |launch| try hostNoticeWords(ctx.arena, launch) else "");
+    // A Host reason that would push the key off a narrow line gives way to the failure's short words.
+    const short = detail != null and detail.?.* == .failed and @import("display_text.zig").width(full, .terminal) > ctx.max.width.?;
+    const words = if (short) try hostNoticeLine(ctx.arena, parts, detail.?.failed.words()) else full;
     // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
     const room = ctx.max.width.? -| @import("display_text.zig").width(words, .terminal);
     const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
@@ -2295,6 +2291,26 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     }
     surface.widget = hostNotice(self).?;
     return surface;
+}
+
+fn hostNoticeLine(arena: std.mem.Allocator, parts: anytype, notice: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} {s}{s}{s}{s}{s}", .{ parts[0], parts[1], if (notice.len == 0) "" else " · ", notice, parts[2], parts[3] });
+}
+
+/// The failed start's words; a settings refusal shows the Host's own reason on one line.
+fn hostNoticeWords(arena: std.mem.Allocator, launch: *const HostLaunch) std.mem.Allocator.Error![]const u8 {
+    const failure = switch (launch.*) {
+        .ready => return "",
+        .failed => |*failure| failure,
+    };
+    const reason = failure.reason() orelse return failure.words();
+    var line: std.ArrayList(u8) = try .initCapacity(arena, reason.len);
+    var scalars = (std.unicode.Utf8View.init(reason) catch return failure.words()).iterator();
+    while (scalars.nextCodepointSlice()) |scalar| {
+        const control = TerminalText.isControl(std.unicode.utf8Decode(scalar) catch unreachable);
+        line.appendSliceAssumeCapacity(if (control) " " else scalar);
+    }
+    return line.items;
 }
 
 fn startHost(self: *Self) HostLaunch {
@@ -4302,18 +4318,24 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
         fn summary(outcome: @import("host_activation.zig").Outcome) HostLaunch {
             return selectedSummary(.{ .outcome = outcome });
         }
+        fn refusal(failure: @import("start_report.zig").Failure) HostLaunch {
+            var result: @import("host_launch.zig").Result = .failed(.child_refused, error.HostStartupFailed);
+            result.outcome.failed.detail = .{ .refusal = failure };
+            return result.summary();
+        }
         fn selectedSummary(selected: @import("host_activation.zig").Selected) HostLaunch {
             var result: @import("host_launch.zig").Result = .failed(.setup, error.HostRestartFailed);
             result.outcome.failed.detail = .{ .handover = selected };
             return result.summary();
         }
     };
-    const Case = struct { launch: HostLaunch, words: []const u8, retry: bool = false };
+    const Case = struct { launch: HostLaunch, words: []const u8, retry: bool = false, narrow: ?[]const u8 = null };
     const cases = [_]Case{
         .{ .launch = .{ .ready = {} }, .words = "" },
         .{ .launch = .{ .failed = .{ .kind = .os_launch, .err = error.HostLaunchFailed } }, .words = "could not start", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed } }, .words = "refused to start", .retry = true },
-        .{ .launch = .{ .failed = .{ .kind = .child_refused, .err = error.HostStartupFailed, .refusal_code = .settings_invalid } }, .words = "settings invalid", .retry = true },
+        .{ .launch = Handover.refusal(.init(.settings_invalid, "settings: must be\na JSON document")), .words = "settings: must be a JSON document", .retry = true, .narrow = "settings invalid" },
+        .{ .launch = Handover.refusal(.init(.store_locked, "another Host owns this Store")), .words = "refused to start", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .readiness_timeout, .err = error.HostReadinessUnconfirmed } }, .words = "start timed out", .retry = true },
         .{ .launch = .{ .failed = .{ .kind = .store_identity, .err = error.StoreIdentityMismatch } }, .words = "not the same Store" },
         .{ .launch = .{ .failed = .{ .kind = .incompatible, .err = error.IncompatibleHost } }, .words = "different Rui version" },
@@ -4367,7 +4389,8 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
                 while (lines.next()) |line| if (std.mem.indexOf(u8, line, " Host ") != null) break :clipped width < 100 and std.mem.indexOf(u8, line, "…") != null;
                 break :clipped false;
             };
-            if (case.words.len != 0 and !clipped) try std.testing.expectEqual(detail, std.mem.indexOf(u8, text, case.words) != null);
+            const words = if (width < 100) case.narrow orelse case.words else case.words;
+            if (words.len != 0 and !clipped) try std.testing.expectEqual(detail, std.mem.indexOf(u8, text, words) != null);
             try std.testing.expectEqual(next == .retry, std.mem.indexOf(u8, text, "· retry") != null);
             // `start` ends the Host line: only ground and the card's side follow it.
             const start_last = start: {

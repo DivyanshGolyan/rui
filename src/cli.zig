@@ -1907,7 +1907,8 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     defer init.gpa.destroy(entry);
     try prepareOverview(init, options, entry);
     // Invalid Host settings open the Overview, whose Host line says so and retries the start.
-    const refused = if (entry.launch) |*launch| if (launch.outcome == .failed and launch.outcome.failed.cause.refusal_code == .settings_invalid) launch.summary() else null else null;
+    const summary = if (entry.launch) |*launch| launch.summary() else null;
+    const refused = if (summary) |*launch| if (launch.* == .failed and launch.failed.reason() != null) launch.* else null else null;
     if (refused == null) if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
     const selectors: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
     const sign_in = entry.binding == null;
@@ -5172,7 +5173,7 @@ test "Host launch owner returns one result for terminal and screen across its wh
                     summary = result.summary();
                     if (case.typed) {
                         try std.testing.expectEqual(.store_locked, result.outcome.failed.detail.refusal.code);
-                        try std.testing.expectEqual(.store_locked, result.outcome.failed.cause.refusal_code.?);
+                        try std.testing.expectEqual(.store_locked, summary.?.failed.refusal.?.code);
                         try std.testing.expectEqualStrings("another Host owns this Store", result.outcome.failed.detail.refusal.message.slice());
                         try std.testing.expect(fixture.clock >= HostStartupWait.readiness_ns);
                         try std.testing.expectEqual(fixture.reads + 1, fixture.observations);

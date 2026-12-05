@@ -53,8 +53,9 @@ pub const Result = struct {
     pub fn summary(self: *const Result) Launch {
         return switch (self.outcome) {
             .ready => .{ .ready = {} },
-            .failed => |failure| failed: {
+            .failed => |*failure| failed: {
                 var cause = failure.cause;
+                if (failure.refusalView()) |refusal| cause.refusal = refusal.failure.*;
                 switch (failure.detail) {
                     .handover => |selected| cause.handover_words = activation.selectedWords(selected),
                     else => {},
