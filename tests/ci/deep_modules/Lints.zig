@@ -8,12 +8,14 @@ const Graph = @import("Graph.zig");
 const Setters = @import("Setters.zig");
 const ModuleCycle = @import("ModuleCycle.zig");
 const References = @import("References.zig");
+const Roles = @import("Roles.zig");
+const Shell = @import("Shell.zig");
 const Shallow = @import("Shallow.zig");
 const Tangle = @import("Tangle.zig");
 const TestCode = @import("TestCode.zig");
 const Wrappers = @import("Wrappers.zig");
 
-pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items, scope: ?Sources.NodeId) Allocator.Error![]Diagnostic.Diagnostic {
+pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items, roles: *const Roles.Roles, scope: ?Sources.NodeId) Allocator.Error![]Diagnostic.Diagnostic {
     const refs = try TestCode.production(arena, sources, items, try References.collect(arena, sources, items));
     var wrappers = try Wrappers.find(arena, items, sources, refs);
     const graph = try Graph.build(arena, items, refs, &wrappers);
@@ -24,6 +26,8 @@ pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items,
     try found.appendSlice(arena, try Setters.check(arena, sources, items, refs, scope, .flag));
     try found.appendSlice(arena, try Setters.check(arena, sources, items, refs, scope, .state));
     try found.appendSlice(arena, try Shallow.check(arena, sources, items, refs, &graph, &wrappers, scope));
+    try found.appendSlice(arena, try Shell.state(arena, sources, items, refs, roles, scope));
+    try found.appendSlice(arena, try Shell.read(arena, sources, items, refs, roles, scope));
     return sorted(arena, found.items);
 }
 

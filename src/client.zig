@@ -969,9 +969,23 @@ pub fn observeHostForUpgrade(allocator: std.mem.Allocator, io: std.Io, store_pat
     return observeHostForUpgradeAt(allocator, io, &selected, hostObservationDeadline(io, deadline), .{});
 }
 
+pub fn observeLocalHostControl(io: std.Io, directory: []const u8) !HostControlObservation {
+    const paths = try platform.resolveClientPaths(io, directory);
+    if (paths.kind != .sqlite) return error.UnsupportedHostConfiguration;
+    const selected = upgradePaths(io, &paths);
+    return switch (try readHostControlAt(io, &selected, null, .strict)) {
+        .compatible => |observed| localHostControl(observed),
+        .incompatible => unreachable,
+    };
+}
+
+fn localHostControl(observed: CurrentReading) HostControlObservation {
+    return .{ .foreign = false, .facts = statusOf(observed.info), .pid = observed.pid, .host_directory = observed.host_directory };
+}
+
 fn observeHostForUpgradeAt(allocator: std.mem.Allocator, io: std.Io, paths: *const platform.Paths, until: i128, foreign: ForeignHostReader) !HostControlObservation {
     return switch (try readHostControlAt(io, paths, until, .upgrade)) {
-        .compatible => |observed| .{ .foreign = false, .facts = statusOf(observed.info), .pid = observed.pid, .host_directory = observed.host_directory },
+        .compatible => |observed| localHostControl(observed),
         .incompatible => |peer| foreign_observation: {
             if (paths.host_directory.len == 0) return error.HostDirectoryUnavailable;
             const facts = try readForeignHost(allocator, io, peer.pid, paths.host_directory.slice(), until, foreign);

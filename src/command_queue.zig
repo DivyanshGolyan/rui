@@ -4,14 +4,7 @@
 //! `next` when its worker is idle, and runs it.
 
 const std = @import("std");
-
-/// What a queued Command is, for the decisions the queue makes about it.
-pub const Class = enum {
-    /// A read: a viewer that quiesces (for an upgrade) cancels a running one.
-    read,
-    /// A mutation: it always settles, so quiescence waits for it.
-    mutation,
-};
+const Class = @import("ticket_ledger.zig").Class;
 
 pub const Rule = struct {
     class: Class,
@@ -82,6 +75,11 @@ pub fn Queue(comptime Command: type, comptime capacity: usize, comptime rules: s
         /// The queued Commands, oldest first, for a shell that must release what they own.
         pub fn queued(self: *const Self) []const Command {
             return self.items[0..self.len];
+        }
+
+        /// Removes the Command at `index` in `queued()`, for a shell that cancels it before it runs.
+        pub fn withdraw(self: *Self, index: usize) Command {
+            return self.take(index);
         }
 
         fn find(self: *const Self, kind: Kind) ?usize {
@@ -157,6 +155,17 @@ test "a Command queue refuses past its capacity, and keeps saves for leaving" {
     try std.testing.expectEqual(@as(usize, 3), queue.queued().len);
     try std.testing.expectEqual(@as(u8, 1), queue.next(false).?.read);
     try std.testing.expectEqual(@as(?u8, 5), queue.next(false).?.host);
+    try std.testing.expectEqual(@as(u8, 3), queue.next(false).?.stop);
+    try std.testing.expect(queue.empty());
+}
+
+test "a withdrawn Command leaves the rest in order" {
+    var queue: TestQueue = .{};
+    try queue.add(.{ .read = 1 });
+    try queue.add(.{ .read = 2 });
+    try queue.add(.{ .stop = 3 });
+    try std.testing.expectEqual(@as(u8, 2), queue.withdraw(1).read);
+    try std.testing.expectEqual(@as(u8, 1), queue.next(false).?.read);
     try std.testing.expectEqual(@as(u8, 3), queue.next(false).?.stop);
     try std.testing.expect(queue.empty());
 }

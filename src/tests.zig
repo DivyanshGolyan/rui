@@ -140,6 +140,7 @@ test {
     _ = @import("activity_golden_tests.zig");
     _ = @import("activity_reply.zig");
     _ = @import("server.zig");
+    _ = @import("startup_lifetime.zig");
     _ = @import("server_reply.zig");
     _ = @import("server_replies.zig");
     _ = @import("line_intake.zig");
@@ -151,6 +152,8 @@ test {
     _ = @import("model_timing_owner_tests.zig");
     _ = @import("server_host.zig");
     _ = @import("ModelLists.zig");
+    _ = @import("connection_check.zig");
+    _ = @import("connection_check_worker.zig");
     _ = @import("ConnectionUsage.zig");
     _ = @import("listing_slot.zig");
     _ = @import("server_mcp_tests.zig");
