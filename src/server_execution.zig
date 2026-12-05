@@ -1074,8 +1074,6 @@ const NativeTurn = struct {
     attempts: action_attempt.Parts,
     fenced: bool,
     scheduled_retry: execution_turn.ScheduledRetry = .unknown,
-    /// The earliest end of a rate-limit pause still in force, which wakes the loop like a due retry.
-    pause_end_ms: ?i64 = null,
 
     pub fn now(self: *NativeTurn) std.Io.Clock.Timestamp {
         return std.Io.Clock.Timestamp.now(self.run.shared.io, .awake);
@@ -1112,6 +1110,16 @@ const NativeTurn = struct {
 
     pub fn consumeControlHint(self: *NativeTurn) bool {
         return self.run.shared.lifecycle.takeControlsChanged();
+    }
+
+    /// Ends every rate-limit pause whose deadline has passed and returns the served set's pacing count,
+    /// so a pause that starts, lifts or ends changes the loop's idle keys like a commit does.
+    pub fn releasePauses(self: *const NativeTurn) u64 {
+        const served = self.run.shared.store.servedSet();
+        if (served.nextPauseEnd() != null) {
+            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| served.release(now_ms) else |_| {}
+        }
+        return served.pacing;
     }
 
     pub fn commitGeneration(self: *const NativeTurn) u64 {
@@ -1298,9 +1306,6 @@ const NativeTurn = struct {
     }
 
     pub noinline fn scanWork(self: *NativeTurn, paused: bool, capacity: DispatchCapacity) error{Fence}!execution_turn.Work {
-        if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| {
-            self.pause_end_ms = self.run.shared.store.servedSet().release(now_ms);
-        } else |_| {}
         const found = self.run.shared.store.dispatchWork(paused, capacity) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("dispatch work read", err);
             self.fenced = true;
@@ -1310,7 +1315,7 @@ const NativeTurn = struct {
     }
 
     pub fn scheduledRetry(self: *const NativeTurn) execution_turn.ScheduledRetry {
-        const pause_end: u64 = @intCast(@max(0, self.pause_end_ms orelse return self.scheduled_retry));
+        const pause_end: u64 = @intCast(@max(0, self.run.shared.store.servedSet().nextPauseEnd() orelse return self.scheduled_retry));
         return switch (self.scheduled_retry) {
             .unknown => .unknown,
             .none => .{ .at_unix_ms = pause_end },

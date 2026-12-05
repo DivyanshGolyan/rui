@@ -39,6 +39,8 @@ pub const Entry = struct {
 pub const Served = struct {
     entries: [max_served]Entry = undefined,
     len: usize = 0,
+    /// Counts every pause set, lifted or ended, so an idle loop knows admission's answer may have changed.
+    pacing: u64 = 0,
 
     pub fn put(self: *Served, entry: Entry) error{ServedFull}!void {
         if (self.len == max_served) return error.ServedFull;
@@ -64,25 +66,36 @@ pub const Served = struct {
     /// Returns false when the name is not served.
     pub fn pause(self: *Served, name: []const u8, until_ms: i64) bool {
         const entry = self.mutableOf(name) orelse return false;
-        entry.paused_until_ms = @max(entry.paused_until_ms, until_ms);
+        if (until_ms > entry.paused_until_ms) {
+            entry.paused_until_ms = until_ms;
+            self.pacing +%= 1;
+        }
         return true;
     }
 
     /// Clears a pause, e.g. after the first success on the connection.
     pub fn resumeName(self: *Served, name: []const u8) void {
-        if (self.mutableOf(name)) |entry| entry.paused_until_ms = 0;
+        const entry = self.mutableOf(name) orelse return;
+        if (entry.paused_until_ms == 0) return;
+        entry.paused_until_ms = 0;
+        self.pacing +%= 1;
     }
 
-    /// Clears every pause whose deadline is <= `now_ms` and returns the earliest deadline still set, or null.
-    /// The Host calls this before admission and wakes at the returned time.
-    pub fn release(self: *Served, now_ms: i64) ?i64 {
-        var earliest: ?i64 = null;
+    /// Clears every pause whose deadline is <= `now_ms`. The execution loop calls it at the top of each
+    /// admission pass; every change bumps `pacing`, which the loop's idle keys include.
+    pub fn release(self: *Served, now_ms: i64) void {
         for (self.entries[0..self.len]) |*entry| {
+            if (entry.paused_until_ms == 0 or entry.paused_until_ms > now_ms) continue;
+            entry.paused_until_ms = 0;
+            self.pacing +%= 1;
+        }
+    }
+
+    /// The earliest pause deadline still set, which the loop wakes at.
+    pub fn nextPauseEnd(self: *const Served) ?i64 {
+        var earliest: ?i64 = null;
+        for (self.items()) |entry| {
             if (entry.paused_until_ms == 0) continue;
-            if (entry.paused_until_ms <= now_ms) {
-                entry.paused_until_ms = 0;
-                continue;
-            }
             earliest = if (earliest) |at| @min(at, entry.paused_until_ms) else entry.paused_until_ms;
         }
         return earliest;
@@ -200,9 +213,11 @@ test "served pause admits only after its deadline and keeps the name served" {
     try std.testing.expect(served.admits(codex));
     try std.testing.expect(served.pause(codex, 5000));
     try std.testing.expect(!served.admits(codex));
-    try std.testing.expectEqual(@as(?i64, 5000), served.release(4999));
+    served.release(4999);
+    try std.testing.expectEqual(@as(?i64, 5000), served.nextPauseEnd());
     try std.testing.expect(!served.admits(codex));
-    try std.testing.expectEqual(@as(?i64, null), served.release(5000));
+    served.release(5000);
+    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
     try std.testing.expect(served.admits(codex));
     try std.testing.expectEqual(Route.endpoint, served.route(codex));
     try std.testing.expect(served.pause(codex, 7000));
@@ -218,23 +233,34 @@ test "served pause keeps the later deadline when paused again" {
     var served = builtIns(.endpoint);
     try std.testing.expect(served.pause("codex", 9000));
     try std.testing.expect(served.pause("codex", 8000));
-    try std.testing.expectEqual(@as(?i64, 9000), served.release(8500));
+    served.release(8500);
+    try std.testing.expectEqual(@as(?i64, 9000), served.nextPauseEnd());
     try std.testing.expect(!served.admits("codex"));
-    try std.testing.expectEqual(@as(?i64, null), served.release(9000));
+    served.release(9000);
+    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
     try std.testing.expect(served.admits("codex"));
 }
 
-test "served release clears expired pauses and returns the earliest deadline still set" {
+test "served release clears expired pauses, keeps the earliest deadline, and counts every change" {
     var served = builtIns(.endpoint);
-    try std.testing.expectEqual(@as(?i64, null), served.release(1000));
+    const before = served.pacing;
+    served.release(1000);
+    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
     try std.testing.expect(served.pause("codex", 9000));
     try std.testing.expect(served.pause("openai", 7000));
-    try std.testing.expectEqual(@as(?i64, 9000), served.release(7000));
+    served.release(7000);
+    try std.testing.expectEqual(@as(?i64, 9000), served.nextPauseEnd());
     try std.testing.expect(served.admits("openai"));
     try std.testing.expect(!served.admits("codex"));
-    try std.testing.expectEqual(@as(?i64, null), served.release(9000));
+    served.release(9000);
+    try std.testing.expectEqual(@as(?i64, null), served.nextPauseEnd());
     try std.testing.expect(served.admits("codex"));
     try std.testing.expect(served.admits("openai"));
+    try std.testing.expectEqual(before + 4, served.pacing);
+    served.release(10_000);
+    served.resumeName("codex");
+    try std.testing.expect(served.pause("codex", 0));
+    try std.testing.expectEqual(before + 4, served.pacing);
 }
 
 test "served pause leaves other connections admitted and unpaused on first success" {
