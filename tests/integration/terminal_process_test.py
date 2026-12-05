@@ -822,11 +822,14 @@ class TerminalProcessTest(unittest.TestCase):
 
         master, slave = open_pty()
         process = spawn(["sleep", "30"], stdin=slave, stdout=slave, stderr=slave)
-        self.addCleanup(stop_process, process, timeout=5)
-        human.terminal_capture(master)
-        printed = io.StringIO()
-        with contextlib.redirect_stderr(printed), self.assertRaises(AssertionError):
-            human.keyed_frame(master, b"", lambda screen, x, y: False, timeout=.3)
+        # Stop it here: tearDown closes the terminal before cleanups run, and that hangup ends the leader first.
+        try:
+            human.terminal_capture(master)
+            printed = io.StringIO()
+            with contextlib.redirect_stderr(printed), self.assertRaises(AssertionError):
+                human.keyed_frame(master, b"", lambda screen, x, y: False, timeout=.3)
+        finally:
+            stop_process(process, timeout=5)
         header, report = printed.getvalue().split("\n", 1)
         self.assertEqual(header, f"terminal stall: foreground process {process.pid}")
         self.assertIn(str(process.pid), report)
