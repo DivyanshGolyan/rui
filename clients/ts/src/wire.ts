@@ -745,7 +745,7 @@ export interface components {
             at: components["schemas"]["Decimal"];
             value: {
                 tool_result: {
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                     presentation: components["schemas"]["ToolPresentation"];
                 };
             };
@@ -867,7 +867,7 @@ export interface components {
                 instruction: {
                     turn: components["schemas"]["Decimal"] | null;
                     revision: components["schemas"]["Decimal"] | null;
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
@@ -880,7 +880,7 @@ export interface components {
                     turn: components["schemas"]["Decimal"];
                     ordinal: components["schemas"]["Decimal"];
                     name: string;
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
@@ -890,7 +890,7 @@ export interface components {
             value: {
                 agents_md: {
                     turn: components["schemas"]["Decimal"];
-                    content: components["schemas"]["ContentValue"];
+                    content: components["schemas"]["AvailableContent"];
                 };
             };
         };

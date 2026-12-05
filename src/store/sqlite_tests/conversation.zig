@@ -238,9 +238,11 @@ test "INS-4 a completed Action sibling's corruption fences the first conversatio
         "UPDATE model_tool_call SET call_id_content_id=(SELECT name_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0",
         "UPDATE model_tool_call SET arguments_content_id=(SELECT arguments_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0",
         "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM action_operation WHERE call_ordinal=0)",
+        // A sibling's result a database team deleted reads as unavailable on its own row and leaves this read whole (#2371).
         "DELETE FROM content WHERE content_id=(SELECT resolution_content_id FROM action_operation WHERE call_ordinal=0)",
     };
-    for (faults) |fault| {
+    for (faults, 0..) |fault, index| {
+        const deleted = index == faults.len - 1;
         for ([_]TestingPublicReadRoute{ .page, .cursor, .content }) |route| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -279,9 +281,15 @@ test "INS-4 a completed Action sibling's corruption fences the first conversatio
                     break :blk {};
                 } else |err| err
             else if (store_testing.conversationRows(&storage, request)) |_| {} else |err| err;
-            try std.testing.expectError(error.CorruptStore, result);
-            try std.testing.expect(storage.isFenced());
-            try std.testing.expectError(error.StoreFenced, store_testing.conversationRows(&storage, request));
+            if (deleted) {
+                try result;
+                try std.testing.expect(!storage.isFenced());
+                _ = try store_testing.conversationRows(&storage, request);
+            } else {
+                try std.testing.expectError(error.CorruptStore, result);
+                try std.testing.expect(storage.isFenced());
+                try std.testing.expectError(error.StoreFenced, store_testing.conversationRows(&storage, request));
+            }
             try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
             try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
         }

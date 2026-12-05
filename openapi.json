@@ -2492,7 +2492,7 @@
                     "type": "object",
                     "properties": {
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       },
                       "presentation": {
                         "$ref": "#/components/schemas/ToolPresentation"
@@ -3194,7 +3194,7 @@
                         ]
                       },
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       }
                     },
                     "required": [
@@ -3252,7 +3252,7 @@
                         "x-rui-max-bytes": 64
                       },
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       }
                     },
                     "required": [
@@ -3301,7 +3301,7 @@
                         "$ref": "#/components/schemas/Decimal"
                       },
                       "content": {
-                        "$ref": "#/components/schemas/ContentValue"
+                        "$ref": "#/components/schemas/AvailableContent"
                       }
                     },
                     "required": [

@@ -314,12 +314,16 @@ test("feed observations belong to the handle that read them", async () => {
 	assert.deepEqual(paths, ["/v1/activity-page"]);
 });
 
-test("a Message or a Turn answer whose content a database team deleted keeps its row and reads no content", async () => {
+test("a Message, a Turn answer, a tool result, instructions, a skill or AGENTS.md whose content a database team deleted keeps its row and reads no content", async () => {
 	const unavailable = { type: "unavailable" } as const;
 	const values = [
 		{ user: { content: unavailable } },
 		{ assistant: { content: unavailable, final: true } },
 		{ turn_ended: { session: "s", turn: "1", operation: "1", ending: "done", code: "completed", content: unavailable, report: null } },
+		{ tool_result: { content: unavailable, presentation: { line: { before: "tool", peer: null, after: null }, code: "succeeded", sign: "finished", publication_position: "1" } } },
+		{ instruction: { turn: "1", revision: "2", content: unavailable } },
+		{ skill: { admission: "1", turn: "1", ordinal: "1", name: "s", content: unavailable } },
+		{ agents_md: { turn: "1", content: unavailable } },
 	];
 	for (const value of values) {
 		const paths: string[] = [];
@@ -333,7 +337,8 @@ test("a Message or a Turn answer whose content a database team deleted keeps its
 		for await (const entry of session.listActivity()) entries.push(entry);
 		assert.equal(entries.length, 1);
 		const entry = entries[0];
-		assert.ok(entry?.kind === "user" || entry?.kind === "assistant" || entry?.kind === "turn_ended");
+		assert.ok(entry?.kind === "user" || entry?.kind === "assistant" || entry?.kind === "turn_ended" || entry?.kind === "tool_result" ||
+			entry?.kind === "instruction" || entry?.kind === "skill" || entry?.kind === "agents_md");
 		assert.deepEqual(entry.content, unavailable);
 		assert.equal("text" in entry, false);
 		assert.equal("parts" in entry, false);

@@ -66,12 +66,12 @@ pub const ActivityPage = struct {
         const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
         const Compacted = struct { operation: JsonString(20), dropped: JsonString(20) };
         const HostedAction = struct { kind: JsonEnum(hosted_action.HostedAction), targets: JsonArray(Ref, protocol.HostedActionJson.max_served), targets_total: JsonString(20), pattern: ?Ref };
-        const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: Ref };
-        const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: Ref };
-        const AgentsMd = struct { turn: JsonString(20), content: Ref };
+        const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: JsonAvailableContent };
+        const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
+        const AgentsMd = struct { turn: JsonString(20), content: JsonAvailableContent };
         const ModelCall = struct { model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20) };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: Ref, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
+        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
@@ -130,15 +130,21 @@ pub const ActivityPage = struct {
                     fact.value = .{ .session_changed = .{ .revision = revision, .field = change.field, .report = report, .provider = provider } };
                 },
                 .instruction => |instruction| {
-                    if ((instruction.turn == null) != (instruction.revision == null)) return error.InvalidActivityPage;
-                    fact.value = .{ .instruction = .{ .turn = if (instruction.turn) |turn| try id(turn, false) else null, .revision = if (instruction.revision) |revision| try id(revision, false) else null, .content = try textOf(instruction.content) } };
+                    if ((instruction.turn == null) != (instruction.revision == null) or !instruction.content.isText()) return error.InvalidActivityPage;
+                    fact.value = .{ .instruction = .{ .turn = if (instruction.turn) |turn| try id(turn, false) else null, .revision = if (instruction.revision) |revision| try id(revision, false) else null, .content = instruction.content.value } };
                 },
                 .skill => |skill| {
-                    const content = try textOf(skill.content);
-                    if (!skill_reference.validName(skill.name.slice()) or content.length > skill_reference.max_skill_bytes) return error.InvalidActivityPage;
+                    const content = skill.content.value;
+                    if (!skill_reference.validName(skill.name.slice()) or !skill.content.isText() or switch (content) {
+                        .value => |value| value.identity().length > skill_reference.max_skill_bytes,
+                        .unavailable => false,
+                    }) return error.InvalidActivityPage;
                     fact.value = .{ .skill = .{ .admission = try id(skill.admission, false), .turn = try id(skill.turn, false), .ordinal = try id(skill.ordinal, false), .name = skill.name.value, .content = content } };
                 },
-                .agents_md => |agents_md| fact.value = .{ .agents_md = .{ .turn = try id(agents_md.turn, false), .content = try textOf(agents_md.content) } },
+                .agents_md => |agents_md| {
+                    if (!agents_md.content.isText()) return error.InvalidActivityPage;
+                    fact.value = .{ .agents_md = .{ .turn = try id(agents_md.turn, false), .content = agents_md.content.value } };
+                },
                 .compacted => |compacted| fact.value = .{ .compacted = .{ .operation = try id(compacted.operation, false), .dropped = try id(compacted.dropped, true) } },
                 .model_call => |call| {
                     if (call.model.slice().len == 0 or call.status.slice().len == 0 or (call.served_model != null and call.served_model.?.slice().len == 0)) return error.InvalidActivityPage;
@@ -2449,7 +2455,7 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
         .position = index + 1,
         .ordinal = 1,
         .at = std.math.maxInt(i64) - index,
-        .value = .{ .tool_result = .{ .content = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } }, .presentation = .{ .line = maximum.value.value.line, .sign = .finished, .code = .succeeded, .publication_position = index + 1 } } },
+        .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } }, .presentation = .{ .line = maximum.value.value.line, .sign = .finished, .code = .succeeded, .publication_position = index + 1 } } },
     };
     facts.aggregates.?.call_activity = .{ .total = std.math.maxInt(i64), .count = protocol.CallActivity.max_entries };
     for (&facts.aggregates.?.call_activity.entries, 0..) |*entry, index| entry.* = .{
@@ -2564,7 +2570,7 @@ test "an instruction row carries a Turn and a revision together, or neither" {
         .{ .turn = 2, .revision = null, .valid = false },
         .{ .turn = null, .revision = 3, .valid = false },
     }) |row| {
-        facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 5, .value = .{ .instruction = .{ .turn = row.turn, .revision = row.revision, .content = content } } };
+        facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 5, .value = .{ .instruction = .{ .turn = row.turn, .revision = row.revision, .content = .{ .value = .{ .text = content } } } } };
         var out = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&out, &facts);
         if (!row.valid) {
@@ -2591,7 +2597,7 @@ test "a skill row carries a valid name and a text no larger than a SKILL.md may 
         .{ .name = "a--b", .length = 3, .valid = false },
         .{ .name = "", .length = 3, .valid = false },
     }) |row| {
-        var skill: @import("activity_facts.zig").Item.Skill = .{ .admission = 4, .turn = 2, .ordinal = 1, .name = .{}, .content = .{ .length = row.length, .digest = @splat(0xab) } };
+        var skill: @import("activity_facts.zig").Item.Skill = .{ .admission = 4, .turn = 2, .ordinal = 1, .name = .{}, .content = .{ .value = .{ .text = .{ .length = row.length, .digest = @splat(0xab) } } } };
         try skill.name.set(row.name);
         facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 5, .value = .{ .skill = skill } };
         var out = std.Io.Writer.fixed(&buffer);
@@ -2605,7 +2611,7 @@ test "a skill row carries a valid name and a text no larger than a SKILL.md may 
         try std.testing.expectEqualStrings(row.name, read.name.slice());
         try std.testing.expectEqual(@as(u64, 4), read.admission);
         try std.testing.expectEqual(@as(u64, 2), read.turn);
-        try std.testing.expectEqual(row.length, read.content.length);
+        try std.testing.expectEqual(row.length, read.content.value.text.length);
     }
 }
 
@@ -2875,6 +2881,39 @@ test "an assistant row's answer travels as text or as unavailable, and a parts a
         const page = try ActivityPage.parse(writer.buffered(), .{});
         try std.testing.expectEqualDeep(facts.items[0].value, page.facts.items[0].value);
         try std.testing.expectEqual(content == .unavailable, page.facts.items[0].body() == .unavailable);
+    }
+}
+
+test "a tool result, instruction, skill or AGENTS.md row's content travels as its value or as unavailable, and only a tool result carries parts" {
+    const reference: content_value.Reference = .{ .length = 3, .digest = protocol.contentDigest("abc") };
+    var skill: protocol.ActivityItem.Skill = .{ .admission = 4, .turn = 2, .ordinal = 1, .name = .{}, .content = undefined };
+    try skill.name.set("release-notes");
+    const presentation: protocol.ToolPresentation = .{ .line = try protocol.ToolLine.plain("Read file"), .code = .succeeded, .sign = .finished, .publication_position = 1 };
+    for ([_]content_value.Available{ .{ .value = .{ .text = reference } }, .unavailable, .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .action = 1 } } } } }) |content| {
+        skill.content = content;
+        for ([_]protocol.ActivityItem.Value{
+            .{ .tool_result = .{ .content = content, .presentation = presentation } },
+            .{ .instruction = .{ .turn = 2, .revision = 3, .content = content } },
+            .{ .skill = skill },
+            .{ .agents_md = .{ .turn = 2, .content = content } },
+        }) |value| {
+            errdefer std.debug.print("{s} with {s} content\n", .{ @tagName(value), @tagName(content) });
+            var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
+            // A tool result is published after its call, so it has a nonzero ordinal.
+            facts.items[0] = .{ .position = 1, .ordinal = if (value == .tool_result) 1 else 0, .at = 7, .value = value };
+            try facts.work.workspace.set("/w");
+            var buffer: [activity_reply.max_page_bytes]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            try activity_reply.writePage(&writer, &facts);
+            try std.testing.expectEqual(content == .unavailable, std.mem.indexOf(u8, writer.buffered(), "\"content\":{\"type\":\"unavailable\"}") != null);
+            if (content == .value and content.value == .parts and value != .tool_result) {
+                try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(writer.buffered(), .{}));
+                continue;
+            }
+            const page = try ActivityPage.parse(writer.buffered(), .{});
+            try std.testing.expectEqualDeep(facts.items[0].value, page.facts.items[0].value);
+            try std.testing.expectEqual(content == .unavailable, page.facts.items[0].body() == .unavailable);
+        }
     }
 }
 
