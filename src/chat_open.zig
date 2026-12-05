@@ -58,17 +58,20 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
         }
 
         pub fn update(self: *Self, event: Event) Effect {
+            const newer_ask = switch (event) {
+                .dropped, .reveal, .expand_key => true,
+                .scrolled => self.reveal != .none,
+                else => false,
+            };
+            if (newer_ask) {
+                self.generation += 1;
+                self.queued = .none;
+                self.reveal = .none;
+            }
             switch (event) {
-                .dropped => self.drop(),
-                .reveal => |key| {
-                    self.drop();
-                    self.reveal = .{ .queued = key };
-                },
-                .scrolled => if (self.reveal != .none) self.drop(),
-                .expand_key => {
-                    self.drop();
-                    self.queued = .after_frame;
-                },
+                .dropped, .scrolled => {},
+                .reveal => |key| self.reveal = .{ .queued = key },
+                .expand_key => self.queued = .after_frame,
                 .opened => |request| self.queued = .{ .ready = request },
                 .frame_drawn => if (self.queued == .after_frame) {
                     self.queued = .none;
@@ -100,12 +103,6 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
                 },
             }
             return .none;
-        }
-
-        fn drop(self: *Self) void {
-            self.generation += 1;
-            self.queued = .none;
-            self.reveal = .none;
         }
     };
 }
