@@ -5,6 +5,7 @@ const ActionConsent = @import("ActionConsent.zig");
 const session_chrome = @import("session_chrome.zig");
 const Say = @import("marks.zig").Say;
 const say_text = @import("testing/say_text.zig");
+const background_list = @import("background_list.zig");
 
 pub const Action = enum {
     page_up,
@@ -180,6 +181,10 @@ pub const Input = struct {
 };
 
 pub const Facts = struct {
+    /// A quote selection was held when the key came: any key ends it, and Escape does nothing more.
+    quote_held: bool = false,
+    /// The running tools' list hides the draft, so it takes every key but Tab, and a paste goes nowhere.
+    tools_open: bool = false,
     info_open: bool = false,
     info_choice: bool = false,
     choice: Choice = .closed,
@@ -241,9 +246,13 @@ pub const State = struct {
 
 pub const Take = union(enum) {
     taken,
+    /// Escape only ended the held quote.
+    quote_ended,
+    /// The running tools' list takes the key.
+    list: background_list.Key,
     /// The chat is busy saving its first message: say so.
     busy,
-    /// The chat is busy saving its first message and the key does nothing.
+    /// The key does nothing: the chat is busy saving its first message, or a paste reached the tools list.
     ignored,
     close_choice,
     panel,
@@ -267,6 +276,18 @@ pub const Take = union(enum) {
 };
 
 pub fn step(state: State, facts: Facts, input: Input) Take {
+    if (facts.quote_held and input.key == .named and input.key.named == .escape) return .quote_ended;
+    if (facts.tools_open) switch (input.key) {
+        .paste_start, .paste_end => return .ignored,
+        .enter => return .{ .list = .enter },
+        .named => |name| if (name != .tab) return .{ .list = switch (name) {
+            .up => .up,
+            .down => .down,
+            .escape => .escape,
+            else => .other,
+        } },
+        else => return .{ .list = .other },
+    };
     const action = input.action();
     if (facts.first_pending and input.key != .details) switch (action orelse return .busy) {
         .recover, .close, .detach => {},
@@ -542,6 +563,39 @@ test "Backspace at the start of a draft with an image removes the image only whe
         const take = step(.{ .footer = &focus, .focus = &owner }, .{ .draft_empty = false, .image_attached = image_attached, .caret_at_start = caret_at_start, .insertable = insertable }, .{ .key = .backspace, .pasted = pasted });
         const want: Take = if (!pasted and image_attached and caret_at_start and insertable) .drop_image else .{ .edit = .{ .send = true } };
         try std.testing.expectEqualDeep(want, take);
+    };
+}
+
+test "a held quote takes only Escape, and the open tools list takes every key but Tab and drops a paste, before the busy gate" {
+    const keys_tried = [_]Key{ .{ .named = .up }, .{ .named = .down }, .{ .named = .escape }, .{ .named = .tab }, .{ .named = .left }, .{ .named = .ctrl_x }, .enter, .text, .backspace, .info, .details, .host_start, .paste_start, .paste_end, .paste_image, .other };
+    for (keys_tried) |key| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |quote_held| for ([_]bool{ false, true }) |tools_open| for ([_]bool{ false, true }) |first_pending| {
+        errdefer std.debug.print("key={} pasted={} quote={} tools={} first={}\n", .{ key, pasted, quote_held, tools_open, first_pending });
+        const input: Input = .{ .key = key, .pasted = pasted };
+        var owner: @import("app_input.zig").State = .{};
+        var footer_state: session_chrome.Footer = .{};
+        const take = step(.{ .footer = &footer_state, .focus = &owner }, .{ .quote_held = quote_held, .tools_open = tools_open, .first_pending = first_pending, .draft_empty = false }, input);
+        var plain_owner: @import("app_input.zig").State = .{};
+        var plain_footer: session_chrome.Footer = .{};
+        const plain = step(.{ .footer = &plain_footer, .focus = &plain_owner }, .{ .first_pending = first_pending, .draft_empty = false }, input);
+        const escape = key == .named and key.named == .escape;
+        const want: Take = if (quote_held and escape) .quote_ended else if (!tools_open) plain else switch (key) {
+            .paste_start, .paste_end => .ignored,
+            .enter => .{ .list = .enter },
+            .named => |name| switch (name) {
+                .up => .{ .list = .up },
+                .down => .{ .list = .down },
+                .escape => .{ .list = .escape },
+                .tab => plain,
+                else => .{ .list = .other },
+            },
+            else => .{ .list = .other },
+        };
+        try std.testing.expectEqualDeep(want, take);
+        // Keys the quote or the list take leave the footer and focus as they were.
+        if (take == .quote_ended or take == .list) {
+            try std.testing.expectEqualDeep(@as(@import("app_input.zig").State, .{}), owner);
+            try std.testing.expectEqualDeep(session_chrome.Footer{}, footer_state);
+        }
     };
 }
 

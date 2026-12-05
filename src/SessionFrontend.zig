@@ -1136,26 +1136,8 @@ pub fn keyOwner(self: *Self) Root.Keys {
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
-    if (self.app_content.cancelQuote()) {
-        ctx.redraw = true;
-        if (event == .key_press and event.key_press.matches(vaxis.Key.escape, .{})) {
-            ctx.consumeEvent();
-            return;
-        }
-    }
-    self.notice.update(.dismiss);
-    // While the list is open the draft is hidden, so nothing reaches it: the list takes the keys but Tab, and a paste goes nowhere.
-    if (self.tools.open) switch (event) {
-        .key_press => |key| if (background_list.press(&self.tools, self.tool_rows.listed(), toolsKey(key))) |effect| {
-            try self.runToolsEffect(effect);
-            ctx.consumeAndRedraw();
-            return;
-        },
-        else => {
-            ctx.consumeEvent();
-            return;
-        },
-    };
+    const quote_held = self.app_content.cancelQuote();
+    if (quote_held) ctx.redraw = true;
     const input: session_keys.Input = .{
         .key = sessionKey(event),
         .pasted = delivery.pasted,
@@ -1175,6 +1157,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const previous = self.app_consent.row;
     const consent: ?*ActionConsent = if (self.app_consent.request != null) &self.app_consent else null;
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
+        .quote_held = quote_held,
+        .tools_open = self.tools.open,
         .info_open = self.panel.open,
         .info_choice = self.app_info.hasChoice(),
         .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
@@ -1190,7 +1174,17 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
     }, input);
+    if (take != .quote_ended) self.notice.update(.dismiss);
     switch (take) {
+        .quote_ended => {
+            ctx.consumeEvent();
+            return;
+        },
+        .list => |key| {
+            try self.runToolsEffect(background_list.press(&self.tools, self.tool_rows.listed(), key) orelse .none);
+            ctx.consumeAndRedraw();
+            return;
+        },
         .busy => {
             self.sayBusy(null, false);
             ctx.consumeAndRedraw();
@@ -1351,17 +1345,6 @@ fn attachImage(self: *Self, bytes: []u8) void {
         return;
     };
     self.input.setImage(attachment);
-}
-
-fn toolsKey(key: vaxis.Key) background_list.Key {
-    if (keypress.isEnter(key)) return .enter;
-    return switch (keypress.named(key) orelse return .other) {
-        .up => .up,
-        .down => .down,
-        .escape => .escape,
-        .tab => .tab,
-        else => .other,
-    };
 }
 
 fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
