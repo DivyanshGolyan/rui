@@ -139,6 +139,12 @@ runs:
         set -euo pipefail
         root=$(mktemp -d "$RUNNER_TEMP/rui-cold.XXXXXX")
         mkdir -p "$root/local/tmp" "$root/global/tmp" "$root/packages"
+        # The packages cache restored main's pinned trees; fetch_dependencies.sh
+        # re-hashes each one, so releases do not depend on upstream hosts' uptime.
+        if [[ -d zig-pkg ]]; then
+          mv zig-pkg "$root/sources"
+          echo "RUI_PACKAGE_SOURCES=$root/sources" >> "$GITHUB_ENV"
+        fi
         echo "ZIG_LOCAL_CACHE_DIR=$root/local" >> "$GITHUB_ENV"
         echo "ZIG_GLOBAL_CACHE_DIR=$root/global" >> "$GITHUB_ENV"
         echo "ZIG_LOCAL_PKG_DIR=$root/packages" >> "$GITHUB_ENV"
