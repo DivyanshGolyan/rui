@@ -3475,8 +3475,8 @@ const Expansion = struct {
         opened: OpenRequest,
         frame_drawn,
         reader_idle,
-        /// The read for a message or tool ended; `now` is the page's ask when it ended.
-        read_settled: struct { complete: bool, now: reader_policy.Asked },
+        /// The read for a message or tool ended, with the page's ask when it completed.
+        read_settled: ?reader_policy.Asked,
     };
 
     const Effect = union(enum) { none, expand_in_view, launch: OpenRequest, show: OpenRequest };
@@ -3496,10 +3496,10 @@ const Expansion = struct {
                 self.reading = request;
                 return .{ .launch = request };
             },
-            .read_settled => |settled| {
+            .read_settled => |completed| {
                 const request = self.reading orelse return .none;
                 self.reading = null;
-                if (settled.complete and reader_policy.messageShows(request.asked, settled.now)) return .{ .show = request };
+                if (completed) |now| if (reader_policy.messageShows(request.asked, now)) return .{ .show = request };
             },
         }
         return .none;
@@ -3512,7 +3512,7 @@ test "an open request waits for its frame or an idle reader, and shows only an a
     var expansion: Expansion = .{};
     try std.testing.expect(expansion.step(.frame_drawn) == .none);
     try std.testing.expect(expansion.step(.reader_idle) == .none);
-    try std.testing.expect(expansion.step(.{ .read_settled = .{ .complete = true, .now = asked } }) == .none);
+    try std.testing.expect(expansion.step(.{ .read_settled = asked }) == .none);
 
     _ = expansion.step(.expand_key);
     try std.testing.expect(expansion.step(.reader_idle) == .none);
@@ -3529,19 +3529,15 @@ test "an open request waits for its frame or an idle reader, and shows only an a
     try std.testing.expect(expansion.step(.reader_idle) == .none);
     // An ask during the read queues behind it; the read's answer still shows while its ask is current.
     _ = expansion.step(.expand_key);
-    try std.testing.expectEqual(tool, expansion.step(.{ .read_settled = .{ .complete = true, .now = asked } }).show);
+    try std.testing.expectEqual(tool, expansion.step(.{ .read_settled = asked }).show);
     try std.testing.expect(expansion.step(.frame_drawn) == .expand_in_view);
 
     const newer: reader_policy.Asked = .{ .place = .feed, .sent = 1, .generation = 2 };
     const elsewhere: reader_policy.Asked = .{ .place = .elsewhere, .sent = 1, .generation = 1 };
-    for ([_]struct { complete: bool, now: reader_policy.Asked }{
-        .{ .complete = false, .now = asked },
-        .{ .complete = true, .now = newer },
-        .{ .complete = true, .now = elsewhere },
-    }) |case| {
+    for ([_]?reader_policy.Asked{ null, newer, elsewhere }) |completed| {
         _ = expansion.step(.{ .opened = tool });
         _ = expansion.step(.reader_idle);
-        try std.testing.expect(expansion.step(.{ .read_settled = .{ .complete = case.complete, .now = case.now } }) == .none);
+        try std.testing.expect(expansion.step(.{ .read_settled = completed }) == .none);
         try std.testing.expect(expansion.reading == null);
     }
 }
@@ -3897,7 +3893,7 @@ fn settleReader(self: *Self) !void {
         self.info_effect = info_save.step(self.info_effect, .{ .worker_done = .{ .kind = .copy, .ok = end == .complete and self.job.result.copied == .clipboard } });
     }
     try self.settleConfigureObservations(end);
-    const opened: ?OpenRequest = if (phase == .message or phase == .tool) switch (self.expansion.step(.{ .read_settled = .{ .complete = end == .complete, .now = self.pageAsked() } })) {
+    const opened: ?OpenRequest = if (phase == .message or phase == .tool) switch (self.expansion.step(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
         .show => |request| request,
         else => null,
     } else null;
