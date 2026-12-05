@@ -3854,12 +3854,12 @@ fn showStaged(self: *Self) !?Attached {
     };
     var attached: ?Attached = null;
     const old_open_pin: ?feed_window.Key = if (self.screen.anchor.anchor == .at and window.groupOpenContaining(self.screen.anchor.anchor.at.key)) self.screen.anchor.anchor.at.key else null;
-    switch (stage.reset) {
-        .none => {},
-        .reveal => |key| {
+    switch (stage.start) {
+        .append => {},
+        .reveal => |reveal| {
             window.beginReveal();
             self.screen.anchor = .{};
-            self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+            self.screen.anchor.apply(.{ .pin = .{ .key = reveal.key } });
             self.reading.fills = .{};
         },
         .opening => {
@@ -3893,7 +3893,7 @@ fn showStaged(self: *Self) !?Attached {
             complete = false;
             break;
         }
-        if (self.job.request.reveal orelse old_open_pin) |key| {
+        if (stage.revealed() orelse old_open_pin) |key| {
             window.openGroupContaining(key) catch {
                 self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
             };
@@ -3914,16 +3914,16 @@ fn showStaged(self: *Self) !?Attached {
     }
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
     const settled: feed_window.Window.Settled = .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end };
-    switch (stage.settle) {
+    switch (stage.start) {
         .reveal => |reveal| window.settleReveal(settled, reveal.first_page),
-        .edge => |edge| window.settle(if (edge.backward) .backward else .forward, edge.opening, settled),
+        else => window.settle(if (stage.backward) .backward else .forward, stage.start == .opening, settled),
     }
-    if (self.job.request.reveal orelse old_open_pin) |key| {
+    if (stage.revealed() orelse old_open_pin) |key| {
         window.openGroupContaining(key) catch {
             self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
         };
     }
-    if (self.job.request.reveal) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+    if (stage.revealed()) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
     if (stage.backward) {
         self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {

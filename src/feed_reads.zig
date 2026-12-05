@@ -178,16 +178,26 @@ pub fn Policy(comptime Cursor: type) type {
 
         /// How a landed page goes into the window, decided before any row is inserted.
         pub const Stage = struct {
-            /// What the window drops before the rows go in.
-            reset: union(enum) { none, reveal: Cursor, opening, replace_from: Cursor },
-            /// The revealed row's index in the page, inserted first so the rows around it grow outward.
-            target: ?usize,
+            /// What the window drops before the rows go in; a reveal also decides row order and settle.
+            start: union(enum) { append, opening, replace_from: Cursor, reveal: Reveal },
             backward: bool,
-            settle: union(enum) { reveal: struct { first_page: bool }, edge: struct { backward: bool, opening: bool } },
+
+            pub const Reveal = struct {
+                key: Cursor,
+                /// The revealed row's index in the page, inserted first so the rows around it grow outward.
+                target: usize,
+                /// The page began at the start of the feed.
+                first_page: bool,
+            };
+
+            pub fn revealed(self: Stage) ?Cursor {
+                return if (self.start == .reveal) self.start.reveal.key else null;
+            }
 
             /// The page row to insert at `step`, and whether it goes above the rows already in.
             pub fn row(self: Stage, step: usize, len: usize) struct { index: usize, prepend: bool } {
-                if (self.target) |target| {
+                if (self.start == .reveal) {
+                    const target = self.start.reveal.target;
                     if (step == 0) return .{ .index = target, .prepend = false };
                     if (step <= target) return .{ .index = target - step, .prepend = true };
                     return .{ .index = step, .prepend = false };
@@ -210,15 +220,14 @@ pub fn Policy(comptime Cursor: type) type {
             if (reveal == null and !applies(read, page.started_from, page.replace_from, edge, window.provisional)) return .stale;
             if (read == .scan and applyScan(window.high, page.started_from, page.replace_from, window.provisional, 0).rows == .count_only) return .count_only;
             const backward = page.direction == .backward;
-            const target: ?usize = if (reveal) |key| blk: {
-                for (rows, 0..) |each, index| if (each.key.order(key) == .eq) break :blk index;
+            if (reveal) |key| {
+                for (rows, 0..) |each, index| if (each.key.order(key) == .eq)
+                    return .{ .stage = .{ .start = .{ .reveal = .{ .key = key, .target = index, .first_page = page.started_from == null } }, .backward = backward } };
                 return error.ActivityTargetMissing;
-            } else null;
+            }
             return .{ .stage = .{
-                .reset = if (reveal) |key| .{ .reveal = key } else if (read == .opening) .opening else if (page.replace_from != null and !page.continuing and read != .fill_above) .{ .replace_from = page.replace_from.? } else .none,
-                .target = target,
+                .start = if (read == .opening) .opening else if (page.replace_from != null and !page.continuing and read != .fill_above) .{ .replace_from = page.replace_from.? } else .append,
                 .backward = backward,
-                .settle = if (target != null) .{ .reveal = .{ .first_page = page.started_from == null } } else .{ .edge = .{ .backward = backward, .opening = read == .opening } },
             } };
         }
     };
@@ -597,7 +606,7 @@ test "feed_reads failed fills wait for edge intent without starving live scans o
     }
 }
 
-test "feed_reads lands a page: stale or counted pages stay out, and staging names reset, row order and settle" {
+test "feed_reads lands a page: stale or counted pages stay out, and staging names its start, row order and direction" {
     const Key = struct {
         position: u64,
         pub fn order(a: @This(), b: @This()) std.math.Order {
@@ -608,42 +617,56 @@ test "feed_reads lands a page: stale or counted pages stay out, and staging name
     const Row = struct { key: Key };
     const rows = [_]Row{ .{ .key = .{ .position = 10 } }, .{ .key = .{ .position = 20 } }, .{ .key = .{ .position = 30 } } };
     const window: P.Window = .{ .low = .{ .position = 5 }, .high = .{ .position = 8 }, .provisional = null };
+    const provisional: P.Window = .{ .low = window.low, .high = window.high, .provisional = .{ .position = 7 } };
+    const moved: P.Window = .{ .low = .{ .position = 4 }, .high = .{ .position = 9 }, .provisional = null };
     const forward: P.Page = .{ .direction = .forward, .kinds = .all, .started_from = window.high, .from = window.high };
     const backward: P.Page = .{ .direction = .backward, .kinds = .visible, .started_from = window.low, .from = window.low };
-    const moved: P.Window = .{ .low = .{ .position = 4 }, .high = .{ .position = 9 }, .provisional = null };
-
-    // A fill whose edge moved is stale; a scan whose start moved only counts its rows; a reveal always lands.
-    try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_below, forward, null, moved, &rows));
-    try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_above, backward, null, moved, &rows));
-    try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, null, moved, &rows));
-    try std.testing.expect(try P.land(.fill_below, forward, .{ .position = 20 }, moved, &rows) == .stage);
-    try std.testing.expectError(error.ActivityTargetMissing, P.land(.fill_below, forward, .{ .position = 25 }, window, &rows));
-
-    const Case = struct { Read, P.Page, ?Key, @FieldType(P.Stage, "reset"), @FieldType(P.Stage, "settle"), [3]usize, [3]bool };
+    const opening: P.Page = .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null };
     var replacing = forward;
     replacing.replace_from = .{ .position = 7 };
     var continuing = replacing;
     continuing.continuing = true;
-    const opening: P.Page = .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null };
-    const provisional: P.Window = .{ .low = window.low, .high = window.high, .provisional = .{ .position = 7 } };
+    var backward_replacing = backward;
+    backward_replacing.replace_from = .{ .position = 7 };
+    var opening_replacing = opening;
+    opening_replacing.replace_from = .{ .position = 7 };
+    const middle: Key = .{ .position = 20 };
+
+    // A fill whose edge moved is stale unless it reveals; a scan whose start moved only counts its rows, reveal or not.
+    try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_below, forward, null, moved, &rows));
+    try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_above, backward, null, moved, &rows));
+    try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, null, moved, &rows));
+    try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, middle, moved, &rows));
+    try std.testing.expect(try P.land(.fill_below, forward, middle, moved, &rows) == .stage);
+    try std.testing.expect(try P.land(.fill_above, backward, middle, moved, &rows) == .stage);
+    try std.testing.expectError(error.ActivityTargetMissing, P.land(.fill_below, forward, .{ .position = 25 }, window, &rows));
+
+    const Start = @FieldType(P.Stage, "start");
+    const Case = struct { Read, P.Page, ?Key, P.Window, Start, bool, [3]usize, [3]bool };
     for ([_]Case{
-        .{ .fill_below, forward, null, .none, .{ .edge = .{ .backward = false, .opening = false } }, .{ 0, 1, 2 }, .{ false, false, false } },
-        .{ .fill_above, backward, null, .none, .{ .edge = .{ .backward = true, .opening = false } }, .{ 2, 1, 0 }, .{ true, true, true } },
-        .{ .opening, opening, null, .opening, .{ .edge = .{ .backward = true, .opening = true } }, .{ 2, 1, 0 }, .{ true, true, true } },
-        .{ .scan, replacing, null, .{ .replace_from = .{ .position = 7 } }, .{ .edge = .{ .backward = false, .opening = false } }, .{ 0, 1, 2 }, .{ false, false, false } },
-        .{ .scan, continuing, null, .none, .{ .edge = .{ .backward = false, .opening = false } }, .{ 0, 1, 2 }, .{ false, false, false } },
-        .{ .fill_below, forward, .{ .position = 20 }, .{ .reveal = .{ .position = 20 } }, .{ .reveal = .{ .first_page = false } }, .{ 1, 0, 2 }, .{ false, true, false } },
-        .{ .fill_below, opening, .{ .position = 30 }, .{ .reveal = .{ .position = 30 } }, .{ .reveal = .{ .first_page = true } }, .{ 2, 1, 0 }, .{ false, true, true } },
+        .{ .fill_below, forward, null, window, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_below, replacing, null, provisional, .{ .replace_from = .{ .position = 7 } }, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_below, continuing, null, provisional, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_above, backward, null, window, .append, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .fill_above, backward_replacing, null, provisional, .append, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .opening, opening, null, window, .opening, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .opening, opening_replacing, null, provisional, .opening, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .scan, replacing, null, provisional, .{ .replace_from = .{ .position = 7 } }, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .scan, continuing, null, provisional, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_below, forward, middle, window, .{ .reveal = .{ .key = middle, .target = 1, .first_page = false } }, false, .{ 1, 0, 2 }, .{ false, true, false } },
+        .{ .fill_below, opening, .{ .position = 30 }, window, .{ .reveal = .{ .key = .{ .position = 30 }, .target = 2, .first_page = true } }, true, .{ 2, 1, 0 }, .{ false, true, true } },
+        .{ .fill_above, backward, .{ .position = 10 }, window, .{ .reveal = .{ .key = .{ .position = 10 }, .target = 0, .first_page = false } }, true, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .opening, opening_replacing, middle, provisional, .{ .reveal = .{ .key = middle, .target = 1, .first_page = true } }, true, .{ 1, 0, 2 }, .{ false, true, false } },
     }, 0..) |case, index| {
         errdefer std.debug.print("landing case {d}\n", .{index});
-        const seen = if (case[1].replace_from != null) provisional else window;
-        const stage = (try P.land(case[0], case[1], case[2], seen, &rows)).stage;
-        try std.testing.expectEqualDeep(case[3], stage.reset);
-        try std.testing.expectEqualDeep(case[4], stage.settle);
+        const stage = (try P.land(case[0], case[1], case[2], case[3], &rows)).stage;
+        try std.testing.expectEqualDeep(case[4], stage.start);
+        try std.testing.expectEqual(case[5], stage.backward);
+        try std.testing.expectEqual(case[2], stage.revealed());
         for (0..rows.len) |step| {
             const at = stage.row(step, rows.len);
-            try std.testing.expectEqual(case[5][step], at.index);
-            try std.testing.expectEqual(case[6][step], at.prepend);
+            try std.testing.expectEqual(case[6][step], at.index);
+            try std.testing.expectEqual(case[7][step], at.prepend);
         }
     }
 }
