@@ -1593,7 +1593,25 @@ pub const Store = struct {
         defer entry.release();
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity));
+        var through: u64 = undefined;
+        const surveyed = try entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity, self.idleScope(&through)));
+        if (surveyed.clean) self.identities().idle_checked = through;
+        return surveyed.work;
+    }
+
+    /// The open Turns a survey's idle check reads: those of the Sessions recorded since the last clean check, and the
+    /// Sessions this commit touched. `through` is the newest recorded generation the scope covers.
+    fn idleScope(self: *Store, through: *u64) model_admission_domain.IdleScope {
+        self.lockChanges();
+        defer self.unlockChanges();
+        through.* = self.changes.newest;
+        const since = self.identities().idle_checked orelse return .all;
+        if (!self.changes.covers(since) or self.touched.everything) return .all;
+        var sessions: model_admission_domain.IdleScope.Sessions = .{};
+        var newer = self.changes.newer(since);
+        while (newer.next()) |visit| if (!sessions.add(&visit.session)) return .all;
+        for (self.touched.entries[0..self.touched.count]) |*touched| if (!sessions.add(&touched.session)) return .all;
+        return .{ .sessions = sessions };
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2386,7 +2404,8 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     defer reads.deinit();
     if (follow) |after| after.queue(&reads);
     var survey: model_admission_domain.DispatchSurvey = .{};
-    if (surveyed) survey.queue(&reads, kept.asked == .paused, kept.capacity);
+    var through: u64 = undefined;
+    if (surveyed) survey.queue(&reads, kept.asked == .paused, kept.capacity, self.idleScope(&through));
     if (reads.failure != null) {
         self.engine.dropTail();
         return writer.passCommit(null);
@@ -2399,10 +2418,12 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     }
     if (follow) |after| after.followed();
     if (!surveyed) return;
-    const found = (survey.work() catch |err| {
+    const work = survey.work() catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
         return;
-    }) orelse return;
+    };
+    if (survey.idle.clean()) self.identities().idle_checked = through;
+    const found = work orelse return;
     kept.core = found.core;
     kept.mcp = found.mcp;
     kept.bash = found.bash;
@@ -2594,6 +2615,8 @@ const HostValues = struct {
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
     admitted_len: u8 = 0,
     survey: Survey = .{},
+    /// The newest recorded generation through which every open Turn's continuation marker read clean; null before the first full check.
+    idle_checked: ?u64 = null,
 };
 
 const Survey = packed struct(u16) {
