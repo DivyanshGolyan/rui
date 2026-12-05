@@ -2,20 +2,17 @@ from pathlib import Path
 from copy import deepcopy
 import json
 import re
-import subprocess
 import sys
 import unittest
 
-from release_numbers import bump_error, git, main_base, released_tag
+from release_numbers import (WIRE_OWNER, bump_error, main_base, released_tag,
+                             wire_contract_at, wire_contract_difference, wire_version, wire_version_at)
 
 ROOT = Path(__file__).resolve().parents[2]
-OWNER = re.compile(r'^pub const wire_version = "(\d+)";$', re.MULTILINE)
 GO_OWNER = re.compile(r'^const WireVersion = "(\d+)"$', re.MULTILINE)
 GO_OWNER_FILE = "tests/qualification/measurement/measurement.go"
 TS_OWNER = re.compile(r'^export const WIRE_VERSION = "(\d+)";$', re.MULTILINE)
 TS_OWNER_FILE = "clients/ts/src/transport.ts"
-OWNER_FILE = "src/wire_version.zig"
-EARLIER_OWNER_FILE = "src/protocol.zig"
 NAME = "wire_version"
 HEADER = r'Wire-Version\\?"?\s*:\s*\\?"?\d'
 LITERALS = (
@@ -27,75 +24,8 @@ LITERALS = (
 )
 
 
-def wire_version(source):
-    match = OWNER.search(source)
-    if match is None:
-        raise AssertionError(f"{OWNER_FILE} declares no wire_version")
-    return int(match[1])
-
-
-def wire_version_at(revision):
-    for path in (OWNER_FILE, EARLIER_OWNER_FILE):
-        if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}:{path}"],
-                          capture_output=True).returncode == 0:
-            return wire_version(git(ROOT, "show", f"{revision}:{path}"))
-    raise AssertionError(f"{revision} has no {OWNER_FILE}")
-
-
-def normalized_contract(document):
-    documentation = {"description", "summary", "example", "examples"}
-    named_maps = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-                  "dependentRequired", "paths", "webhooks", "responses", "content", "headers",
-                  "encoding", "callbacks", "links", "variables", "mapping", "scopes", "parameters"}
-    literal_values = {"const", "enum", "default", "value", "security"}
-
-    def normalize(value, path=(), named_entries=False):
-        if isinstance(value, dict):
-            result = {}
-            for key, item in value.items():
-                if not named_entries and path != ("components",) and key in documentation:
-                    continue
-                if (*path, key) == ("info", "version"):
-                    continue
-                if not named_entries and (key in literal_values or key.startswith("x-")):
-                    result[key] = item
-                else:
-                    child_names = not named_entries and (key in named_maps or path == ("components",))
-                    result[key] = normalize(item, (*path, key), child_names)
-            return result
-        if isinstance(value, list):
-            return [normalize(item, (*path, index)) for index, item in enumerate(value)]
-        return value
-
-    return normalize(document)
-
-
-def first_difference(released, candidate, path="$"):
-    if type(released) is not type(candidate):
-        return path
-    if isinstance(released, dict):
-        for key in sorted(released.keys() | candidate.keys()):
-            child = f"{path}[{json.dumps(key)}]"
-            if key not in released or key not in candidate:
-                return child
-            difference = first_difference(released[key], candidate[key], child)
-            if difference is not None:
-                return difference
-    elif isinstance(released, list):
-        for index, (before, after) in enumerate(zip(released, candidate)):
-            difference = first_difference(before, after, f"{path}[{index}]")
-            if difference is not None:
-                return difference
-        if len(released) != len(candidate):
-            return f"{path}[{min(len(released), len(candidate))}]"
-    elif released != candidate:
-        return path
-    return None
-
-
 def wire_contract_error(tag, released, candidate, released_document, candidate_document):
-    difference = first_difference(normalized_contract(released_document),
-                                  normalized_contract(candidate_document))
+    difference = wire_contract_difference(released_document, candidate_document)
     if difference is not None and candidate <= released:
         return (f"wire contract differs from release {tag} (wire_version {released}) at {difference}, "
                 f"but wire_version is {candidate}; set src/wire_version.zig to {released + 1}, "
@@ -143,13 +73,13 @@ class WireVersionTest(unittest.TestCase):
                 self.assertNotRegex(line, patterns[suffix])
 
     def test_fixtures_and_qualification_read_the_owner(self):
-        owner = wire_version((ROOT / OWNER_FILE).read_text())
+        owner = wire_version((ROOT / WIRE_OWNER).read_text())
         go = GO_OWNER.search((ROOT / GO_OWNER_FILE).read_text())
         self.assertIsNotNone(go, f"{GO_OWNER_FILE} declares no WireVersion")
-        self.assertEqual(int(go[1]), owner, f"{GO_OWNER_FILE} WireVersion must equal {OWNER_FILE}'s wire_version")
+        self.assertEqual(int(go[1]), owner, f"{GO_OWNER_FILE} WireVersion must equal {WIRE_OWNER}'s wire_version")
         ts = TS_OWNER.search((ROOT / TS_OWNER_FILE).read_text())
         self.assertIsNotNone(ts, f"{TS_OWNER_FILE} declares no WIRE_VERSION")
-        self.assertEqual(int(ts[1]), owner, f"{TS_OWNER_FILE} WIRE_VERSION must equal {OWNER_FILE}'s wire_version")
+        self.assertEqual(int(ts[1]), owner, f"{TS_OWNER_FILE} WIRE_VERSION must equal {WIRE_OWNER}'s wire_version")
         sys.path.insert(0, str(ROOT / "tests/integration"))
         try:
             import host_process
@@ -248,13 +178,12 @@ class WireVersionTest(unittest.TestCase):
             self.skipTest("no v* release tags in this checkout; the policy job checks out with fetch-depth 0")
         if main_base(ROOT) is None:
             self.skipTest("no origin/main in this checkout to take the merge base from")
-        if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{tag}:openapi.json"],
-                          capture_output=True).returncode:
+        released = wire_contract_at(ROOT, tag)
+        if released is None:
             self.skipTest(f"release {tag} has no openapi.json")
-        released_document = json.loads(git(ROOT, "show", f"{tag}:openapi.json"))
         candidate_document = json.loads((ROOT / "openapi.json").read_text())
-        error = wire_contract_error(tag, wire_version_at(tag), wire_version((ROOT / OWNER_FILE).read_text()),
-                                    released_document, candidate_document)
+        error = wire_contract_error(tag, released[0], wire_version((ROOT / WIRE_OWNER).read_text()),
+                                    released[1], candidate_document)
         if error:
             self.fail(error)
 
@@ -265,9 +194,9 @@ class WireVersionTest(unittest.TestCase):
         base_commit = main_base(ROOT)
         if base_commit is None:
             self.skipTest("no origin/main in this checkout to take the merge base from")
-        released = wire_version_at(tag)
-        base = wire_version_at(base_commit)
-        candidate = wire_version((ROOT / OWNER_FILE).read_text())
+        released = wire_version_at(ROOT, tag)
+        base = wire_version_at(ROOT, base_commit)
+        candidate = wire_version((ROOT / WIRE_OWNER).read_text())
         error = bump_error(NAME, candidate, base, released)
         if error:
             self.fail(f"{error} (release {tag}, main at {base_commit[:12]})")
