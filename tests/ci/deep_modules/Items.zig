@@ -164,6 +164,12 @@ const Walker = struct {
         }
         item.holds_nothing = item.plain == .nothing;
         _ = try self.add(item);
+        const type_node = container_field.ast.type_expr.unwrap() orelse return;
+        const shape = syntax.unwrapOptional(ctx.ast, type_node);
+        var container_buffer: [2]Ast.Node.Index = undefined;
+        const found = syntax.containerIn(ctx.ast, &container_buffer, shape) orelse return;
+        if (!found.is_struct or !syntax.hasFields(ctx.ast, found.members)) return;
+        _ = try self.container(ctx, item.name, owner, node, shape, found.members, true);
     }
 };
 

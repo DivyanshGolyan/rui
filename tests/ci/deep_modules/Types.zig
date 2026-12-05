@@ -42,7 +42,7 @@ pub fn ofTypeExpr(items: *const Items.Items, sources: *const Sources, scope: Ite
             return wrap(.error_union, ofTypeExpr(items, sources, scope, file, payload_node));
         },
         .call_one, .call_one_comma, .call, .call_comma => return generic(items, sources, scope, file, node),
-        else => return named(items, sources, scope, file, node),
+        else => return if (anonymous(items, file, node)) |container| .{ .container = container } else named(items, sources, scope, file, node),
     }
 }
 
@@ -103,6 +103,14 @@ pub fn wrap(layer: Layer, inner: TypeRef) TypeRef {
 
 fn isContainer(kind: Items.Kind) bool {
     return kind == .type or kind == .namespace;
+}
+
+/// A field's own struct type, declared where the field is.
+fn anonymous(items: *const Items.Items, file: FileId, node: Ast.Node.Index) ?ItemId {
+    for (items.list, 0..) |item, index| {
+        if (item.file == file and item.type_expr == node and item.kind == .type) return @fromBackingInt(@intCast(index));
+    }
+    return null;
 }
 
 fn named(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) TypeRef {
