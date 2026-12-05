@@ -2438,6 +2438,10 @@ def validate_scenario(data, sizes=None):
                     and len(set(skills)) == len(skills), f"{name}: invalid cast skills")
             messages = entry.get("messages")
             require(isinstance(messages, list) and bool(messages) and all(isinstance(m, str) and m for m in messages), f"{name}: messages must be nonempty strings")
+            deleted = entry.get("delete_content", [])
+            require(isinstance(deleted, list) and all(type(n) is int and 1 <= n <= len(messages) for n in deleted)
+                    and len(set(deleted)) == len(deleted) and not (deleted and "creator" in entry),
+                    f"{name}: delete_content lists distinct 1-based positions of this cast's own messages")
             for expanded in cast_entries([entry]):
                 require(expanded["label"] not in labels and expanded["label"] != "overview", f"{name}: duplicate/reserved cast label {expanded['label']}")
                 labels.add(expanded["label"])
@@ -2695,8 +2699,24 @@ def seed_cast(run, entries, *, ordered=False):
                 wait_for(settled, f"peer {entry['label']} {settle}", timeout=40)
             else:
                 frame_request(run, result, settle, sid)
+        if entry.get("delete_content"):
+            delete_message_content(run, sid, entry["delete_content"])
         if ordered:
             run._cast_settled_at = time.monotonic()
+
+
+def delete_message_content(run, sid, positions):
+    """Delete the content rows of a Session's Messages straight from the Store, as a database team would."""
+    import sqlite3
+    with contextlib.closing(sqlite3.connect(run.store / "rui.sqlite3", timeout=10)) as database, database:
+        contents = [row[0] for row in database.execute(
+            "SELECT content_id FROM message_admission WHERE session_ref=? ORDER BY admission_id", (sid,))]
+        if any(n > len(contents) for n in positions):
+            raise FrameFailure(f"Session {sid} has {len(contents)} admitted Messages; cannot delete content of {positions}")
+        for n in positions:
+            database.execute("DELETE FROM content WHERE content_id=?", (contents[n - 1],))
+    append_jsonl(run.evidence / "frames-deleted-content.jsonl",
+                 {"session": sid, "positions": positions, "content_ids": [contents[n - 1] for n in positions]})
 
 
 class FrameTerminal:

@@ -6,6 +6,43 @@
   ],
   "states": [
     {
+      "name": "deleted-message-content",
+      "note": "A Message whose content row a database team deleted from the Store draws a dim content unavailable line; the next Message still reads",
+      "open": "Deleted content witness",
+      "cast": [
+        {
+          "label": "Deleted content witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Draft the release notes for the deleted words.",
+            "Summarise the open issues."
+          ],
+          "delete_content": [
+            1
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Summarise the open issues."
+        }
+      ],
+      "expect": [
+        "content unavailable",
+        "Summarise the open issues."
+      ],
+      "absent": [
+        "Draft the release notes for the deleted words."
+      ],
+      "expect_dim": [
+        {
+          "text": "content unavailable",
+          "dim": true
+        }
+      ]
+    },
+    {
       "name": "fold-mixed-activity",
       "note": "The hosted web action and the local Bash call share the grouped row gutter",
       "open": "Mixed activity witness",
