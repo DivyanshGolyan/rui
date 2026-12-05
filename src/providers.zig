@@ -27,7 +27,7 @@ pub const Connected = struct {
     pub const max_url_bytes = 2048;
 
     len: usize = 0,
-    entries: [connection.max_list]Entry = undefined,
+    entries: []Entry = &.{},
 
     pub const Entry = struct {
         name: connection.Name,
@@ -54,6 +54,17 @@ pub const Connected = struct {
         web_search: bool,
         list: ?Listing = null,
     };
+
+    pub fn init(allocator: std.mem.Allocator, count: usize) !Connected {
+        std.debug.assert(count <= connection.max_list);
+        return .{ .entries = try allocator.alloc(Entry, count) };
+    }
+
+    pub fn deinit(self: *Connected, allocator: std.mem.Allocator) void {
+        self.wipe();
+        allocator.free(self.entries);
+        self.* = .{};
+    }
 
     pub fn add(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, key: []const u8, fixture: bool) error{ServedFull}!*Entry {
         if (self.len == self.entries.len) return error.ServedFull;
@@ -845,11 +856,11 @@ test "each route says how its model list reads, and a provider's list is live on
 test "fromSettings serves each key connection at its own URL with its own key, and nothing for an absent name" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
-    var connected: Connected = .{};
+    var connected = try Connected.init(std.testing.allocator, 2);
+    defer connected.deinit(std.testing.allocator);
     const presentation: Connected.Presentation = .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false, .list = .openai };
     _ = try connected.add(connection.Name.parse("alpha").?, presentation, "https://alpha.example/v1/responses", "sk-alpha-key", false);
     _ = try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/2", .web_search = false }, "https://beta.example/v1/responses", "sk-beta-key", false);
-    defer connected.wipe();
     const served = fromSettings(&settings, &connected);
     try std.testing.expect(served.any() and served.serves(connection.Name.parse("alpha").?));
     const alpha = served.get(connection.Name.parse("alpha").?).?;
@@ -866,8 +877,8 @@ test "fromSettings serves each key connection at its own URL with its own key, a
 test "a keyless connected entry yields the none credential, which sends no header, and lists by its presentation's format" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
-    var connected: Connected = .{};
-    defer connected.wipe();
+    var connected = try Connected.init(std.testing.allocator, 1);
+    defer connected.deinit(std.testing.allocator);
     try connected.addKeyless(connection.Name.parse("gateway").?, .{ .label = "Gateway", .codec = .@"openai-responses/2", .web_search = false, .list = .openai }, "http://localhost:42069/v1/responses", false);
     const served = fromSettings(&settings, &connected);
     const gateway = served.get(connection.Name.parse("gateway").?).?;
@@ -892,8 +903,8 @@ test "a built-in route lists by its credential only when the credential is authe
 test "two named sign-ins serve their own records and routes, apart from a key connection" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
-    var connected: Connected = .{};
-    defer connected.wipe();
+    var connected = try Connected.init(std.testing.allocator, 4);
+    defer connected.deinit(std.testing.allocator);
     const presentation: Connected.Presentation = .{ .label = "Work", .codec = .@"openai-responses/3", .web_search = true, .list = .chatgpt_plan };
     try connected.addSignIn(connection.Name.parse("work").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/work.json", false);
     try connected.addSignIn(connection.Name.parse("personal").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/personal.json", false);
@@ -914,8 +925,8 @@ test "a connection keeps its own facts under a built-in name, and a built-in ent
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
     settings.providers.entries.codex = .{ .credential_file = .{} };
-    var connected: Connected = .{};
-    defer connected.wipe();
+    var connected = try Connected.init(std.testing.allocator, 2);
+    defer connected.deinit(std.testing.allocator);
     _ = try connected.add(connection.Name.parse("openai").?, .{ .label = "Alpha", .codec = .@"openai-responses/3", .web_search = false }, "https://alpha.example/v1/responses", "sk-alpha-key", false);
     _ = try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/1", .web_search = true }, "https://beta.example/v1/responses", "sk-beta-key", false);
     const served = fromSettings(&settings, &connected).served();
@@ -933,8 +944,8 @@ test "the served set holds the longest connections list beside every built-in, a
     settings.providers.entries.chatgpt = .{};
     settings.providers.entries.openai = .{};
     inline for (.{ false, true }) |replace_openai| {
-        var connected: Connected = .{};
-        defer connected.wipe();
+        var connected = try Connected.init(std.testing.allocator, connection.max_list);
+        defer connected.deinit(std.testing.allocator);
         var names: [connection.max_list][4]u8 = undefined;
         for (0..connection.max_list) |index| {
             const name = if (replace_openai and index == 0) "openai" else std.fmt.bufPrint(&names[index], "c{d}", .{index}) catch unreachable;

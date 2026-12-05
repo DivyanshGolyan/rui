@@ -22,8 +22,10 @@ pub fn run(init: std.process.Init, request: entry.Request, comptime settle: anyt
     startup.start(lifetime) catch |err| return settle(io, .{ .failure = err });
     defer startup.deinit();
 
-    var connected: providers.Connected = .{};
-    defer connected.wipe();
+    const allocator = std.heap.c_allocator;
+    var connected = providers.Connected.init(allocator, settings.connections.entries.len) catch |err|
+        return settle(io, .{ .failure = err });
+    defer connected.deinit(allocator);
     var preparation_failure: start_report.Failure = undefined;
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
     host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{
@@ -34,7 +36,7 @@ pub fn run(init: std.process.Init, request: entry.Request, comptime settle: anyt
     };
 
     var failure: ?start_report.Failure = null;
-    const result = server.serve(io, std.heap.c_allocator, request.directory, request.prepared, &connected, request.tuning, &failure, &startup);
+    const result = server.serve(io, allocator, request.directory, request.prepared, &connected, request.tuning, &failure, &startup);
     return settle(io, finish(lifetime, store, failure, result));
 }
 

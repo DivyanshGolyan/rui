@@ -2287,8 +2287,8 @@ fn admitHost(init: std.process.Init, source: HostAdmissionSource, selected: []co
 }
 
 fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *host_settings.Settings, failure: *start_report.Failure, attempt: host_start.Attempt) !host_settings.Prepared {
-    var connected: providers.Connected = .{};
-    defer connected.wipe();
+    var connected = try providers.Connected.init(std.heap.c_allocator, settings.connections.entries.len);
+    defer connected.deinit(std.heap.c_allocator);
     host_start.resolveConnections(init, settings, &connected, failure, .admission) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
     const served = providers.fromSettings(settings, &connected);
     if (try served.proxyRefusal(std.heap.c_allocator)) |reason| {

@@ -2472,8 +2472,8 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
     try hs.apply(settings, arena.allocator(), "{}", .file, checks, &failure);
-    var connected: providers.Connected = .{};
-    defer connected.wipe();
+    var connected = try providers.Connected.init(gpa, settings.connections.entries.len);
+    defer connected.deinit(gpa);
     try resolveConnections(init, settings, &connected, &failure, .admission);
     try std.testing.expectEqual(@as(usize, 0), connected.len);
 }
@@ -2496,8 +2496,8 @@ test "SH-176 a connection under a non-built-in name is served at its own URL and
         var failure: start_report.Failure = undefined;
         const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"RUI_TEST_UNSET_PROVIDER_KEY\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{name});
         try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
-        var connected: providers.Connected = .{};
-        defer connected.wipe();
+        var connected = try providers.Connected.init(gpa, settings.connections.entries.len);
+        defer connected.deinit(gpa);
         try resolveConnections(init, settings, &connected, &failure, .admission);
         try std.testing.expectEqual(@as(usize, 1), connected.len);
         const entry = &connected.entries[0];
