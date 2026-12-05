@@ -129,8 +129,18 @@ fn sequence(bytes: []const u8, at: usize, sink: anytype) Error!usize {
 }
 
 fn plainLength(bytes: []const u8) usize {
-    return for (bytes, 0..) |byte, count| {
-        if (byte == '"' or byte == '\\' or byte < 0x20 or byte >= 0x80) break count;
+    const lanes = 16;
+    const Chunk = @Vector(lanes, u8);
+    var count: usize = 0;
+    while (count + lanes <= bytes.len) : (count += lanes) {
+        const chunk: Chunk = bytes[count..][0..lanes].*;
+        const stops = (chunk == @as(Chunk, @splat('"'))) | (chunk == @as(Chunk, @splat('\\'))) |
+            (chunk < @as(Chunk, @splat(0x20))) | (chunk >= @as(Chunk, @splat(0x80)));
+        const mask: u16 = @bitCast(stops);
+        if (mask != 0) return count + @ctz(mask);
+    }
+    return for (bytes[count..], count..) |byte, at| {
+        if (byte == '"' or byte == '\\' or byte < 0x20 or byte >= 0x80) break at;
     } else bytes.len;
 }
 
@@ -815,5 +825,16 @@ test "CM-77 a reader reports array nesting and the kept prefix of the current st
         var reader: Reader = undefined;
         try reader.read(row[0], &probe);
         try std.testing.expectEqualStrings(row[1], probe.events());
+    }
+}
+
+test "plain runs end at the first quote, backslash, control or non-ASCII byte at every position" {
+    var bytes: [40]u8 = undefined;
+    for ([_]u8{ '"', '\\', 0x00, 0x1f, 0x80, 0xff }) |stop| {
+        for (0..bytes.len + 1) |at| {
+            for (&bytes, 0..) |*byte, index| byte.* = ([_]u8{ 0x20, 0x21, 'a', 0x7e, 0x7f })[index % 5];
+            if (at < bytes.len) bytes[at] = stop;
+            try std.testing.expectEqual(at, plainLength(&bytes));
+        }
     }
 }

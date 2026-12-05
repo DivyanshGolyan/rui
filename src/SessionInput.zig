@@ -143,6 +143,10 @@ pub fn composition(self: *const Self) View {
     return .{ .bytes = editor.text(), .cursor = editor.cursor() };
 }
 
+pub fn isPasting(self: *const Self) bool {
+    return self.editors[self.active].pasting();
+}
+
 pub fn snapshot(self: *const Self) Snapshot {
     const editor = &self.editors[self.active];
     return .{
@@ -291,7 +295,7 @@ fn invalidateRecall(self: *Self) void {
 }
 
 pub fn press(self: *Self, older: bool) enum { queued, typed } {
-    if (self.editors[self.active].pasting() or (self.recall.shown == null and !self.draftEmpty())) return .typed;
+    if (self.isPasting() or (self.recall.shown == null and !self.draftEmpty())) return .typed;
     self.recall.pending += if (older) -1 else 1;
     return .queued;
 }

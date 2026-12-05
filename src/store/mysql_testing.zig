@@ -246,9 +246,25 @@ fn sendAfter(comptime prefix: []const u8, comptime sql: []const u8, fixture_args
 }
 
 pub fn exec(storage: *Store, comptime sql: []const u8, args: anytype) !void {
+    return execFixture(storage, sql, args, false);
+}
+
+pub fn execWithoutForeignKeys(storage: *Store, comptime sql: []const u8, args: anytype) !void {
+    // The fixture grammar excludes schema and session changes. A pooled reset
+    // can remove these rows without recreating the schema and its triggers.
+    _ = comptime rsql.fixtureTemplate(sql);
+    return execFixture(storage, sql, args, true);
+}
+
+fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptime disable_foreign_keys: bool) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
+    if (disable_foreign_keys) try run("SET SESSION foreign_key_checks=0");
+    defer if (disable_foreign_keys) {
+        drainAfterFailure();
+        run("SET SESSION foreign_key_checks=1") catch @panic("foreign keys stayed off");
+    };
     try send(sql, args);
     try drain(&root, &storage.engine.mysql.state.changes);
 }
@@ -537,6 +553,29 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
     defer mutex.unlock(io);
     try root.query(try std.fmt.bufPrint(&sql, "SELECT @@foreign_key_checks=1 AND (SELECT COUNT(*) FROM {s}.store_meta)=0 AND (SELECT COUNT(*) FROM {s}.store_owner)=1", .{ name, name }));
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+}
+
+test "store.mysql row corruption keeps the schema reusable and restores foreign keys after refusal" {
+    const insert_pin = "INSERT INTO session_pin(session_ref,command_key) VALUES(?1,NULL)";
+    const database_name = scope: {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try openLive(&storage, &tmp);
+        defer storage.close() catch unreachable;
+        try testing.withoutForeignKeys(&storage, insert_pin, .{"aaaaaa"});
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_pin", .{}));
+        try std.testing.expectError(error.MysqlFixtureFailed, testing.withoutForeignKeys(&storage, insert_pin, .{"aaaaaa"}));
+        try std.testing.expectError(error.MysqlFixtureFailed, testing.exec(&storage, insert_pin, .{"bbbbbb"}));
+        break :scope try Bounded(39).from(database(&storage));
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    try std.testing.expectEqualStrings(database_name.slice(), database(&storage));
+    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_pin", .{}));
 }
 
 test "store.mysql fixture disables binary logging only on its root session" {

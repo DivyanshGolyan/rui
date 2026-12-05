@@ -47,9 +47,6 @@ hand-set-flag store/domain/model_settlement.Batch.last
 hand-set-flag store/engine/Mysql.State.committing
 hand-set-flag store/engine/Mysql.State.statement_done
 hand-set-flag store/wire/mysql_connection.Connection.lost
-scattered-transition Overview.Overview.defaults_save
-scattered-transition Overview.Overview.host_launch
-scattered-transition Overview.Overview.host_observation
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
 scattered-transition activity_facts.Item.value

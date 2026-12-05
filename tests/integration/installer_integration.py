@@ -939,6 +939,27 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"fixture archive")
                         finally:
                             cached_manifest.unlink(missing_ok=True)
 
+    def test_seeded_package_sources_replace_downloads(self):
+        sources = self.root / "seeded sources"
+        for name in ("test-openssl-hash", "test-sqlite-hash"):
+            (sources / name).mkdir(parents=True)
+        log = self.root / "seeded curl.log"
+        curl = self.tools / "curl"
+        curl.write_text(curl.read_text().replace(
+            'url = next(arg for arg in sys.argv if "://" in arg)\n',
+            'url = next(arg for arg in sys.argv if "://" in arg)\n'
+            f'pathlib.Path({str(log)!r}).open("a").write(url + "\\n")\n',
+        ))
+        result = self.install(RUI_PACKAGE_SOURCES=str(sources))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Reusing verified pinned openssl dependency", result.stdout)
+        self.assertIn("Reusing verified pinned sqlite dependency", result.stdout)
+        urls = log.read_text().splitlines()
+        self.assertIn("https://example.invalid/nghttp2.tar.gz", urls)
+        self.assertIn("https://example.invalid/utf8proc.tar.gz", urls)
+        self.assertNotIn("https://example.invalid/openssl.tar.gz", urls)
+        self.assertNotIn("https://example.invalid/sqlite.tar.gz", urls)
+
     def test_path_conflict_is_actionable(self):
         shadow = self.tools / "rui"
         shadow.write_text("#!/bin/sh\nexit 0\n")

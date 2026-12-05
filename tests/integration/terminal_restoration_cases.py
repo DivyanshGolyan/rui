@@ -1031,7 +1031,17 @@ def consent_boundary_cases(state):
             human.action_ready(read_ready, master)
             before = set(records.glob("*.json"))
             if case == "paste":
-                human.keyed_frame(master, b"\x1b[200~pasted\r\ntext\x1b[201~",
+                capture = human.terminal_capture(master)
+                generation = capture.generation
+                os.write(master, b"\x1b[200~")
+                fixture.wait_for(lambda: unread_input(slave) == 0, "terminal reads paste opener")
+                # An unchanged frame can be silent. Resize while the paste is open to observe a real redraw.
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 82, 0, 0))
+                caller.send_signal(signal.SIGWINCH)
+                interim = human.keyed_frame(master, b"", lambda screen, x, y:
+                    capture.generation > generation and "Write consent effect marker" in screen)
+                assert human.CHOICE in interim, interim
+                human.keyed_frame(master, b"pasted\r\ntext\x1b[201~",
                     lambda screen, x, y: composer_text(screen) == "pasted\ntext" and human.CHOICE not in screen)
                 assert set(records.glob("*.json")) == before, "paste at the choice captured a decision"
                 assert not (root / "effect").exists(), "paste at the choice ran Bash"
