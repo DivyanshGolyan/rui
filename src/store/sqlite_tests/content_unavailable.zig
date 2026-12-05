@@ -113,3 +113,29 @@ test "a call whose name content is gone is never selected, and settles and recov
         try std.testing.expect(!storage.isFenced());
     };
 }
+
+// Unit-test Stores keep foreign keys, so admission could not save an entry naming the deleted row; the plain form a database team runs has none.
+test "a waiting message a database team deleted is admitted and the Turn runs without it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try store_testing.configureTestSession(&storage, "gone-waiting");
+    try store_testing.submitTestMessage(&storage, &tmp, "gone-waiting-one", "gone-waiting-one", session.slice(), "question");
+    const message = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{session.slice()});
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+    try store_testing.sqlite_only.exec(&storage, "DELETE FROM content WHERE content_id=?1", .{message});
+    const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    var view: store_testing.TestingPage = undefined;
+    view.open(&storage, attempt);
+    defer view.close();
+    var settings: @import("../domain/historical.zig").HistoricalSettings = undefined;
+    try view.settings(&settings);
+    try std.testing.expect(try view.validateOutputsStep());
+    _ = try view.coverage();
+    var cursor: tests.TestingHistoryCursor = .{};
+    var rendered: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("", try tests.renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+    try std.testing.expect(!storage.isFenced());
+}
