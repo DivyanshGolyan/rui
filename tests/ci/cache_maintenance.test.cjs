@@ -567,6 +567,51 @@ test('cold release keeps project caches empty and verifies any restored library 
   assert.doesNotMatch(coldExecution, /reuse-release-maker|transport-cache/);
 });
 
+test('stock Zig driver routing keeps hosted cache fallbacks separate from fresh acceptance and publication', () => {
+  const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
+  const action = setup.split('    - uses: ./.github/actions/setup/caches/maker\n')[1].split('    - name:')[0];
+  const guard = action.match(/if: \$\{\{ (.*?) \}\}/)[1];
+  const durable = action.match(/durable: \$\{\{ (.*?) \}\}/)[1];
+  const evaluate = (expression, values) => {
+    const resolved = expression.replace(/\b(?:runner|inputs|steps)\.[\w.-]+/g, name => {
+      assert.ok(Object.hasOwn(values, name), `unknown maker routing input ${name}`);
+      return JSON.stringify(values[name]);
+    });
+    assert.match(resolved, /^[\s\w'"!=&|().-]+$/);
+    return Function(`return (${resolved})`)();
+  };
+  const defaults = {
+    'runner.environment': 'github-hosted',
+    'inputs.cold': 'false',
+    'inputs.compiled': 'true',
+    'inputs.publish-maker': 'false',
+    'inputs.reuse-release-maker': 'false',
+    'steps.caches.outputs.runner-match': 'false',
+  };
+  const cases = [
+    ['compiled runner miss', {}, true, true],
+    ['compiled runner cache absent', {'steps.caches.outputs.runner-match': ''}, true, true],
+    ['compiled runner hit', {'steps.caches.outputs.runner-match': 'true'}, false, false],
+    ['ordinary build', {'inputs.compiled': 'false'}, false, false],
+    ['cold acceptance', {'inputs.cold': 'true'}, false, false],
+    ['cold release', {'inputs.cold': 'true', 'inputs.compiled': 'false', 'inputs.reuse-release-maker': 'true'}, true, true],
+    ['noncold release flag', {'inputs.compiled': 'false', 'inputs.reuse-release-maker': 'true'}, false, false],
+    ['trusted publisher', {'inputs.compiled': 'false', 'inputs.publish-maker': 'true'}, true, false],
+    ['compiled publisher', {'inputs.publish-maker': 'true'}, true, false],
+    ['self-hosted compiled worker', {'runner.environment': 'self-hosted'}, false, false],
+    ['self-hosted publisher', {'runner.environment': 'self-hosted', 'inputs.publish-maker': 'true'}, false, false],
+    ['self-hosted cold release', {'runner.environment': 'self-hosted', 'inputs.cold': 'true', 'inputs.reuse-release-maker': 'true'}, false, false],
+  ];
+  for (const [os, arch] of [['Linux', 'X64'], ['Linux', 'ARM64'], ['macOS', 'ARM64']]) {
+    for (const [label, override, shouldRun, shouldFallback] of cases) {
+      const values = {...defaults, 'runner.os': os, 'runner.arch': arch, ...override};
+      const runs = evaluate(guard, values);
+      assert.equal(runs, shouldRun, `${os}/${arch} ${label}`);
+      assert.equal(runs && evaluate(durable, values), shouldFallback, `${os}/${arch} ${label} fallback`);
+    }
+  }
+});
+
 test('post-publication cleanup retains partial saves and reconciles later concurrent saves', async () => {
   for (const [ref, platform, part, limit] of [
     ['refs/heads/main', 'Linux-X64', 'baseline', 1],
