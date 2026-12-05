@@ -91,7 +91,7 @@ MUTATIONS = (
              "one.open else false;",
              native("SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, closes it, and reloads it open")),
     Mutation("tool-fold-failure", "a superseded toggle read leaves the row as it was", "c1-fold-owner",
-             "src/SessionFrontend.zig",
+             "src/chat_open.zig",
              "if (reader_policy.messageShows(request.asked, now)) return .{ .show = request };",
              "if (reader_policy.messageShows(request.asked, now) or true) return .{ .show = request };",
              native("SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, closes it, and reloads it open")),
