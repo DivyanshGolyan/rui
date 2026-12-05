@@ -64,6 +64,7 @@ const empty_app_text: vxfw.Text = .{ .text = "" };
 const reads = @import("session_reads.zig");
 const session_line = @import("session_line.zig");
 const slash_commands_shared = @import("slash_commands.zig");
+const slash_route = @import("slash_route.zig");
 const skill_completion = @import("skill_completion.zig");
 const slash_menu = @import("slash_menu.zig");
 const skill_suggestions = @import("skill_suggestions.zig");
@@ -136,7 +137,7 @@ menu: slash_menu.Menu = .{},
 skill_task: Task = .{},
 skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
-upgrade_activity_stale: bool = false,
+after_upgrade: session_upgrade.Chat = .{},
 job: Job = .{},
 poll_at: i96 = 0,
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
@@ -288,30 +289,32 @@ fn serviceSkills(self: *Self) !bool {
         if (!self.skill_task.completed()) return false;
         const outcome = self.skill_task.join();
         const job = &self.skill_job;
-        if (outcome) |_| {
-            const draft = self.input.composition();
-            const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
-            if (self.skills.answer(job.read, job.page.?, if (word) |at| at.name(draft.bytes) else null)) |unheld| {
+        const ended: skill_completion.Reads.Ended = if (outcome) |_| .{ .answered = job.page.? } else |err| .{ .failed = .{
+            .cancelled = err == error.Cancelled,
+            .transport = self.skill_task.result.failure_origin == .host_transport,
+            .host_linked = self.app_hooks.host != null,
+        } };
+        job.page = null;
+        const draft = self.input.composition();
+        const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
+        switch (self.skills.end(job.read, ended, if (word) |at| at.name(draft.bytes) else null)) {
+            .none => {},
+            .free => |unheld| {
                 var freed = unheld;
                 freed.deinit(self.init.gpa);
-            }
-            job.page = null;
-        } else |err| {
-            if (err != error.Cancelled and self.skill_task.result.failure_origin == .host_transport and self.hostFailure()) {
-                self.skills.retry(job.read);
-            } else self.skills.fail(job.read);
-            if (err == error.CanonicalStoreFailure) return err;
+            },
+            .host_lost => _ = self.hostFailure(),
         }
+        outcome catch |err| if (err == error.CanonicalStoreFailure) return err;
         changed = true;
     }
-    if (self.upgradeHeld() or self.hostHeld()) return changed;
     const draft = self.input.composition();
-    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor) orelse return changed;
-    const ask = self.skills.ask(word.name(draft.bytes)) orelse return changed;
+    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
+    const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
     self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .read = ask.read };
     self.skill_job.prefix.set(ask.prefix) catch unreachable;
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
-        self.skills.fail(ask.read);
+        _ = self.skills.end(ask.read, .{ .failed = .{} }, null);
         return err;
     };
     return changed;
@@ -1013,15 +1016,14 @@ fn leaveFacts(self: *const Self) departure.Presence.Facts {
 
 /// Asks to leave and returns whether the Session is now leaving. `peer` is the followed Session for `.follow`.
 fn requestLeave(self: *Self, ctx: ?*vxfw.EventContext, ask: departure.Presence.Ask, peer: ?[]const u8) !bool {
-    switch (self.presence.decide(ask, self.leaveFacts())) {
+    switch (self.presence.update(ask, self.leaveFacts())) {
         .ignored => return false,
         .stay => |why| {
             self.notice.update(.{ .post = Say.quiet(why) });
             return false;
         },
-        .leave => |outcome| {
+        .leave => {
             if (ask == .follow) try self.app_hooks.on_open(self.app_hooks.context, ctx.?, peer.?[0..session_id.bytes]);
-            self.presence = .{ .leaving = outcome };
             return true;
         },
     }
@@ -2071,7 +2073,7 @@ pub const Back = union(enum) {
 
 pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and (self.presence.leaving == .returned or self.presence.leaving == .new_session));
-    const plan = departure.exit(self.settle({}), null, false);
+    const plan = departure.exit(self.settle({}), null, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.pending_diagnostic != null) return .{ .ended = .detached };
     if (self.submission.view()) |held| if (held.state == .rejected) self.submission.discardRejected() catch unreachable;
@@ -2102,21 +2104,28 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     self.submission.close();
     self.submission.disposeMessage();
     const cause: ?anyerror = if (ended) |_| null else |err| err;
-    const plan = departure.exit(settled, cause, self.submission.view() != null);
     const action_view = self.screen.action_view != null;
+    const plan = departure.exit(settled, cause, self.leaving());
     return .{
         .end = if (plan.failure) |err| err else ended,
         .action = if (action_view) self.live.work.first_action else null,
-        .failure_notice = action_view and !std.meta.isError(restored),
+        .failure_notice = plan.failure_notice,
         .recovery_shown = plan.recovery_before_notice,
-        .has_guidance = self.hasDepartureGuidance() or plan.recovery_before_notice or plan.failure != null,
+        .has_guidance = plan.has_guidance,
         .failure = plan.failure,
     };
 }
 
 pub fn hasDepartureGuidance(self: *const Self) bool {
-    return self.reading.pending_diagnostic != null or self.submission.view() != null or
-        self.inspection.command_running or self.screen.action_view != null;
+    return self.leaving().guides();
+}
+
+fn leaving(self: *const Self) departure.Leaving {
+    return .{
+        .unresolved = self.submission.view() != null,
+        .action_view = self.screen.action_view != null,
+        .guidance = self.reading.pending_diagnostic != null or self.inspection.command_running,
+    };
 }
 
 pub fn writeDeparture(self: *Self, result: Departure) void {
@@ -2319,80 +2328,30 @@ test "frontend exit guidance preserves accepted identity and never substitutes i
     }
 }
 
-const Slash = union(enum) {
-    new_session,
-    model,
-    archive,
-    unarchive,
-    pin: bool,
-    inspection: Inspection,
-    discard,
-    recover: []const u8,
-    misused: slash_commands.Name,
-    unknown,
-};
-
-fn parse(text: []const u8) Slash {
-    const command = switch (slash_commands.parse(text)) {
-        .unknown => return .unknown,
-        .misused => |name| return .{ .misused = name },
-        .command => |command| command,
-    };
-    return switch (command.name) {
-        .new, .clear => .new_session,
-        .model => .model,
-        .archive => .archive,
-        .unarchive => .unarchive,
-        .pin => .{ .pin = true },
-        .unpin => .{ .pin = false },
-        .requests => .{ .inspection = .requests },
-        .copy => .{ .inspection = .{ .copy = if (command.argument.len == 0) .answer else std.meta.stringToEnum(reads.Copy, command.argument).? } },
-        .setup, .result, .rename, .effort, .@"reload-skills", .@"reload-tools" => .{ .inspection = .command },
-        .recover => .{ .recover = command.argument },
-        .discard => .discard,
-    };
-}
-
 fn slashCommand(self: *Self, text: []const u8) !void {
-    const parsed = parse(text);
-    const admitted_elsewhere = switch (parsed) {
-        .archive, .unarchive, .pin => true,
-        else => false,
-    };
-    if (self.upgradeHeld() and !admitted_elsewhere) {
-        self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
-        return;
-    }
-    if (self.prospective != null) switch (parsed) {
-        .inspection => {
-            self.notice.update(.{ .post = Say.quiet("Available after the first message is sent.") });
-            return;
-        },
-        else => {},
-    };
-    switch (parsed) {
+    switch (slash_route.route(text, .{
+        .upgrade = self.upgradePhase(),
+        .first_pending = self.prospective != null,
+        .archive_state = self.commandArchiveState(),
+        .held_submission = self.submission.view() != null,
+    })) {
+        .say => |said| self.notice.update(.{ .post = said }),
         .new_session => try self.newChat(),
         .model => self.requestFooterChoice(.model),
-        .archive => if (!slash_commands_shared.conversationArchiveEligible(.archive, self.commandArchiveState())) {
-            self.notice.update(.{ .post = archiveCommandRefusal(self.commandArchiveState(), true) });
-        } else try self.perform(.archive),
-        .unarchive => if (!slash_commands_shared.conversationArchiveEligible(.unarchive, self.commandArchiveState())) {
-            self.notice.update(.{ .post = archiveCommandRefusal(self.commandArchiveState(), false) });
-        } else try self.converse(.unarchive),
+        .archive => try self.perform(.archive),
+        .unarchive => try self.converse(.unarchive),
         .pin => |pinned| try self.converse(.{ .pin = pinned }),
-        .inspection => self.input.queueCommand(text),
+        .queue => self.input.queueCommand(text),
         .discard => {
             self.submission.discardRejected() catch {
                 self.notice.update(.{ .post = Say.attention("Unresolved submission retained.") });
             };
             if (self.submission.view() == null) self.poll_at = 0;
         },
-        .recover => |key| if (self.submission.view() != null) {
-            self.recover(key) catch {
-                self.notice.update(.{ .post = Say.attention("Recovery key does not match this original submission; nothing sent.") });
-            };
-        } else self.unknownCommand(text),
-        .misused => |name| {
+        .recover => |key| self.recover(key) catch {
+            self.notice.update(.{ .post = Say.attention("Recovery key does not match this original submission; nothing sent.") });
+        },
+        .usage => |name| {
             var writer = self.notice.compose();
             writer.print("Usage: {s}", .{slash_commands.usage.get(name)}) catch unreachable;
             self.notice.update(.{ .post = Say.attention(writer.buffered()) });
@@ -2418,35 +2377,11 @@ test "frontend answers local and unknown commands in place and keeps Host comman
     var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
     self.input.init();
     self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
+    // What each command does is slash_route's table; this checks the shell says it or queues it.
     const cases = .{
         .{ "/foo bar", "! Unknown command /foo" },
-        .{ "/\x1b[2J", "! Unknown command" },
         .{ "/result", "! Usage: /result KEY" },
-        .{ "/rename", "! Usage: /rename NAME" },
         .{ "/rename lane four", "" },
-        .{ "/effort", "! Usage: /effort LEVEL" },
-        .{ "/effort high", "" },
-
-        .{ "/recover 01234567-89ab-4cde-8012-0123456789ab", "! Unknown command /recover" },
-        .{ "/wait", "! Unknown command /wait" },
-        .{ "/model gpt-5.5", "! Usage: /model" },
-        .{ "/new unexpected", "! Usage: /new" },
-        .{ "/clear unexpected", "! Usage: /clear" },
-        .{ "/model unexpected", "! Usage: /model" },
-        .{ "/archive unexpected", "! Usage: /archive" },
-        .{ "/unarchive unexpected", "! Usage: /unarchive" },
-        .{ "/requests unexpected", "! Usage: /requests" },
-        .{ "/configure --permission-mode ask", "! Unknown command /configure" },
-
-        .{ "/result 01234567-89ab-4cde-8012-0123456789ab", "" },
-        .{ "/inspect-action", "! Unknown command /inspect-action" },
-        .{ "/archive other", "! Usage: /archive" },
-        .{ "/unarchive other", "! Usage: /unarchive" },
-        .{ "/status", "! Unknown command /status" },
-        .{ "/copy", "" },
-        .{ "/copy code", "" },
-        .{ "/copy file", "" },
-        .{ "/copy all", "! Usage: /copy [code|file]" },
     };
     inline for (cases) |case| {
         self.notice.update(.withdraw);
@@ -2549,15 +2484,15 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         errdefer std.debug.print("slash preview width={d} stage={s}\n", .{ size.width.?, stage });
         defer _ = self.skills.reset();
         _ = self.input.append("use /ar");
-        const initial = self.skills.ask("ar").?;
-        try std.testing.expect(self.skills.answer(initial.read, .{ .entries = &first, .total = first.len + 1 }, "ar") == null);
+        const initial = self.skills.next("ar", false).?;
+        try std.testing.expect(self.skills.end(initial.read, .{ .answered = .{ .entries = &first, .total = first.len + 1 } }, "ar") == .none);
         stage = "ranked frame";
         const before = try held.draw();
         const origin = surfaceOrigin(before, self.app_input.widget(), 0, 0).?;
         const stale = self.menu.drawnPick().?;
         stage = "edited draft";
         _ = self.input.append("c");
-        const read = self.skills.ask("arc").?;
+        const read = self.skills.next("arc", false).?;
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
         stage = "waiting frame";
@@ -2570,7 +2505,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
         try std.testing.expect(self.menu.drawnPick() == null);
         stage = "settled reply";
-        try std.testing.expect(self.skills.answer(read.read, .{ .entries = &answer, .total = answer.len }, "arc") != null);
+        try std.testing.expect(self.skills.end(read.read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         stage = "settled frame";
         const settled = try held.shown();
@@ -2621,7 +2556,7 @@ test "Enter, Esc and Ctrl-G read every draft as the grammar does, with and witho
                 const self = &held.self;
                 errdefer std.debug.print("draft domain: key={any} drawn={} draft={s}\n", .{ key, drawn, case.text });
                 defer _ = self.skills.reset();
-                try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+                try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
                 _ = self.input.append(case.text);
                 self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
                 if (drawn) _ = try held.draw();
@@ -2663,18 +2598,18 @@ test "Message routing ignores absent pending failed complete truncated and repla
             defer _ = self.skills.reset();
             switch (preview) {
                 .absent => {},
-                .pending => _ = self.skills.ask(""),
-                .failed => self.skills.fail(self.skills.ask("").?.read),
+                .pending => _ = self.skills.next("", false),
+                .failed => _ = self.skills.end(self.skills.next("", false).?.read, .{ .failed = .{} }, null),
                 .complete, .truncated, .replaced => {
-                    const first = self.skills.ask("").?;
+                    const first = self.skills.next("", false).?;
                     const page: skill_suggestions.Page = if (preview == .truncated)
                         .{ .entries = @constCast(&other), .total = skill_suggestions.capacity + 1 }
                     else
                         .{ .entries = @constCast(&review), .total = if (preview == .complete) review.len else skill_suggestions.capacity + 1 };
-                    try std.testing.expect(self.skills.answer(first.read, page, "") == null);
+                    try std.testing.expect(self.skills.end(first.read, .{ .answered = page }, "") == .none);
                     if (preview == .replaced) {
-                        const next = self.skills.ask("unrelated").?;
-                        try std.testing.expect(self.skills.answer(next.read, .{ .entries = @constCast(&other), .total = other.len }, "unrelated") != null);
+                        const next = self.skills.next("unrelated", false).?;
+                        try std.testing.expect(self.skills.end(next.read, .{ .answered = .{ .entries = @constCast(&other), .total = other.len } }, "unrelated") != .none);
                     }
                 },
             }
@@ -2752,7 +2687,7 @@ test "typing /reload-tools queues the conversation command that asks the Host fo
     try sendKeys(self, "/reload-tools\r");
     try std.testing.expectEqualStrings("/reload-tools", self.input.queuedCommand().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expectEqualDeep(Slash{ .inspection = .command }, parse("/reload-tools"));
+    try std.testing.expectEqualDeep(slash_route.Command{ .inspection = .command }, slash_route.parse("/reload-tools"));
 }
 
 test "frontend consumed canonical reader and admission failures survive external interruption" {
@@ -2853,7 +2788,12 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
 }
 
 fn upgradePhase(self: *const Self) session_upgrade.Phase {
-    return self.lender.upgrade(self.lender.context).phase(self.upgrade_activity_stale);
+    return self.after_upgrade.phase(self.lender.upgrade(self.lender.context));
+}
+
+fn reread(self: *Self) session_upgrade.Chat.Reread {
+    const reader: session_upgrade.Chat.Reader = if (self.reader.thread == null) .idle else if (self.reader.completed()) .done else .running;
+    return self.after_upgrade.reread(self.lender.upgrade(self.lender.context), reader);
 }
 
 fn upgradeHeld(self: *const Self) bool {
@@ -2874,7 +2814,7 @@ fn quiesceUpgrade(self: *Self) !void {
     // an Activity read as well. Set that debt after settling old work: a
     // completed first-send receipt can attach the chat here, and an old read
     // cannot attest to the post-upgrade Activity.
-    defer self.upgrade_activity_stale = self.session.len != 0;
+    defer self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
     self.submission.quiesce();
     if (self.submission.finished()) {
         const end = self.submission.join();
@@ -2900,7 +2840,7 @@ fn startQueuedCommand(self: *Self) !void {
         return;
     };
     if (self.reader.thread == null) if (self.input.takeCommand()) |text| {
-        const kind = parse(text).inspection;
+        const kind = slash_route.parse(text).inspection;
         try self.leaveFor(kind);
         self.inspection.kind = kind;
         const job = self.freeze(.inspection);
@@ -2943,7 +2883,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
         },
         .blocked => self.notice.update(.{ .offer = session_upgrade.refusal(self.upgradePhase()) }),
         .reobserving => {
-            if (self.reader.thread != null and self.reader.completed()) {
+            if (self.reread() == .settle) {
                 changed = true;
                 self.settleReader() catch |err| {
                     if (err == error.CanonicalStoreFailure) return err;
@@ -2954,7 +2894,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 };
                 self.withdrawDecided();
             }
-            if (self.upgrade_activity_stale and self.upgradePhase() == .reobserving and self.reader.thread == null) try self.launch(self.freeze(.activity), reads.scan);
+            if (self.reread() == .read) try self.launch(self.freeze(.activity), reads.scan);
         },
         .active => {},
     }
@@ -3024,12 +2964,6 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
 fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
     if (self.reading.opening.owed or self.line.read == null) return null;
     return self.line.archive_state;
-}
-
-fn archiveCommandRefusal(state: ?protocol.SessionArchiveState, archiving: bool) Say {
-    if (state == null) return .quiet("Archive actions are available once the chat opens.");
-    if (state.? == .archiving) return .quiet("This chat is still archiving.");
-    return .quiet(if (archiving) "This chat is already archived." else "Unarchive requires an archived chat.");
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
@@ -4285,7 +4219,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             const cursor = result.cursor;
             self.live.scan = self.live.scan.landed(self.job.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
             self.reading.opening.on(.{ .landed = read });
-            self.upgrade_activity_stale = false;
+            self.after_upgrade.update(.read_landed);
             self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
         }
         if (phase == .permission) {
@@ -4548,8 +4482,8 @@ const HeldFrontend = struct {
     fn withEmptySkills() !*HeldFrontend {
         const held = try create();
         errdefer held.destroy();
-        const ask = held.self.skills.ask("").?;
-        try std.testing.expect(held.self.skills.answer(ask.read, .{}, "") == null);
+        const ask = held.self.skills.next("", false).?;
+        try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, "") == .none);
         return held;
     }
 
@@ -5957,7 +5891,7 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         const self = &held.self;
         errdefer std.debug.print("skill row acceptance: text={s} key={any}\n", .{ case.text, key });
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
         _ = try held.draw();
@@ -5983,7 +5917,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("please /rev");
         _ = try held.draw();
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) != null);
@@ -6019,7 +5953,7 @@ test "Tab takes the highlighted skill actually drawn while Enter retains pending
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("Use /re");
         _ = try held.draw();
         try held.keys("\x1b[B");
@@ -7895,8 +7829,8 @@ test "skills transport recovery retains the held page and retries the same prefi
     self.store = root;
     var discovery: Discovery = .{};
     self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.never, .start = Discovery.start, .notice = Discovery.notice };
-    const old = self.skills.ask("old").?;
-    try std.testing.expect(self.skills.answer(old.read, .{}, "old") == null);
+    const old = self.skills.next("old", false).?;
+    try std.testing.expect(self.skills.end(old.read, .{ .answered = .{} }, "old") == .none);
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "please /re" });
     _ = try self.serviceSkills();
     const first = self.skill_job.read;
@@ -11814,8 +11748,8 @@ test "App Session Escape closes drawn command list before leaving chat" {
             try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
             if (new_skills) {
                 _ = held.self.dropSkills();
-                const ask = held.self.skills.ask(draft[1..]).?;
-                try std.testing.expect(held.self.skills.answer(ask.read, .{}, draft[1..]) == null);
+                const ask = held.self.skills.next(draft[1..], false).?;
+                try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, draft[1..]) == .none);
                 try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
             }
             try held.keys("\x1b");
@@ -12947,7 +12881,7 @@ test "App Session Tab encodings preserve drafts except when accepting a drawn ro
         defer _ = self.skills.reset();
         errdefer std.debug.print("Tab domain: width={d} drawn={} key={any} draft={s}\n", .{ width, drawn, tab.bytes, case.text });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         const caret = case.caret orelse case.text.len;
         self.input.editors[self.input.active].setCursor(caret);
@@ -12970,7 +12904,7 @@ test "App Session bracketed paste keeps Tab literal with drawn command and skill
         defer _ = self.skills.reset();
         errdefer std.debug.print("paste domain: width={d} drawn={} caret={d} draft={s} paste={any}\n", .{ width, drawn, caret, draft, paste });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(draft);
         self.input.editors[self.input.active].setCursor(caret);
         if (drawn) try held.frame();
@@ -13059,21 +12993,6 @@ test "new and clear navigate without sending or changing the old chat and reject
         try std.testing.expectEqual(line, held.self.line);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "OLD ANSWER") != null);
     }
-}
-
-test "every listed chat command dispatches to its existing owner" {
-    const cases = .{
-        .{ "/archive", Slash.archive },                               .{ "/unarchive", Slash.unarchive },
-        .{ "/rename a name", Slash{ .inspection = .command } },       .{ "/copy", Slash{ .inspection = .{ .copy = .answer } } },
-        .{ "/copy code", Slash{ .inspection = .{ .copy = .code } } }, .{ "/copy file", Slash{ .inspection = .{ .copy = .file } } },
-        .{ "/effort high", Slash{ .inspection = .command } },         .{ "/setup", Slash{ .inspection = .command } },
-        .{ "/requests", Slash{ .inspection = .requests } },           .{ "/result key", Slash{ .inspection = .command } },
-        .{ "/reload-skills", Slash{ .inspection = .command } },       .{ "/reload-tools", Slash{ .inspection = .command } },
-        .{ "/new", Slash.new_session },                               .{ "/clear", Slash.new_session },
-        .{ "/model", Slash.model },                                   .{ "/pin", Slash{ .pin = true } },
-        .{ "/unpin", Slash{ .pin = false } },                         .{ "/configurex", Slash.unknown },
-    };
-    inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
 }
 
 test "conversation slash pin and unpin share organization admission without model or command dispatch" {

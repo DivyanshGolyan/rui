@@ -1,0 +1,193 @@
+//! What a typed conversation command does in this chat: run here, queue for the Host, or say why not.
+//! Pure: no allocator, no I/O. The shell reads the facts, runs the answer and writes nothing of its own.
+
+const std = @import("std");
+const slash_commands = @import("slash_commands.zig");
+const session_upgrade = @import("session_upgrade.zig");
+const ArchiveState = @import("session_archive.zig").State;
+const Say = @import("marks.zig").Say;
+const say_text = @import("testing/say_text.zig");
+
+const conversation = slash_commands.conversation;
+
+/// What a queued command reads once it runs.
+pub const Inspection = union(enum) { requests, command, copy: slash_commands.Copy };
+
+pub const Command = union(enum) {
+    new_session,
+    model,
+    archive,
+    unarchive,
+    pin: bool,
+    inspection: Inspection,
+    discard,
+    recover: []const u8,
+    misused: conversation.Name,
+    unknown,
+};
+
+pub fn parse(text: []const u8) Command {
+    const command = switch (conversation.parse(text)) {
+        .unknown => return .unknown,
+        .misused => |name| return .{ .misused = name },
+        .command => |command| command,
+    };
+    return switch (command.name) {
+        .new, .clear => .new_session,
+        .model => .model,
+        .archive => .archive,
+        .unarchive => .unarchive,
+        .pin => .{ .pin = true },
+        .unpin => .{ .pin = false },
+        .requests => .{ .inspection = .requests },
+        .copy => .{ .inspection = .{ .copy = if (command.argument.len == 0) .answer else std.meta.stringToEnum(slash_commands.Copy, command.argument).? } },
+        .setup, .result, .rename, .effort, .@"reload-skills", .@"reload-tools" => .{ .inspection = .command },
+        .recover => .{ .recover = command.argument },
+        .discard => .discard,
+    };
+}
+
+pub const Facts = struct {
+    upgrade: session_upgrade.Phase = .active,
+    /// The chat's first message is not sent yet, so there is nothing to inspect.
+    first_pending: bool = false,
+    /// Null until the chat opens.
+    archive_state: ?ArchiveState = .active,
+    /// A sent message is held for a decision, so /recover has something to recover.
+    held_submission: bool = false,
+};
+
+pub const Do = union(enum) {
+    say: Say,
+    new_session,
+    model,
+    archive,
+    unarchive,
+    pin: bool,
+    /// Queue the typed line for the Host.
+    queue,
+    discard,
+    recover: []const u8,
+    usage: conversation.Name,
+    unknown,
+};
+
+pub fn route(text: []const u8, facts: Facts) Do {
+    const command = parse(text);
+    switch (command) {
+        // The Host admits these during an update itself.
+        .archive, .unarchive, .pin => {},
+        else => if (facts.upgrade != .active) return .{ .say = session_upgrade.refusal(facts.upgrade) },
+    }
+    return switch (command) {
+        .new_session => .new_session,
+        .model => .model,
+        .archive => if (slash_commands.conversationArchiveEligible(.archive, facts.archive_state)) .archive else .{ .say = archiveRefusal(facts.archive_state, true) },
+        .unarchive => if (slash_commands.conversationArchiveEligible(.unarchive, facts.archive_state)) .unarchive else .{ .say = archiveRefusal(facts.archive_state, false) },
+        .pin => |pinned| .{ .pin = pinned },
+        .inspection => if (facts.first_pending) .{ .say = .quiet("Available after the first message is sent.") } else .queue,
+        .discard => .discard,
+        .recover => |key| if (facts.held_submission) .{ .recover = key } else .unknown,
+        .misused => |name| .{ .usage = name },
+        .unknown => .unknown,
+    };
+}
+
+fn archiveRefusal(state: ?ArchiveState, archiving: bool) Say {
+    const known = state orelse return .quiet("Archive actions are available once the chat opens.");
+    if (known == .archiving) return .quiet("This chat is still archiving.");
+    return .quiet(if (archiving) "This chat is already archived." else "Unarchive requires an archived chat.");
+}
+
+test "a typed command runs here, queues for the Host, or names its usage" {
+    const Case = struct { []const u8, Do };
+    for ([_]Case{
+        .{ "/foo bar", .unknown },
+        .{ "/\x1b[2J", .unknown },
+        .{ "/result", .{ .usage = .result } },
+        .{ "/rename", .{ .usage = .rename } },
+        .{ "/rename lane four", .queue },
+        .{ "/effort", .{ .usage = .effort } },
+        .{ "/effort high", .queue },
+        .{ "/recover 01234567-89ab-4cde-8012-0123456789ab", .unknown },
+        .{ "/wait", .unknown },
+        .{ "/model gpt-5.5", .{ .usage = .model } },
+        .{ "/new unexpected", .{ .usage = .new } },
+        .{ "/clear unexpected", .{ .usage = .clear } },
+        .{ "/model unexpected", .{ .usage = .model } },
+        .{ "/archive unexpected", .{ .usage = .archive } },
+        .{ "/unarchive unexpected", .{ .usage = .unarchive } },
+        .{ "/requests unexpected", .{ .usage = .requests } },
+        .{ "/configure --permission-mode ask", .unknown },
+        .{ "/result 01234567-89ab-4cde-8012-0123456789ab", .queue },
+        .{ "/inspect-action", .unknown },
+        .{ "/status", .unknown },
+        .{ "/copy", .queue },
+        .{ "/copy code", .queue },
+        .{ "/copy file", .queue },
+        .{ "/copy all", .{ .usage = .copy } },
+        .{ "/new", .new_session },
+        .{ "/clear", .new_session },
+        .{ "/model", .model },
+        .{ "/archive", .archive },
+        .{ "/pin", .{ .pin = true } },
+        .{ "/unpin", .{ .pin = false } },
+        .{ "/discard", .discard },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqualDeep(case[1], route(case[0], .{}));
+    }
+    try std.testing.expectEqualDeep(Command{ .inspection = .command }, parse("/reload-tools"));
+    try std.testing.expectEqualDeep(Command{ .inspection = .{ .copy = .code } }, parse("/copy code"));
+    try std.testing.expectEqualDeep(Do{ .recover = "01234567-89ab-4cde-8012-0123456789ab" }, route("/recover 01234567-89ab-4cde-8012-0123456789ab", .{ .held_submission = true }));
+}
+
+test "an update holds every command but archive and pin, and an unsent chat has nothing to inspect" {
+    const lines = [_][]const u8{ "/new", "/model", "/archive", "/unarchive", "/pin", "/unpin", "/requests", "/copy", "/effort high", "/discard", "/foo" };
+    for (std.enums.values(session_upgrade.Phase)) |phase| for ([_]bool{ false, true }) |first_pending| for (lines) |line| {
+        errdefer std.debug.print("phase={s} first={} line={s}\n", .{ @tagName(phase), first_pending, line });
+        const facts: Facts = .{ .upgrade = phase, .first_pending = first_pending, .archive_state = .archived };
+        const done = route(line, facts);
+        const plain = route(line, .{ .archive_state = .archived });
+        const kept = switch (parse(line)) {
+            .archive, .unarchive, .pin => true,
+            else => false,
+        };
+        if (phase != .active and !kept) {
+            try std.testing.expectEqualDeep(Do{ .say = session_upgrade.refusal(phase) }, done);
+        } else if (first_pending and parse(line) == .inspection) {
+            try say_text.expect("Available after the first message is sent.", done.say);
+        } else try std.testing.expectEqualDeep(plain, done);
+    };
+}
+
+test "archive and unarchive act only from the state they change, and say why not otherwise" {
+    const Case = struct { ?ArchiveState, []const u8, []const u8 };
+    for ([_]Case{
+        .{ null, "Archive actions are available once the chat opens.", "Archive actions are available once the chat opens." },
+        .{ .active, "", "Unarchive requires an archived chat." },
+        .{ .archiving, "This chat is still archiving.", "This chat is still archiving." },
+        .{ .archived, "This chat is already archived.", "" },
+    }) |case| {
+        const facts: Facts = .{ .archive_state = case[0] };
+        const archive = route("/archive", facts);
+        const unarchive = route("/unarchive", facts);
+        if (case[1].len == 0) try std.testing.expectEqual(Do.archive, archive) else try say_text.expect(case[1], archive.say);
+        if (case[2].len == 0) try std.testing.expectEqual(Do.unarchive, unarchive) else try say_text.expect(case[2], unarchive.say);
+    }
+}
+
+test "every listed chat command dispatches to its existing owner" {
+    const cases = .{
+        .{ "/archive", Command.archive },                               .{ "/unarchive", Command.unarchive },
+        .{ "/rename a name", Command{ .inspection = .command } },       .{ "/copy", Command{ .inspection = .{ .copy = .answer } } },
+        .{ "/copy code", Command{ .inspection = .{ .copy = .code } } }, .{ "/copy file", Command{ .inspection = .{ .copy = .file } } },
+        .{ "/effort high", Command{ .inspection = .command } },         .{ "/setup", Command{ .inspection = .command } },
+        .{ "/requests", Command{ .inspection = .requests } },           .{ "/result key", Command{ .inspection = .command } },
+        .{ "/reload-skills", Command{ .inspection = .command } },       .{ "/reload-tools", Command{ .inspection = .command } },
+        .{ "/new", Command.new_session },                               .{ "/clear", Command.new_session },
+        .{ "/model", Command.model },                                   .{ "/pin", Command{ .pin = true } },
+        .{ "/unpin", Command{ .pin = false } },                         .{ "/configurex", Command.unknown },
+    };
+    inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
+}
