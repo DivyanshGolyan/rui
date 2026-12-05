@@ -2122,9 +2122,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
         .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
         .stop_action => |request| {
-            const result: view.ActionStopResult = .{ .request = request, .outcome = answer.reply.stop() };
-            if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.toolStopAnswered(result);
-            return self.event(.{ .stop_action = result });
+            return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.stop() } });
         },
         .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = switch (answer.reply.outcome) {
             .accepted => .accepted,
@@ -2380,7 +2378,7 @@ fn upgradeValue(raw: *anyopaque) session_upgrade.Upgrade {
 fn conversationLine(raw: *anyopaque, can_stop: bool) SessionFrontend.Lender.Said {
     const self: *Self = @ptrCast(@alignCast(raw));
     const said = view.conversation(&self.state, self.opened, can_stop);
-    return .{ .notice = said.notice, .stoppable = said.stoppable };
+    return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
 }
 
 fn departureText(self: *const Self, out: *std.Io.Writer) void {

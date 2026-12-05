@@ -1326,10 +1326,26 @@ pub const Effects = struct {
 pub const Said = struct {
     notice: ?state_marks.Say = null,
     stoppable: bool,
+    stopping: ToolsStopping = .{},
+};
+
+/// The chat's background tools whose stop is out: their rows say so and offer no second stop.
+pub const ToolsStopping = struct {
+    actions: [max_requests]u64 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const ToolsStopping) []const u64 {
+        return self.actions[0..self.len];
+    }
 };
 
 pub fn conversation(state: *const State, ref: Reference, can_stop: bool) Said {
-    return .{ .notice = footerNotice(state), .stoppable = can_stop and state.openStop(ref) == null };
+    var stopping: ToolsStopping = .{};
+    for (state.requests[0..state.request_count]) |*held| if (held.kind == .stop_action and held.status == .pending and std.mem.eql(u8, &held.session.?, &ref)) {
+        stopping.actions[stopping.len] = held.action;
+        stopping.len += 1;
+    };
+    return .{ .notice = footerNotice(state), .stoppable = can_stop and state.openStop(ref) == null, .stopping = stopping };
 }
 
 fn statusSaid(state: *const State, caps: Caps, buffer: *[upgrade_status.max_line_bytes]u8) ?StatusLine {

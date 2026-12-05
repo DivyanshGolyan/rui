@@ -115,6 +115,8 @@ app_palette: Palette = .{ .menu = undefined },
 tools: background_list.State = .{},
 tool_rows: background_list.Rows = .{},
 app_tools: BackgroundTools = undefined,
+/// The overview's tool stops still out, copied each frame for the list to draw.
+tools_stopping: overview_view.ToolsStopping = .{},
 app_info: ChatInfo = undefined,
 info_edit: ?ChatInfo.Edit = null,
 info_bytes: [@max(status_page.max_label_bytes, status_page.max_model_bytes)]u8 = undefined,
@@ -354,6 +356,7 @@ pub const Lender = struct {
     pub const Said = struct {
         notice: ?Say = null,
         stoppable: bool = false,
+        stopping: overview_view.ToolsStopping = .{},
     };
 };
 
@@ -771,12 +774,6 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
         }
     };
     return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .caps = Backend.caps, .copied = Backend.copied, .draft = Backend.draft, .choose_draft = Backend.chooseDraft };
-}
-
-/// A refused stop offers its row's stop again; an unsure one keeps saying stopping until the row leaves.
-pub fn toolStopAnswered(self: *Self, result: overview_view.ActionStopResult) void {
-    if (result.outcome != .failed or !std.mem.eql(u8, self.session, &result.request.reference)) return;
-    _ = background_list.update(&self.tools, self.tool_rows.listed(), .{ .stop_failed = result.request.action });
 }
 
 pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
@@ -1377,10 +1374,8 @@ fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
         // Opening reads the rows again at once, so the list starts from the Host's newest values.
         .take_keys => self.poll_at = 0,
         .none, .restore_draft => {},
-        // A stop the overview does not send (busy, or the Host held) is offered again at once.
-        .stop => |action| if (try self.converseAdmission(.{ .stop_action = action }) == .refused) {
-            _ = background_list.update(&self.tools, self.tool_rows.listed(), .{ .stop_failed = action });
-        },
+        // The overview owns the request: its row says stopping while it is out, and a second ask sends nothing.
+        .stop => |action| _ = try self.converseAdmission(.{ .stop_action = action }),
     }
 }
 
@@ -1621,6 +1616,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         else if (self.tools.open) blk: {
             self.app_tools.caps = caps;
             self.app_tools.now_s = now_ms / std.time.ms_per_s;
+            self.tools_stopping = said.stopping;
+            self.app_tools.stopping = self.tools_stopping.slice();
             break :blk .{ .instead = self.app_tools.widget() };
         } else if (palette) |widget_|
             .{ .inline_panel = widget_ }
@@ -7149,7 +7146,7 @@ const ArchiveOverview = struct {
     fn line(raw: *anyopaque, can_stop: bool) Lender.Said {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         const said = overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
-        return .{ .notice = said.notice, .stoppable = said.stoppable };
+        return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
     }
 
     fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
@@ -13390,38 +13387,68 @@ test "SUI-19 message and composer layout" {
     for (cases) |case| try case();
 }
 
-test "SUI-248 Enter or a click on a row's stop asks once to stop that tool, and a refused stop is offered again" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    held.size = .{ .width = 100, .height = 24 };
+test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; every chat over it shows the stop until the Host answers" {
     var overview: ArchiveOverview = .{ .state = undefined };
     try overview.init();
     defer overview.deinit();
-    held.self.lender = overview.lender();
-    held.self.line = .{ .read = .{ .revision = 1, .end = 1 }, .model = try .from("model"), .background = 2 };
-    held.self.tool_rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = .{}, .since = 1 });
-    held.self.tool_rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1 });
-    var ctx = held.context();
-    try @import("Chip.zig").activate(&held.self.chrome.tools, &ctx);
+    const Chat = struct {
+        fn open(lender: Lender) !*HeldFrontend {
+            const held = try HeldFrontend.create();
+            errdefer held.destroy();
+            held.size = .{ .width = 100, .height = 24 };
+            held.self.lender = lender;
+            held.self.line = .{ .read = .{ .revision = 1, .end = 1 }, .model = try .from("model"), .background = 2 };
+            held.self.tool_rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = .{}, .since = 1 });
+            held.self.tool_rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1 });
+            var ctx = held.context();
+            try @import("Chip.zig").activate(&held.self.chrome.tools, &ctx);
+            return held;
+        }
+
+        /// The row actions that still offer a click on their stop.
+        fn offered(held: *HeldFrontend) ![]const u64 {
+            _ = try held.shown();
+            const tools = &held.self.app_tools;
+            var actions: [background_list.max_rows]u64 = undefined;
+            for (tools.stops[0..tools.stop_count], 0..) |offer, at| actions[at] = offer.action;
+            return std.testing.allocator.dupe(u64, actions[0..tools.stop_count]);
+        }
+    };
+    const held = try Chat.open(overview.lender());
+    defer held.destroy();
     // Enter stops the highlighted tool; a second Enter while that stop is out sends nothing.
     try held.keys("\r\r");
     try std.testing.expectEqual(@as(usize, 1), overview.action_stops);
     try std.testing.expectEqual(@as(u64, 7), overview.stopped_action);
-    var shown = try held.shown();
-    errdefer std.debug.print("{s}\n", .{shown});
-    try std.testing.expect(std.mem.indexOf(u8, shown, "stopping") != null);
-    // Only the other row still offers a click, and a click on it stops that tool.
-    try std.testing.expectEqual(@as(usize, 1), held.self.app_tools.stop_count);
-    const offered = held.self.app_tools.stops[0];
-    try std.testing.expectEqual(@as(u64, 9), offered.action);
-    try held.self.app_tools.widget().handleEvent(&ctx, .{ .mouse = .{ .col = @intCast(offered.rect.col), .row = @intCast(offered.rect.row), .button = .left, .type = .press, .mods = .{} } });
+    var offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{9}, offered);
+    std.testing.allocator.free(offered);
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "stopping") != null);
+    // A click on the other row's stop stops that tool.
+    var ctx = held.context();
+    const click = held.self.app_tools.stops[0];
+    try held.self.app_tools.widget().handleEvent(&ctx, .{ .mouse = .{ .col = @intCast(click.rect.col), .row = @intCast(click.rect.row), .button = .left, .type = .press, .mods = .{} } });
     try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
     try std.testing.expectEqual(@as(u64, 9), overview.stopped_action);
-    // The Host refuses tool 9's stop: its row offers it again, and tool 7 still says stopping.
-    held.self.toolStopAnswered(.{ .request = .{ .reference = held.self.session[0..6].*, .action = 9 }, .outcome = .{ .failed = "action_finished" } });
-    try std.testing.expect(!held.self.tools.isStopping(9) and held.self.tools.isStopping(7));
-    shown = try held.shown();
-    try std.testing.expectEqual(@as(usize, 1), held.self.app_tools.stop_count);
+    // A chat opened again over the same overview still shows both stops out, and sends nothing for them.
+    const again = try Chat.open(overview.lender());
+    defer again.destroy();
+    offered = try Chat.offered(again);
+    try std.testing.expectEqualSlices(u64, &.{}, offered);
+    std.testing.allocator.free(offered);
+    try again.keys("\r");
+    try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
+    // The Host refuses tool 9's stop and is unsure of tool 7's: both rows offer their stop again.
+    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 9 }, .outcome = .{ .failed = "action_finished" } } });
+    offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{9}, offered);
+    std.testing.allocator.free(offered);
+    _ = try overview_view.step(&overview.state, .{ .stop_action = .{ .request = .{ .reference = "k7m2qx".*, .action = 7 }, .outcome = .{ .unconfirmed = "stop-handle" } } });
+    offered = try Chat.offered(held);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 9 }, offered);
+    std.testing.allocator.free(offered);
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 3), overview.action_stops);
 }
 
 test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows move it and Esc gives the draft back" {

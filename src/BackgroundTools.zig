@@ -18,6 +18,8 @@ const stop_gap = 2;
 state: *const background_list.State,
 rows: *const background_list.Rows,
 caps: Caps = .{ .width = .unicode },
+/// Tools whose stop is out, as the overview holds them.
+stopping: []const u64 = &.{},
 /// Unix seconds now, for each row's age.
 now_s: u64 = 0,
 userdata: ?*anyopaque = null,
@@ -78,7 +80,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         // Cells keep slices of what they print, so the age lives as long as the frame.
         const age = try ctx.arena.dupe(u8, tool_fold.span(self.now_s -| row.since, &age_buffer));
         // A row offers its stop only once a click can send it.
-        const stop = if (self.on_stop == null) "" else if (self.state.isStopping(row.action)) "stopping" else stopWords(self.caps.unicode);
+        const is_stopping = std.mem.indexOfScalar(u64, self.stopping, row.action) != null;
+        const stop = if (self.on_stop == null) "" else if (is_stopping) "stopping" else stopWords(self.caps.unicode);
         const right_width = line.gwidth(age) + (if (stop.len == 0) 0 else stop_gap + line.gwidth(stop));
         const right_col = bounds.width() -| right_width;
         if (right_col > 0) {
@@ -86,7 +89,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = right.printSegment(.{ .text = age, .style = faint }, .{ .wrap = .none });
             const stop_col: u16 = @intCast(right_col + line.gwidth(age) + stop_gap);
             _ = line.child(.{ .x_off = stop_col }).printSegment(.{ .text = stop, .style = faint }, .{ .wrap = .none });
-            if (stop.len != 0 and !self.state.isStopping(row.action)) {
+            if (stop.len != 0 and !is_stopping) {
                 self.stops[self.stop_count] = .{ .rect = .{ .row = y, .col = @intCast(bounds.start + stop_col), .width = @intCast(line.gwidth(stop)), .height = 1 }, .action = row.action };
                 self.stop_count += 1;
             }
@@ -108,11 +111,10 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1700 });
     _ = background_list.update(&state, rows.listed(), .open);
     _ = background_list.update(&state, rows.listed(), .down);
-    _ = background_list.update(&state, rows.listed(), .stop);
     const Ignore = struct {
         fn stop(_: *anyopaque, _: *vxfw.EventContext, _: u64) !void {}
     };
-    var list: Self = .{ .state = &state, .rows = &rows, .now_s = 1720, .userdata = &state, .on_stop = Ignore.stop };
+    var list: Self = .{ .state = &state, .rows = &rows, .stopping = &.{9}, .now_s = 1720, .userdata = &state, .on_stop = Ignore.stop };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 5 }, .cell_size = .{} };
