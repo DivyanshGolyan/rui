@@ -1016,15 +1016,14 @@ fn leaveFacts(self: *const Self) departure.Presence.Facts {
 
 /// Asks to leave and returns whether the Session is now leaving. `peer` is the followed Session for `.follow`.
 fn requestLeave(self: *Self, ctx: ?*vxfw.EventContext, ask: departure.Presence.Ask, peer: ?[]const u8) !bool {
-    switch (self.presence.decide(ask, self.leaveFacts())) {
+    switch (self.presence.update(ask, self.leaveFacts())) {
         .ignored => return false,
         .stay => |why| {
             self.notice.update(.{ .post = Say.quiet(why) });
             return false;
         },
-        .leave => |outcome| {
+        .leave => {
             if (ask == .follow) try self.app_hooks.on_open(self.app_hooks.context, ctx.?, peer.?[0..session_id.bytes]);
-            self.presence = .{ .leaving = outcome };
             return true;
         },
     }
@@ -2074,7 +2073,7 @@ pub const Back = union(enum) {
 
 pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and (self.presence.leaving == .returned or self.presence.leaving == .new_session));
-    const plan = departure.exit(self.settle({}), null, false);
+    const plan = departure.exit(self.settle({}), null, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.pending_diagnostic != null) return .{ .ended = .detached };
     if (self.submission.view()) |held| if (held.state == .rejected) self.submission.discardRejected() catch unreachable;
@@ -2105,21 +2104,28 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     self.submission.close();
     self.submission.disposeMessage();
     const cause: ?anyerror = if (ended) |_| null else |err| err;
-    const plan = departure.exit(settled, cause, self.submission.view() != null);
     const action_view = self.screen.action_view != null;
+    const plan = departure.exit(settled, cause, self.leaving());
     return .{
         .end = if (plan.failure) |err| err else ended,
         .action = if (action_view) self.live.work.first_action else null,
-        .failure_notice = action_view and !std.meta.isError(restored),
+        .failure_notice = plan.failure_notice,
         .recovery_shown = plan.recovery_before_notice,
-        .has_guidance = self.hasDepartureGuidance() or plan.recovery_before_notice or plan.failure != null,
+        .has_guidance = plan.has_guidance,
         .failure = plan.failure,
     };
 }
 
 pub fn hasDepartureGuidance(self: *const Self) bool {
-    return self.reading.pending_diagnostic != null or self.submission.view() != null or
-        self.inspection.command_running or self.screen.action_view != null;
+    return self.leaving().guides();
+}
+
+fn leaving(self: *const Self) departure.Leaving {
+    return .{
+        .unresolved = self.submission.view() != null,
+        .action_view = self.screen.action_view != null,
+        .guidance = self.reading.pending_diagnostic != null or self.inspection.command_running,
+    };
 }
 
 pub fn writeDeparture(self: *Self, result: Departure) void {
