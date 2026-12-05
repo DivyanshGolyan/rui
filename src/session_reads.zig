@@ -24,6 +24,8 @@ const queued_line = @import("queued_line.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const AnswerRenderer = @import("AnswerRenderer.zig");
 const status_page = @import("status_page.zig");
+const background_list = @import("background_list.zig");
+const first_line = @import("first_line.zig");
 const ChatInfo = @import("chat_info.zig");
 const activity_read = @import("activity_read.zig");
 const ReadPhase = departure.ReadPhase;
@@ -255,6 +257,8 @@ pub const Job = struct {
     watch_status: bool = false,
     status_shown: ?*const status_page.Session = null,
     status_taken: ?*status_page.Session = null,
+    /// The composer's background list is open, so each read also takes the running tools' rows.
+    read_tools: bool = false,
     status_actions: std.Io.File = undefined,
     line_read: ?Moment = null,
     hint_first: ?Line.First = null,
@@ -266,6 +270,7 @@ pub const Job = struct {
         line: ?Line = null,
         hint: ?Hint = null,
         status: bool = false,
+        tools: ?background_list.Rows = null,
         rows: [16]RenderedRow = undefined,
         row_count: usize = 0,
         low: ?Key = null,
@@ -554,6 +559,30 @@ fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
     };
 }
 
+/// The running tools in `current`'s report, as the composer's list draws them.
+fn readTools(io: std.Io, current: *const protocol_reply.Current, scratch: std.Io.File) !background_list.Rows {
+    const Sink = struct {
+        rows: background_list.Rows = .{},
+        pub fn visit(sink: *@This(), item: protocol_reply.Current.Attention) !void {
+            const row = switch (item) {
+                .background => |row| row,
+                else => return,
+            };
+            const presentation = row.presentation.value.line;
+            const words = if (presentation) |*line| line.words.slice() else row.tool.slice();
+            sink.rows.add(.{
+                .action = row.action.value,
+                .words = first_line.cut(protocol.max_tool_description_bytes, words),
+                .line = if (row.latest_value) |latest| latest.line.value else .{},
+                .since = row.background_at.value,
+            });
+        }
+    };
+    var sink: Sink = .{};
+    try current.traverse(io, scratch, &sink);
+    return sink.rows;
+}
+
 fn readAccepted(requests: client.Requests, paths: *const @import("platform.zig").Paths, session: []const u8, probe: Submission.Probe) !Submission.Verdict {
     if (!paths.store_identity.eql(probe.store.slice())) return .elsewhere;
     const address = protocol_reply.MessageAddress.init(probe.store.slice(), session, &probe.key) catch return .unverified;
@@ -576,9 +605,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     if (plan.kinds == .all) {
         job.result.work = page.facts.work;
         const line_stale = Line.stale(job.line_read, &page.facts);
-        if (job.open_status or job.watch_status or line_stale) {
+        if (job.open_status or job.watch_status or line_stale or job.read_tools) {
             const current = try View.currentWith(reads, job.files.scratch);
             if (line_stale or job.open_status) Line.take(&job.result.line, &current, .{ .revision = page.facts.work.revision, .end = page.facts.end });
+            if (job.read_tools) job.result.tools = try readTools(task.io, &current, job.files.scratch);
             if (job.status_taken) |taken| {
                 if (job.open_status or job.watch_status) {
                     job.result.status = try job.status(task.io, &current, job.files.scratch, taken, if (job.open_status) null else job.status_shown, job.status_actions);
@@ -3085,4 +3115,30 @@ test "peer activity joins settled work through the feed scan" {
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[0].key).bytes, "Messaged") != null);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[1].key).bytes, "Received message") != null);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[2].key).bytes, "Search") != null);
+}
+
+test "session_reads takes the running tools' rows from the Current report, in background order" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "current", .{ .read = true });
+    defer file.close(io);
+    const text = "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}";
+    const presentation = "{\"line\":{\"before\":\"Watch the release\",\"peer\":null,\"after\":null},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}";
+    const fetch = "{\"line\":{\"before\":\"Read the docs page\",\"peer\":null,\"after\":null},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}";
+    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ text ++ ",\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[" ++
+        "{\"action\":\"2001\",\"tool\":\"bash\",\"presentation\":" ++ presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":{\"ordinal\":\"1\",\"published_at\":\"1792925450\",\"text\":" ++ text ++ ",\"line\":\"3 of 10 built\"}}," ++
+        "{\"action\":\"2002\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"presentation\":" ++ fetch ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}" ++
+        "],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+    try file.writePositionalAll(io, report, 0);
+    const reply = try protocol_reply.CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } });
+    const rows = try readTools(io, &reply.current, file);
+    try std.testing.expectEqualSlices(u64, &.{ 2001, 2002 }, rows.listed());
+    const shown = rows.shown();
+    try std.testing.expectEqualStrings("Watch the release", shown[0].words.slice());
+    try std.testing.expectEqualStrings("3 of 10 built", shown[0].line.slice());
+    try std.testing.expectEqual(@as(u64, 1792925300), shown[0].since);
+    // A tool with no value yet shows no line.
+    try std.testing.expectEqualStrings("Read the docs page", shown[1].words.slice());
+    try std.testing.expectEqualStrings("", shown[1].line.slice());
 }

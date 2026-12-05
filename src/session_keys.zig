@@ -266,7 +266,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         const focus = @import("app_input.zig");
         if (focus.keys.get(input.key.named)) |move| {
             _ = focus.step(state.focus, .{}, .{ .footer_tab = .{ .has_effort = facts.has_effort, .reverse = move == .previous } });
-            state.footer.pending = null;
+            _ = state.footer.update(.drop);
             return .taken;
         }
     }
@@ -328,7 +328,7 @@ pub fn footer(focus: *session_chrome.Footer, owner: *@import("app_input.zig").St
     const decision = focus.step(owner, facts.has_effort, input);
     if (decision.open_choice != null) {
         if (facts.opens) return .open_choice;
-        focus.pending = null;
+        _ = focus.update(.drop);
     }
     return if (decision.forward) .forward else .taken;
 }

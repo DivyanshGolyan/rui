@@ -1749,6 +1749,12 @@ pub const State = struct {
         self.linked(.{ .changed = .list }, effects);
     }
 
+    /// A surface saw the Host gone before the line said so: host_link drops any line and probes,
+    /// so its ticketed read is the one that both shows the loss and decides a restart.
+    pub fn hostLost(self: *State, effects: *Effects) void {
+        self.linked(.lost, effects);
+    }
+
     /// The next instant the view must be ticked: host_link's next act, the Host facts read, or its own timers.
     pub fn wakeAt(self: *const State) ?u64 {
         var at = self.ownWakeAt();

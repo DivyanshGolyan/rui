@@ -3745,6 +3745,7 @@ export interface components {
             ordinal: components["schemas"]["Decimal"];
             published_at: components["schemas"]["Decimal"];
             text: components["schemas"]["ContentValue"];
+            line: string;
         };
         domainreportCurrentJsonOutcome: {
             code: string;
