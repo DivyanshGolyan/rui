@@ -223,6 +223,27 @@ test "after a clean survey, a survey reads the continuation markers of the Sessi
     try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
 }
 
+test "after a clean survey, a survey validates the blocked tool calls of the Sessions written since" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const sessions: [2]protocol.Bounded(protocol.max_session_bytes) = .{ try configureTestSessionAsk(&storage, "broken-config"), try configureTestSessionAsk(&storage, "sound-config") };
+    for (sessions, [_][]const u8{ "broken-start", "sound-start" }, [_][]const u8{ "broken-calls", "sound-calls" }) |session, start, calls| {
+        try submitTestMessage(&storage, &tmp, start, start, session.slice(), "start");
+        const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+        try settleTwoActionsForTesting(&storage, &tmp, binding, calls);
+    }
+    _ = try storage.dispatchWork(false, survey_capacity);
+    var buffer: [256]u8 = undefined;
+    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3 AND operation_id=(SELECT operation_id FROM turn WHERE session_ref='{s}')", .{sessions[0].slice()}, 0));
+    try submitTestMessage(&storage, &tmp, "sound-more", "sound-more", sessions[1].slice(), "more");
+    _ = try storage.dispatchWork(false, survey_capacity);
+    try submitTestMessage(&storage, &tmp, "broken-more", "broken-more", sessions[0].slice(), "more");
+    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
+}
+
 test "tool continuation selection never visits a Turn waiting for its tool results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
