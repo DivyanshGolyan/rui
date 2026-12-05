@@ -1,7 +1,7 @@
 """Qualification owns the matrix aliases consumed by red reproduction."""
 import unittest
 
-from qualification import (ISOLATED_CLI_GROUPS, isolated_lane, matrix_targets, pack_promotion_callers,
+from qualification import (ISOLATED_CLI_TARGETS, isolated_lane, matrix_targets, pack_promotion_callers,
                            pair_promotion_clients, pair_promotion_processes, shards)
 
 
@@ -81,7 +81,8 @@ class MatrixIdentityTest(unittest.TestCase):
                                      lane if part == admitted_part else None)
 
     def test_client_pair_preserves_the_exact_original_suite_and_provisioning(self):
-        for companions in ISOLATED_CLI_GROUPS:
+        for companions in ({'human-cli-integration'}, ISOLATED_CLI_TARGETS - {'test-logic', 'measurement-check'},
+                           ISOLATED_CLI_TARGETS):
             for extra in ([], ['upgrade-integration']):
                 with self.subTest(companions=companions, extra=extra):
                     targets = [*sorted(companions), 'ts-client', *extra]

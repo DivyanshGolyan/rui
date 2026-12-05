@@ -26,11 +26,10 @@ ISOLATED_MYSQL_TARGETS = frozenset((
     "host-status-integration", "login-signal-integration", "overview-integration", "settings-integration",
     "test-full", "transport-h2-integration",
 ))
-ISOLATED_CLI_GROUPS = (
-    frozenset(("human-cli-integration",)),
-    frozenset(("chatgpt-login-integration", "codex-credential-integration", "deep-modules", "human-cli-integration",
-               "measurement-check", "public-parts-integration", "skills-integration", "test-logic")),
-)
+ISOLATED_CLI_TARGETS = frozenset((
+    "chatgpt-login-integration", "codex-credential-integration", "deep-modules", "human-cli-integration",
+    "measurement-check", "public-parts-integration", "skills-integration", "test-logic",
+))
 
 
 def matrix_name(target, part="all"):
@@ -127,7 +126,7 @@ def isolated_lane(group):
             return "settings"
         if targets == ["ts-client"]:
             return "typescript"
-        if set(targets) in ISOLATED_CLI_GROUPS:
+        if "human-cli-integration" in targets and set(targets) <= ISOLATED_CLI_TARGETS:
             return "cli"
     return None
 
