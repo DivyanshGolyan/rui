@@ -218,6 +218,14 @@
     },
     "test_double": 2
   },
+  "tests/integration/descriptor_capacity_integration.py": {
+    "fixed_sleep": {
+      "prove_accept_pressure": [
+        1,
+        "pauses 10 ms after releasing a held accept before the next connect"
+      ]
+    }
+  },
   "tests/integration/dispatch_integration.py": {
     "fixed_sleep": {
       "main": [
