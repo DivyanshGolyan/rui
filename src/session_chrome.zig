@@ -128,6 +128,56 @@ pub fn Notice(comptime capacity: usize) type {
     };
 }
 
+/// The chat bar's notice. A notice posted while the chat handles an event shows when the chat next
+/// presents; a later post replaces it, and a withdraw takes it back before it shows.
+pub fn Board(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        posted: ?Say = null,
+        /// Where a notice is composed before it is posted; the post may point into it.
+        text: [capacity]u8 = undefined,
+        shown: Notice(capacity) = .{},
+
+        pub fn post(self: *Self, say: Say) void {
+            self.posted = say;
+        }
+
+        pub fn withdraw(self: *Self) void {
+            self.posted = null;
+        }
+
+        pub fn compose(self: *Self) std.Io.Writer {
+            return .fixed(&self.text);
+        }
+
+        /// Shows the posted notice, and says whether the bar changed.
+        pub fn present(self: *Self, now_ms: u64) bool {
+            const say = self.posted orelse return false;
+            self.shown.show(say, now_ms);
+            self.posted = null;
+            return true;
+        }
+    };
+}
+
+test "a posted notice shows when the chat presents; a later post replaces it and a withdraw takes it back" {
+    var board: Board(64) = .{};
+    try std.testing.expect(!board.present(1));
+    board.post(Say.quiet("first"));
+    var writer = board.compose();
+    try writer.print("composed {d}", .{2});
+    board.post(Say.attention(writer.buffered()));
+    try std.testing.expect(board.present(10));
+    try std.testing.expectEqualStrings("composed 2", board.shown.current(10).?.words);
+    try std.testing.expect(board.posted == null);
+
+    board.post(Say.quiet("taken back"));
+    board.withdraw();
+    try std.testing.expect(!board.present(20));
+    try std.testing.expectEqualStrings("composed 2", board.shown.current(20).?.words);
+    try std.testing.expect(board.shown.current(10 + notice_ms) == null);
+}
+
 pub fn noticeLine(arena: std.mem.Allocator, say: Say) std.mem.Allocator.Error![]const u8 {
     std.debug.assert(!std.mem.startsWith(u8, say.words, "!"));
     const sign = say.sign();
