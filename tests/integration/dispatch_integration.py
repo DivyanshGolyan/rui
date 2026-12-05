@@ -5394,9 +5394,15 @@ def main(mode="all", correlation_case="all"):
         original_instructions = database.execute(
             "SELECT instructions_content_id FROM session WHERE session_ref=?", (other_session,)
         ).fetchone()[0]
+        # A private copy of the instructions is corruption (a deleted row reads as unavailable, #2371).
+        database.execute(
+            "INSERT INTO content(content_id,digest,byte_length,private,payload,form) "
+            "SELECT (SELECT max(content_id)+1 FROM content),digest,byte_length,1,payload,0 FROM content WHERE content_id=?",
+            (original_instructions,),
+        )
         database.execute("PRAGMA foreign_keys=OFF")
         database.execute(
-            "UPDATE session SET instructions_content_id=9223372036854775807 WHERE session_ref=?", (other_session,)
+            "UPDATE session SET instructions_content_id=(SELECT max(content_id) FROM content) WHERE session_ref=?", (other_session,)
         )
         database.commit()
         database.close()
