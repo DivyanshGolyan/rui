@@ -6,15 +6,17 @@ const Lints = @import("Lints.zig");
 const Diagnostic = @import("Diagnostic.zig");
 const Report = @import("Report.zig");
 const Allow = @import("Allow.zig");
+const Roles = @import("Roles.zig");
 
 const default_root = "src/cli.zig";
 const max_file_bytes = 64 * 1024 * 1024;
-const usage_line = "usage: deep-modules [--root PATH] [--module NAME=PATH]... [--allow PATH | --update-allow PATH] [--all] [SCOPE]";
+const usage_line = "usage: deep-modules [--root PATH] [--module NAME=PATH]... [--roles PATH] [--allow PATH | --update-allow PATH] [--all] [SCOPE]";
 
 pub const Options = struct {
     root: []const u8 = default_root,
     modules: []const Sources.NamedModule = &.{},
     allow: ?[]const u8 = null,
+    roles: ?[]const u8 = null,
     update_allow: ?[]const u8 = null,
     all: bool = false,
     scope: ?[]const u8 = null,
@@ -36,6 +38,8 @@ pub fn parseArgs(arena: Allocator, args: []const []const u8, usage: *Usage) Pars
             options.root = try value(arena, args, &index, usage, arg);
         } else if (std.mem.eql(u8, arg, "--module")) {
             try modules.append(arena, try parseModule(arena, try value(arena, args, &index, usage, arg), usage));
+        } else if (std.mem.eql(u8, arg, "--roles")) {
+            options.roles = try value(arena, args, &index, usage, arg);
         } else if (std.mem.eql(u8, arg, "--allow")) {
             options.allow = try value(arena, args, &index, usage, arg);
         } else if (std.mem.eql(u8, arg, "--update-allow")) {
@@ -126,7 +130,14 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
         findNode(&sources, display) orelse return run.fail("no module named {s}", .{display})
     else
         null;
-    const diagnostics = try Lints.run(arena, &sources, &items, scope);
+    const roles: Roles.Roles = if (options.roles) |path|
+        Roles.parse(arena, try arena.dupeSentinel(u8, try run.readText(path), 0)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Duplicate => return run.fail("{s}: a file is named in two of cores, shells and per_client", .{path}),
+        }
+    else
+        .{};
+    const diagnostics = try Lints.run(arena, &sources, &items, &roles, scope);
 
     if (options.update_allow) |path| {
         const text = try Allow.write(arena, diagnostics);
@@ -208,6 +219,7 @@ fn expectOptions(want: Options, got: Options) !void {
     }
     try expectOptional(want.allow, got.allow);
     try expectOptional(want.update_allow, got.update_allow);
+    try expectOptional(want.roles, got.roles);
     try testing.expectEqual(want.all, got.all);
     try expectOptional(want.scope, got.scope);
 }
@@ -234,6 +246,7 @@ test "parseArgs: the defaults and each option" {
             .want = .{ .modules = &.{ .{ .name = "os", .path = "src/os/os.zig" }, .{ .name = "tls_client", .path = "src/tls_client/tls_client.zig" } } },
         },
         .{ .args = &.{ "--update-allow", "a.allow" }, .want = .{ .update_allow = "a.allow" } },
+        .{ .args = &.{ "--roles", "src/logic_tests.zig" }, .want = .{ .roles = "src/logic_tests.zig" } },
         .{
             .args = &.{ "--allow", "b.allow", "--update-allow", "a.allow" },
             .want = .{ .allow = "b.allow", .update_allow = "a.allow" },

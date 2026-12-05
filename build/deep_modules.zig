@@ -21,6 +21,7 @@ pub fn add(b: *std.Build, product: *std.Build.Module) *std.Build.Step {
     const run = b.addRunArtifact(tool);
     run.has_side_effects = true;
     run.setCwd(b.path("."));
+    run.addArgs(&.{ "--roles", "src/logic_tests.zig" });
     run.addArgs(&.{ "--allow", "tests/ci/deep_modules.allow" });
     for (modules) |module| run.addArgs(&.{ "--module", b.fmt("{s}={s}", .{ module.name, module.path }) });
     run.addPassthruArgs();

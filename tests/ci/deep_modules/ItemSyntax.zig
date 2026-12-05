@@ -21,6 +21,18 @@ pub fn elementType(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
     };
 }
 
+/// Whether a type expression declares an enum or a union in place.
+pub fn isEnumOrUnion(ast: *const Ast, node: Ast.Node.Index) bool {
+    return switch (ast.nodeTag(node)) {
+        .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing, .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => true,
+        .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing => switch (ast.tokenTag(ast.nodeMainToken(node))) {
+            .keyword_enum, .keyword_union => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 pub fn hasFields(ast: *const Ast, members: []const Ast.Node.Index) bool {
     for (members) |node| switch (ast.nodeTag(node)) {
         .container_field_init, .container_field_align, .container_field => return true,
