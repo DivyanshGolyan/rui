@@ -518,7 +518,7 @@ test('cleanup follows every cache producer, including failed workflows with succ
   assert.doesNotMatch(jobs.prune, /needs\.baseline\.result|workflow_run\.conclusion/);
   assert.match(jobs.baseline, /github\.event_name != 'workflow_run'/,
     'completion events must not launch another baseline');
-  for (const name of ['runner', 'stock_maker_arm', 'previous_release']) {
+  for (const name of ['compiled', 'runner', 'stock_maker_arm', 'previous_release']) {
     assert.match(jobs[name], /github\.event_name != 'workflow_run'/, name);
   }
   assert.match(jobs.stock_maker_arm, /compiled: 'true'/);
@@ -641,12 +641,14 @@ function workflowSteps(source) {
   return source.split(/(?=^ {6}- )/m).slice(1);
 }
 
-test('qualification saves compiled snapshots and maintenance only prewarms them by dispatch', () => {
+test('qualification saves compiled snapshots and maintenance only prewarms Linux by dispatch', () => {
   const root = `${__dirname}/../..`;
   const jobs = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
   const consumers = workflowJobs(readFileSync(`${root}/.github/workflows/check.yml`, 'utf8'));
-  assert.match(jobs.compiled, /^    if: \$\{\{ github\.event_name == 'workflow_dispatch' && !github\.event\.repository\.private && github\.ref == 'refs\/heads\/main' \}\}$/m);
-  assert.match(jobs.compiled, /runner: \[ubuntu-24.04, macos-15\]/);
+  const slots = jobs.compiled.match(/^        runner: \$\{\{ fromJSON\(github\.event_name == 'workflow_dispatch' && '(.*)' \|\| '(.*)'\) \}\}$/m);
+  assert.ok(slots, 'pushes and explicit dispatches must choose different compiled warmers');
+  assert.deepEqual(JSON.parse(slots[1]), ['ubuntu-24.04', 'macos-15']);
+  assert.deepEqual(JSON.parse(slots[2]), ['macos-15']);
   assert.match(jobs.compiled, /part: \[compiled, compiled-unit\]/);
   assert.match(jobs.compiled, /check-part: \$\{\{ matrix.part \}\}/);
   assert.match(jobs.compiled, /matrix.part == 'compiled-unit' && 'unit' \|\| matrix.runner == 'macos-15' && 'all' \|\| 'rest'/);
