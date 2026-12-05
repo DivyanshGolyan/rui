@@ -1139,7 +1139,11 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         }
     }
     self.shown_notice.dismiss();
-    const input: session_keys.Input = .{ .key = sessionKey(event), .pasted = delivery.pasted };
+    const input: session_keys.Input = .{
+        .key = sessionKey(event),
+        .pasted = delivery.pasted,
+        .finishes_paste = event == .paste_end and self.input.isPasting(),
+    };
     if (self.firstPending() and input.key != .details) switch (input.action() orelse {
         self.sayBusy(null, false);
         ctx.consumeAndRedraw();
@@ -1779,7 +1783,12 @@ test "App Session approval pastes into the kept draft and draft arrows never mov
     self.input.editors[self.input.active].setCursor(4);
     const file = try held.adopt(3);
     defer file.close(std.testing.io);
-    try held.keys("\x1b[200~abc\r\nxyz\x1b[201~");
+    var ctx = held.context();
+    try held.deliver(&ctx, .paste_start);
+    try std.testing.expectEqual(ConsentPolicy.Row.selector, self.app_consent.row);
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Allow once") != null);
+    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = 0, .text = "abc\r\nxyz" } });
+    try held.deliver(&ctx, .paste_end);
     try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
     try std.testing.expectEqualStrings("leftabc\nxyzTAIL", self.input.composition().bytes);
     try std.testing.expectEqual(@as(usize, 11), self.input.composition().cursor);

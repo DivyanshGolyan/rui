@@ -158,6 +158,7 @@ pub const Key = union(enum) {
 pub const Input = struct {
     key: Key,
     pasted: bool = false,
+    finishes_paste: bool = false,
 
     pub fn action(input: Input) ?Action {
         if (input.pasted) return null;
@@ -300,6 +301,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
 }
 
 pub fn rowKey(input: Input) ActionConsent.RowKey {
+    if (input.finishes_paste) return .paste_finish;
     if (input.pasted) return if (input.key == .paste_end) .other else .paste;
     if (input.action()) |action| return if (action == .close) .escape else .screen;
     return switch (input.key) {
@@ -396,7 +398,8 @@ test "every key Root hands the Session means one thing in each Session state" {
         .{ .setups = &.{.info_open}, .keys = &.{.details}, .take = .panel_details },
         .{ .setups = &.{ .choice_shown, .info_choice }, .keys = &.{.details}, .take = .panel },
         .{ .setups = &.{ .choice_shown, .info_open, .info_choice }, .keys = &.{ .printable, .pasted_printable, .enter, .pasted_enter, .left, .right, .tab, .shift_tab, .host_start, .info, .paste_start, .paste_end }, .take = .panel },
-        .{ .setups = &.{.selector}, .keys = &.{ .printable, .host_start, .pasted_printable, .pasted_enter, .paste_start }, .take = .consent_draft, .row = .draft },
+        .{ .setups = &.{.selector}, .keys = &.{ .printable, .host_start }, .take = .consent_draft, .row = .draft },
+        .{ .setups = &.{.selector}, .keys = &.{ .pasted_printable, .pasted_enter, .paste_start }, .take = .consent_draft },
         .{ .setups = &.{.selector}, .keys = &.{.enter}, .take = .{ .card = .enter } },
         .{ .setups = &.{.selector}, .keys = &.{.left}, .take = .{ .card = .left } },
         .{ .setups = &.{.selector}, .keys = &.{.right}, .take = .{ .card = .right } },
