@@ -289,30 +289,32 @@ fn serviceSkills(self: *Self) !bool {
         if (!self.skill_task.completed()) return false;
         const outcome = self.skill_task.join();
         const job = &self.skill_job;
-        if (outcome) |_| {
-            const draft = self.input.composition();
-            const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
-            if (self.skills.answer(job.read, job.page.?, if (word) |at| at.name(draft.bytes) else null)) |unheld| {
+        const ended: skill_completion.Reads.Ended = if (outcome) |_| .{ .answered = job.page.? } else |err| .{ .failed = .{
+            .cancelled = err == error.Cancelled,
+            .transport = self.skill_task.result.failure_origin == .host_transport,
+            .host_linked = self.app_hooks.host != null,
+        } };
+        job.page = null;
+        const draft = self.input.composition();
+        const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
+        switch (self.skills.end(job.read, ended, if (word) |at| at.name(draft.bytes) else null)) {
+            .none => {},
+            .free => |unheld| {
                 var freed = unheld;
                 freed.deinit(self.init.gpa);
-            }
-            job.page = null;
-        } else |err| {
-            if (err != error.Cancelled and self.skill_task.result.failure_origin == .host_transport and self.hostFailure()) {
-                self.skills.retry(job.read);
-            } else self.skills.fail(job.read);
-            if (err == error.CanonicalStoreFailure) return err;
+            },
+            .host_lost => _ = self.hostFailure(),
         }
+        outcome catch |err| if (err == error.CanonicalStoreFailure) return err;
         changed = true;
     }
-    if (self.upgradeHeld() or self.hostHeld()) return changed;
     const draft = self.input.composition();
-    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor) orelse return changed;
-    const ask = self.skills.ask(word.name(draft.bytes)) orelse return changed;
+    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
+    const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
     self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .read = ask.read };
     self.skill_job.prefix.set(ask.prefix) catch unreachable;
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
-        self.skills.fail(ask.read);
+        _ = self.skills.end(ask.read, .{ .failed = .{} }, null);
         return err;
     };
     return changed;
@@ -2476,15 +2478,15 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         errdefer std.debug.print("slash preview width={d} stage={s}\n", .{ size.width.?, stage });
         defer _ = self.skills.reset();
         _ = self.input.append("use /ar");
-        const initial = self.skills.ask("ar").?;
-        try std.testing.expect(self.skills.answer(initial.read, .{ .entries = &first, .total = first.len + 1 }, "ar") == null);
+        const initial = self.skills.next("ar", false).?;
+        try std.testing.expect(self.skills.end(initial.read, .{ .answered = .{ .entries = &first, .total = first.len + 1 } }, "ar") == .none);
         stage = "ranked frame";
         const before = try held.draw();
         const origin = surfaceOrigin(before, self.app_input.widget(), 0, 0).?;
         const stale = self.menu.drawnPick().?;
         stage = "edited draft";
         _ = self.input.append("c");
-        const read = self.skills.ask("arc").?;
+        const read = self.skills.next("arc", false).?;
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
         stage = "waiting frame";
@@ -2497,7 +2499,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
         try std.testing.expect(self.menu.drawnPick() == null);
         stage = "settled reply";
-        try std.testing.expect(self.skills.answer(read.read, .{ .entries = &answer, .total = answer.len }, "arc") != null);
+        try std.testing.expect(self.skills.end(read.read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         stage = "settled frame";
         const settled = try held.shown();
@@ -2548,7 +2550,7 @@ test "Enter, Esc and Ctrl-G read every draft as the grammar does, with and witho
                 const self = &held.self;
                 errdefer std.debug.print("draft domain: key={any} drawn={} draft={s}\n", .{ key, drawn, case.text });
                 defer _ = self.skills.reset();
-                try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+                try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
                 _ = self.input.append(case.text);
                 self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
                 if (drawn) _ = try held.draw();
@@ -2590,18 +2592,18 @@ test "Message routing ignores absent pending failed complete truncated and repla
             defer _ = self.skills.reset();
             switch (preview) {
                 .absent => {},
-                .pending => _ = self.skills.ask(""),
-                .failed => self.skills.fail(self.skills.ask("").?.read),
+                .pending => _ = self.skills.next("", false),
+                .failed => _ = self.skills.end(self.skills.next("", false).?.read, .{ .failed = .{} }, null),
                 .complete, .truncated, .replaced => {
-                    const first = self.skills.ask("").?;
+                    const first = self.skills.next("", false).?;
                     const page: skill_suggestions.Page = if (preview == .truncated)
                         .{ .entries = @constCast(&other), .total = skill_suggestions.capacity + 1 }
                     else
                         .{ .entries = @constCast(&review), .total = if (preview == .complete) review.len else skill_suggestions.capacity + 1 };
-                    try std.testing.expect(self.skills.answer(first.read, page, "") == null);
+                    try std.testing.expect(self.skills.end(first.read, .{ .answered = page }, "") == .none);
                     if (preview == .replaced) {
-                        const next = self.skills.ask("unrelated").?;
-                        try std.testing.expect(self.skills.answer(next.read, .{ .entries = @constCast(&other), .total = other.len }, "unrelated") != null);
+                        const next = self.skills.next("unrelated", false).?;
+                        try std.testing.expect(self.skills.end(next.read, .{ .answered = .{ .entries = @constCast(&other), .total = other.len } }, "unrelated") != .none);
                     }
                 },
             }
@@ -4469,8 +4471,8 @@ const HeldFrontend = struct {
     fn withEmptySkills() !*HeldFrontend {
         const held = try create();
         errdefer held.destroy();
-        const ask = held.self.skills.ask("").?;
-        try std.testing.expect(held.self.skills.answer(ask.read, .{}, "") == null);
+        const ask = held.self.skills.next("", false).?;
+        try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, "") == .none);
         return held;
     }
 
@@ -5878,7 +5880,7 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         const self = &held.self;
         errdefer std.debug.print("skill row acceptance: text={s} key={any}\n", .{ case.text, key });
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         self.input.editors[self.input.active].setCursor(case.caret orelse case.text.len);
         _ = try held.draw();
@@ -5904,7 +5906,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("please /rev");
         _ = try held.draw();
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) != null);
@@ -5940,7 +5942,7 @@ test "Tab takes the highlighted skill actually drawn while Enter retains pending
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("Use /re");
         _ = try held.draw();
         try held.keys("\x1b[B");
@@ -7816,8 +7818,8 @@ test "skills transport recovery retains the held page and retries the same prefi
     self.store = root;
     var discovery: Discovery = .{};
     self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.never, .start = Discovery.start, .notice = Discovery.notice };
-    const old = self.skills.ask("old").?;
-    try std.testing.expect(self.skills.answer(old.read, .{}, "old") == null);
+    const old = self.skills.next("old", false).?;
+    try std.testing.expect(self.skills.end(old.read, .{ .answered = .{} }, "old") == .none);
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "please /re" });
     _ = try self.serviceSkills();
     const first = self.skill_job.read;
@@ -11735,8 +11737,8 @@ test "App Session Escape closes drawn command list before leaving chat" {
             try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
             if (new_skills) {
                 _ = held.self.dropSkills();
-                const ask = held.self.skills.ask(draft[1..]).?;
-                try std.testing.expect(held.self.skills.answer(ask.read, .{}, draft[1..]) == null);
+                const ask = held.self.skills.next(draft[1..], false).?;
+                try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, draft[1..]) == .none);
                 try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
             }
             try held.keys("\x1b");
@@ -12868,7 +12870,7 @@ test "App Session Tab encodings preserve drafts except when accepting a drawn ro
         defer _ = self.skills.reset();
         errdefer std.debug.print("Tab domain: width={d} drawn={} key={any} draft={s}\n", .{ width, drawn, tab.bytes, case.text });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         const caret = case.caret orelse case.text.len;
         self.input.editors[self.input.active].setCursor(caret);
@@ -12891,7 +12893,7 @@ test "App Session bracketed paste keeps Tab literal with drawn command and skill
         defer _ = self.skills.reset();
         errdefer std.debug.print("paste domain: width={d} drawn={} caret={d} draft={s} paste={any}\n", .{ width, drawn, caret, draft, paste });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.answer(self.skills.ask("").?.read, .{ .entries = @constCast(&entries), .total = entries.len }, "") == null);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(draft);
         self.input.editors[self.input.active].setCursor(caret);
         if (drawn) try held.frame();
