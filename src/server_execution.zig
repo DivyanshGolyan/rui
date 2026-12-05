@@ -172,10 +172,50 @@ const Run = struct {
     bash_places: []bash_paths.Places = &.{},
     /// Each running call's slot, at its custody token's index.
     slots: SlotTable = .{ .entries = &.{} },
+    /// Address space for the per-call arrays above, committed as running calls grow.
+    calls: CallRegions = .{},
     slot_changes: u64 = 0,
 };
 
 const SlotTable = @import("slot_table.zig").Table(ExecutionSlot);
+
+/// One array per piece of a call's state, each indexed by custody token, so a model call
+/// touches only its slot's page and not the Bash state beside it.
+const CallRegions = struct {
+    slots: pages.Reserved(SlotTable.Entry) = .{ .items = &.{} },
+    bash_work: pages.Reserved(BashWork) = .{ .items = &.{} },
+    bash_places: pages.Reserved(bash_paths.Places) = .{ .items = &.{} },
+
+    fn reserve(calls: usize) !CallRegions {
+        var regions: CallRegions = .{};
+        errdefer regions.release();
+        regions.slots = try .reserve(calls);
+        regions.bash_work = try .reserve(calls);
+        regions.bash_places = try .reserve(calls);
+        return regions;
+    }
+
+    fn release(self: *CallRegions) void {
+        self.slots.release();
+        self.bash_work.release();
+        self.bash_places.release();
+    }
+};
+
+/// Gives the next record custody could add its call state before custody is reserved, so an admitted call always has a slot.
+fn coverNextCall(run: *Run) bool {
+    const capacity = run.calls.slots.items.len;
+    const wanted = @min(run.custody.grown() + 1, capacity);
+    if (wanted <= run.calls.slots.committed) return true;
+    const count = @min(wanted - 1 + execution.CustodyPool.growth_step, capacity);
+    run.calls.slots.grow(count) catch return false;
+    run.calls.bash_work.grow(count) catch return false;
+    run.calls.bash_places.grow(count) catch return false;
+    run.slots.extend(run.calls.slots.usable());
+    run.bash_work = run.calls.bash_work.usable();
+    run.bash_places = run.calls.bash_places.usable();
+    return true;
+}
 
 fn toolResults(run: *const Run) tool_result.Results {
     return .{ .allocator = run.shared.allocator, .io = run.shared.io, .retention = run.shared.retention };
@@ -809,16 +849,18 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.auth_worker = null;
         auth_worker.?.stop(thread);
     };
-    const slot_entries = mapZeroed(SlotTable.Entry, run.custody.records.len) catch |err| {
+    run.calls = CallRegions.reserve(run.custody.records.len) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
     };
-    run.slots = .init(slot_entries);
+    run.slots = .init(run.calls.slots.usable());
     defer {
         run.slots = .{ .entries = &.{} };
-        unmapZeroed(slot_entries);
+        run.bash_work = &.{};
+        run.bash_places = &.{};
+        run.calls.release();
     }
-    const call_capacity = slot_entries.len;
+    const call_capacity = run.calls.slots.items.len;
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
     const turn_states = mapZeroed(turn_states_module.TurnStates.Entry, call_capacity * served_names.len) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
@@ -837,24 +879,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer {
         run.history_memos.deinit(run.shared.io);
         unmapZeroed(history_memos);
-    }
-    const bash_work = mapZeroed(BashWork, call_capacity) catch |err| {
-        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
-        return;
-    };
-    run.bash_work = bash_work;
-    defer {
-        run.bash_work = &.{};
-        unmapZeroed(bash_work);
-    }
-    const bash_places = mapZeroed(bash_paths.Places, call_capacity) catch |err| {
-        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
-        return;
-    };
-    run.bash_places = bash_places;
-    defer {
-        run.bash_places = &.{};
-        unmapZeroed(bash_places);
     }
     const budget = run.shared.retention.sharedBudget().narrowed(
         if (run.shared.probes.fails(.request_scratch_acquire)) 0 else run.settings.limits.request_scratch_limit_bytes,
@@ -1641,6 +1665,23 @@ fn entryOf(slot: *const ExecutionSlot) []const SlotTable.Entry {
     return entry[0..1];
 }
 
+test "call state covers every token custody hands out as both grow" {
+    var custody = try execution.CustodyPool.growing(2 * execution.CustodyPool.growth_step + 1);
+    defer custody.deinit();
+    var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody };
+    run.calls = try .reserve(custody.records.len);
+    defer run.calls.release();
+    run.slots = .init(run.calls.slots.usable());
+    for (0..custody.records.len) |_| {
+        try std.testing.expect(coverNextCall(&run));
+        const token = custody.reserve().?;
+        try std.testing.expect(token.index < run.slots.entries.len and token.index < run.bash_work.len and token.index < run.bash_places.len);
+        try std.testing.expect(run.slots.at(token.index).* == .free);
+    }
+    try std.testing.expect(coverNextCall(&run));
+    try std.testing.expectEqual(custody.records.len, run.bash_places.len);
+}
+
 test "heap release is due once per return to all slots free" {
     var entries: [2]SlotTable.Entry = undefined;
     var slots = testSlots(&entries, &.{});
@@ -2212,6 +2253,7 @@ fn admitBashAttempt(
     parts: action_attempt.Parts,
     workspace: *Workspace,
 ) AdmissionProgress {
+    if (!coverNextCall(run)) return .retry_later;
     const selected = (run.shared.store.nextAction(.bash, run.custody.dispatchCapacity(false)) catch |err| {
         run.shared.lifecycle.fenceDispatch("Bash Action selection", err);
         return .retry_later;
@@ -2548,6 +2590,7 @@ fn admitNewAttempt(
         return .no_work;
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
+    if (!coverNextCall(run)) return .retry_later;
     const token = run.custody.reserve() orelse return .no_work;
     const progress = run.shared.store.admitModelAttemptStep(kind, run.shared.probes.storeFaults(.attempt_admission), .{
         .view = &preparation.page,
@@ -2579,6 +2622,7 @@ fn admitRetryAttempt(
     scanned: *bool,
     due_ms: *?u64,
 ) AdmissionProgress {
+    if (!coverNextCall(run)) return .retry_later;
     const token = run.custody.reserve() orelse return .no_work;
     var admission = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;

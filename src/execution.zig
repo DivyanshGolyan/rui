@@ -3,6 +3,7 @@ const attempt = @import("attempt.zig");
 const model_timing = @import("model_timing.zig");
 const failure_class = @import("failure_class.zig");
 const transport_policy = @import("transport_policy.zig");
+const pages = @import("os/pages.zig");
 
 const CaptureFailure = transport_policy.CaptureFailure;
 const TransferOutcome = transport_policy.TransferOutcome;
@@ -321,16 +322,60 @@ pub const DispatchCapacity = packed struct(u3) {
 };
 
 pub const CustodyPool = struct {
+    /// Room for every record the pool may hold; only the first `available` exist yet.
     records: []CustodyRecord,
+    /// Records in use so far. Only the reserving thread raises it, with a release store after
+    /// the new records exist; readers on other threads load it with acquire and never look past it.
+    available: std.atomic.Value(usize),
+    /// Address space the pool grows into, so records never move; null for a fixed caller-owned array.
+    region: ?pages.Reserved(CustodyRecord) = null,
     /// How many records are in each state, moved with every transition so no reader walks the records.
     /// A transition adds to its new state before leaving its old one, so a reader on another thread may briefly count a record twice but never misses one.
     counts: std.EnumArray(State, std.atomic.Value(usize)),
 
+    /// Records are added this many at a time as running calls outgrow the ones in use.
+    pub const growth_step = 64;
+
     pub fn initialize(records: []CustodyRecord) CustodyPool {
         for (records) |*record| std.debug.assert(record.state.load(.monotonic) == .free);
+        return .{ .records = records, .available = .init(records.len), .counts = freeCounts(records.len) };
+    }
+
+    /// A pool for up to `capacity` running calls that holds memory only for the records it has used.
+    pub fn growing(capacity: usize) !CustodyPool {
+        const region = try pages.Reserved(CustodyRecord).reserve(capacity);
+        return .{ .records = region.items, .available = .init(0), .region = region, .counts = freeCounts(capacity) };
+    }
+
+    pub fn deinit(self: *CustodyPool) void {
+        if (self.region) |*region| region.release();
+    }
+
+    fn freeCounts(capacity: usize) std.EnumArray(State, std.atomic.Value(usize)) {
         var counts: std.EnumArray(State, std.atomic.Value(usize)) = .initFill(.init(0));
-        counts.set(.free, .init(records.len));
-        return .{ .records = records, .counts = counts };
+        counts.set(.free, .init(capacity));
+        return counts;
+    }
+
+    /// The records that exist; a reader on any thread sees each one whole.
+    fn used(self: *const CustodyPool) []CustodyRecord {
+        return self.records[0..self.available.load(.acquire)];
+    }
+
+    /// How many records exist, so per-call state kept elsewhere can cover every token index.
+    pub fn grown(self: *const CustodyPool) usize {
+        return self.available.load(.acquire);
+    }
+
+    /// Adds the next step of records when every existing one is taken; false when none can be added.
+    fn growFull(self: *CustodyPool) bool {
+        const region = if (self.region) |*region| region else return false;
+        const existing = self.available.load(.monotonic);
+        if (existing == self.records.len) return false;
+        const next = @min(existing + growth_step, self.records.len);
+        region.grow(next) catch return false;
+        self.available.store(next, .release);
+        return true;
     }
 
     fn moved(self: *CustodyPool, from: State, to: State) void {
@@ -342,9 +387,14 @@ pub const CustodyPool = struct {
         return self.counts.getPtrConst(state).load(.acquire);
     }
 
+    /// Takes the lowest free record, adding records when every existing one is taken. Only one thread reserves.
     pub fn reserve(self: *CustodyPool) ?CustodyToken {
         if (self.count(.free) == 0) return null;
-        for (self.records, 0..) |*record, index| {
+        return self.takeExisting() orelse if (self.growFull()) self.takeExisting() else null;
+    }
+
+    fn takeExisting(self: *CustodyPool) ?CustodyToken {
+        for (self.used(), 0..) |*record, index| {
             if (record.state.cmpxchgStrong(.free, .reserved, .acq_rel, .acquire) != null) continue;
             self.moved(.free, .reserved);
             const generation = record.generation.fetchAdd(1, .acq_rel) + 1;
@@ -361,7 +411,7 @@ pub const CustodyPool = struct {
     }
 
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp, threshold_ms: u64) ?attempt.ActionAttemptBinding {
-        for (self.records) |*record| {
+        for (self.used()) |*record| {
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) continue;
             const started = record.action_started orelse continue;
             if (started.durationTo(observed).raw.nanoseconds < @as(i128, threshold_ms) * std.time.ns_per_ms) continue;
@@ -382,8 +432,9 @@ pub const CustodyPool = struct {
     }
 
     pub fn nextMessageWatch(self: *CustodyPool, cursor: *usize, generation: u64) ?MessageWatch {
-        while (cursor.* < self.records.len) {
-            const record = &self.records[cursor.*];
+        const records = self.used();
+        while (cursor.* < records.len) {
+            const record = &records[cursor.*];
             cursor.* += 1;
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire)) continue;
             const watch = record.message_watch orelse continue;
@@ -423,7 +474,7 @@ pub const CustodyPool = struct {
 
     fn readTiming(raw: *anyopaque, operation: u64, io: std.Io) model_timing.Values {
         const self: *CustodyPool = @ptrCast(@alignCast(raw));
-        for (self.records) |*record| {
+        for (self.used()) |*record| {
             const generation = record.generation.load(.acquire);
             if (record.state.load(.acquire) != .attached or record.timing_operation.load(.acquire) != operation) continue;
             const value = record.timing.snapshot(io);
@@ -538,12 +589,32 @@ pub const CustodyPool = struct {
     }
 
     fn current(self: *CustodyPool, token: CustodyToken) !*CustodyRecord {
-        if (token.index >= self.records.len) return error.ForeignCustody;
-        const record = &self.records[token.index];
+        const records = self.used();
+        if (token.index >= records.len) return error.ForeignCustody;
+        const record = &records[token.index];
         if (record.generation.load(.acquire) != token.generation) return error.StaleCustody;
         return record;
     }
 };
+
+test "a growing pool adds records only when every existing one is taken, and never moves one" {
+    var pool = try CustodyPool.growing(CustodyPool.growth_step + 1);
+    defer pool.deinit();
+    try std.testing.expectEqual(@as(usize, 0), pool.grown());
+    var tokens: [CustodyPool.growth_step + 1]CustodyToken = undefined;
+    for (&tokens, 0..) |*token, index| {
+        token.* = pool.reserve().?;
+        try std.testing.expectEqual(index, token.index);
+    }
+    try std.testing.expectEqual(tokens.len, pool.grown());
+    try std.testing.expect(pool.reserve() == null);
+    const first: *CustodyRecord = &pool.records[0];
+    try pool.releaseUnused(tokens[3]);
+    const again = pool.reserve().?;
+    try std.testing.expectEqual(@as(usize, 3), again.index);
+    try std.testing.expectEqual(first, &pool.records[0]);
+    try std.testing.expectError(error.ForeignCustody, pool.checkFree(.{ .index = tokens.len, .generation = 1 }));
+}
 
 test "state counts match a walk of the records through every transition" {
     var records: [6]CustodyRecord = @splat(.{});
