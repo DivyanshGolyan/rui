@@ -2009,9 +2009,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         } } }),
         .archive => |request| {
             const result = answer.reply.archive(request);
-            if (self.app_session) |attached| if (attached.frontend) |frontend| {
-                if (std.mem.eql(u8, &result.request.reference, &attached.session)) frontend.archiveAnswered(result);
-            };
+            if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
             return self.event(.{ .archive = result });
         },
 
