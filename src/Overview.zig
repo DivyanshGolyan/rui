@@ -345,7 +345,8 @@ signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
-defaults_save: AppSettings.SaveState = .idle,
+/// Whether the last defaults save wrote them; null before the first one finishes.
+defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
 restart_shown: AppSettings.RestartView = .idle,
 restart_words: protocol.Bounded(64) = .{},
@@ -1437,7 +1438,7 @@ fn closeMainPresentation(raw: *anyopaque) void {
 
 fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.sign_in.task.thread != null) return;
-    if (!view.admitsDefaultsEdit(&self.state) or self.defaults_save == .pending) return error.DefaultsUnavailable;
+    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending) return error.DefaultsUnavailable;
     var intent = self.options.selectors;
     intent.store = self.options.store;
     try self.sign_in.open(intent, self.options.store);
@@ -1478,10 +1479,16 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
 }
 
 pub fn saveDefaults(self: *Self, edit: preferences.Edit) !void {
-    if (!view.admitsDefaultsEdit(&self.state) or self.defaults_save == .pending or self.commands.full()) return error.DefaultsUnavailable;
+    if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending or self.commands.full()) return error.DefaultsUnavailable;
     const owned = try DefaultsEdit.init(self.init.gpa, edit);
     self.queue(.{ .defaults = owned });
-    self.defaults_save = .pending;
+}
+
+/// Pending while a save is queued or running; otherwise how the last one went.
+fn defaultsSave(self: *const Self) AppSettings.SaveState {
+    if (self.commands.holds(.defaults) or (self.worker.thread != null and self.job == .defaults)) return .pending;
+    const written = self.defaults_written orelse return .idle;
+    return if (written) .saved else .failed;
 }
 
 pub fn startUpgrade(self: *Self) !void {
@@ -1512,7 +1519,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).saveDefaults(edit);
         }
         fn saveState(raw: *anyopaque) AppSettings.SaveState {
-            return owner(raw).defaults_save;
+            return owner(raw).defaultsSave();
         }
         fn upgrade(raw: *anyopaque) !void {
             return owner(raw).startUpgrade();
@@ -1877,12 +1884,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
             const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            if (outcome) |_| {
-                self.defaults_save = .saved;
-            } else |err| {
-                self.defaults_save = .failed;
-                if (self.state.left) return err;
-            }
+            self.defaults_written = if (outcome) |_| true else |_| false;
+            outcome catch |err| if (self.state.left) return err;
         },
     }
     return null;
@@ -6565,7 +6568,7 @@ test "startup model survives unrelated Settings saves before and after choice" {
         for (unrelated) |edit| {
             try overview.saveDefaults(edit);
             try overview.flushSaves();
-            try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaults_save);
+            try std.testing.expectEqual(AppSettings.SaveState.saved, overview.defaultsSave());
             try std.testing.expect(pending.eql(&overview.state.nextStart().?));
             if (chosen) {
                 const draft = overview.app_session.?.frontend.?.draftCreation().?;
@@ -6597,7 +6600,7 @@ test "App settings typed worker failure reaches its row and a later save recover
     obstruction.close(std.testing.io);
     try std.testing.expect(try rig.settle() == null);
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(overview.defaults_save == .failed);
+    try std.testing.expect(overview.defaultsSave() == .failed);
     try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(.notifications).?);
     try std.testing.expect(!overview.state.left);
     try tmp.dir.deleteFile(std.testing.io, ".config");
@@ -6607,7 +6610,7 @@ test "App settings typed worker failure reaches its row and a later save recover
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(!page.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
-    try std.testing.expect(overview.defaults_save == .saved);
+    try std.testing.expect(overview.defaultsSave() == .saved);
 }
 
 test "App settings typed admission and Upgrade stay within the Overview owner" {
@@ -6808,11 +6811,11 @@ test "App settings typed queued saves settle on departure and retain failures" {
         _ = try overview.event(.leave);
         if (fail) {
             try std.testing.expectError(error.UnsupportedPreferenceProvider, overview.flushSaves());
-            try std.testing.expect(overview.defaults_save == .failed);
+            try std.testing.expect(overview.defaultsSave() == .failed);
         } else {
             try overview.flushSaves();
             try std.testing.expect(!(try preferences.load(home)).notifications);
-            try std.testing.expect(overview.defaults_save == .saved);
+            try std.testing.expect(overview.defaultsSave() == .saved);
         }
         try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
     }
@@ -7261,7 +7264,7 @@ test "App settings Model borrow rebinds on every Overview menu replacement and e
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(!page.hasChoice());
         // Released: no row is chosen, so nothing saves. Replaced: the retained focused row (gpt-5.5) is chosen and saves.
-        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaults_save);
+        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaultsSave());
         try std.testing.expect(overview.root.input.layer.settingsOpen());
     }
 }
@@ -7344,7 +7347,7 @@ fn sui4ModelFilter() !void {
         try std.testing.expect(std.mem.indexOf(u8, try filtered.text(), id) != null);
         try app_events.send(&ctx, "\r", overview.root.widget(), page.widget());
         try std.testing.expect(!page.hasChoice());
-        try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaults_save);
+        try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaultsSave());
         try std.testing.expect(try rig.settle() == null);
         try page.widget().handleEvent(&ctx, .tick);
         const saved = try preferences.load(home);
@@ -7725,7 +7728,7 @@ test "App settings Sign-in Enter and click use the Overview owner and return to 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         _ = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
-        if (busy) overview.defaults_save = .pending;
+        if (busy) try overview.saveDefaults(.{ .notifications = true });
         ctx.cmds.clearRetainingCapacity();
         if (click) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 3, .row = @intCast(page.panel.body.top + @as(u16, @backingInt(AppSettings.Row.sign_in))), .button = .left, .type = .press, .mods = .{} } });
@@ -7807,7 +7810,7 @@ test "Sign-in admission waits for every pending default writer and Host upgrade"
     const Busy = enum { defaults_pending, departed, upgrade_checking, upgrade_reobserving, upgrade_blocked };
     for (std.enums.values(Busy)) |busy| {
         switch (busy) {
-            .defaults_pending => overview.defaults_save = .pending,
+            .defaults_pending => try overview.saveDefaults(.{ .notifications = true }),
             .departed => overview.state.left = true,
             .upgrade_checking => overview.state.upgrade = .{ .run = .checking },
             .upgrade_reobserving => overview.state.upgrade = .{ .after = .reobserving },
@@ -7816,7 +7819,7 @@ test "Sign-in admission waits for every pending default writer and Host upgrade"
         try std.testing.expectError(error.DefaultsUnavailable, overview.openSignIn(&ctx));
         try std.testing.expect(!overview.root.input.layer.signInOpen());
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
-        overview.defaults_save = .idle;
+        if (overview.commands.nextSave()) |held| held.deinit(std.testing.allocator);
         overview.state.left = false;
         overview.state.upgrade = .{};
     }
