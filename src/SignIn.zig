@@ -589,12 +589,7 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
                     return @as(?anyerror, uncertain.cause);
                 },
                 .failed => |failure| {
-                    try writer.print("Connection not saved ({s})", .{@errorName(failure.cause)});
-                    if (failure.cleanup) |cleanup| {
-                        try writer.print("; private key cleanup unconfirmed ({s}). Remove the unreferenced staged key with: rm -f -- ", .{@errorName(cleanup.cause)});
-                        try @import("TerminalText.zig").writeShellWord(writer, cleanup.key_file.slice());
-                    }
-                    try writer.writeByte('\n');
+                    try failure.writeReport(writer);
                     return @as(?anyerror, failure.cause);
                 },
             };

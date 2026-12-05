@@ -12,6 +12,7 @@ const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
 const ConnectionChange = @import("host_start.zig").ConnectionChange;
+const ConnectionFailure = @import("host_start.zig").ConnectionFailure;
 const ConnectionName = @import("connection.zig").Name;
 const SignIn = @import("SignIn.zig");
 const AppScreen = @import("AppScreen.zig");
@@ -369,6 +370,7 @@ const Signals = struct {
 init: std.process.Init,
 options: Options,
 signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
+connection_failures: std.ArrayList(ConnectionFailure) = .empty,
 hooks: Hooks,
 ops: Operations,
 state: view.State,
@@ -1093,7 +1095,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
-    const guidance = has_failure or self.upgrade_guidance or text.buffered().len != 0 or
+    const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgrade.run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
@@ -1114,13 +1116,30 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
 noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure, text: []const u8) !void {
     if (self.upgrade_report) |*report| _ = stderr.writeReceipt(report.written());
     _ = stderr.write(text);
-    if (left) |held| return self.leaveFinished(held, departure);
+    const reported = self.reportConnectionFailures();
+    if (left) |held| {
+        try self.leaveFinished(held, departure);
+        return reported;
+    }
+    try reported;
     try sign_in_ended;
     TerminalApp.detached(self.options.store, null, null);
     try ended;
     _ = try answered;
     try saved;
     try kept;
+}
+
+fn reportConnectionFailures(self: *const Self) !void {
+    if (self.connection_failures.items.len == 0) return;
+    var bytes: [1024]u8 = undefined;
+    var output = std.Io.File.stderr().writerStreaming(self.init.io, &bytes);
+    try self.writeConnectionFailures(&output.interface);
+    try output.interface.flush();
+}
+
+fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
+    for (self.connection_failures.items) |*failure| try failure.writeReport(writer);
 }
 
 fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
@@ -1580,6 +1599,8 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
             const overview = owner(raw);
             if (overview.state.left or overview.job_count == max_jobs) return error.ConnectionSettingsBusy;
+            // Reserve the recovery receipt before a write can stage a private key.
+            try overview.connection_failures.ensureUnusedCapacity(overview.init.gpa, 1);
             const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
             overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
         }
@@ -1616,6 +1637,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 
 fn destroy(self: *Self) void {
     self.root.settings_page.closeConnectionEditor();
+    self.connection_failures.deinit(self.init.gpa);
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     if (self.prospect) |retained| retained.input.deinit(self.init.gpa);
@@ -1940,6 +1962,9 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             if (outcome) |_| {
                 self.root.settings_page.showSavedConnections(answer.connection_edit.saved);
             } else |_| {}
+            if (result == .answered and result.answered == .failed) {
+                self.connection_failures.appendAssumeCapacity(result.answered.failed);
+            }
             self.root.settings_page.connectionEdited(edit.kind, result);
             if (self.state.left) switch (result) {
                 .failed => |problem| return problem.cause,
@@ -6811,6 +6836,38 @@ test "Settings' reorder of a connection runs off the event loop, shows saving un
     backend.move_connection.?(backend.context, other, .up);
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, .moving), backend.moved_of.?(backend.context, other));
     try std.testing.expectEqual(@as(?@import("connections_panel.zig").Moved, null), backend.moved_of.?(backend.context, moved));
+}
+
+test "Connections keeps staged key cleanup instructions after a failed save on screen or departure" {
+    for ([_]bool{ false, true }) |leaving| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const overview = rig.overview;
+        const backend = overview.settingsBackend();
+        const name = ConnectionName.parse("edge").?;
+        try backend.edit_connections.?.submit(backend.context, name, .{ .remove = @splat(0) });
+        overview.job = overview.jobs[0];
+        overview.job_count = 0;
+        if (leaving) _ = try overview.event(.leave);
+        overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
+            .cause = error.InputOutput,
+            .cleanup = .{ .cause = error.AccessDenied, .key_file = try .from("/store/owner's staged key") },
+        } } } } };
+        if (leaving) {
+            try std.testing.expectError(error.InputOutput, overview.deliver({}));
+        } else {
+            try std.testing.expectEqual(null, try overview.deliver({}));
+            try std.testing.expectEqualStrings("Could not save. Exit Rui for private key cleanup instructions.", overview.root.settings_page.connection_notice.?);
+        }
+        var bytes: [512]u8 = undefined;
+        var receipt = std.Io.Writer.fixed(&bytes);
+        try overview.writeConnectionFailures(&receipt);
+        try std.testing.expectEqualStrings(
+            "Connection not saved (InputOutput); private key cleanup unconfirmed (AccessDenied). Remove the unreferenced staged key with: rm -f -- $'/store/owner\\'s staged key'\n",
+            receipt.buffered(),
+        );
+    }
 }
 
 test "Settings' restart of the Host runs off the event loop, shows running until it answers, and reports a failure on departure" {

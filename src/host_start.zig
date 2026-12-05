@@ -310,6 +310,7 @@ pub const SavedConnectionDetail = struct {
     name: served_connection.Name,
     label: []const u8,
     base_url: []const u8,
+    responses_path: ?protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
     revision: SavedRevision,
     credential: SavedCredentialKind,
 
@@ -331,11 +332,13 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
     for (settings.connections.entries) |*entry| {
         if (!entry.value.name.eql(name)) continue;
         const revision = try entryRevision(scratch, .{ .object = entry.document });
+        const responses = entry.value.onlyResponses();
         const label = try allocator.dupe(u8, entry.value.label);
         errdefer allocator.free(label);
         return .{
             .name = name,
             .label = label,
+            .responses_path = if (responses) |endpoint| try .from(endpoint.requestPath()) else null,
             .base_url = try allocator.dupe(u8, entry.value.base_url),
             .revision = revision,
             .credential = .fromAccess(entry.value.access()),
@@ -760,9 +763,18 @@ pub const ConnectionSave = union(enum) {
     failed: ConnectionFailure,
 };
 
-const ConnectionFailure = struct {
+pub const ConnectionFailure = struct {
     cause: anyerror,
     cleanup: ?struct { cause: anyerror, key_file: @FieldType(Connection, "key_file") } = null,
+
+    pub fn writeReport(self: *const ConnectionFailure, writer: *std.Io.Writer) !void {
+        try writer.print("Connection not saved ({s})", .{@errorName(self.cause)});
+        if (self.cleanup) |*cleanup| {
+            try writer.print("; private key cleanup unconfirmed ({s}). Remove the unreferenced staged key with: rm -f -- ", .{@errorName(cleanup.cause)});
+            try @import("TerminalText.zig").writeShellWord(writer, cleanup.key_file.slice());
+        }
+        try writer.writeByte('\n');
+    }
 };
 
 pub fn saveConnection(init: std.process.Init, dir: []const u8, endpoint_edit: EndpointEdit, key: ConnectionKey, model: []const u8, publish: *const fn () bool) !ConnectionSave {
@@ -2045,6 +2057,10 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     try savedEdit(init, dir, "connections", raw_alpha, &failure);
     const initial = try inspectSavedConnections(init, dir, &failure);
     const alpha_revision = initial.slice()[0].revision;
+    var alpha_detail = (try inspectSavedConnection(init, dir, alpha, gpa, &failure)).?;
+    defer alpha_detail.deinit(gpa);
+    try std.testing.expectEqual(alpha_revision, alpha_detail.revision);
+    try std.testing.expectEqualStrings("/custom", alpha_detail.responses_path.?.slice());
     const added = try editSavedConnection(init, dir, beta, add, &failure);
     try std.testing.expectEqual(.committed, std.meta.activeTag(added));
     const duplicate = try editSavedConnection(init, dir, beta, add, &failure);
@@ -2106,6 +2122,7 @@ test "saved connection detail is safe to read offline and carries the entry revi
     defer before.deinit(gpa);
     try std.testing.expectEqual(name, before.name);
     try std.testing.expectEqual(.key, before.credential);
+    try std.testing.expectEqualStrings("/responses", before.responses_path.?.slice());
     try std.testing.expectEqual(added.committed.expected.entry, before.revision);
     const edited = try editSavedConnection(init, dir, name, .{ .edit = .{
         .expected = before.revision,
