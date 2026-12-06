@@ -65,7 +65,7 @@ await Rui.connect({
 	providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key: "secret" } },
 	network: { caFile: "/trust.pem" },
 	tools: { mcp: { drift: { url: "http://127.0.0.1:3000/mcp", bearerToken: "token", callTimeoutMs: 30000 } } },
-	execution: { activeCapacity: 2, paused: true }, presets: {},
+	execution: { paused: true }, presets: {},
 }, { binary: "/path/to/rui", lockWaitMs: 5000 });
 ```
 

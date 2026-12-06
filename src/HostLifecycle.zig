@@ -547,7 +547,7 @@ const ActivationDriver = struct {
                 else
                     .{ .same = .{ .running = .{ .instance = value.facts.instance, .pid = value.pid }, .settings = value.facts.settings_digest } })
             else |err| if (err == error.OutOfMemory) return err else .unreadable,
-            .reconstruct_sources => facts.sources = if (host_start.restartSources(self.arena.allocator(), plan.sources.request, plan.observed.facts.active_capacity)) |value| sources: {
+            .reconstruct_sources => facts.sources = if (host_start.restartSources(self.arena.allocator(), plan.sources.request)) |value| sources: {
                 self.request = value;
                 break :sources true;
             } else |err| if (err == error.OutOfMemory) return err else false,
@@ -709,7 +709,7 @@ test "upgrade public commands preserve semantic sources and Host directory routi
     for ([_]host_start.Spawn{
         .{ .dir = "/host" },
         .{ .dir = "/host", .settings_file = "/private/settings\xff.json" },
-        .{ .dir = "/host", .assignments = &.{ "providers={}", "execution.activeCapacity=3", "execution.activeCapacity=7" } },
+        .{ .dir = "/host", .assignments = &.{ "providers={}", "execution.backgroundAfterMs=3", "execution.backgroundAfterMs=7" } },
         .{ .dir = "/host", .settings_file = "-" },
         .{ .dir = "/host", .settings_file = "relative.json" },
         .{ .dir = "/host", .assignments = &.{"store.sqlite.dir=/moved/data"} },

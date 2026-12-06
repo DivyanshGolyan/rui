@@ -2,15 +2,25 @@ const std = @import("std");
 const builtin = @import("builtin");
 const native = @import("posix");
 
+/// `soft_limit` is always finite: an unlimited soft limit reads as the platform ceiling.
 pub const Observation = struct {
     open_descriptors: usize,
-    soft_limit: ?usize,
+    soft_limit: usize,
 };
 
 extern "c" fn rui_raise_descriptor_limit(required: usize) c_int;
+extern "c" fn rui_descriptor_ceiling(ceiling: *usize) c_int;
 
+/// Asks for `required` descriptors; the C side clamps the request to the platform ceiling and the hard limit.
 pub fn raise(required: usize) void {
     _ = rui_raise_descriptor_limit(required);
+}
+
+pub fn platformCeiling() !usize {
+    var ceiling: usize = 0;
+    if (rui_descriptor_ceiling(&ceiling) != 0) return error.DescriptorLimitQueryFailed;
+    if (ceiling == 0) return error.InvalidDescriptorLimit;
+    return ceiling;
 }
 
 pub fn convertQuery(result: c_int, current: u128, infinity: u128) !?usize {
@@ -27,22 +37,20 @@ pub fn observe(io: std.Io) !Observation {
         else => return error.UnsupportedDescriptorPlatform,
     };
     var limit = std.mem.zeroes(native.struct_rlimit);
-    const soft_limit = try convertQuery(
+    const soft_limit = (try convertQuery(
         native.getrlimit(native.RLIMIT_NOFILE, &limit),
         @intCast(limit.rlim_cur),
         @intCast(native.RLIM_INFINITY),
-    );
+    )) orelse try platformCeiling();
     return .{
         .open_descriptors = try countOpenDescriptors(io, directory_path, soft_limit),
         .soft_limit = soft_limit,
     };
 }
 
-fn countOpenDescriptors(io: std.Io, directory_path: []const u8, soft_limit: ?usize) !usize {
+fn countOpenDescriptors(io: std.Io, directory_path: []const u8, soft_limit: usize) !usize {
     var descriptors = std.Io.Dir.cwd().openDir(io, directory_path, .{ .iterate = true }) catch |err| {
-        if (builtin.os.tag == .linux) {
-            if (soft_limit) |finite_limit| return countFiniteLimit(finite_limit);
-        }
+        if (builtin.os.tag == .linux) return countFiniteLimit(soft_limit);
         return err;
     };
     defer descriptors.close(io);
@@ -95,13 +103,19 @@ test "native limit conversion rejects invalid queries and values" {
 test "descriptor enumeration agrees with independent finite-limit scan" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const observation = try observe(std.testing.io);
-    if (observation.soft_limit) |limit| {
-        try std.testing.expectEqual(observation.open_descriptors, try countFiniteLimit(limit));
-        if (builtin.os.tag == .linux) {
-            try std.testing.expectEqual(
-                observation.open_descriptors,
-                try countOpenDescriptors(std.testing.io, "/rui-test-missing-procfs", limit),
-            );
-        }
+    try std.testing.expectEqual(observation.open_descriptors, try countFiniteLimit(observation.soft_limit));
+    if (builtin.os.tag == .linux) {
+        try std.testing.expectEqual(
+            observation.open_descriptors,
+            try countOpenDescriptors(std.testing.io, "/rui-test-missing-procfs", observation.soft_limit),
+        );
     }
+}
+
+test "platform descriptor ceiling is finite and bounds the observed soft limit" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const ceiling = try platformCeiling();
+    try std.testing.expect(ceiling > 0);
+    const observation = try observe(std.testing.io);
+    try std.testing.expect(observation.open_descriptors <= observation.soft_limit);
 }

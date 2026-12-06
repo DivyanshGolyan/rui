@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/types.h>
@@ -18,24 +19,71 @@
 extern char **environ;
 extern int rui_process_generation(int pid, unsigned long long *started);
 
+#if defined(__linux__)
+/* Linux setrlimit refuses any soft limit above the kernel's nr_open. */
+static int kernel_descriptor_ceiling(rlim_t *ceiling) {
+    char text[32];
+    int fd = open("/proc/sys/fs/nr_open", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    ssize_t count = read(fd, text, sizeof(text) - 1);
+    int failure = count < 0 ? errno : 0;
+    close(fd);
+    if (failure) return failure;
+    if (count <= 0) return EINVAL;
+    text[count] = '\0';
+    char *end = NULL;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 10);
+    if (errno != 0 || end == text || value == 0) return EINVAL;
+    *ceiling = (rlim_t)value;
+    return 0;
+}
+#endif
+
+/* The most descriptors this process may hold: the platform ceiling, capped by the hard limit when finite. */
+static int descriptor_ceiling(const struct rlimit *limit, rlim_t *ceiling) {
+    rlim_t top = RLIM_INFINITY;
+#if defined(__APPLE__)
+    /* Darwin rejects RLIM_INFINITY and values above its per-process ceiling. */
+    int kernel;
+    size_t size = sizeof(kernel);
+    if (sysctlbyname("kern.maxfilesperproc", &kernel, &size, NULL, 0) != 0) return errno;
+    if (kernel <= 0) return EINVAL;
+    top = (rlim_t)kernel;
+    if (top > OPEN_MAX) top = OPEN_MAX;
+#elif defined(__linux__)
+    int failure = kernel_descriptor_ceiling(&top);
+    if (failure) return failure;
+#else
+    return ENOSYS;
+#endif
+    if (limit->rlim_max != RLIM_INFINITY && limit->rlim_max < top) top = limit->rlim_max;
+    *ceiling = top;
+    return 0;
+}
+
 int rui_raise_descriptor_limit(size_t required) {
     struct rlimit limit;
     if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return errno;
     if (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur >= required) return 0;
-    rlim_t target = required;
-    if (limit.rlim_max != RLIM_INFINITY && target > limit.rlim_max) target = limit.rlim_max;
-#if defined(__APPLE__)
-    /* Darwin rejects RLIM_INFINITY and values above its per-process ceiling. */
-    int ceiling;
-    size_t size = sizeof(ceiling);
-    if (sysctlbyname("kern.maxfilesperproc", &ceiling, &size, NULL, 0) != 0) return errno;
-    if (ceiling <= 0) return EINVAL;
-    if (target > (rlim_t)ceiling) target = (rlim_t)ceiling;
-    if (target > OPEN_MAX) target = OPEN_MAX;
-#endif
+    rlim_t ceiling;
+    int failure = descriptor_ceiling(&limit, &ceiling);
+    if (failure) return failure;
+    rlim_t target = required < ceiling ? (rlim_t)required : ceiling;
     if (target <= limit.rlim_cur) return 0;
     limit.rlim_cur = target;
     return setrlimit(RLIMIT_NOFILE, &limit) == 0 ? 0 : errno;
+}
+
+/* The most descriptors this process may ever hold, for sizing reserved per-call tables. */
+int rui_descriptor_ceiling(size_t *ceiling) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return errno;
+    rlim_t top;
+    int failure = descriptor_ceiling(&limit, &top);
+    if (failure) return failure;
+    *ceiling = (size_t)top;
+    return 0;
 }
 
 static void fail_child(int report, int code) {
