@@ -4765,7 +4765,7 @@ test "Host recovery availability is independent of admission pause for the whole
         frontend.reading.opening.owed = false;
         frontend.poll_at = std.math.maxInt(i96);
         frontend.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
-        frontend.live.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
+        frontend.queue.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
         try frontend.files.action.writePositionalAll(std.testing.io, "pending permission\n", 0);
         frontend.reading.prepared_action = 0xa;
         overview.queue(.{ .host = null });
@@ -4783,7 +4783,7 @@ test "Host recovery availability is independent of admission pause for the whole
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(if (reachable) @as(?u64, 0xa) else null, frontend.app_consent.request);
         try std.testing.expectEqual(reachable, frontend.app_input.permission != null);
-        try std.testing.expectEqual(@as(u64, 1), frontend.live.queued.count);
+        try std.testing.expectEqual(@as(u64, 1), frontend.queue.queued.count);
         try std.testing.expectEqual(@as(u64, 1), frontend.live.work.state.bash.running);
         // Readers here scan a Store that does not exist, so each one fails as soon as it runs.
         // Retire the feed read before polling, so no tick can settle it and the poll owns the next read.

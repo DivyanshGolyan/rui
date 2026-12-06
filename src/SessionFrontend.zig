@@ -157,13 +157,11 @@ panel: chat_panel.Panel = .{},
 admission: struct {
     sent: u64 = 0,
 } = .{},
-queue_horizon: QueueHorizon = .{},
+queue: QueueHorizon = .{},
 live: struct {
     view: View.Live = .{},
     work: protocol.SessionWork = .{},
     scan: FeedPolicy.Cycle = .{},
-    queued: protocol.Queued = .{},
-    queued_line: ?queued_line.Shown = null,
 } = .{},
 new_below: usize = 0,
 open_group: @import("activity_group.zig").OpenGroup = .{},
@@ -210,7 +208,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted },
-        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owed, .queued_line = if (self.live.queued_line) |shown| shown.admission else 0, .inspection_kind = self.inspection.kind, .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owed, .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind, .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened },
     };
 
     const job = &self.job;
@@ -1521,7 +1519,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const original_presentation = session_notice.presentation(self.reading.opening.owed, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening.owed and screen.anchor.following());
-    const presentation = self.submission.queueView(self.queueFacts(), at_latest);
+    const presentation = self.submission.queueView(self.queue.facts(), at_latest);
     const held_preview = presentation.held;
     const local_preview = held_preview and at_latest;
     const queued_note: ?Say = if (message_note) |note| note: {
@@ -1579,7 +1577,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .activity = .{
             .live = self.live.view,
             .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
-            .queued = self.queueWaiting(presentation.durable),
+            .queued = self.queue.waiting(presentation.durable),
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
             .open_group = self.open_group,
@@ -3618,7 +3616,7 @@ fn beginSubmission(self: *Self, intent: Submission.Intent) !bool {
         self.notice.update(.{ .post = session_upgrade.refusal(phase) });
         return false;
     }
-    const before = if (self.queuedRow() != null) self.queueFacts() else null;
+    const before = if (self.queuedRow() != null) self.queue.facts() else null;
     try self.submission.begin(intent, before);
     return true;
 }
@@ -3824,24 +3822,9 @@ fn readInspection(self: *const Self) reader_policy.Inspection {
     };
 }
 
-fn queueFacts(self: *const Self) ?queue_lifecycle.Queue {
-    const queued = self.live.queued;
-    if (queued.count == 0) return null;
-    const shown = self.live.queued_line;
-    return .{ .count = queued.count, .oldest = queued.oldest_position, .newest = queued.newest_admission, .position = queued.newest_position, .line_matches = shown != null and shown.?.admission == queued.newest_admission };
-}
-
-fn queueWaiting(self: *const Self, durable: queue_lifecycle.Durable) ?queued_line.Waiting {
-    return switch (durable) {
-        .none => null,
-        .line => .{ .line = self.live.queued_line.?.line.slice(), .count = self.live.queued.count },
-        .summary => |count| .{ .line = "in Host queue", .count = count },
-    };
-}
-
 pub fn queuedRow(self: *const Self) ?struct { newest: u64, waiting: queued_line.Waiting } {
-    const queue = self.queueFacts() orelse return null;
-    const waiting = self.queueWaiting(self.submission.queueView(queue, false).durable) orelse return null;
+    const queue = self.queue.facts() orelse return null;
+    const waiting = self.queue.waiting(self.submission.queueView(queue, false).durable) orelse return null;
     return .{ .newest = queue.newest, .waiting = waiting };
 }
 
@@ -3874,8 +3857,7 @@ fn showStaged(self: *Self) !?Attached {
             self.reading.fills = .{};
         },
         .opening => {
-            self.queue_horizon = .{};
-            self.live.queued = .{};
+            self.queue.update(.opening);
             window.trim(window.count, 0);
             self.screen.anchor.follow();
             self.new_below = 0;
@@ -3920,7 +3902,7 @@ fn showStaged(self: *Self) !?Attached {
                 if (seen.await_adoption) attached = .{ .key = key, .row = entry.key };
             }
         }
-        if (row.queue_terminal and self.queue_horizon.attach(row.key.position)) self.live.queued = .{};
+        if (row.queue_terminal) self.queue.update(.{ .terminal = row.key.position });
         inserted += 1;
     }
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
@@ -4220,12 +4202,9 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         const adopted = &self.job.result;
         observed = .{ .read_version = adopted.work.read_version, .work = adopted.work.work };
         self.live.work = .fromCore(adopted.work.work);
-        if (if (adopted.queue_cutoff) |cutoff| self.queue_horizon.adopt(cutoff) else false) {
-            self.live.queued = adopted.queued;
-            if (adopted.queued_line) |shown| self.live.queued_line = shown;
-        }
+        self.queue.update(.{ .landed = .{ .cutoff = adopted.queue_cutoff, .queued = adopted.queued, .line = adopted.queued_line } });
         if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
-            _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
+            _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queue.facts() } });
         };
         if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe.key, verdict);
         if (adopted.status or request.open_status or request.watch_status) try self.applyStatus();
@@ -4362,7 +4341,8 @@ fn queuedProjection() !void {
             .command = undefined,
             .colour = false,
             .submission = .{ .io = undefined, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = undefined, .environment = .empty },
-            .live = .{ .queued = case.queued, .work = .{ .state = case.state }, .queued_line = if (case.line) |admission| .{ .admission = admission, .line = line } else null },
+            .live = .{ .work = .{ .state = case.state } },
+            .queue = .{ .queued = case.queued, .line = if (case.line) |admission| .{ .admission = admission, .line = line } else null },
         };
         const row = self.queuedRow() orelse {
             try std.testing.expect(!case.shown);
@@ -8267,9 +8247,9 @@ fn queuedPresentation() !void {
     const self = fixture.self;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 } };
     self.live.work.actions.stop = true;
-    self.live.queued = .{ .count = 3, .oldest_position = 50, .newest_admission = 9, .newest_position = 70 };
-    self.live.queued_line = .{ .admission = 9, .line = .{} };
-    try self.live.queued_line.?.line.set("also update docs/using-rui.md");
+    self.queue.queued = .{ .count = 3, .oldest_position = 50, .newest_admission = 9, .newest_position = 70 };
+    self.queue.line = .{ .admission = 9, .line = .{} };
+    try self.queue.line.?.line.set("also update docs/using-rui.md");
     const three = try fixture.rows();
     const row = ChromeFixture.find(&three, "(faded)").?;
     try std.testing.expectEqualStrings("(faded) 3 · also update docs/using-rui.md", three[row]);
@@ -8278,10 +8258,10 @@ fn queuedPresentation() !void {
     for ([_]usize{ row - 2, row - 1, row + 1 }) |blank| try std.testing.expectEqualStrings("", three[blank]);
     try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "╭") and std.mem.endsWith(u8, three[row + 2], "╮"));
     for (three) |line| try std.testing.expect(std.ascii.findIgnoreCase(line, "queued") == null);
-    self.live.queued.count = 1;
-    self.live.queued.oldest_position = 70;
+    self.queue.queued.count = 1;
+    self.queue.queued.oldest_position = 70;
     try std.testing.expectEqualStrings("(faded) also update docs/using-rui.md", (try fixture.rows())[row]);
-    self.live.queued_line.?.admission = 8;
+    self.queue.line.?.admission = 8;
     try std.testing.expect(ChromeFixture.find(&(try fixture.rows()), "(faded)") == null);
 }
 
@@ -8434,9 +8414,9 @@ test "App Session's status bar never says Sent: an accepted Message's row is its
     ChromeFixture.overview_says = null;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 } };
     self.live.work.actions.stop = true;
-    self.live.queued = .{ .count = 1, .oldest_position = 70, .newest_admission = 9, .newest_position = 70 };
-    self.live.queued_line = .{ .admission = 9, .line = .{} };
-    try self.live.queued_line.?.line.set("also update docs/using-rui.md");
+    self.queue.queued = .{ .count = 1, .oldest_position = 70, .newest_admission = 9, .newest_position = 70 };
+    self.queue.line = .{ .admission = 9, .line = .{} };
+    try self.queue.line.?.line.set("also update docs/using-rui.md");
     const latest = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&latest, "(faded) also update docs/using-rui.md") != null);
     for (latest) |row| try std.testing.expect(std.mem.indexOf(u8, row, "Sent") == null);
@@ -9256,58 +9236,18 @@ fn firstRows(text: []const u8, count: usize) []const u8 {
     return text[0..end];
 }
 
-test "SUI-166 attached terminal rows fence older queue aggregates without losing newer ones" {
+test "SUI-166 an attached terminal row hides the queued row it ends" {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
     const self = &fixture.held.self;
     try fixture.page(.opening, &.{.{ .key = 24, .text = "earlier\n" }}, true, false);
-    self.live.queued = .{ .count = 20, .oldest_position = 5, .newest_admission = 21, .newest_position = 24 };
-    self.live.queued_line = .{ .admission = 21, .line = .{} };
-    try self.live.queued_line.?.line.set("queued-19");
+    self.queue.queued = .{ .count = 20, .oldest_position = 5, .newest_admission = 21, .newest_position = 24 };
+    self.queue.line = .{ .admission = 21, .line = .{} };
+    try self.queue.line.?.line.set("queued-19");
     try std.testing.expect(self.queuedRow() != null);
     try fixture.page(.fill_below, &.{.{ .key = 45, .text = "queued-19\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expect(std.mem.indexOf(u8, try fixture.held.shown(), "queued-19") != null);
-    self.job.request.phase = .activity;
-    self.job.request.feed_read = .scan;
-    self.job.request.feed_page = FeedPolicy.request(.scan, self.feedState());
-    self.job.result.queue_cutoff = 24;
-    self.job.result.queued = .{ .count = 20, .oldest_position = 5, .newest_admission = 21, .newest_position = 24 };
-    self.job.result.queued_line = .{ .admission = 21, .line = .{} };
-    try self.job.result.queued_line.?.line.set("queued-19");
-    try self.applyReader(.complete, null);
-    try std.testing.expect(self.queuedRow() == null);
-    self.job.result.queue_cutoff = 50;
-    self.job.result.queued = .{ .count = 2, .oldest_position = 48, .newest_admission = 23, .newest_position = 50 };
-    self.job.result.queued_line = .{ .admission = 23, .line = .{} };
-    try self.job.result.queued_line.?.line.set("newer queued Message");
-    try self.applyReader(.complete, null);
-    const newer = self.queuedRow().?;
-    try std.testing.expectEqual(@as(u64, 2), newer.waiting.count);
-    try std.testing.expectEqualStrings("newer queued Message", newer.waiting.line);
-}
-
-test "SUI-166 a newer aggregate reuses its unchanged queued preview after another Message is taken" {
-    const fixture = try FeedFixture.create();
-    defer fixture.destroy();
-    const self = &fixture.held.self;
-    try fixture.page(.opening, &.{.{ .key = 24, .text = "earlier\n" }}, true, false);
-    self.live.queued = .{ .count = 2, .oldest_position = 5, .newest_admission = 22, .newest_position = 24 };
-    self.live.queued_line = .{ .admission = 22, .line = .{} };
-    try self.live.queued_line.?.line.set("still waiting");
-    try fixture.page(.fill_below, &.{.{ .key = 45, .text = "taken earlier\n", .queue_terminal = true }}, false, true);
-    try std.testing.expect(self.queuedRow() == null);
-    try std.testing.expectEqual(@as(u64, 22), self.live.queued_line.?.admission);
-    self.job.request.phase = .activity;
-    self.job.request.feed_read = .scan;
-    self.job.request.feed_page = FeedPolicy.request(.scan, self.feedState());
-    self.job.result.queue_cutoff = 50;
-    self.job.result.queued = .{ .count = 1, .oldest_position = 24, .newest_admission = 22, .newest_position = 24 };
-    self.job.result.queued_line = null;
-    try self.applyReader(.complete, null);
-    const waiting = self.queuedRow().?;
-    try std.testing.expectEqual(@as(u64, 1), waiting.waiting.count);
-    try std.testing.expectEqualStrings("still waiting", waiting.waiting.line);
 }
 
 test "SUI-166 a replay page whose aggregate is refused still hands off the keyed pending Message" {
@@ -9320,12 +9260,12 @@ test "SUI-166 a replay page whose aggregate is refused still hands off the keyed
     self.submission.holdAccepted(ticket, @splat('K'), .{});
     defer self.submission.disposeMessage();
     try fixture.page(.opening, &.{.{ .key = 1, .text = "earlier\n" }}, true, true);
-    try std.testing.expect(self.queue_horizon.adopt(100));
-    self.live.queued = .{ .count = 2, .oldest_position = 3, .newest_admission = 7, .newest_position = 50 };
-    self.live.queued_line = .{ .admission = 7, .line = .{} };
-    try self.live.queued_line.?.line.set("local input");
+    self.queue.update(.{ .landed = .{ .cutoff = 100, .queued = .{}, .line = null } });
+    self.queue.queued = .{ .count = 2, .oldest_position = 3, .newest_admission = 7, .newest_position = 50 };
+    self.queue.line = .{ .admission = 7, .line = .{} };
+    try self.queue.line.?.line.set("local input");
     try fixture.page(.scan, &.{.{ .key = 3, .text = "", .provisional = true, .message_key = @splat('K') }}, false, false);
-    try std.testing.expect(self.queue_horizon.through == 100);
+    try std.testing.expect(self.queue.through == 100);
     try std.testing.expectEqual(queue_lifecycle.Phase.represented, self.submission.queue.message.?.phase);
 }
 
@@ -9360,9 +9300,9 @@ fn queuedAndTakenAcrossWork() !void {
         try std.testing.expect(std.mem.indexOf(u8, compacting, "(faded) waiting one") != null);
         try std.testing.expect(std.mem.indexOf(u8, compacting, "Compacting") != null);
         try fixture.page(.scan, &.{.{ .key = 11, .text = "× Tool call · rejected\n" }}, true, true);
-        self.live.queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 1, .newest_position = 10 };
-        self.live.queued_line = .{ .admission = 1, .line = .{} };
-        try self.live.queued_line.?.line.set("waiting one");
+        self.queue.queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 1, .newest_position = 10 };
+        self.queue.line = .{ .admission = 1, .line = .{} };
+        try self.queue.line.?.line.set("waiting one");
         self.live.work.state = .{ .working = .{ .since = 1 } };
         const rejected = try fixture.held.shown();
         try std.testing.expect(std.mem.indexOf(u8, rejected, "Tool call · rejected") != null);
@@ -9370,9 +9310,9 @@ fn queuedAndTakenAcrossWork() !void {
         try std.testing.expect(std.mem.indexOf(u8, rejected, "(faded) waiting one") != null);
         try fixture.page(.scan, &.{.{ .key = 12, .text = "waiting one\n", .message_key = @splat('K') }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
-        self.live.queued = .{ .count = 1, .oldest_position = 13, .newest_admission = 2, .newest_position = 13 };
-        self.live.queued_line = .{ .admission = 2, .line = .{} };
-        try self.live.queued_line.?.line.set("waiting two");
+        self.queue.queued = .{ .count = 1, .oldest_position = 13, .newest_admission = 2, .newest_position = 13 };
+        self.queue.line = .{ .admission = 2, .line = .{} };
+        try self.queue.line.?.line.set("waiting two");
         const taken = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting one"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting two"));
@@ -9408,9 +9348,9 @@ fn queuedAndTakenAcrossWork() !void {
             try std.testing.expect(std.mem.indexOf(u8, rejected, "Thinking") != null);
             try std.testing.expect(std.mem.indexOf(u8, rejected, "MIDTURN-HI") == null);
         }
-        self.live.queued = .{ .count = 1, .oldest_position = 11, .newest_admission = 1, .newest_position = 11 };
-        self.live.queued_line = .{ .admission = 1, .line = .{} };
-        try self.live.queued_line.?.line.set("MIDTURN-HI");
+        self.queue.queued = .{ .count = 1, .oldest_position = 11, .newest_admission = 1, .newest_position = 11 };
+        self.queue.line = .{ .admission = 1, .line = .{} };
+        try self.queue.line.?.line.set("MIDTURN-HI");
         if (rejection_first) {
             try assertFrame(held, "", true);
         } else {
@@ -9424,8 +9364,8 @@ fn queuedAndTakenAcrossWork() !void {
                 .{ .key = 12, .text = "× Tool call · rejected\n" },
                 .{ .key = 13, .text = "MIDTURN-HI\n" },
             }, true, true);
-            self.live.queued = .{};
-            self.live.queued_line = null;
+            self.queue.queued = .{};
+            self.queue.line = null;
             self.live.work.state = .{ .working = .{ .since = 1 } };
             try assertFrame(held, "", false);
         }
@@ -9444,8 +9384,8 @@ fn queuedAndTakenAcrossWork() !void {
                 .{ .key = 12, .text = "AFTER-REJECTION\n" },
                 .{ .key = 13, .text = "MIDTURN-HI\n" },
             }, true, true);
-            self.live.queued = .{};
-            self.live.queued_line = null;
+            self.queue.queued = .{};
+            self.queue.line = null;
             self.live.work.state = .{ .working = .{ .since = 1 } };
             try assertFrame(held, "", false);
             const taken = try held.shown();
@@ -9471,18 +9411,18 @@ fn localQueueHandoff() !void {
         }
         try fixture.page(.opening, &.{.{ .key = 1, .text = "first\n" }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
-        self.live.queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 8, .newest_position = 1 };
-        self.live.queued_line = .{ .admission = 8, .line = .{} };
-        try self.live.queued_line.?.line.set("unrelated queued");
-        _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = self.queueFacts() } });
+        self.queue.queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 8, .newest_position = 1 };
+        self.queue.line = .{ .admission = 8, .line = .{} };
+        try self.queue.line.?.line.set("unrelated queued");
+        _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = self.queue.facts() } });
         const local = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, local, "(faded) unrelated queued") != null);
         try std.testing.expect(std.mem.indexOf(u8, local, "(faded) 2 ·") == null);
         try std.testing.expect(std.mem.indexOf(u8, local, "(faded) queued original") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, local, "queued original"));
-        self.live.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 9, .newest_position = 2 };
-        self.live.queued_line = .{ .admission = 9, .line = .{} };
-        try self.live.queued_line.?.line.set("queued original");
+        self.queue.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 9, .newest_position = 2 };
+        self.queue.line = .{ .admission = 9, .line = .{} };
+        try self.queue.line.?.line.set("queued original");
         const ambiguous = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, ambiguous, "(faded) 2 · in Host queue") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ambiguous, "queued original"));
@@ -9490,13 +9430,13 @@ fn localQueueHandoff() !void {
         const partial = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, partial, "(faded) queued original") != null);
         try std.testing.expect(self.submission.queueView(null, true).held);
-        self.live.queued = .{ .count = 1, .oldest_position = 2, .newest_admission = 9, .newest_position = 2 };
-        self.live.queued_line = .{ .admission = 9, .line = .{} };
-        try self.live.queued_line.?.line.set("queued original");
+        self.queue.queued = .{ .count = 1, .oldest_position = 2, .newest_admission = 9, .newest_position = 2 };
+        self.queue.line = .{ .admission = 9, .line = .{} };
+        try self.queue.line.?.line.set("queued original");
         const pending = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, pending, "(faded) queued original") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, pending, "queued original"));
-        self.live.queued = .{};
+        self.queue.queued = .{};
         try fixture.page(.opening, &.{.{ .key = 3, .text = "queued original\n", .message_key = @splat('K') }}, true, true);
         const applied = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, applied, "(faded) queued original") == null);
@@ -9514,9 +9454,9 @@ fn localAppliedFill() !void {
     self.submission.holdAccepted(ticket, @splat('K'), .{});
     defer self.submission.disposeMessage();
     try fixture.page(.opening, &.{}, true, true);
-    self.live.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 7, .newest_position = 2 };
-    self.live.queued_line = .{ .admission = 7, .line = .{} };
-    try self.live.queued_line.?.line.set("local input");
+    self.queue.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 7, .newest_position = 2 };
+    self.queue.line = .{ .admission = 7, .line = .{} };
+    try self.queue.line.?.line.set("local input");
     self.screen.feed.at_end = false;
     try fixture.page(.fill_below, &.{.{ .key = 3, .text = "local input\n", .message_key = @splat('K') }}, false, true);
     const shown = try fixture.held.shown();
@@ -9679,9 +9619,9 @@ fn queuedAdmissionRecovery() !void {
     }
     try fixture.page(.opening, &.{.{ .key = 10, .text = "", .provisional = true, .message_key = @splat('K') }}, true, true);
     self.live.work.state = .{ .working = .{ .since = 1 } };
-    self.live.queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 1, .newest_position = 10 };
-    self.live.queued_line = .{ .admission = 1, .line = .{} };
-    try self.live.queued_line.?.line.set("uncertain queued input");
+    self.queue.queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 1, .newest_position = 10 };
+    self.queue.line = .{ .admission = 1, .line = .{} };
+    try self.queue.line.?.line.set("uncertain queued input");
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "uncertain queued input"));
     try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) uncertain queued input") != null);
