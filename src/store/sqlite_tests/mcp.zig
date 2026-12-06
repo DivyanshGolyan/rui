@@ -8,6 +8,7 @@ const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
+const action_task = @import("../domain/action_task.zig");
 const DispatchCapacity = action_domain.Capacity;
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
@@ -449,6 +450,65 @@ test "MCP calls in one Session run at once and recover without replay" {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content c ON c.content_id=action.resolution_content_id WHERE action.action_id=?1 AND action.resolution_code='spawn_failed' AND CAST(c.payload AS TEXT) LIKE ?2", .{ unsent.action_id, "%not available%" }));
     _ = try storage.settleActionAttempt(sent, .succeeded, "terminal result raced stop", .{});
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content c ON c.content_id=action.resolution_content_id WHERE action.action_id=?1 AND action.resolution_code='succeeded' AND CAST(c.payload AS TEXT) LIKE ?2", .{ sent.action_id, "%terminal result raced stop%" }));
+}
+
+test "a call handed to a server task is backgrounded, skipped by recovery and settled once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
+    defer storage.close() catch unreachable;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var command = try completeConfiguration("mcp-task", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    command.configuration.tools = try .of(&.{"fetch_page"});
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    const session = (try storage.configure(&command, .{})).accepted.session;
+    try submitTestMessage(&storage, &tmp, "mcp-task", "mcp-task-message", session.slice(), "fetch");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const calls = [_]TestingCall{
+        .{ .item_id = "held", .name = "fetch_page", .encoded_call_id = "held", .decoded_call_id = "held", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "local", .name = "fetch_page", .encoded_call_id = "local", .decoded_call_id = "local", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "stopped", .name = "fetch_page", .encoded_call_id = "stopped", .decoded_call_id = "stopped", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    };
+    try settleCallsForTesting(&storage, &tmp, model, "mcp-task-calls", &calls);
+    const capacity: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true };
+    const held = (try storage.admitActionAttempt(.{ .action_id = (try storage.nextCoreWork(capacity)).?.mcp.action_id, .runner = .mcp }, 1000, .{})).?.permit.binding;
+    const local = (try storage.admitActionAttempt(.{ .action_id = (try storage.nextCoreWork(capacity)).?.mcp.action_id, .runner = .mcp }, 1000, .{})).?.permit.binding;
+
+    const handle: action_task.Handle = .{ .server = "docs", .task_id = "t\\u002d1", .ttl_ms = 1_800_000, .poll_interval_ms = null };
+    const longest: [action_task.max_task_id_bytes + 1]u8 = @splat('t');
+    for ([_]action_task.Handle{
+        .{ .server = "docs", .task_id = "", .ttl_ms = null, .poll_interval_ms = null },
+        .{ .server = "docs", .task_id = &longest, .ttl_ms = null, .poll_interval_ms = null },
+        .{ .server = "", .task_id = "t", .ttl_ms = null, .poll_interval_ms = null },
+    }) |invalid| try std.testing.expectError(error.InvalidActionTask, storage.handActionToServer(local, invalid, .{}));
+    try storage.handActionToServer(held, handle, .{});
+    try std.testing.expectError(error.StaleActionAttemptBinding, storage.handActionToServer(held, handle, .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND background_position IS NOT NULL AND resolution_code IS NULL", .{held.action_id}));
+
+    try std.testing.expect(try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
+    try std.testing.expect(!try storage.recoverOneUncertainAction(action_domain.ActiveOperationFilter.empty()));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{local.action_id}));
+
+    var open: [2]action_task.Open = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try storage.readServerTasks(0, &open));
+    try std.testing.expectEqualDeep(held, open[0].binding);
+    try std.testing.expectEqualStrings("docs", open[0].server.slice());
+    try std.testing.expectEqualStrings("t\\u002d1", open[0].task_id.slice());
+    try std.testing.expectEqual(@as(?u64, 1_800_000), open[0].ttl_ms);
+    try std.testing.expectEqual(@as(?u64, null), open[0].poll_interval_ms);
+    try std.testing.expect(open[0].handed_at > 0);
+    try std.testing.expectEqual(@as(usize, 0), try storage.readServerTasks(held.action_id, &open));
+
+    _ = try storage.settleActionAttempt(open[0].binding, .succeeded, "42 rows", .{});
+    try std.testing.expectEqual(@as(usize, 0), try storage.readServerTasks(0, &open));
+
+    const stopped = (try storage.admitActionAttempt(.{ .action_id = (try storage.nextCoreWork(capacity)).?.mcp.action_id, .runner = .mcp }, 1000, .{})).?.permit.binding;
+    var stop = try completeSessionStop("mcp-task-stop", session.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    try std.testing.expectError(error.SupersededByControl, storage.handActionToServer(stopped, handle, .{}));
+    try std.testing.expectEqual(@as(usize, 0), try storage.readServerTasks(0, &open));
 }
 
 test "a gone parent ends the MCP root walk at the last reference" {
