@@ -237,3 +237,7 @@ test {
     _ = socket;
     _ = Waker;
 }
+
+test {
+    _ = reserved;
+}
