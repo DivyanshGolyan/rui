@@ -127,7 +127,8 @@ pub const ProposalMetadata = struct {
     call_ordinal: u64,
     action: ?u64,
     rejection: ?tool_proposal.Rejection,
-    fields: [3]ProposalFieldReference,
+    /// The call's name, call id and arguments; null where a database team deleted the field's content (#2371).
+    fields: [3]?ProposalFieldReference,
     description: ?CallText.Description = null,
     tool: ?CallText.Tool = null,
     server: ?CallText.Server = null,

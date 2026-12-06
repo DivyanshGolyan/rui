@@ -18,7 +18,7 @@ const Statement = engine.Statement;
 
 const Sqlite = @This();
 
-const max_result_columns = 51;
+const max_result_columns = 52;
 
 const column_limit = blk: {
     var widest: usize = max_result_columns;
@@ -142,8 +142,11 @@ pub fn abandon(self: *const Sqlite) void {
     _ = c.sqlite3_hard_heap_limit64(0);
 }
 
-pub fn serve(self: *Sqlite, served: *provider_route.Served) error{StoreOpenFailed}!void {
+pub fn serve(self: *Sqlite, served: *provider_route.Served, gate: *const @import("../../connection_pause.zig").Gate) error{StoreOpenFailed}!void {
     if (c.sqlite3_create_function_v2(self.database, "rui_served", 1, c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC, served, sqlite.servedFunction, null, null, null) != c.SQLITE_OK)
+        return error.StoreOpenFailed;
+    // Not SQLITE_DETERMINISTIC: a pause changes the answer for the same name between calls.
+    if (c.sqlite3_create_function_v2(self.database, "rui_admits", 1, c.SQLITE_UTF8, @constCast(gate), sqlite.admitsFunction, null, null, null) != c.SQLITE_OK)
         return error.StoreOpenFailed;
 }
 

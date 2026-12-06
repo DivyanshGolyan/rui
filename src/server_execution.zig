@@ -185,13 +185,22 @@ const CallRegions = struct {
     slots: Reserved(SlotTable.Entry) = .{ .items = &.{} },
     bash_work: Reserved(BashWork) = .{ .items = &.{} },
     bash_places: Reserved(bash_paths.Places) = .{ .items = &.{} },
+    /// The history memo slots, grown with custody so the table never holds more slots than calls.
+    memos: Reserved(model_adapter.HistoryMemos.Entry) = .{ .items = &.{} },
+    /// One region per served name, in the order the names were given to `turn_states.init`; the first `served` are reserved.
+    turn_states: [connection.max_served]Reserved(turn_states_module.TurnStates.Entry) = @splat(.{ .items = &.{} }),
+    served: usize = 0,
 
-    fn reserve(calls: usize) !CallRegions {
+    fn reserve(calls: usize, served: usize) !CallRegions {
+        std.debug.assert(served <= connection.max_served);
         var regions: CallRegions = .{};
         errdefer regions.release();
         regions.slots = try .reserve(calls);
         regions.bash_work = try .reserve(calls);
         regions.bash_places = try .reserve(calls);
+        regions.memos = try .reserve(calls);
+        for (regions.turn_states[0..served]) |*region| region.* = try .reserve(calls);
+        regions.served = served;
         return regions;
     }
 
@@ -199,6 +208,8 @@ const CallRegions = struct {
         self.slots.release();
         self.bash_work.release();
         self.bash_places.release();
+        self.memos.release();
+        for (&self.turn_states) |*region| region.release();
     }
 };
 
@@ -209,13 +220,18 @@ fn coverNextCall(run: *Run) bool {
     // A run with no reserved regions was handed its arrays whole, sized for its fixed custody.
     if (run.calls.slots.items.len == 0) return true;
     const wanted = run.custody.grown();
-    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len)) return true;
+    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len, run.history_memos.entries.len, run.turn_states.capacity())) return true;
     run.calls.slots.grow(wanted) catch return false;
     run.calls.bash_work.grow(wanted) catch return false;
     run.calls.bash_places.grow(wanted) catch return false;
+    run.calls.memos.grow(wanted) catch return false;
+    const turn_states = run.calls.turn_states[0..run.calls.served];
+    for (turn_states) |*region| region.grow(wanted) catch return false;
     run.slots.extend(run.calls.slots.usable());
     run.bash_work = run.calls.bash_work.usable();
     run.bash_places = run.calls.bash_places.usable();
+    run.history_memos.extend(run.calls.memos.usable());
+    for (turn_states, 0..) |*region, index| run.turn_states.extend(index, region.usable());
     return true;
 }
 
@@ -253,7 +269,7 @@ pub const Settings = struct {
 };
 
 const pages = @import("os/pages.zig");
-const Reserved = @import("os/reserved.zig").Reserved;
+const Reserved = @import("os").reserved.Reserved;
 const mapZeroed = pages.mapZeroed;
 const unmapZeroed = pages.unmapZeroed;
 const Limits = server_host.Limits;
@@ -852,7 +868,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.auth_worker = null;
         auth_worker.?.stop(thread);
     };
-    run.calls = CallRegions.reserve(run.custody.records.len) catch |err| {
+    const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
+    run.calls = CallRegions.reserve(run.custody.records.len, served_names.len) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
     };
@@ -864,25 +881,14 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.calls.release();
     }
     const call_capacity = run.calls.slots.items.len;
-    const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
-    const turn_states = mapZeroed(turn_states_module.TurnStates.Entry, call_capacity * served_names.len) catch |err| {
-        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
-        return;
-    };
-    run.turn_states.init(served_names, turn_states, run.shared.usage);
-    defer {
-        run.turn_states.deinit();
-        unmapZeroed(turn_states);
-    }
-    const history_memos = mapZeroed(model_adapter.HistoryMemos.Entry, call_capacity) catch |err| {
-        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
-        return;
-    };
-    run.history_memos = .{ .entries = history_memos, .scratch_path = run.shared.lease.paths.scratch.slice() };
-    defer {
-        run.history_memos.deinit(run.shared.io);
-        unmapZeroed(history_memos);
-    }
+    run.turn_states.init(served_names, run.shared.usage);
+    defer run.turn_states.deinit();
+    // Fix each table's base before the transport thread starts; coverNextCall then only publishes lengths.
+    for (run.calls.turn_states[0..run.calls.served], 0..) |*region, index| run.turn_states.extend(index, region.usable());
+    // Its slots come from `calls.memos` as custody grows, in coverNextCall. The deferred
+    // deinit runs before `calls.release`, while the slots are still mapped.
+    run.history_memos = .of(run.calls.memos.usable(), run.shared.lease.paths.scratch.slice());
+    defer run.history_memos.deinit(run.shared.io);
     const budget = run.shared.retention.sharedBudget().narrowed(
         if (run.shared.probes.fails(.request_scratch_acquire)) 0 else run.settings.limits.request_scratch_limit_bytes,
     );
@@ -1139,6 +1145,16 @@ const NativeTurn = struct {
         return self.run.shared.lifecycle.takeControlsChanged();
     }
 
+    /// Ends every rate-limit pause whose deadline has passed and returns the served set's pacing count,
+    /// so a pause that starts, lifts or ends changes the loop's idle keys like a commit does.
+    pub fn releasePauses(self: *const NativeTurn) u64 {
+        const pauses = self.run.shared.store.connectionPauses();
+        if (pauses.nextEnd() != null) {
+            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| pauses.release(now_ms) else |_| {}
+        }
+        return pauses.pacing;
+    }
+
     pub fn commitGeneration(self: *const NativeTurn) u64 {
         return self.run.shared.store.commitGeneration();
     }
@@ -1332,7 +1348,12 @@ const NativeTurn = struct {
     }
 
     pub fn scheduledRetry(self: *const NativeTurn) execution_turn.ScheduledRetry {
-        return self.scheduled_retry;
+        const pause_end: u64 = @intCast(@max(0, self.run.shared.store.connectionPauses().nextEnd() orelse return self.scheduled_retry));
+        return switch (self.scheduled_retry) {
+            .unknown => .unknown,
+            .none => .{ .at_unix_ms = pause_end },
+            .at_unix_ms => |due| .{ .at_unix_ms = @min(due, pause_end) },
+        };
     }
 
     pub fn unixMilliseconds(self: *const NativeTurn) ?u64 {
@@ -1674,9 +1695,13 @@ test "call state covers every token custody hands out as both grow, after a part
     var custody = try execution.CustodyPool.growing(2 * execution.CustodyPool.growth_step + 1);
     defer custody.deinit();
     var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody };
-    run.calls = try .reserve(custody.records.len);
+    const names = [_]connection.Name{connection.Name.parse("work").?};
+    run.calls = try .reserve(custody.records.len, names.len);
     defer run.calls.release();
+    run.turn_states.init(&names, null);
+    defer run.turn_states.deinit();
     run.slots = .init(run.calls.slots.usable());
+    run.history_memos = .of(run.calls.memos.usable(), "");
     // As if the Bash work region failed to grow after the slot region and custody had grown.
     try custody.growWhenFull();
     try run.calls.slots.grow(custody.grown());
@@ -1684,10 +1709,16 @@ test "call state covers every token custody hands out as both grow, after a part
         try std.testing.expect(coverNextCall(&run));
         const token = custody.reserve().?;
         try std.testing.expect(token.index < run.slots.entries.len and token.index < run.bash_work.len and token.index < run.bash_places.len);
+        try std.testing.expect(token.index < run.turn_states.get(names[0]).entries().len);
+        try std.testing.expect(token.index < run.history_memos.entries.len);
         try std.testing.expect(run.slots.at(token.index).* == .free);
     }
     try std.testing.expect(coverNextCall(&run));
     try std.testing.expectEqual(custody.records.len, run.bash_places.len);
+    // Memo slots grow with custody, past the first growth step too.
+    try std.testing.expectEqual(custody.records.len, run.history_memos.entries.len);
+    try std.testing.expect(custody.records.len > execution.CustodyPool.growth_step);
+    for (run.history_memos.entries) |entry| try std.testing.expectEqual(model_adapter.HistoryMemos.Place.free, entry.place);
 }
 
 test "heap release is due once per return to all slots free" {
@@ -1834,9 +1865,8 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
     defer unmapZeroed(entries);
     for (entries) |entry| {
         try std.testing.expectEqual(@as(?turn_states_module.TurnStates.Held, null), entry.held);
-        try std.testing.expectEqual(@as(u64, 0), entry.used);
     }
-    var states: turn_states_module.TurnStates = .{ .entries = entries };
+    var states: turn_states_module.TurnStates = .of(entries);
     defer states.deinit();
     try std.testing.expectEqualStrings("", states.replay(7, @splat(1)).value);
     const memos = try mapZeroed(model_adapter.HistoryMemos.Entry, 2);
@@ -1844,7 +1874,7 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
     for (memos) |entry| {
         try std.testing.expect(entry.memo == null);
         try std.testing.expectEqual(@as(u64, 0), entry.file_bytes);
-        try std.testing.expectEqual(@as(u64, 0), entry.used);
+        try std.testing.expectEqual(model_adapter.HistoryMemos.Place.free, entry.place);
     }
     try std.testing.expectEqual(@as(usize, 0), (try mapZeroed(ExecutionSlot, 0)).len);
 }
@@ -3045,6 +3075,7 @@ fn completeTransfer(
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
             noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
+            if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
             switch (completed.next) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
@@ -3061,6 +3092,7 @@ fn completeTransfer(
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
             noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
+            if (routed) |key| pauseRateLimited(run, key, failure);
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
@@ -3115,6 +3147,19 @@ fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_rep
 test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("openai: connection refused", unansweredReport("openai", "connection refused").message.text.slice());
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
+}
+
+/// A 429 pauses its connection for every Session on it until the provider's Retry-After, or the
+/// first configured wait when it names none; the connection's next answered success lifts it.
+fn pauseRateLimited(run: *Run, key: provider.TurnStateKey, failure: execution.TransferFailure) void {
+    switch (failure.code) {
+        .temporary_http => |status| if (status != 429) return,
+        else => return,
+    }
+    const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
+    const wait_ms = @max(failure.retry_after_ms orelse 0, run.settings.limits.retry_waits_ms[0]);
+    const until_ms = @max(now_ms +| @as(i64, @intCast(@min(wait_ms, std.math.maxInt(i64)))), failure.retry_after_deadline_ms orelse 0);
+    run.shared.store.connectionPauses().pause(key.provider.slice(), until_ms);
 }
 
 fn failureClass(

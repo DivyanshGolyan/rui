@@ -3,13 +3,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rsql_table import fingerprint_error, render, table_error
+from rsql_table import fingerprint_error, render, slot, table_error
 
 PRODUCT = 'pub const rsql_table_inputs = [_][]const u8{ "a.zig", "b.zig" };\n'
 CURRENT = "d1311121114a1397a0efc2efd738bfd9"
 
 
 class RsqlTableTest(unittest.TestCase):
+    def test_every_comptime_slot_kind_keeps_its_kind_in_the_table(self):
+        # rsql.zig writes these letters in templateRecord; a slot written as another kind binds the wrong value.
+        self.assertEqual(slot("n"), ".now")
+        self.assertEqual(slot("a3"), ".{ .argument = 3 }")
+        self.assertEqual(slot("s2"), ".{ .served = 2 }")
+        self.assertEqual(slot("m2"), ".{ .admits = 2 }")
+        with self.assertRaises(ValueError):
+            slot("x1")
+
     def test_ci_84_statement_table_comparison(self):
         def table(inputs, statements, fixtures):
             return (f'pub const inputs = "{inputs}";\n'

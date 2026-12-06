@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const socket = @import("socket.zig");
 pub const Waker = @import("Waker.zig");
+pub const reserved = @import("reserved.zig");
 
 pub const tag = builtin.os.tag;
 
@@ -235,4 +236,8 @@ test "SUI-64 browser launch selects the native route and preserves arguments thr
 test {
     _ = socket;
     _ = Waker;
+}
+
+test {
+    _ = reserved;
 }

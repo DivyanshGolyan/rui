@@ -2949,7 +2949,7 @@ test "each partial index takes its MySQL form" {
 test "the schema's MySQL DDL keeps each foreign key once and no SQLite spelling" {
     const rendered = comptime objects(.mysql);
     for (rendered) |object| {
-        for ([_][]const u8{ "STRICT", "ROWID", "GLOB", "FILTER", "rui_served", "INDEXED", "WHERE" }) |sqlite_only| {
+        for ([_][]const u8{ "STRICT", "ROWID", "GLOB", "FILTER", "rui_served", "rui_admits", "INDEXED", "WHERE" }) |sqlite_only| {
             try std.testing.expect(std.mem.indexOf(u8, object.sql, sqlite_only) == null);
         }
     }

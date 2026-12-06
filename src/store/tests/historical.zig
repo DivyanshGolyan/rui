@@ -1311,9 +1311,9 @@ test "a Turn runs without the output text and bags a database team deleted, and 
     }.run);
 }
 
-test "a Session whose Message, answer, tool result, rejection or instructions a database team deleted admits its next request without them, and a private one fences" {
+test "a Session whose Message, answer, tool result, rejection, call field or instructions a database team deleted admits its next request without them, and a private one fences" {
     try store_testing.forEachEngine(struct {
-        const Target = enum { message, answer, result, rejection, instructions };
+        const Target = enum { message, answer, result, rejection, name, call_id, arguments, instructions };
         const Damage = enum { deleted, private };
 
         fn run(case: *store_testing.Case) !void {
@@ -1323,18 +1323,24 @@ test "a Session whose Message, answer, tool result, rejection or instructions a 
             };
         }
 
-        /// The next request, with the deleted content as its stand-in: "" here, since every target is text.
+        /// The next request, with the deleted content as its stand-in: "" for text, "{}" for arguments.
         fn expected(target: Target) []const u8 {
             const call = ";question;function_call{\"id\":\"gone-item\"}|";
-            const arguments = "|gone-id|{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
+            const refused = "|gone-id|" ++ arguments ++ ";results[gone-id=" ++ rejection_text ++ "]";
             return switch (target) {
                 .message => ";;message{\"id\":\"m0\"}|content.output_text=answer;follow-up",
                 .answer => ";question;message{\"id\":\"m0\"}|content.output_text=;follow-up",
-                .result => call ++ "bash" ++ arguments ++ ";results[gone-id=]",
-                .rejection => call ++ "unknown" ++ arguments ++ ";results[gone-id=]",
+                .result => call ++ "bash|gone-id|" ++ arguments ++ ";results[gone-id=]",
+                .rejection => call ++ "unknown|gone-id|" ++ arguments ++ ";results[gone-id=]",
+                .name => call ++ refused,
+                .call_id => call ++ "unknown||" ++ arguments ++ ";results[=" ++ rejection_text ++ "]",
+                .arguments => call ++ "unknown|gone-id|{};results[gone-id=" ++ rejection_text ++ "]",
                 .instructions => ";question",
             };
         }
+
+        const rejection_text = "Unknown tool: unknown.";
 
         fn damaged(case: *store_testing.Case, target: Target, damage: Damage) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1355,20 +1361,27 @@ test "a Session whose Message, answer, tool result, rejection or instructions a 
                     else
                         try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE session_ref=?1", .{session.slice()});
                 },
-                .result, .rejection => id: {
+                .result, .rejection, .name, .call_id, .arguments => id: {
                     const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
                     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                     defer std.testing.allocator.free(encoded);
                     try settleCallsForTesting(&storage, &tmp, first, "gone-next-call", &.{.{
                         .item_id = "gone-item",
+                        // A refused call's fields are its own: an offered tool's name would share its row with the tool record.
                         .name = if (target == .result) "bash" else "unknown",
                         .encoded_call_id = "gone-id",
                         .decoded_call_id = "gone-id",
                         .encoded_arguments = encoded[1 .. encoded.len - 1],
                         .decoded_arguments = arguments,
                     }});
-                    if (target == .rejection) break :id try store_testing.queryU64(&storage, "SELECT rejection_content_id FROM model_tool_call", .{});
+                    switch (target) {
+                        .rejection => break :id try store_testing.queryU64(&storage, "SELECT rejection_content_id FROM model_tool_call", .{}),
+                        .name => break :id try store_testing.queryU64(&storage, "SELECT name_content_id FROM model_tool_call", .{}),
+                        .call_id => break :id try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_tool_call", .{}),
+                        .arguments => break :id try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call", .{}),
+                        else => {},
+                    }
                     const effect = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
                     _ = try storage.settleActionAttempt(effect, .succeeded, "the tool's output", .{});
                     break :id try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation", .{});
