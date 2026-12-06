@@ -4763,7 +4763,7 @@ test "Host recovery availability is independent of admission pause for the whole
             overview.app_session = null;
         }
         frontend.reading.opening.owed = false;
-        frontend.poll_at = std.math.maxInt(i96);
+        frontend.pace.update(.hold);
         frontend.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
         frontend.queue.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
         try frontend.files.action.writePositionalAll(std.testing.io, "pending permission\n", 0);
@@ -4790,13 +4790,13 @@ test "Host recovery availability is independent of admission pause for the whole
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
-        frontend.poll_at = 0;
+        frontend.pace.update(.poll_now);
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
         frontend.input.queueCommand("/requests");
-        frontend.poll_at = std.math.maxInt(i96);
+        frontend.pace.update(.hold);
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(reachable, frontend.inspection.command_running);
         try std.testing.expectEqual(!reachable, frontend.input.queuedCommand() != null);
@@ -8948,7 +8948,7 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
         frontend.reading.opening.owed = false;
-        frontend.poll_at = std.math.maxInt(i96);
+        frontend.pace.update(.hold);
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try app_events.send(&ctx, keys, overview.root.widget(), frontend.widget());
@@ -9121,7 +9121,7 @@ const EmptySessionOwner = struct {
         defer overview.host.observation = observation;
         try self.tick();
         try std.testing.expect(self.frontend().reader.thread == null);
-        self.frontend().poll_at = std.math.maxInt(i96);
+        self.frontend().pace.update(.hold);
     }
 
     fn readCurrent(self: *EmptySessionOwner) !void {
@@ -9209,7 +9209,7 @@ const EmptySessionOwner = struct {
         try std.testing.expect(try self.rig.press("\r") == null);
         try std.testing.expect(self.frontend().info_edit != null);
         try std.testing.expectEqualStrings("gpt-5.5", self.frontend().info_edit.?.model);
-        self.frontend().poll_at = std.math.maxInt(i96);
+        self.frontend().pace.update(.hold);
         try self.tick();
         try self.joinRead();
         try std.testing.expectEqualStrings("gpt-5.5", canonical(self.frontend().session).model.slice());
@@ -9224,7 +9224,7 @@ const EmptySessionOwner = struct {
         try std.testing.expect(self.frontend().app_info.panel.choice != null);
         try std.testing.expect(try self.rig.press("\x1b[A\r") == null);
         try std.testing.expectEqual(@import("chat_info.zig").Edit{ .effort = .medium }, self.frontend().info_edit.?);
-        self.frontend().poll_at = std.math.maxInt(i96);
+        self.frontend().pace.update(.hold);
         try self.tick();
         try self.joinRead();
         try self.readCurrent();
@@ -9359,7 +9359,7 @@ test "accepted chat preference failures reach the terminal on completion and dep
                 },
                 .configure => {
                     try std.testing.expect(try rig.press("\r") == null);
-                    frontend.poll_at = std.math.maxInt(i96);
+                    frontend.pace.update(.hold);
                     try fixture.tick();
                     try EmptySessionOwner.wait(&frontend.reader);
                 },
@@ -9414,7 +9414,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     var ctx = fixture.rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     // The previous reader notified, but the replacement has no result to settle.
-    current.poll_at = 0;
+    current.pace.update(.poll_now);
     ctx.redraw = false;
     try appReaderWake(overview, &ctx);
     try std.testing.expect(current.reader.thread == null);
@@ -9426,7 +9426,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     ctx.redraw = false;
     _ = current.input.append("Retained draft");
     current.input.editor().setCursor(4);
-    current.poll_at = std.math.maxInt(i96);
+    current.pace.update(.hold);
     current.job.request.phase = .permission;
     current.job.result.work.work.first_action = 17;
     current.job.result.action = 17;
@@ -9585,7 +9585,7 @@ test "historical empty Session promotes the same row only after a canonical firs
     fixture.rig.overview.host.observation = .unavailable;
     try fixture.tick();
     fixture.rig.overview.host.observation = observation;
-    chat.poll_at = std.math.maxInt(i96);
+    chat.pace.update(.hold);
     try std.testing.expect(chat.submission.intent == null);
     try fixture.refresh();
     try std.testing.expect(fixture.rig.overview.state.rows.items[0].first == null);
@@ -10132,7 +10132,7 @@ test "Option session navigation switches immediately and restores each sessions 
         }) |case| {
             const frontend = overview.app_session.?.frontend.?;
             frontend.reading.opening.owed = false;
-            frontend.poll_at = std.math.maxInt(i96);
+            frontend.pace.update(.hold);
             try app_events.send(&ctx, case.text, overview.root.widget(), frontend.widget());
             ctx.cmds.clearRetainingCapacity();
             try app_events.send(&ctx, case.chord, overview.root.widget(), frontend.widget());
@@ -10775,7 +10775,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     try std.testing.expect(try rig.settle() == null);
     const frontend = overview.app_session.?.frontend.?;
     frontend.reading.opening.owed = false;
-    frontend.poll_at = std.math.maxInt(i96);
+    frontend.pace.update(.hold);
     frontend.line.read = .{ .revision = 1, .end = 0 };
     frontend.line.folder = .{};
     try frontend.line.folder.?.set("/work");

@@ -1122,8 +1122,7 @@ const ReasoningEffort = model_capability.ReasoningEffort;
 
 pub const Observed = struct { read_version: Token, reference: Reference, work: session_work.Work, opening: bool };
 
-/// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
-pub const ChatReads = enum { own, linked, owed };
+pub const ChatReads = @import("feed_reads.zig").Pacing;
 
 pub const ConversationInput = union(enum) {
     other,

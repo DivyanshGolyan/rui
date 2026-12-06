@@ -139,7 +139,7 @@ skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
 after_upgrade: session_upgrade.Chat = .{},
 job: Job = .{},
-poll_at: i96 = 0,
+pace: FeedPolicy.Pace = .{},
 /// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
 answering_read: ?host_link.Ticket = null,
 reading: struct {
@@ -161,7 +161,6 @@ queue: QueueHorizon = .{},
 live: struct {
     view: View.Live = .{},
     work: protocol.SessionWork = .{},
-    scan: FeedPolicy.Cycle = .{},
 } = .{},
 new_below: usize = 0,
 open_group: @import("activity_group.zig").OpenGroup = .{},
@@ -232,7 +231,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     }
     // A catch-up page reads only up to the end frozen when its sweep began, so it cannot answer
     // news that came after; the owed read waits for the sweep to finish and starts a fresh one.
-    if (phase == .activity and job.request.feed_read == .scan and self.live.scan.catchup == null) {
+    if (phase == .activity and job.request.feed_read == .scan and !self.pace.sweeping()) {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
@@ -512,7 +511,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
 
 /// Reports an event to the info panel, and runs the read it owes at once.
 fn toPanel(self: *Self, event: chat_panel.Panel.Event) void {
-    if (self.panel.update(event) == .poll_now) self.poll_at = 0;
+    if (self.panel.update(event) == .poll_now) self.pace.update(.poll_now);
 }
 
 fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -1363,7 +1362,7 @@ fn toolsEvent(self: *Self, event: background_list.Event) !void {
 fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
     switch (effect) {
         // Opening reads the rows again at once, so the list starts from the Host's newest values.
-        .take_keys => self.poll_at = 0,
+        .take_keys => self.pace.update(.poll_now),
         .none, .restore_draft => {},
         // The overview owns the request: its row says stopping while it is out, and a second ask sends nothing.
         .stop => |action| _ = try self.converseAdmission(.{ .stop_action = action }),
@@ -1671,7 +1670,7 @@ test "App Session retains the draft across a permission card arriving during pas
     self.reading.opening.owed = false;
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
-    self.poll_at = std.math.maxInt(i96);
+    self.pace.update(.hold);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1958,7 +1957,7 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         self.reading.opening.owed = false;
         self.screen.feed.at_end = true;
         self.screen.feed.at_start = true;
-        self.poll_at = std.math.maxInt(i96);
+        self.pace.update(.hold);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2023,7 +2022,7 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     self.reading.opening.owed = false;
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
-    self.poll_at = std.math.maxInt(i96);
+    self.pace.update(.hold);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
@@ -2347,7 +2346,7 @@ fn slashCommand(self: *Self, text: []const u8) !void {
             self.submission.discardRejected() catch {
                 self.notice.update(.{ .post = Say.attention("Unresolved submission retained.") });
             };
-            if (self.submission.view() == null) self.poll_at = 0;
+            if (self.submission.view() == null) self.pace.update(.poll_now);
         },
         .recover => |key| self.recover(key) catch {
             self.notice.update(.{ .post = Say.attention("Recovery key does not match this original submission; nothing sent.") });
@@ -3013,7 +3012,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
 fn refreshAcceptedMessage(self: *Self) void {
     self.reading.opening.on(.accepted_message);
     self.reading.fills = .{};
-    self.poll_at = 0;
+    self.pace.update(.poll_now);
     self.notice.update(.{ .post = Say.quiet("Message accepted; refreshing conversation.") });
 }
 
@@ -3482,19 +3481,15 @@ fn openCollapsed(self: *Self, target: View.Collapsed) void {
 }
 
 fn scanCursor(self: *const Self) protocol_reply.ActivityCursor {
-    const scan = self.live.scan;
-    return .{
-        .position = if (scan.cursor) |cursor| cursor.position else 0,
-        .ordinal = if (scan.cursor) |cursor| if (cursor.ordinal == std.math.maxInt(u64)) null else cursor.ordinal else null,
-        .end = if (scan.catchup) |sweep| sweep.end else null,
-    };
+    const at = self.pace.at();
+    return .{ .position = at.position, .ordinal = at.ordinal, .end = at.end };
 }
 
 fn feedState(self: *Self) FeedPolicy.State {
     const screen = self.screen;
     return .{
         .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds,
-        .scan_due_ns = self.scanDueNs(),
+        .scan_due_ns = self.pace.due(if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own),
         .opening = self.reading.opening.owed,
         .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
         .hint_due = self.hint == .unread and self.line.read != null and self.line.label == null and self.line.first != null,
@@ -3502,7 +3497,7 @@ fn feedState(self: *Self) FeedPolicy.State {
         .at_end = screen.feed.at_end,
         .low = screen.feed.low,
         .high = screen.feed.high,
-        .scan = self.live.scan,
+        .scan = self.pace.scanCycle(),
         .window_provisional = screen.feed.firstProvisional(),
         .window_continuing = screen.feed.forward_partial,
         .selection_held = self.app_content.selectionHeld(),
@@ -3645,7 +3640,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
         .nothing, .cleared => {},
         .accepted => |accepted| {
             if (accepted.attach) try self.attachCreated(end.accepted.created.?);
-            self.poll_at = 0;
+            self.pace.update(.poll_now);
             if (accepted.confirmed) self.notice.update(.{ .post = Say.quiet("  • Decision confirmed.") });
         },
         .first_rejected => {
@@ -3655,7 +3650,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
         },
         .retry_gone => {
             try self.submission.discardRejected();
-            self.poll_at = 0;
+            self.pace.update(.poll_now);
             self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") });
         },
         .rejection => |why| {
@@ -3719,21 +3714,6 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
     return self.failures.current(held.key, held.state);
 }
 
-/// When the next scan is due. An unfinished catch-up sweep goes on the chat's own pace. Otherwise
-/// a read host_link owes is due at once, and while host_link reads this chat it paces the polls,
-/// so only a scan asked for now (`poll_at` 0) goes on the chat's own; when no Overview links the
-/// chat, or the link cannot read (dialing, held, a lost Host), the chat polls on its own schedule.
-fn scanDueNs(self: *const Self) i96 {
-    const pacing: overview_view.ChatReads = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
-    // A catch-up sweep the last scan left unfinished keeps its own pace, even when a read is owed.
-    if (self.live.scan.catchup != null) return self.poll_at;
-    return switch (pacing) {
-        .owed => 0,
-        .linked => if (self.poll_at == 0) self.poll_at else std.math.maxInt(i96),
-        .own => self.poll_at,
-    };
-}
-
 /// Answers host_link's ticket the ended scan carried, whether it ended in the feed or on departure.
 fn answerChatRead(self: *Self, end: ReadEnd) !void {
     const ticket = self.answering_read orelse return;
@@ -3782,7 +3762,7 @@ fn settleReader(self: *Self) !void {
         .lost => {
             self.reading.pending_diagnostic = null;
             self.inspection.command_running = false;
-            self.poll_at = 0;
+            self.pace.update(.poll_now);
         },
         .reveal => |reveal| {
             if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
@@ -4215,10 +4195,9 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         }
         self.live.view = adopted.live;
         const cursor = adopted.cursor;
-        self.live.scan = self.live.scan.landed(request.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
         self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
-        self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
+        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.status.owed or self.tools.open } });
     }
     if (result.prepared_action) self.reading.prepared_action = self.job.result.action;
     if (result.hint) if (self.job.result.hint) |hint| {
@@ -4499,7 +4478,7 @@ const HeldFrontend = struct {
         held.self.reading.opening.owed = false;
         screen.feed.at_end = true;
         screen.feed.at_start = true;
-        held.self.poll_at = std.math.maxInt(i96);
+        held.self.pace.next_ns = std.math.maxInt(i96);
         held.self.submission.environment = .empty;
         const child = held.self.attach(.{ .drafts = drafts, .root = &held.root, .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps });
         held.root.session = child;
@@ -6450,7 +6429,7 @@ fn captureInfo(held: *HeldFrontend, label: []const u8) !void {
     self.job.result.status = true;
     try self.applyStatus();
     try std.testing.expectEqual(session, &self.panel.status.pages[self.panel.status.shown.?]);
-    self.poll_at = std.math.maxInt(i96);
+    self.pace.next_ns = std.math.maxInt(i96);
 }
 
 test "Chat info opens from the accepted opening Current and preserves its fields through a failed refresh" {
@@ -7697,7 +7676,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         if (mode == .rename) vtable.dirRename = Probe.rename;
         self.init.io = .{ .userdata = io.userdata, .vtable = &vtable };
         self.store = root;
-        self.live.scan.cursor = .{ .position = 19 };
+        self.pace.cycle.cursor = .{ .position = 19 };
         self.reading.opening.owed = mode == .read_disconnect;
         _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
         var discovery: Discovery = .{};
@@ -7721,7 +7700,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         try std.testing.expectEqual(@as(usize, @intFromBool(mode != .read_disconnect and mode != .command_disconnect and mode != .temporary)), peer.contents);
         try std.testing.expect(self.reader.thread == null and self.presence == .here);
         try std.testing.expectEqual(mode == .read_disconnect, self.reading.opening.owed);
-        try std.testing.expectEqual(@as(u64, 19), self.live.scan.cursor.?.position);
+        try std.testing.expectEqual(@as(u64, 19), self.pace.cycle.cursor.?.position);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         if (transport) {
             try std.testing.expect(self.notice.pending() == null);
@@ -8018,7 +7997,7 @@ const ChromeFixture = struct {
         fixture.self.reading.opening.owed = false;
         fixture.screen.feed.at_end = true;
         fixture.screen.feed.at_start = true;
-        fixture.self.poll_at = std.math.maxInt(i96);
+        fixture.self.pace.next_ns = std.math.maxInt(i96);
         fixture.arena = .init(std.testing.allocator);
         fixture.ctx = .{ .io = std.testing.io, .alloc = fixture.arena.allocator(), .cmds = .empty };
         var history: [100 * 20]u8 = undefined;
@@ -9024,9 +9003,9 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
             held.screen.feed.at_end = false;
         } else try self.scroll(false, 200);
         _ = try held.draw();
-        self.poll_at = std.math.maxInt(i96);
+        self.pace.next_ns = std.math.maxInt(i96);
         try std.testing.expectEqual(read, FeedPolicy.nextRead(self.feedState(), .allow_margin).?);
-        const cycle = self.live.scan;
+        const cycle = self.pace.cycle;
         const text = try std.testing.allocator.dupe(u8, held.screen.feed.document.text());
         defer std.testing.allocator.free(text);
         const job = self.freeze(.fill);
@@ -9038,7 +9017,7 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
         try self.readerWake(&ctx);
         try std.testing.expect(ctx.redraw);
         try std.testing.expectEqual(ReadPhase.fill, self.job.request.phase);
-        try std.testing.expectEqualDeep(cycle, self.live.scan);
+        try std.testing.expectEqualDeep(cycle, self.pace.cycle);
         try std.testing.expectEqualStrings(text, held.screen.feed.document.text());
         try say_text.expect("! Messages unavailable; scroll to retry. HTTP 503; type: busy; code: feed_busy", self.notice.current(self.nowMs()).?);
         try std.testing.expect(self.reading.fills.blocked != null);
@@ -9047,13 +9026,13 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
             try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .allow_margin) == null);
         }
         try fixture.page(.scan, &.{}, false, !down);
-        self.poll_at = std.math.maxInt(i96);
+        self.pace.next_ns = std.math.maxInt(i96);
         try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .allow_margin) == null);
-        self.poll_at = 0;
+        self.pace.next_ns = 0;
         try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedState(), .allow_margin).?);
         self.live.work.first_action = 1;
         try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedState(), .allow_margin).?);
-        self.poll_at = std.math.maxInt(i96);
+        self.pace.next_ns = std.math.maxInt(i96);
         try std.testing.expectEqual(feed_reads.Read.permission, FeedPolicy.nextRead(self.feedState(), .allow_margin).?);
         self.live.work.first_action = null;
         try self.scroll(!down, 1);
@@ -9133,20 +9112,20 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expectEqual(@as(usize, 1), link.count);
     try std.testing.expectEqual(@as(i96, std.math.maxInt(i96)), self.feedState().scan_due_ns);
     // A scan that left a catch-up unfinished keeps sweeping on the chat's own pace, owed or not.
-    self.live.scan.catchup = .{ .end = 40, .novelty_after = null };
-    try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
-    try std.testing.expect(self.poll_at < std.math.maxInt(i96));
+    self.pace.cycle.catchup = .{ .end = 40, .novelty_after = null };
+    try std.testing.expectEqual(self.pace.next_ns, self.feedState().scan_due_ns);
+    try std.testing.expect(self.pace.next_ns < std.math.maxInt(i96));
     // Its pages read only up to the end frozen before the news, so they leave an owed read owed
     // until the sweep finishes and a fresh scan takes it.
     link.owed = .{ .slot = .target0, .epoch = 3 };
-    try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
+    try std.testing.expectEqual(self.pace.next_ns, self.feedState().scan_due_ns);
     try self.launch(self.freeze(.activity), struct {
         fn complete(_: *anyopaque, _: *Task) !void {}
     }.complete);
     try self.settleReader();
     try std.testing.expectEqual(@as(usize, 1), link.count);
     try std.testing.expect(link.owed != null);
-    self.live.scan.catchup = null;
+    self.pace.cycle.catchup = null;
     try std.testing.expectEqual(@as(i96, 0), self.feedState().scan_due_ns);
     // A chat that departs while a scan carries the ticket drops it: leaving host_link's interest
     // drops the read, and the Overview is not stepped while the chat goes away.
@@ -9901,9 +9880,9 @@ fn backwardReplayHandoff() !void {
         defer fixture.destroy();
         const held = fixture.held;
         try fixture.page(.opening, &.{ .{ .key = 100, .text = "older answer\n" }, .{ .key = 110, .text = "settled turn\n" } }, false, true);
-        const scan = held.self.live.scan;
+        const scan = held.self.pace.cycle;
         try fixture.page(.fill_above, &.{.{ .key = 90, .text = pending, .provisional = true }}, true, false);
-        try std.testing.expectEqualDeep(scan, held.self.live.scan);
+        try std.testing.expectEqualDeep(scan, held.self.pace.cycle);
         const replay: feed_window.Key = .{ .position = 90 };
         try std.testing.expectEqualDeep(@as(?feed_window.Key, replay), held.screen.feed.firstProvisional());
         const planned = FeedPolicy.request(.scan, held.self.feedState()).?;
@@ -9952,7 +9931,7 @@ test "SUI-160 SessionFrontend selection holds edge fills from press through drag
             try held.self.scroll(false, 1000);
             _ = try held.draw();
         }
-        held.self.poll_at = std.math.maxInt(i96);
+        held.self.pace.next_ns = std.math.maxInt(i96);
         const need: feed_window.Feed.Need = if (edge == .above) .{ .viewport = edge } else .{ .margin = edge };
         try std.testing.expectEqualDeep(need, held.self.feedState().need);
         const fill: feed_reads.Read = if (edge == .above) .fill_above else .fill_below;
@@ -9967,9 +9946,9 @@ test "SUI-160 SessionFrontend selection holds edge fills from press through drag
             try std.testing.expectEqual(mouse.type == .drag, held.self.app_content.dragging());
             try std.testing.expectEqual(mouse.type != .release, held.self.app_content.selectionHeld());
             try std.testing.expectEqual(if (mouse.type == .release) @as(?feed_reads.Read, fill) else null, FeedPolicy.nextRead(held.self.feedState(), .allow_margin));
-            held.self.poll_at = 0;
+            held.self.pace.next_ns = 0;
             try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(held.self.feedState(), .allow_margin).?);
-            held.self.poll_at = std.math.maxInt(i96);
+            held.self.pace.next_ns = std.math.maxInt(i96);
             held.self.live.work.first_action = 17;
             try std.testing.expectEqual(feed_reads.Read.permission, FeedPolicy.nextRead(held.self.feedState(), .allow_margin).?);
             held.self.live.work.first_action = null;
@@ -10035,7 +10014,7 @@ test "Session reader wake requests the next history page while draw is gated" {
     try fixture.longPage(.opening, 100);
     _ = try held.draw();
     try self.scroll(false, 200);
-    self.poll_at = std.math.maxInt(i96);
+    self.pace.next_ns = std.math.maxInt(i96);
     try std.testing.expectEqual(@as(?feed_reads.Read, .fill_above), FeedPolicy.nextRead(self.feedState(), .defer_margin));
     self.reader.on_complete = .{ .context = &wake, .notify = Wake.notify };
     var ctx = held.context();
@@ -10131,7 +10110,7 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", extra, source);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
     try self.settleReader();
-    self.poll_at = std.math.maxInt(i96);
+    self.pace.next_ns = std.math.maxInt(i96);
     try std.testing.expect(held.screen.feed.at_start and held.screen.feed.at_end);
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "More") != null);
     try std.testing.expect(std.mem.indexOf(u8, held.screen.feed.document.text(), "WHOLE answer") == null);
@@ -10233,7 +10212,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
             try FakeHost.respond(server, "/v1/activity-content", "application/octet-stream", text_extra, answer);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), frontend, FakeHost.completed);
             try frontend.settleReader();
-            frontend.poll_at = std.math.maxInt(i96);
+            frontend.pace.next_ns = std.math.maxInt(i96);
         }
         fn toggle(frontend: *Self, server: *std.Io.net.Server, page: []const u8, body: ?struct { extra: []const u8, bytes: []const u8 }) !void {
             _ = try frontend.update(.allow_margin);
@@ -10525,7 +10504,7 @@ test "a stale Session retry refreshes the chat and releases the draft for sendin
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("retry_unavailable");
     try self.presentAdmission(.{ .rejected = .{ .kind = .session_retry, .code = code } });
-    try std.testing.expectEqual(@as(i96, 0), self.poll_at);
+    try std.testing.expectEqual(@as(i96, 0), self.pace.next_ns);
     try std.testing.expect(self.submission.view() == null);
     try std.testing.expect(self.sendFacts().allowed());
     try std.testing.expectEqualStrings("keep editing", self.input.composition().bytes);
@@ -10643,8 +10622,8 @@ fn paginatedReplayCount() !void {
                 expected_new += @intCast(last - @min(last, @max(first - 1, watermark)));
                 try std.testing.expectEqual(expected_new, self.new_below);
                 if (last < frozen_end) {
-                    try std.testing.expectEqual(frozen_end, self.live.scan.catchup.?.end);
-                } else try std.testing.expect(self.live.scan.catchup == null);
+                    try std.testing.expectEqual(frozen_end, self.pace.cycle.catchup.?.end);
+                } else try std.testing.expect(self.pace.cycle.catchup == null);
             }
             watermark = frozen_end;
         }
@@ -10733,7 +10712,7 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     try Host.respond(&listener, "/v1/activity-content", "application/octet-stream", answer);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, Host.complete);
     try self.settleReader();
-    self.poll_at = std.math.maxInt(i96);
+    self.pace.next_ns = std.math.maxInt(i96);
     try std.testing.expectEqual(@as(usize, 2), self.job.result.row_count);
     const person_row = self.job.result.rows[0];
     const answer_row = self.job.result.rows[1];
