@@ -2065,7 +2065,7 @@ pub const Back = union(enum) {
 
 pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and (self.presence.leaving == .returned or self.presence.leaving == .new_session));
-    const plan = departure.exit(self.settle({}), null, .{});
+    const plan = departure.exit(self.settle({}), .detached, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.diagnostic.owing() != null) return .{ .ended = .detached };
     if (self.submission.view()) |held| if (held.state == .rejected) self.submission.discardRejected() catch unreachable;
@@ -2076,14 +2076,7 @@ pub fn back(self: *Self, room: bool) Back {
     return .{ .overview = recovery };
 }
 
-pub const Departure = struct {
-    end: anyerror!Outcome,
-    action: ?u64,
-    failure_notice: bool,
-    recovery_shown: bool,
-    has_guidance: bool,
-    failure: ?anyerror,
-};
+pub const Departure = departure.Exit;
 
 pub fn leave(self: *Self, ended: anyerror!Outcome, restored: anyerror!void) Departure {
     const result = self.settleDeparture(ended, restored);
@@ -2095,17 +2088,7 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     const settled = self.settle(restored);
     self.submission.close();
     self.submission.disposeMessage();
-    const cause: ?anyerror = if (ended) |_| null else |err| err;
-    const action_view = self.screen.action_view != null;
-    const plan = departure.exit(settled, cause, self.leaving());
-    return .{
-        .end = if (plan.failure) |err| err else ended,
-        .action = if (action_view) self.live.work.first_action else null,
-        .failure_notice = plan.failure_notice,
-        .recovery_shown = plan.recovery_before_notice,
-        .has_guidance = plan.has_guidance,
-        .failure = plan.failure,
-    };
+    return departure.exit(settled, ended, self.leaving());
 }
 
 pub fn hasDepartureGuidance(self: *const Self) bool {
@@ -2116,6 +2099,7 @@ fn leaving(self: *const Self) departure.Leaving {
     return .{
         .unresolved = self.submission.view() != null,
         .action_view = self.screen.action_view != null,
+        .first_action = self.live.work.first_action,
         .guidance = self.reading.diagnostic.owing() != null or self.inspection.command_running,
     };
 }
@@ -2127,7 +2111,7 @@ pub fn writeDeparture(self: *Self, result: Departure) void {
         writeReadDiagnostic(owed.failure, &out) catch unreachable;
         stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
     }
-    if (result.recovery_shown) self.recoveryGuide();
+    if (result.recovery_before_notice) self.recoveryGuide();
     if (self.inspection.command_running and self.inspection.kind == .command) self.commandOutputGuide();
     if (result.failure) |err| switch (err) {
         error.TerminalTooSmall => stderr.diagnostic("rui: Enlarge the terminal and resume this Session. Required instructions do not fit; nothing was authorized by the clipped view.\n", .{}),
