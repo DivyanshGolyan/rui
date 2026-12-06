@@ -589,6 +589,49 @@ fn milliseconds(value: Value) Invalid!u64 {
     return std.fmt.parseInt(u64, value.bytes, 10) catch error.InvalidResult;
 }
 
+/// A `tasks/get` answer: the task's status, its final result or error once terminal, and
+/// the server's current timing advice.
+pub const TaskState = struct {
+    status: union(TaskStatus) {
+        working,
+        input_required,
+        completed: CallResult,
+        failed: RpcError,
+        cancelled,
+    },
+    ttl_ms: ?u64,
+    poll_interval_ms: ?u64,
+};
+
+pub fn readTask(result: []const u8, task_id: []const u8) Invalid!TaskState {
+    const object: Object = .whole(result);
+    try checkComplete(object);
+    const found = try task(object);
+    if (!std.mem.eql(u8, found.id, task_id)) return error.InvalidResult;
+    return .{
+        .status = switch (found.status) {
+            .working => .working,
+            .input_required => .input_required,
+            .cancelled => .cancelled,
+            .completed => .{ .completed = try finalResult(try innerObject(result, "result")) },
+            .failed => .{ .failed = rpcError(try innerObject(result, "error")) catch return error.InvalidResult },
+        },
+        .ttl_ms = found.ttl_ms,
+        .poll_interval_ms = found.poll_interval_ms,
+    };
+}
+
+fn finalResult(object: Object) Invalid!CallResult {
+    try checkComplete(object);
+    return callResult(object);
+}
+
+fn innerObject(result: []const u8, name: []const u8) Invalid!Object {
+    const value = document.member(result, name) orelse return error.InvalidResult;
+    if (document.kind(value) != .object) return error.InvalidResult;
+    return .whole(value);
+}
+
 fn callResult(object: Object) Invalid!CallResult {
     const content = try object.defaulted(.content);
     if (content) |value| if (value.kind() != .array) {
@@ -874,4 +917,33 @@ test "a progress notice reads as its token, numbers and message, and a malformed
     const stdio = try readStdio("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":3,\"progress\":1,\"total\":2}}\n");
     try std.testing.expectEqualDeep(Progress{ .token = "3", .progress = "1", .total = "2", .message = null }, stdio.progress);
     try std.testing.expectEqual(StdioMessage.ignored, try readStdio(dropped[2]));
+}
+
+test "a tasks/get answer reads as the task's status, with its result or error once terminal" {
+    const head = "{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"createdAt\":\"2026-12-05T00:00:00Z\",\"lastUpdatedAt\":\"2026-12-05T00:00:01Z\",";
+    const working = try readTask(head ++ "\"status\":\"working\",\"statusMessage\":\"rows 10/90\",\"ttlMs\":60000,\"pollIntervalMs\":2000}", "t-1");
+    try std.testing.expectEqualDeep(TaskState{ .status = .working, .ttl_ms = 60_000, .poll_interval_ms = 2000 }, working);
+    const asking = try readTask(head ++ "\"status\":\"input_required\",\"ttlMs\":null,\"inputRequests\":{}}", "t-1");
+    try std.testing.expectEqual(TaskStatus.input_required, std.meta.activeTag(asking.status));
+    const completed = try readTask(head ++ "\"status\":\"completed\",\"ttlMs\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"42 rows\"}],\"isError\":true}}", "t-1");
+    try std.testing.expect(completed.status.completed.is_error);
+    try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"42 rows\"}]", completed.status.completed.content);
+    const failed = try readTask(head ++ "\"status\":\"failed\",\"ttlMs\":1,\"error\":{\"code\":-32603,\"message\":\"lost\"}}", "t-1");
+    try std.testing.expectEqual(@as(i64, -32603), failed.status.failed.code);
+    try std.testing.expectEqualStrings("lost", failed.status.failed.message);
+    const cancelled = try readTask(head ++ "\"status\":\"cancelled\",\"ttlMs\":1}", "t-1");
+    try std.testing.expectEqual(TaskStatus.cancelled, std.meta.activeTag(cancelled.status));
+
+    const refused = [_]struct { []const u8, anyerror }{
+        .{ "{\"resultType\":\"complete\",\"taskId\":\"t-2\",\"status\":\"working\",\"ttlMs\":1}", error.InvalidResult },
+        .{ "{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"ttlMs\":1}", error.NotComplete },
+        .{ head ++ "\"status\":\"completed\",\"ttlMs\":1}", error.InvalidResult },
+        .{ head ++ "\"status\":\"completed\",\"ttlMs\":1,\"result\":[]}", error.InvalidResult },
+        .{ head ++ "\"status\":\"completed\",\"ttlMs\":1,\"result\":{\"content\":\"x\"}}", error.InvalidResult },
+        .{ head ++ "\"status\":\"completed\",\"ttlMs\":1,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s\"}}", error.NotComplete },
+        .{ head ++ "\"status\":\"failed\",\"ttlMs\":1}", error.InvalidResult },
+        .{ head ++ "\"status\":\"failed\",\"ttlMs\":1,\"error\":{\"code\":\"x\",\"message\":\"m\"}}", error.InvalidResult },
+        .{ head ++ "\"status\":\"paused\",\"ttlMs\":1}", error.InvalidResult },
+    };
+    for (refused) |case| try std.testing.expectError(case[1], readTask(case[0], "t-1"));
 }
