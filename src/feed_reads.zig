@@ -8,6 +8,9 @@ pub const scan_interval_ns = reading.scan_interval_ns;
 
 pub const Prefetch = enum { allow_margin, defer_margin };
 
+/// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
+pub const Pacing = enum { own, linked, owed };
+
 pub const Read = enum {
     opening,
     scan,
@@ -124,6 +127,66 @@ pub fn Policy(comptime Cursor: type) type {
             pub fn landed(self: Cycle, asked: Page, cursor: ?Cursor, end: ?u64) Cycle {
                 if (asked.kinds != .all) return self;
                 return .{ .cursor = cursor, .catchup = if (end) |frozen| .{ .end = frozen, .novelty_after = asked.novelty_after } else null };
+            }
+        };
+
+        /// Where the chat's scans stand and when the next one is due.
+        pub const Pace = struct {
+            cycle: Cycle = .{},
+            next_ns: i96 = 0,
+
+            pub const Event = union(enum) {
+                /// Scan at the next chance.
+                poll_now,
+                /// Scan no more until something asks: the chat has nothing to read.
+                hold,
+                /// A scan landed at this cursor; the next waits its interval unless a status is owed.
+                landed: struct { asked: Page, position: u64, ordinal: ?u64, end: ?u64, now_ns: i96, status_owed: bool },
+            };
+
+            pub fn update(self: *Pace, event: Event) void {
+                switch (event) {
+                    .poll_now => self.next_ns = 0,
+                    .hold => self.next_ns = std.math.maxInt(i96),
+                    .landed => |landed| {
+                        const cursor: ?Cursor = if (landed.position != 0) .{ .position = landed.position, .ordinal = landed.ordinal orelse std.math.maxInt(u64) } else null;
+                        self.cycle = self.cycle.landed(landed.asked, cursor, landed.end);
+                        self.next_ns = scanDue(landed.now_ns, landed.status_owed);
+                    },
+                }
+            }
+
+            /// When the next scan is due. An unfinished catch-up sweep goes on the chat's own pace.
+            /// Otherwise a read host_link owes is due at once, and while host_link reads this chat it
+            /// paces the polls, so only a scan asked for now goes on the chat's own; when no Overview
+            /// links the chat, or the link cannot read, the chat polls on its own schedule.
+            pub fn due(self: Pace, pacing: Pacing) i96 {
+                if (self.cycle.catchup != null) return self.next_ns;
+                return switch (pacing) {
+                    .owed => 0,
+                    .linked => if (self.next_ns == 0) 0 else std.math.maxInt(i96),
+                    .own => self.next_ns,
+                };
+            }
+
+            /// The scan cycle the feed policy plans the next scan from.
+            pub fn scanCycle(self: Pace) Cycle {
+                return self.cycle;
+            }
+
+            /// Whether a catch-up sweep the last scan left unfinished still runs.
+            pub fn sweeping(self: Pace) bool {
+                return self.cycle.catchup != null;
+            }
+
+            /// The cursor the next scan reads from: the last landed row, and a sweep's frozen end.
+            pub fn at(self: Pace) struct { position: u64, ordinal: ?u64, end: ?u64 } {
+                const cursor = self.cycle.cursor;
+                return .{
+                    .position = if (cursor) |landed| landed.position else 0,
+                    .ordinal = if (cursor) |landed| if (landed.ordinal == std.math.maxInt(u64)) null else landed.ordinal else null,
+                    .end = if (self.cycle.catchup) |sweep| sweep.end else null,
+                };
             }
         };
 
@@ -551,6 +614,50 @@ test "feed_reads scan cycle keeps novelty independent of replay pagination" {
         try std.testing.expectEqualDeep(@as(?Key, .{ .position = 24 }), cycle.page(provisional).novelty_after);
         cycle = cycle.landed(.{ .direction = .backward, .kinds = .all, .started_from = null, .from = null }, .{ .position = 40 }, null);
         try std.testing.expectEqualDeep(@as(?Key, .{ .position = 40 }), cycle.page(provisional).novelty_after);
+    }
+}
+
+test "feed_reads paces the chat's scans: polled, held, landed, and who paces them" {
+    const Key = struct { position: u64, ordinal: u64 = 0 };
+    const P = Policy(Key);
+    const max = std.math.maxInt(i96);
+    const all: P.Page = .{ .direction = .forward, .kinds = .all, .started_from = null, .from = null };
+    const visible: P.Page = .{ .direction = .backward, .kinds = .visible, .started_from = null, .from = null };
+    const Landed = @FieldType(P.Pace.Event, "landed");
+    const Case = struct {
+        events: []const P.Pace.Event,
+        next_ns: i96,
+        due: [3]i96, // own, linked, owed
+        at: struct { position: u64, ordinal: ?u64, end: ?u64 } = .{ .position = 0, .ordinal = null, .end = null },
+    };
+    const landed = struct {
+        fn at(page: P.Page, position: u64, ordinal: ?u64, end: ?u64, status_owed: bool) P.Pace.Event {
+            return .{ .landed = Landed{ .asked = page, .position = position, .ordinal = ordinal, .end = end, .now_ns = 10, .status_owed = status_owed } };
+        }
+    }.at;
+    const cases = [_]Case{
+        .{ .events = &.{}, .next_ns = 0, .due = .{ 0, 0, 0 } },
+        .{ .events = &.{.hold}, .next_ns = max, .due = .{ max, max, 0 } },
+        .{ .events = &.{ .hold, .poll_now }, .next_ns = 0, .due = .{ 0, 0, 0 } },
+        .{ .events = &.{landed(all, 7, 2, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, 2, null, true)}, .next_ns = scanDue(10, true), .due = .{ scanDue(10, true), if (scanDue(10, true) == 0) 0 else max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, null, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = null, .end = null } },
+        .{ .events = &.{landed(all, 0, 3, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 } },
+        .{ .events = &.{landed(all, 7, 2, 20, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), scanDue(10, false), scanDue(10, false) }, .at = .{ .position = 7, .ordinal = 2, .end = 20 } },
+        .{ .events = &.{ landed(all, 7, 2, 20, false), landed(all, 9, 1, null, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 9, .ordinal = 1, .end = null } },
+        .{ .events = &.{ landed(all, 7, 2, null, false), landed(visible, 40, 1, 50, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var pace: P.Pace = .{};
+        for (case.events) |event| pace.update(event);
+        try std.testing.expectEqual(case.next_ns, pace.next_ns);
+        for ([_]Pacing{ .own, .linked, .owed }, case.due) |pacing, due| try std.testing.expectEqual(due, pace.due(pacing));
+        try std.testing.expectEqual(case.at.end != null, pace.sweeping());
+        const at = pace.at();
+        try std.testing.expectEqual(case.at.position, at.position);
+        try std.testing.expectEqual(case.at.ordinal, at.ordinal);
+        try std.testing.expectEqual(case.at.end, at.end);
     }
 }
 
