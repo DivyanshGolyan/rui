@@ -5,11 +5,19 @@ const plain_value = @import("plain_value.zig");
 /// Client files that only decode input, run effects, draw and keep the clock and terminal. The
 /// deep-modules lints `shell-state` and `core-read` check them; a file joins once it passes.
 const shells = .{
+    .{ "AppScreen.zig", @import("AppScreen.zig") },
     .{ "TerminalApp.zig", @import("TerminalApp.zig") },
+    .{ "keys_panel.zig", @import("keys_panel.zig") },
+    .{ "panel_editor.zig", @import("panel_editor.zig") },
 };
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
-const per_client = .{};
+const per_client = .{
+    .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
+    .{ "DraftEditor.zig", @import("DraftEditor.zig") },
+    .{ "InputCapture.zig", @import("InputCapture.zig") },
+    .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
+};
 
 /// Values client cores exchange with their shells, which another client must be able to send and
 /// receive: each is plain and survives a JSON round trip (src/plain_value.zig).
