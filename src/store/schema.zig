@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 107;
+pub const schema_version: u32 = 108;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -80,6 +80,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 105, .digest = 0x6bece6b59c54fab7 },
     .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
+    .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1610,6 +1611,15 @@ pub const migrations = [_]Migration{
         },
         .mysql = &.{},
     },
+    .{
+        .from = 107,
+        .sqlite = &.{
+            "CREATE TABLE action_task(\n action_id INTEGER PRIMARY KEY NOT NULL,\n server TEXT NOT NULL,\n task_id TEXT NOT NULL,\n ttl_ms INTEGER,\n poll_interval_ms INTEGER,\n handed_at INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+        },
+        .mysql = &.{
+            "CREATE TABLE action_task(\n action_id BIGINT NOT NULL,\n server VARCHAR(64) NOT NULL,\n task_id VARCHAR(256) NOT NULL,\n ttl_ms BIGINT,\n poll_interval_ms BIGINT,\n handed_at BIGINT NOT NULL,\n PRIMARY KEY(action_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
 };
 
 comptime {
@@ -2697,13 +2707,31 @@ pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, 
 }
 
 pub fn applySqliteStep(database: *c.sqlite3, step: Migration) !void {
-    // Format 106 already distinguished the two forms at tool_set. Keep the new
-    // checkpoint in the same form so the entire catalog can be validated.
-    const plain_checkpoint = step.from == 106 and try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") == 0;
-    for (step.sqlite) |statement| {
-        const sql = if (plain_checkpoint and std.mem.eql(u8, statement, corpus.checkpoint(true))) corpus.checkpoint(false) else statement;
-        try sqlite.exec(database, sql);
+    // From format 106 tool_set tells a Store's form, and a table a step
+    // creates takes that form so the whole catalog validates.
+    if (step.from < 106) {
+        for (step.sqlite) |statement| try sqlite.exec(database, statement);
+        return;
     }
+    const strict = try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") != 0;
+    for (step.sqlite) |statement| try sqlite.exec(database, if (strict) inForm(statement, .strict) else inForm(statement, .plain));
+}
+
+fn inForm(statement: [:0]const u8, comptime form: Form) [:0]const u8 {
+    const Pair = struct { other: []const u8, sql: [:0]const u8 };
+    const pairs = comptime blk: {
+        @setEvalBranchQuota(4 * objects_quota);
+        const other: Form = if (form == .strict) .plain else .strict;
+        var result: []const Pair = &.{};
+        for (objectsIn(.sqlite, form)) |object| if (object.kind == .table) {
+            for (objectsIn(.sqlite, other)) |found| if (std.mem.eql(u8, found.name, object.name)) {
+                result = result ++ .{Pair{ .other = found.sql, .sql = std.fmt.comptimePrint("{s}", .{object.sql}) }};
+            };
+        };
+        break :blk result;
+    };
+    for (pairs) |pair| if (std.mem.eql(u8, statement, pair.other)) return pair.sql;
+    return statement;
 }
 
 fn migrationBackup(io: std.Io, database: *c.sqlite3) !void {
@@ -3861,7 +3889,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         const database = raw.?;
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus and format number.
-        try sqlite.exec(database, "DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
