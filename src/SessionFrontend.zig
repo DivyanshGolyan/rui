@@ -3767,10 +3767,7 @@ fn settleReader(self: *Self) !void {
         .reveal = request.reveal != null,
         .inspection = inspection,
     });
-    if (plan.lose_host) {
-        const host = self.app_hooks.host.?;
-        host.lost(host.context);
-    }
+    if (plan.lose_host) _ = self.hostFailure();
     if (plan.abandon_recall) self.input.abandonStep();
     switch (plan.panel) {
         .none => {},
