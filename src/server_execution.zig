@@ -269,7 +269,7 @@ pub const Settings = struct {
 };
 
 const pages = @import("os/pages.zig");
-const Reserved = @import("os/reserved.zig").Reserved;
+const Reserved = @import("os").reserved.Reserved;
 const mapZeroed = pages.mapZeroed;
 const unmapZeroed = pages.unmapZeroed;
 const Limits = server_host.Limits;
