@@ -46,7 +46,7 @@ const View = @import("session_view.zig");
 const departure = @import("session_departure.zig");
 const ConsentPolicy = @import("session_consent.zig");
 const reader_policy = @import("session_reading.zig");
-const chat_open = @import("chat_open.zig");
+const chat_core = @import("chat_core.zig");
 const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
 const FeedPolicy = feed_reads.Policy(feed_window.Key);
@@ -2920,47 +2920,41 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     }
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
-    if (self.reader.thread == null and self.reading.prepared_action == null) {
-        switch (try self.readerIdle()) {
-            .reveal => |key| {
-                const job = self.freeze(.fill);
-                job.request.feed_read = .fill_below;
-                job.request.reveal = key;
-                try self.launch(job, reads.reveal);
-            },
-            .launch => |request| {
-                const job = self.freeze(if (request.target == .tool) .tool else .message);
-                job.request.target = request.target;
-                try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
-            },
-            else => {},
-        }
-        if (self.reader.thread == null and !self.reading.opening.owed) if (self.input.nextStep()) |recall| {
+    if (self.reader.thread == null and self.reading.prepared_action == null) if (try self.nextRead(prefetch)) |next| switch (next) {
+        .reveal => |key| {
+            const job = self.freeze(.fill);
+            job.request.feed_read = .fill_below;
+            job.request.reveal = key;
+            try self.launch(job, reads.reveal);
+        },
+        .open => |request| {
+            const job = self.freeze(if (request.target == .tool) .tool else .message);
+            job.request.target = request.target;
+            try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
+        },
+        .recall => |step| {
             const job = self.freeze(.recall);
-            job.request.recall = recall;
+            job.request.recall = step;
             try self.launch(job, reads.recall);
-        };
-        if (self.reader.thread == null) {
-            const state = self.feedState();
-            if (FeedPolicy.nextRead(state, prefetch)) |read| switch (read) {
-                .permission => try self.launch(self.freeze(.permission), reads.permission),
-                .hint => {
-                    const job = self.freeze(.hint);
-                    job.request.hint_first = self.line.first.?;
-                    // A worker that cannot start has no result to retry.
-                    self.launch(job, reads.readTitleHint) catch {
-                        self.hint = .absent;
-                    };
-                },
-                else => {
-                    const job = self.freeze(if (read == .fill_above or read == .fill_below) .fill else .activity);
-                    job.request.feed_read = read;
-                    job.request.feed_page = FeedPolicy.request(read, state);
-                    try self.launch(job, reads.scan);
-                },
-            };
-        }
-    }
+        },
+        .feed => |feed| switch (feed.read) {
+            .permission => try self.launch(self.freeze(.permission), reads.permission),
+            .hint => {
+                const job = self.freeze(.hint);
+                job.request.hint_first = self.line.first.?;
+                // A worker that cannot start has no result to retry.
+                self.launch(job, reads.readTitleHint) catch {
+                    self.hint = .absent;
+                };
+            },
+            else => {
+                const job = self.freeze(if (feed.read == .fill_above or feed.read == .fill_below) .fill else .activity);
+                job.request.feed_read = feed.read;
+                job.request.feed_page = feed.page;
+                try self.launch(job, reads.scan);
+            },
+        },
+    };
     return .{ .phase = .active, .changed = changed };
 }
 
@@ -3407,7 +3401,8 @@ fn settledView(self: *const Self) bool {
 
 /// A message or tool output the user asked to open, or an Activity to reveal, from the ask to the
 /// read that answers it.
-const Asks = chat_open.Opening(reads.Target, feed_window.Key);
+const ReadSchedule = chat_core.Schedule(reads.Target, feed_window.Key, Input.Step);
+const Asks = ReadSchedule.Asks;
 
 fn pagePlace(self: *const Self) reader_policy.Place {
     return switch (self.screen.view) {
@@ -3420,12 +3415,12 @@ fn pageAsked(self: *const Self) reader_policy.Asked {
     return self.asks.asked(self.pagePlace(), self.admission.sent);
 }
 
-/// Steps the open and reveal asks with the reader free; a reveal first returns to the feed.
-fn readerIdle(self: *Self) !Asks.Effect {
-    const covered = self.reading.opening.owed or self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
-    const effect = self.asks.update(.{ .reader_idle = .{ .covered = covered, .sent = self.admission.sent } });
-    if (effect == .reveal and self.screen.view != .feed) try self.screen.latest();
-    return effect;
+/// The read to start with the reader free; a reveal first returns to the feed.
+fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
+    const covered = self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
+    const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered, .sent = self.admission.sent }, self.feedState(), prefetch);
+    if (next) |chosen| if (chosen == .reveal and self.screen.view != .feed) try self.screen.latest();
+    return next;
 }
 
 fn dropMessageRequest(self: *Self) void {
@@ -4049,7 +4044,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
         held.self.input.editor().setCursor(4);
         held.screen.view = view;
         held.self.revealActivity(key);
-        try std.testing.expectEqualDeep(key, (try held.self.readerIdle()).reveal);
+        try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
         try std.testing.expectEqual(.feed, held.screen.view);
         try std.testing.expect(reader_policy.messageShows(held.self.asks.reveal.reading, held.self.pageAsked()));
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
@@ -4065,7 +4060,9 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     defer file.close(std.testing.io);
     held.self.app_consent.highlight = .deny;
     held.self.revealActivity(key);
-    try std.testing.expect(try held.self.readerIdle() == .none);
+    const held_read = try held.self.nextRead(.allow_margin);
+    try std.testing.expect(held_read == null or held_read.? != .reveal);
+    try std.testing.expect(held.self.asks.reveal == .queued);
     try std.testing.expectEqual(.action, held.screen.view);
     try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
     try std.testing.expectEqual(.deny, held.self.app_consent.highlight);
@@ -4073,7 +4070,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     held.self.app_consent.withdraw();
     held.self.app_input.permission = null;
     held.screen.withdrawAction();
-    try std.testing.expectEqualDeep(key, (try held.self.readerIdle()).reveal);
+    try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
     try std.testing.expectEqual(.feed, held.screen.view);
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
 }
