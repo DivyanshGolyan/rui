@@ -315,10 +315,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
         .target = target,
         .client = server_settings.client,
-        .name = call.name,
-        .input_schema = call.input_schema,
-        .arguments = call.arguments,
-        .caller = call.caller,
+        .request = .{ .call = .{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller } },
         .id = 1,
         .server_name = config.name(),
         .timeout_ms = input.timeout_ms,
@@ -662,10 +659,12 @@ fn adapterTestInput(port: u16) Running.Input {
     return .{
         .target = .{ .http = .{ .target = target, .bearer_token = "t" } },
         .client = .{ .name = "rui", .version = "test" },
-        .name = "search",
-        .input_schema = "{\"properties\":{\"q\":{}}}",
-        .arguments = "{\"q\":\"x\"}",
-        .caller = .{ .session_id = "s", .parent_session_id = null, .root_session_id = "s", .turn_id = "t" },
+        .request = .{ .call = .{
+            .name = "search",
+            .input_schema = "{\"properties\":{\"q\":{}}}",
+            .arguments = "{\"q\":\"x\"}",
+            .caller = .{ .session_id = "s", .parent_session_id = null, .root_session_id = "s", .turn_id = "t" },
+        } },
         .id = 7,
         .server_name = "test",
         .timeout_ms = 600_000,
