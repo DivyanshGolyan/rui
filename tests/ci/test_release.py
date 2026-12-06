@@ -281,15 +281,22 @@ class PlanTest(unittest.TestCase):
         changed = self.commit(48, wire=(46, {"enum": ["old", "new"]}))
         self.main(changed)
         refusal = (f"main at {changed} changed the wire contract \\(first difference at \\$\\[\"enum\"\\]\\[1\\]\\) "
-                   f"under wire_version 46, which publishing {qualified} would release.*sets src/wire_version.zig to 47")
+                   f"under wire_version 46, which publishing {qualified} would release.*promote main instead")
         with self.assertRaisesRegex(SystemExit, refusal):
             self.plan(qualified)
         with self.assertRaisesRegex(SystemExit, refusal):
             release.publish("0.48.0", qualified, Path("missing"), Path("missing"))
         self.assertFalse(any("--method" in call for call in self.gh_calls))
-        bumped = self.commit(48, wire=(47, {"enum": ["old", "new"]}))
-        self.main(bumped)
-        self.assertEqual(self.plan(qualified), "0.48.0")
+        self.assertEqual(self.plan(changed), "0.48.0")
+
+    def test_main_changing_a_released_wire_version_must_bump_it(self):
+        self.published("v0.48.0", self.commit(48, wire=(46, {"enum": ["old"]})))
+        qualified = self.commit(48, wire=(46, {"enum": ["old"]}))
+        self.main(self.commit(48, wire=(46, {"enum": ["old", "new"]})))
+        with self.assertRaisesRegex(SystemExit, "sets src/wire_version.zig to 47"):
+            self.plan(qualified)
+        self.main(self.commit(48, wire=(47, {"enum": ["old", "new"]})))
+        self.assertEqual(self.plan(qualified), "0.48.1")
 
     def test_main_at_the_released_wire_version_may_change_documentation(self):
         qualified = self.commit(48, wire=(46, {"enum": ["old"], "description": "before", "info": {"version": "a"}}))
