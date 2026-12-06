@@ -40,6 +40,36 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
     };
 }
 
+/// What the chat inspects (a page of requests, a command's output or a copy) and whether that
+/// read still runs. A command's read holds the reader until a read settles it or the Host is lost.
+pub fn Inspecting(comptime Kind: type) type {
+    return struct {
+        inspected: Kind,
+        busy: bool = false,
+
+        const Self = @This();
+        /// `chose`: the next inspection, before its read is frozen. `launched`: its read started.
+        /// `ended`: a read settled it, or the Host was lost.
+        pub const Event = union(enum) { chose: Kind, launched, ended };
+
+        pub fn update(self: *Self, event: Event) void {
+            switch (event) {
+                .chose => |chosen| self.inspected = chosen,
+                .launched => self.busy = true,
+                .ended => self.busy = false,
+            }
+        }
+
+        pub fn kind(self: *const Self) Kind {
+            return self.inspected;
+        }
+
+        pub fn running(self: *const Self) bool {
+            return self.busy;
+        }
+    };
+}
+
 test "a free reader serves a reveal, then an open, then a sent message, then the feed" {
     const Key = struct {
         position: u64,
@@ -125,5 +155,26 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             };
         }
         try std.testing.expectEqual(case.pending, draft.recall.pending);
+    }
+}
+
+test "an inspection runs from its launch until a read ends it, and keeps what it inspects" {
+    const Kind = enum { requests, command };
+    const I = Inspecting(Kind);
+    const Case = struct { events: []const I.Event, kind: Kind, running: bool };
+    const cases = [_]Case{
+        .{ .events = &.{}, .kind = .requests, .running = false },
+        .{ .events = &.{.{ .chose = .command }}, .kind = .command, .running = false },
+        .{ .events = &.{ .{ .chose = .command }, .launched }, .kind = .command, .running = true },
+        .{ .events = &.{ .{ .chose = .command }, .launched, .ended }, .kind = .command, .running = false },
+        .{ .events = &.{ .{ .chose = .command }, .launched, .{ .chose = .requests } }, .kind = .requests, .running = true },
+        .{ .events = &.{.ended}, .kind = .requests, .running = false },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var inspecting: I = .{ .inspected = .requests };
+        for (case.events) |event| inspecting.update(event);
+        try std.testing.expectEqual(case.kind, inspecting.kind());
+        try std.testing.expectEqual(case.running, inspecting.running());
     }
 }

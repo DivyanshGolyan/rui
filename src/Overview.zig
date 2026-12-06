@@ -4798,11 +4798,11 @@ test "Host recovery availability is independent of admission pause for the whole
         frontend.input.queueCommand("/requests");
         frontend.pace.update(.hold);
         try child.handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(reachable, frontend.inspection.command_running);
+        try std.testing.expectEqual(reachable, frontend.inspection.running());
         try std.testing.expectEqual(!reachable, frontend.input.queuedCommand() != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
-        frontend.inspection.command_running = false;
+        frontend.inspection.busy = false;
         _ = frontend.input.takeCommand();
         frontend.app_consent.withdraw();
         frontend.app_input.permission = null;
@@ -6006,13 +6006,13 @@ test "a conversation's Upgrade waits for the conversation's running read, though
         if (!typed and !queued and !running) continue;
         if (typed) frontend.info_edit = .{ .permission = .ask };
         if (queued) frontend.input.queueCommand("/requests");
-        frontend.inspection.command_running = running;
+        frontend.inspection.busy = running;
         try std.testing.expectError(error.UpgradeUnavailable, backend.upgrade(backend.context));
         try std.testing.expect(!overview.state.upgrading());
         if (typed) try std.testing.expectEqual(@as(@FieldType(@import("status_page.zig").Session, "permission"), .ask), frontend.info_edit.?.permission);
         if (queued) try std.testing.expectEqualStrings("/requests", frontend.input.takeCommand().?);
         frontend.info_edit = null;
-        frontend.inspection.command_running = false;
+        frontend.inspection.busy = false;
     };
     try frontend.reader.start(std.testing.io, frontend, Worker.read);
     try overview.startUpgrade();
@@ -7091,7 +7091,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                     held.submission.progress.state = .submitting;
                                 },
                                 .action => held.app_consent.apply(.{ .prepared = 42 }),
-                                .command => held.inspection.command_running = true,
+                                .command => held.inspection.busy = true,
                             }
                         }
                         var ctx = rig.context();
@@ -7151,7 +7151,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                     try std.testing.expectEqualStrings("pending message", try held.input.message(held.submission.intent.?.message));
                                 },
                                 .action => try std.testing.expectEqual(@as(?u64, 42), held.app_consent.ready()),
-                                .command => try std.testing.expect(held.inspection.command_running),
+                                .command => try std.testing.expect(held.inspection.running()),
                             }
                             if (notice) |reason| {
                                 var shown = try rig.shown(width, 24);
