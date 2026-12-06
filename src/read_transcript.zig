@@ -228,6 +228,34 @@ fn readLocation(arena: std.mem.Allocator, location: storage.ContentLocation, off
     return bytes;
 }
 
+/// What a transcript reads in place of a call's name or arguments a database team deleted (#2371).
+const unavailable_name = "(name unavailable)";
+const unavailable_arguments = "(arguments unavailable)";
+
+/// A call field's saved text, or the words that stand in for it once deleted.
+const CallField = union(enum) {
+    saved: protocol.ProposalFieldReference,
+    unavailable: []const u8,
+
+    fn of(field: ?protocol.ProposalFieldReference, comptime words: []const u8) CallField {
+        return if (field) |saved| .{ .saved = saved } else .{ .unavailable = words };
+    }
+
+    fn length(self: CallField) u64 {
+        return switch (self) {
+            .saved => |saved| saved.length,
+            .unavailable => |words| words.len,
+        };
+    }
+
+    fn read(self: CallField, store: *storage.Store, arena: std.mem.Allocator, start: u64, max: usize) ![]const u8 {
+        return switch (self) {
+            .saved => |saved| readLocation(arena, try store.openContent(.{ .length = saved.length, .digest = saved.digest }), start, max),
+            .unavailable => |words| words[@intCast(start)..][0..@min(max, words.len - @as(usize, @intCast(start)))],
+        };
+    }
+};
+
 fn nameText(store: *storage.Store, arena: std.mem.Allocator, name: protocol.ProposalFieldReference) ![]const u8 {
     const location = try store.openContent(.{ .length = name.length, .digest = name.digest });
     const read = try readLocation(arena, location, 0, protocol.max_tool_name_bytes);
@@ -272,9 +300,11 @@ noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, sessi
         .call, .tool_result => {
             const request = try contentRequest(arena, session, item);
             const tool = try store.activityTool(request);
-            const name = try nameText(store, arena, tool.name);
-            try out.print(" {s}", .{name});
-            if (name.len < tool.name.length) try out.writeAll("…");
+            if (tool.name) |reference| {
+                const name = try nameText(store, arena, reference);
+                try out.print(" {s}", .{name});
+                if (name.len < reference.length) try out.writeAll("…");
+            } else try out.writeAll(" " ++ unavailable_name);
             if (tool.presentation.line) |line| if (line.description()) |description| {
                 note = try arena.dupe(u8, description.slice());
             };
@@ -292,26 +322,26 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
     var total: u64 = undefined;
     switch (item.body()) {
         .call => |call| {
-            const name = call.name;
-            const arguments = call.arguments;
-            total = name.length + 1 + arguments.length;
+            const name: CallField = .of(call.name, unavailable_name);
+            const arguments: CallField = .of(call.arguments, unavailable_arguments);
+            total = name.length() + 1 + arguments.length();
             if (offset > total) return error.InvalidOffset;
             const bytes = try arena.alloc(u8, @intCast(@min(window_bytes, total - offset)));
             var written: usize = 0;
             var start = offset;
-            if (start < name.length) {
-                const piece = try readLocation(arena, try store.openContent(.{ .length = name.length, .digest = name.digest }), start, bytes.len);
+            if (start < name.length()) {
+                const piece = try name.read(store, arena, start, bytes.len);
                 @memcpy(bytes[0..piece.len], piece);
                 written += piece.len;
                 start += piece.len;
             }
-            if (start == name.length and written < bytes.len) {
+            if (start == name.length() and written < bytes.len) {
                 bytes[written] = '\n';
                 written += 1;
                 start += 1;
             }
             if (written < bytes.len) {
-                const piece = try readLocation(arena, try store.openContent(.{ .length = arguments.length, .digest = arguments.digest }), start - name.length - 1, bytes.len - written);
+                const piece = try arguments.read(store, arena, start - name.length() - 1, bytes.len - written);
                 @memcpy(bytes[written..][0..piece.len], piece);
             }
             text = bytes;

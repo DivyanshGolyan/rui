@@ -1289,7 +1289,7 @@ pub const Store = struct {
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.action, action_domain.actionContent(&access, session_ref, action_id, field));
+        return entry.finish(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
     }
 
     pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
@@ -2180,6 +2180,8 @@ pub const Ordinary = struct {
     const public_part = public_parts || error{RangeOutOfBounds};
     pub const action = error{ActionNotFound};
     pub const action_read = action || error{InvalidCursor};
+    /// A call field a database team deleted (#2371) is not found, not corrupt.
+    const action_content = action || content;
     const result = error{ ResultNotFound, ResultNotReady, ResultFailed };
     pub const attempt_binding = error{ StaleAttemptBinding, SupersededByControl };
     pub const historical_entry = error{ HistoricalPending, InputPartsNotSupported };

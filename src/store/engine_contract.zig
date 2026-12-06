@@ -2113,7 +2113,7 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const tool = try replies.keep(storage.activityTool(&.{ .session = session, .position = result.position, .ordinal = result.ordinal }));
     try meter.stop(.activityTool);
     try std.testing.expect(tool.presentation.code == .failed);
-    try expectContent(storage, .{ .length = tool.name.length, .digest = tool.name.digest }, "start_agent");
+    try expectContent(storage, .{ .length = tool.name.?.length, .digest = tool.name.?.digest }, "start_agent");
     while (try replies.keep(storage.admitNextModelAttempt(.{}))) |_| {}
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);

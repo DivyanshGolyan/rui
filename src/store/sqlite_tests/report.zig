@@ -155,7 +155,11 @@ test "canonical report and Action read failures fence later commands" {
     const binding = (try action_store.admitNextModelAttempt(.{})).?.permit.binding;
     try settleTwoActionsForTesting(&action_store, &action_tmp, binding, "action-corrupt-metadata");
     const action_id = try store_testing.sqlite_only.queryU64(&action_store, "SELECT min(action_id) FROM action_operation", .{});
+    // A call id a database team deleted is not found (#2371); a private one is corrupt.
     try store_testing.sqlite_only.withoutForeignKeys(&action_store, "DELETE FROM content WHERE content_id=(SELECT call_id_content_id FROM model_tool_call ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
+    try std.testing.expectError(error.ContentNotFound, action_store.actionCallId(allocated_session_1.slice(), action_id));
+    try std.testing.expect(!action_store.isFenced());
+    try store_testing.sqlite_only.exec(&action_store, "UPDATE content SET private=1 WHERE content_id=(SELECT arguments_content_id FROM model_tool_call ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
     try std.testing.expectError(error.CorruptStore, action_store.actionCallId(allocated_session_1.slice(), action_id));
     try std.testing.expect(action_store.isFenced());
     try std.testing.expectError(error.StoreFenced, action_store.actionArguments(allocated_session_1.slice(), action_id));
@@ -438,7 +442,7 @@ test "a Proposal check folded into the tool outcome rule answers the rule's Call
 test "a Current report's presentation reads answer their list's name" {
     inline for (.{
         .{ namedStatementForTesting(session_report_read_domain.current_failures, null, "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,"), error.ActionReadFailed },
-        .{ namedStatementForTesting(session_report_read_domain.current_failures, null, "CROSS JOIN content rejection"), error.CallReadFailed },
+        .{ namedStatementForTesting(session_report_read_domain.current_failures, null, "LEFT JOIN content rejection ON rejection.content_id=tool_call.rejection_content_id LEFT JOIN publications"), error.CallReadFailed },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

@@ -612,13 +612,14 @@ fn publicConversationContent(a: *ReadAccess, session: []const u8, position: u64,
 
 const stored_presentation = rsql.Read(.{
     .sql = "SELECT " ++ call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ codeSql("tool_call", "a") ++ " AS code,a.authorized,item.session_ref,item.session_position," ++ outcome_columns ++ " " ++
-        "FROM model_tool_call tool_call " ++ call_line_joins("JOIN", "tool_call", "call_name", "call_subject") ++ " LEFT JOIN action_operation a ON a.parent_operation_id=tool_call.operation_id AND a.call_ordinal=tool_call.call_ordinal " ++
+        "FROM model_tool_call tool_call " ++ call_line_joins("tool_call", "call_name", "call_subject") ++ " LEFT JOIN action_operation a ON a.parent_operation_id=tool_call.operation_id AND a.call_ordinal=tool_call.call_ordinal " ++
         outcome_join ++ " " ++
         "LEFT JOIN model_output_item item ON item.operation_id=tool_call.operation_id AND item.item_ordinal=tool_call.item_ordinal " ++
         "WHERE tool_call.operation_id=?1 AND tool_call.call_ordinal=?2",
     .Args = struct { operation: u64, ordinal: u64 },
     .Row = struct {
         call_tool: ?CallTool,
+        call_name_gone: bool,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Bounded(tool_presentation.max_description_bytes),
         call_subject: ?CallSubject,
@@ -660,14 +661,16 @@ pub const StoredOutcome = struct {
     }
 };
 
+/// The columns `StoredCall.of` reads under `prefix`; `name` is LEFT JOINed, so a name a database team deleted (#2371) reads as gone.
 pub fn call_line_columns(comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8, comptime prefix: []const u8) []const u8 {
     return "CASE WHEN " ++ name ++ ".byte_length<=" ++ std.fmt.comptimePrint("{d}", .{activity_read.CallText.max_tool_bytes}) ++ " THEN @payload(" ++ name ++ ") END AS " ++ prefix ++ "tool," ++
+        name ++ ".content_id IS NULL AS " ++ prefix ++ "name_gone," ++
         call ++ ".rejection_code AS " ++ prefix ++ "rejection," ++ call ++ ".label AS " ++ prefix ++ "label," ++ call ++ ".subject AS " ++ prefix ++ "subject," ++
         subject ++ ".label AS " ++ prefix ++ "subject_label";
 }
 
-pub fn call_line_joins(comptime join: []const u8, comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8) []const u8 {
-    return join ++ " content " ++ name ++ " ON " ++ name ++ ".content_id=" ++ call ++ ".name_content_id " ++ call_subject_join(call, subject);
+pub fn call_line_joins(comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8) []const u8 {
+    return "LEFT JOIN content " ++ name ++ " ON " ++ name ++ ".content_id=" ++ call ++ ".name_content_id " ++ call_subject_join(call, subject);
 }
 
 pub fn call_subject_join(comptime call: []const u8, comptime subject: []const u8) []const u8 {
@@ -684,13 +687,28 @@ const CallDescription = struct {
 
 pub const StoredCall = struct {
     tool: ?CallTool = null,
+    /// A database team deleted the name (#2371), so the call has no line of its own.
+    name_gone: bool = false,
     rejection: ?tool_proposal.Rejection = null,
     label: ?Bounded(tool_presentation.max_description_bytes) = null,
     subject: ?CallSubject = null,
     subject_label: ?Bounded(tool_presentation.max_label_bytes) = null,
 
+    /// The call a row's `call_line_columns(..., prefix)` selected.
+    pub fn of(row: anytype, comptime prefix: []const u8) StoredCall {
+        return .{
+            .tool = @field(row, prefix ++ "tool"),
+            .name_gone = @field(row, prefix ++ "name_gone"),
+            .rejection = @field(row, prefix ++ "rejection"),
+            .label = @field(row, prefix ++ "label"),
+            .subject = @field(row, prefix ++ "subject"),
+            .subject_label = @field(row, prefix ++ "subject_label"),
+        };
+    }
+
     pub fn line(self: *const StoredCall) error{CorruptStore}!?tool_presentation.Line {
-        const tool = self.tool orelse return if (self.rejection != null) null else error.CorruptStore;
+        // Only a refused call's name may be too long to show; a deleted name shows no line.
+        const tool = self.tool orelse return if (self.rejection != null or self.name_gone) null else error.CorruptStore;
         return tool_line.of(.{
             .name = tool.slice(),
             .rejection = self.rejection,
@@ -734,7 +752,7 @@ const PresentationRead = struct {
     fn keep(read: *PresentationRead, row: *const stored_presentation.Row) error{CorruptStore}!void {
         read.session = row.session_ref;
         read.proposal = .{ .position = row.session_position.get() };
-        const call: StoredCall = .{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label };
+        const call: StoredCall = .of(row, "call_");
         const outcome: StoredOutcome = .{ .text = row.outcome_text, .link_at = row.outcome_link_at, .link_session = row.outcome_link_session, .label = row.outcome_label, .completion = row.outcome_completion };
         read.out.* = try presentationOf(call, outcome, row.code, row.authorized, read.out.publication_position);
     }
@@ -1028,7 +1046,14 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
             switch (scratch.item.body()) {
                 .none, .unavailable => {},
                 .call => |call| {
-                    try searchFields(a, scratch, &.{ fieldReference(call.name), fieldReference(call.arguments) }, &budget);
+                    // A field a database team deleted (#2371) has no text to search.
+                    var fields: [2]ContentReference = undefined;
+                    var present: usize = 0;
+                    for ([_]?activity_read.ProposalFieldReference{ call.name, call.arguments }) |field| if (field) |saved| {
+                        fields[present] = fieldReference(saved);
+                        present += 1;
+                    };
+                    try searchFields(a, scratch, fields[0..present], &budget);
                     collectHits(scratch, null);
                 },
                 .hosted => |text| {
@@ -1360,12 +1385,13 @@ const ModelCallRead = struct {
 const call_details = rsql.Read(.{
     .sql = "SELECT op.resolved_at," ++ call_line_columns("c", "name", "call_subject", "") ++ "," ++
         action_domain.mcpServerForNameSql("op", "c.name_content_id") ++ " AS server FROM model_operation op " ++
-        "JOIN model_tool_call c ON c.operation_id=op.operation_id " ++ call_line_joins("JOIN", "c", "name", "call_subject") ++ " " ++
+        "JOIN model_tool_call c ON c.operation_id=op.operation_id " ++ call_line_joins("c", "name", "call_subject") ++ " " ++
         "WHERE op.operation_id=?1 AND op.session_ref=?2 AND c.call_ordinal=?3",
     .Args = struct { operation: u64, session: []const u8, ordinal: u64 },
     .Row = struct {
         resolved_at: rsql.Positive,
         tool: *?activity_read.CallText.Tool,
+        name_gone: bool,
         rejection: ?tool_proposal.Rejection,
         label: *?activity_read.CallText.Description,
         subject: ?CallSubject,
@@ -1377,12 +1403,14 @@ const call_details = rsql.Read(.{
 
 fn callDetailsDescription(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!CallDescription {
     try checkCallDetails(details, metadata);
-    const stored: StoredCall = .{ .tool = details.tool.*, .rejection = details.rejection, .label = details.label.*, .subject = details.subject, .subject_label = details.subject_label };
+    const stored: StoredCall = .{ .tool = details.tool.*, .name_gone = details.name_gone, .rejection = details.rejection, .label = details.label.*, .subject = details.subject, .subject_label = details.subject_label };
     return stored.describe();
 }
 
 fn checkCallDetails(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!void {
-    const field = metadata.fields[@backingInt(tool_proposal.Field.name)];
+    // A name a database team deleted (#2371) has no text to compare.
+    const field = metadata.fields[@backingInt(tool_proposal.Field.name)] orelse
+        return if (details.name_gone) {} else error.CorruptStore;
     if (details.tool.*) |*tool| {
         if (tool.slice().len != field.length or !std.mem.eql(u8, &content_string.digest(tool.slice()), &field.digest)) return error.CorruptStore;
     } else if (field.length <= activity_read.CallText.max_tool_bytes) return error.CorruptStore;
@@ -1568,9 +1596,12 @@ pub const ItemRead = struct {
                     const description = call.description orelse return error.CorruptStore;
                     return visitor.linkedCall(name.slice(), description.slice());
                 }
-                const reference = fieldReference(call.fields[@backingInt(tool_proposal.Field.name)]);
-                const id = try content_domain.contentIdOf(a, reference, false);
-                try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .store = a.store, .content_id = id, .reference = reference });
+                // A name a database team deleted (#2371) has no text to search.
+                if (call.fields[@backingInt(tool_proposal.Field.name)]) |name| {
+                    const reference = fieldReference(name);
+                    const id = try content_domain.contentIdOf(a, reference, false);
+                    try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .store = a.store, .content_id = id, .reference = reference });
+                }
                 if (call.description) |*description| try visitor.inlineText(.description, description.slice());
             },
             .hosted_call => |*call| {
@@ -1751,7 +1782,7 @@ pub const ItemRead = struct {
                 const call = &read.state.call;
                 if (read.round == 1) {
                     try call.proposal.found();
-                    read.exposes(call.proposal.arguments_content_id, .{ .text = call.proposal.arguments });
+                    if (call.proposal.arguments) |arguments| read.exposes(call.proposal.arguments_content_id, .{ .text = arguments });
                     return;
                 }
                 if (!call.found.get()) return error.CorruptStore;
@@ -1800,7 +1831,7 @@ pub const ItemRead = struct {
                 if (read.round == 2) {
                     try approval.proposal.found();
                     if (approval.metadata.action != request.action or approval.metadata.operation != request.operation or approval.metadata.call_ordinal != request.call_ordinal) return error.CorruptStore;
-                    read.exposes(approval.proposal.arguments_content_id, .{ .text = approval.proposal.arguments });
+                    if (approval.proposal.arguments) |arguments| read.exposes(approval.proposal.arguments_content_id, .{ .text = arguments });
                     return;
                 }
                 if (!approval.found.get()) return error.CorruptStore;
@@ -1955,7 +1986,8 @@ pub fn openActivityContent(a: *ReadAccess, request: *const activity_read.ReadAct
 }
 
 pub const ActivityTool = struct {
-    name: activity_read.ProposalFieldReference,
+    /// Null where a database team deleted the name (#2371).
+    name: ?activity_read.ProposalFieldReference,
     presentation: tool_presentation.ToolPresentation,
 };
 
@@ -2017,15 +2049,15 @@ pub const proposal_row = rsql.Read(.{
         arguments_content_id: rsql.Positive,
         consistent: bool,
         field_metadata: activity_read.FieldCertificate.Bytes,
-        length0: u64,
-        digest0: [32]u8,
-        private0: bool,
-        length1: u64,
-        digest1: [32]u8,
-        private1: bool,
-        length2: u64,
-        digest2: [32]u8,
-        private2: bool,
+        length0: ?u64,
+        digest0: ?[32]u8,
+        private0: ?bool,
+        length1: ?u64,
+        digest1: ?[32]u8,
+        private1: ?bool,
+        length2: ?u64,
+        digest2: ?[32]u8,
+        private2: ?bool,
     },
     .cardinality = .each,
 });
@@ -2035,7 +2067,8 @@ pub const ProposalRead = struct {
     metadata: ?*activity_read.ProposalMetadata = null,
     count: RowCount = .{},
     arguments_content_id: u64 = 0,
-    arguments: content_value.Reference = undefined,
+    /// Null where a database team deleted the arguments (#2371).
+    arguments: ?content_value.Reference = undefined,
 
     pub fn visit(read: *ProposalRead, row: *const proposal_row.Row) bool {
         return visitRow(read, row);
@@ -2044,7 +2077,7 @@ pub const ProposalRead = struct {
     fn keep(read: *ProposalRead, row: *const proposal_row.Row) error{CorruptStore}!void {
         const fields = try certifiedFields(row);
         read.arguments_content_id = row.arguments_content_id.get();
-        read.arguments = .{ .length = fields[2].length, .digest = fields[2].digest };
+        read.arguments = if (fields[2]) |field| .{ .length = field.length, .digest = field.digest } else null;
         if (read.metadata) |metadata| metadata.* = .{
             .position = read.position,
             .operation = row.operation_id.get(),
@@ -2061,17 +2094,20 @@ pub const ProposalRead = struct {
     }
 };
 
-fn certifiedFields(row: *const proposal_row.Row) error{CorruptStore}![3]activity_read.ProposalFieldReference {
+/// The one rule for a call's three fields: a present field is public and matches the certificate the
+/// call saved, and a field a database team deleted (#2371) has no row to certify, so it reads as null.
+fn certifiedFields(row: *const proposal_row.Row) error{CorruptStore}![3]?activity_read.ProposalFieldReference {
     if (!row.consistent) return error.CorruptStore;
-    var fields: [3]activity_read.ProposalFieldReference = undefined;
+    var fields: [3]?activity_read.ProposalFieldReference = undefined;
     inline for (0..3) |index| {
         const suffix = std.fmt.comptimePrint("{d}", .{index});
-        const length: u64 = @field(row, "length" ++ suffix);
-        const digest: [32]u8 = @field(row, "digest" ++ suffix);
-        const certified = activity_read.FieldCertificate.read(&row.field_metadata, index);
-        if (@field(row, "private" ++ suffix) or length != certified.length or
-            !std.mem.eql(u8, &digest, &certified.digest)) return error.CorruptStore;
-        fields[index] = .{ .length = length, .digest = digest };
+        fields[index] = if (@field(row, "length" ++ suffix)) |length| field: {
+            const digest = @field(row, "digest" ++ suffix) orelse return error.CorruptStore;
+            const certified = activity_read.FieldCertificate.read(&row.field_metadata, index);
+            if (@field(row, "private" ++ suffix) orelse return error.CorruptStore) return error.CorruptStore;
+            if (length != certified.length or !std.mem.eql(u8, &digest, &certified.digest)) return error.CorruptStore;
+            break :field .{ .length = length, .digest = digest };
+        } else null;
     }
     return fields;
 }
@@ -2137,25 +2173,13 @@ fn proposalOf(row: anytype) error{CorruptStore}!proposal_row.Row {
     return out;
 }
 
-/// A field a database team deleted has no row left to hold against its certificate, so it passes.
 pub fn certifyCall(row: anytype) error{CorruptStore}!void {
-    var kept = row.*;
-    const certificate = kept.field_metadata orelse return error.CorruptStore;
-    inline for (0..3) |index| {
-        const suffix = std.fmt.comptimePrint("{d}", .{index});
-        if (@field(kept, "length" ++ suffix) == null) {
-            const certified = activity_read.FieldCertificate.read(&certificate, index);
-            @field(kept, "length" ++ suffix) = certified.length;
-            @field(kept, "digest" ++ suffix) = certified.digest;
-            @field(kept, "private" ++ suffix) = false;
-        }
-    }
-    _ = try certifiedFields(&try proposalOf(&kept));
+    _ = try certifiedFields(&try proposalOf(row));
 }
 
 /// Whether each Operation's calls are whole: each rejected with its text, resolved with its
-/// result, or still running. A result or rejection text a database team deleted (#2371) keeps
-/// its reference, so the call stays whole and readers show or send it as unavailable.
+/// result, or still running. A field, result or rejection text a database team deleted (#2371)
+/// keeps its reference, so the call stays whole and readers show or send it as unavailable.
 pub const ToolOutcomeCheck = struct {
     operation: u64 = 0,
     expected: u32 = 0,
@@ -2185,8 +2209,7 @@ pub const ToolOutcomeCheck = struct {
         const rejected = row.rejection_code != null and row.call_acceptance != null and row.action_id == null;
         const resolved = row.rejection_code == null and row.action_id != null and row.action_resolved and row.action_content and row.action_acceptance != null;
         const unresolved = row.rejection_code == null and row.action_id != null and !row.action_resolved and !row.action_content and row.action_acceptance == null;
-        const fields = row.length0 != null and row.length1 != null and row.length2 != null;
-        if (row.item_kind == 3 and fields and (rejected or resolved or unresolved)) check.valid += 1;
+        if (row.item_kind == 3 and (rejected or resolved or unresolved)) check.valid += 1;
     }
 
     fn close(check: *ToolOutcomeCheck) error{CorruptStore}!void {

@@ -647,7 +647,7 @@ const work_oldest = WorkOldest(struct { operation: u64 }, "?1");
 
 fn WorkOldest(comptime Args: type, comptime operation: []const u8) type {
     return rsql.Read(.{
-        .sql = oldestRunningSql("a.attempt_at,a.call_ordinal," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_"), reads_domain.call_line_joins("JOIN", "tool_call", "call_name", "call_subject") ++ " ", operation),
+        .sql = oldestRunningSql("a.attempt_at,a.call_ordinal," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_"), reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " ", operation),
         .Args = Args,
         .Row = WorkOldestRow,
         .cardinality = .each,
@@ -658,6 +658,7 @@ const WorkOldestRow = struct {
     attempt_at: rsql.Positive,
     call_ordinal: u64,
     call_tool: ?reads_domain.CallTool,
+    call_name_gone: bool,
     call_rejection: ?tool_proposal.Rejection,
     call_label: ?Bounded(tool_presentation.max_description_bytes),
     call_subject: ?reads_domain.CallSubject,
@@ -724,7 +725,7 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
     "LEFT JOIN action_operation work_running ON work_running.action_id=(" ++ oldestRunningSql("a.action_id", "", work_live_operation) ++ ") " ++
     "LEFT JOIN model_tool_call work_running_call ON work_running_call.operation_id=work_running.parent_operation_id " ++
     "AND work_running_call.call_ordinal=work_running.call_ordinal " ++
-    reads_domain.call_line_joins("LEFT JOIN", "work_running_call", "work_running_name", "work_running_subject") ++ " " ++
+    reads_domain.call_line_joins("work_running_call", "work_running_name", "work_running_subject") ++ " " ++
     "LEFT JOIN session_admission work_queued ON work_queued.admission_id=(" ++ pendingAfterSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
     "LEFT JOIN message_admission queued_payload ON queued_payload.admission_id=work_queued.admission_id " ++
     "LEFT JOIN session_admission work_excluded ON work_excluded.admission_id=(" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
@@ -795,6 +796,7 @@ pub const WorkRow = struct {
     running_action: ?rsql.Positive,
     running_at: ?rsql.Positive,
     running_tool: ?reads_domain.CallTool,
+    running_name_gone: bool,
     running_rejection: ?tool_proposal.Rejection,
     running_label: ?Bounded(tool_presentation.max_description_bytes),
     running_subject: ?reads_domain.CallSubject,
@@ -971,7 +973,7 @@ pub const WorkRead = struct {
                 .latest_decision_at = optional(row.latest_decision_at),
             };
         } else if (Row == WorkOldestRow) {
-            w.description = try (reads_domain.StoredCall{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }).text();
+            w.description = try reads_domain.StoredCall.of(row, "call_").text();
             w.inputs.latest.?.actions.oldest_running = .{ .at = row.attempt_at.get(), .call = row.call_ordinal, .description = null };
         } else if (Row == command_domain.stop_cutoff.Row) {
             w.cutoff = row.admission_cutoff;
@@ -1137,6 +1139,7 @@ pub const WorkRead = struct {
             .attempt_at = row.running_at orelse return error.CorruptStore,
             .call_ordinal = row.running_call orelse return error.CorruptStore,
             .call_tool = row.running_tool,
+            .call_name_gone = row.running_name_gone,
             .call_rejection = row.running_rejection,
             .call_label = row.running_label,
             .call_subject = row.running_subject,
@@ -1525,11 +1528,6 @@ fn stored(field: content_domain.Field, owner: ?content_value.Owner) error{Corrup
         .text => |reference| .{ .text = .{ .id = found.content_id, .length = reference.length, .digest = reference.digest } },
         .parts => |parts| .{ .parts = parts },
     };
-}
-
-fn optionalText(id: ?rsql.Positive, length: ?u64, digest: ?[32]u8) error{CorruptStore}!?session_report.Text {
-    const content_id = id orelse return null;
-    return .{ .id = content_id.get(), .length = length orelse return error.CorruptStore, .digest = digest orelse return error.CorruptStore };
 }
 
 /// A Turn's answer, which a database team may have deleted (#2371).
@@ -2015,20 +2013,16 @@ fn optionalSlice(text: anytype) ?[]const u8 {
     return if (text.*) |*value| value.slice() else null;
 }
 
-const call_contents = "LEFT JOIN content name_content ON name_content.content_id=tool_call.name_content_id " ++
-    "LEFT JOIN content call_id_content ON call_id_content.content_id=tool_call.call_id_content_id " ++
-    "LEFT JOIN content arguments_content ON arguments_content.content_id=tool_call.arguments_content_id " ++
-    "LEFT JOIN content rejection_content ON rejection_content.content_id=tool_call.rejection_content_id";
+const call_contents = content_domain.Field.join("name", "tool_call.name_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
+    content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id");
 
 pub const full_calls = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .index = "model_tool_call_session_order" },
         .alias = "tool_call",
         .columns = "tool_call.item_ordinal,tool_call.rejection_code,tool_call.acceptance_position," ++
-            "tool_call.name_content_id AS name_id,name_content.byte_length AS name_length,name_content.digest AS name_digest," ++
-            "tool_call.call_id_content_id AS call_id,call_id_content.byte_length AS call_id_length,call_id_content.digest AS call_id_digest," ++
-            "tool_call.arguments_content_id AS arguments_id,arguments_content.byte_length AS arguments_length,arguments_content.digest AS arguments_digest," ++
-            "tool_call.rejection_content_id AS rejection_id,rejection_content.byte_length AS rejection_length,rejection_content.digest AS rejection_digest",
+            content_domain.Field.textColumns("name", "tool_call.name_content_id") ++ "," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++
+            content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++ content_domain.Field.textColumns("rejection", "tool_call.rejection_content_id"),
         .joins = call_contents,
     }},
     .Row = struct {
@@ -2037,16 +2031,16 @@ pub const full_calls = rsql.Page(.{
         item_ordinal: u64,
         rejection_code: ?Bounded(32),
         acceptance_position: ?rsql.Positive,
-        name_id: rsql.Positive,
-        name_length: u64,
-        name_digest: [32]u8,
-        call_id: rsql.Positive,
-        call_id_length: u64,
-        call_id_digest: [32]u8,
-        arguments_id: rsql.Positive,
-        arguments_length: u64,
-        arguments_digest: [32]u8,
-        rejection_id: ?rsql.Positive,
+        name_ref: rsql.Positive,
+        name_length: ?u64,
+        name_digest: ?[32]u8,
+        call_id_ref: rsql.Positive,
+        call_id_length: ?u64,
+        call_id_digest: ?[32]u8,
+        arguments_ref: rsql.Positive,
+        arguments_length: ?u64,
+        arguments_digest: ?[32]u8,
+        rejection_ref: ?rsql.Positive,
         rejection_length: ?u64,
         rejection_digest: ?[32]u8,
     },
@@ -2060,9 +2054,9 @@ const Calls = struct {
     pub const kept_rows = 8;
 
     pub fn values(a: *ReadAccess, row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
-        const name: session_report.Text = .{ .id = row.name_id.get(), .length = row.name_length, .digest = row.name_digest };
-        const call_id: session_report.Text = .{ .id = row.call_id.get(), .length = row.call_id_length, .digest = row.call_id_digest };
-        const arguments: session_report.Text = .{ .id = row.arguments_id.get(), .length = row.arguments_length, .digest = row.arguments_digest };
+        const name = try availableText(try content_domain.Field.of(row, "name"));
+        const call_id = try availableText(try content_domain.Field.of(row, "call_id"));
+        const arguments = try availableText(try content_domain.Field.of(row, "arguments"));
         return .{ .call = .{
             .operation = row.operation_id.get(),
             .call_ordinal = row.call_ordinal,
@@ -2072,8 +2066,11 @@ const Calls = struct {
             .name = name,
             .call_id = call_id,
             .arguments = arguments,
-            .rejection_result = optionalText(row.rejection_id, row.rejection_length, row.rejection_digest) catch |err| {
-                try readEarlier(a, &.{ name, call_id, arguments });
+            .rejection_result = if (content_domain.Field.maybe(row, "rejection")) |field| if (field) |found| try availableText(found) else null else |err| {
+                for ([_]session_report.AvailableText{ name, call_id, arguments }) |earlier| switch (earlier) {
+                    .text => |value| try readEarlier(a, &.{value}),
+                    .unavailable => {},
+                };
                 return err;
             },
         } };
@@ -2086,8 +2083,8 @@ const full_actions = rsql.Page(.{
         .alias = "action",
         .columns = "action.parent_operation_id,action.call_ordinal,action.permission_revision," ++
             "CASE WHEN @same(action.resolution_code,'denied') THEN 'denied' WHEN action.authorized=1 THEN 'authorized' ELSE 'requested' END AS permission," ++
-            "action.resolution_code,action.resolution_content_id,result.byte_length AS result_length,result.digest AS result_digest,result.private AS result_private,result.form AS result_form,action.acceptance_position",
-        .joins = "LEFT JOIN content result ON result.content_id=action.resolution_content_id",
+            "action.resolution_code," ++ content_domain.Field.columns("result", "action.resolution_content_id") ++ ",action.acceptance_position",
+        .joins = content_domain.Field.join("result", "action.resolution_content_id"),
     }},
     .Row = struct {
         action_id: rsql.Positive,
@@ -2096,7 +2093,7 @@ const full_actions = rsql.Page(.{
         permission_revision: rsql.Positive,
         permission: Bounded(16),
         resolution_code: ?Bounded(max_action_resolution_code_bytes),
-        resolution_content_id: ?rsql.Positive,
+        result_ref: ?rsql.Positive,
         result_length: ?u64,
         result_digest: ?[32]u8,
         result_private: ?bool,
@@ -2121,12 +2118,7 @@ const Actions = struct {
                 .permission_revision = row.permission_revision.get(),
                 .permission = std.meta.stringToEnum(session_report.Permission, row.permission.slice()) orelse return error.CorruptStore,
                 .resolution = optionalSlice(&row.resolution_code),
-                .result = if (row.resolution_content_id) |id| try stored(.{ .present = .{ .content_id = id.get(), .metadata = .{
-                    .byte_length = row.result_length orelse return error.CorruptStore,
-                    .digest = row.result_digest orelse return error.CorruptStore,
-                    .private = row.result_private orelse return error.CorruptStore,
-                    .form = row.result_form orelse return error.CorruptStore,
-                } } }, .{ .action = row.action_id.get() }) else null,
+                .result = if (try content_domain.Field.maybe(row, "result")) |field| try stored(field, .{ .action = row.action_id.get() }) else null,
                 .acceptance_position = optional(row.acceptance_position),
             },
         };
@@ -2252,46 +2244,40 @@ pub const full_results = rsql.Page(.{
         .{
             .on = .{ .index = "model_tool_call_session_results" },
             .alias = "tool_call",
-            .columns = "tool_call.call_ordinal,tool_call.call_id_content_id AS call_id,call_id_content.byte_length AS call_id_length," ++
-                "call_id_content.digest AS call_id_digest,tool_call.rejection_code AS code,tool_call.rejection_content_id AS result_id," ++
-                "result.byte_length AS result_length,result.digest AS result_digest,result.private AS result_private,result.form AS result_form,NULL AS owner_action",
-            .joins = "LEFT JOIN content call_id_content ON call_id_content.content_id=tool_call.call_id_content_id " ++
-                "LEFT JOIN content result ON result.content_id=tool_call.rejection_content_id",
+            .columns = "tool_call.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",tool_call.rejection_code AS code," ++
+                content_domain.Field.columns("result", "tool_call.rejection_content_id") ++ ",NULL AS owner_action",
+            .joins = content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("result", "tool_call.rejection_content_id"),
         },
         .{
             .on = .{ .index = "action_operation_session_results" },
             .alias = "action",
-            .columns = "action.call_ordinal,tool_call.call_id_content_id AS call_id,call_id_content.byte_length AS call_id_length," ++
-                "call_id_content.digest AS call_id_digest,action.resolution_code AS code,action.resolution_content_id AS result_id," ++
-                "result.byte_length AS result_length,result.digest AS result_digest,result.private AS result_private,result.form AS result_form,action.action_id AS owner_action",
+            .columns = "action.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",action.resolution_code AS code," ++
+                content_domain.Field.columns("result", "action.resolution_content_id") ++ ",action.action_id AS owner_action",
             .joins = "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-                "LEFT JOIN content call_id_content ON call_id_content.content_id=tool_call.call_id_content_id " ++
-                "LEFT JOIN content result ON result.content_id=action.resolution_content_id",
+                content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("result", "action.resolution_content_id"),
         },
         .{
             .on = .{ .index = "action_operation_background_results" },
             .alias = "action",
-            .columns = "action.call_ordinal,tool_call.call_id_content_id AS call_id,call_id_content.byte_length AS call_id_length," ++
-                "call_id_content.digest AS call_id_digest,'background' AS code,action.background_content_id AS result_id," ++
-                "result.byte_length AS result_length,result.digest AS result_digest,result.private AS result_private,result.form AS result_form,NULL AS owner_action",
+            .columns = "action.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",'background' AS code," ++
+                content_domain.Field.columns("result", "action.background_content_id") ++ ",NULL AS owner_action",
             .joins = "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-                "LEFT JOIN content call_id_content ON call_id_content.content_id=tool_call.call_id_content_id " ++
-                "LEFT JOIN content result ON result.content_id=action.background_content_id",
+                content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("result", "action.background_content_id"),
         },
     },
     .Row = struct {
         operation_id: rsql.Positive,
         acceptance_position: rsql.Positive,
         call_ordinal: u64,
-        call_id: rsql.Positive,
-        call_id_length: u64,
-        call_id_digest: [32]u8,
+        call_id_ref: rsql.Positive,
+        call_id_length: ?u64,
+        call_id_digest: ?[32]u8,
         code: Bounded(32),
-        result_id: rsql.Positive,
-        result_length: u64,
-        result_digest: [32]u8,
-        result_private: bool,
-        result_form: u8,
+        result_ref: rsql.Positive,
+        result_length: ?u64,
+        result_digest: ?[32]u8,
+        result_private: ?bool,
+        result_form: ?u8,
         owner_action: ?rsql.Positive,
     },
     .take = takes(Results.kept_rows),
@@ -2308,9 +2294,9 @@ const Results = struct {
             .operation = row.operation_id.get(),
             .call_ordinal = row.call_ordinal,
             .acceptance_position = row.acceptance_position.get(),
-            .call_id = .{ .id = row.call_id.get(), .length = row.call_id_length, .digest = row.call_id_digest },
+            .call_id = try availableText(try content_domain.Field.of(row, "call_id")),
             .code = row.code.slice(),
-            .result = try stored(.{ .present = .{ .content_id = row.result_id.get(), .metadata = .{ .byte_length = row.result_length, .digest = row.result_digest, .private = row.result_private, .form = row.result_form } } }, if (row.owner_action) |action| .{ .action = action.get() } else null),
+            .result = try stored(try content_domain.Field.of(row, "result"), if (row.owner_action) |action| .{ .action = action.get() } else null),
         } };
     }
 };

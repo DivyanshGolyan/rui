@@ -28,7 +28,7 @@ pub const Value = struct {
 };
 
 /// Content a row names, which a database team may have deleted (#2371).
-/// A statement selects `columns` and adds `join`; `of` or `maybe` decodes the row's
+/// A statement selects `columns` (or `textColumns`) and adds `join`; `of` or `maybe` decodes the row's
 /// `<alias>_ref`, `_length`, `_digest`, `_private` and `_form` fields.
 pub const Field = union(enum) {
     present: Present,
@@ -53,6 +53,12 @@ pub const Field = union(enum) {
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
     }
 
+    /// Text its writer certified as public bytes, such as a tool call's name, call id, arguments and
+    /// rejection: a report reads thousands, so it selects no `_private` or `_form` and decodes as public bytes.
+    pub fn textColumns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
+        return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest";
+    }
+
     /// The content `content_id` names, from its `content_field` read.
     pub fn ofMetadata(content_id: u64, metadata: content_field.Result) Field {
         return if (metadata) |row| .{ .present = .{ .content_id = content_id, .metadata = row } } else .unavailable;
@@ -71,11 +77,16 @@ pub const Field = union(enum) {
 
     fn decode(content_id: u64, row: anytype, comptime alias: []const u8) error{CorruptStore}!Field {
         const length = @field(row, alias ++ "_length") orelse return .unavailable;
+        const Row = switch (@typeInfo(@TypeOf(row))) {
+            .pointer => |pointer| pointer.child,
+            else => @TypeOf(row),
+        };
+        const text = !@hasField(Row, alias ++ "_private");
         return .{ .present = .{ .content_id = content_id, .metadata = .{
             .byte_length = length,
             .digest = @field(row, alias ++ "_digest") orelse return error.CorruptStore,
-            .private = @field(row, alias ++ "_private") orelse return error.CorruptStore,
-            .form = @field(row, alias ++ "_form") orelse return error.CorruptStore,
+            .private = if (text) false else @field(row, alias ++ "_private") orelse return error.CorruptStore,
+            .form = if (text) @backingInt(parts.Form.bytes) else @field(row, alias ++ "_form") orelse return error.CorruptStore,
         } } };
     }
 };

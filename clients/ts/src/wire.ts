@@ -730,9 +730,9 @@ export interface components {
                     /** @enum {unknown} */
                     rejection: "unknown_tool" | "invalid_arguments" | null;
                     fields: [
-                        components["schemas"]["ContentValue"],
-                        components["schemas"]["ContentValue"],
-                        components["schemas"]["ContentValue"]
+                        components["schemas"]["AvailableContent"],
+                        components["schemas"]["AvailableContent"],
+                        components["schemas"]["AvailableContent"]
                     ];
                     description: string | null;
                     tool: string | null;
@@ -3744,7 +3744,7 @@ export interface components {
         domainreportCurrentJsonBackgroundValue: {
             ordinal: components["schemas"]["Decimal"];
             published_at: components["schemas"]["Decimal"];
-            text: components["schemas"]["ContentValue"];
+            text: components["schemas"]["AvailableContent"];
             line: string;
         };
         domainreportCurrentJsonOutcome: {
@@ -3761,10 +3761,10 @@ export interface components {
             call_ordinal: components["schemas"]["Decimal"];
             code: string;
             acceptance_position: components["schemas"]["Decimal"];
-            result: components["schemas"]["ContentValue"];
-            name: components["schemas"]["ContentValue"];
-            call_id: components["schemas"]["ContentValue"];
-            arguments: components["schemas"]["ContentValue"];
+            result: components["schemas"]["AvailableContent"];
+            name: components["schemas"]["AvailableContent"];
+            call_id: components["schemas"]["AvailableContent"];
+            arguments: components["schemas"]["AvailableContent"];
             presentation: components["schemas"]["ToolPresentation"];
         };
         domainreportCurrentJsonRejectedCalls: {
@@ -3777,7 +3777,7 @@ export interface components {
             call_ordinal: components["schemas"]["Decimal"];
             code: string;
             acceptance_position: components["schemas"]["Decimal"];
-            result: components["schemas"]["ContentValue"];
+            result: components["schemas"]["AvailableContent"];
             presentation: components["schemas"]["ToolPresentation"];
         };
         domainreportCurrentJsonSettings: {
@@ -3818,8 +3818,8 @@ export interface components {
             permission_revision: components["schemas"]["Decimal"];
             /** @enum {string} */
             authorization: "core" | "pending" | "bypass" | "allow_once";
-            call_id: components["schemas"]["ContentValue"];
-            arguments: components["schemas"]["ContentValue"];
+            call_id: components["schemas"]["AvailableContent"];
+            arguments: components["schemas"]["AvailableContent"];
             presentation: components["schemas"]["ToolPresentation"];
         } | {
             action: components["schemas"]["Decimal"];
@@ -3829,9 +3829,9 @@ export interface components {
             permission_revision: components["schemas"]["Decimal"];
             /** @enum {string} */
             authorization: "core" | "pending" | "bypass" | "allow_once";
-            call_id: components["schemas"]["ContentValue"];
+            call_id: components["schemas"]["AvailableContent"];
             server: string;
-            arguments: components["schemas"]["ContentValue"];
+            arguments: components["schemas"]["AvailableContent"];
             presentation: components["schemas"]["ToolPresentation"];
         };
         domainreportCurrentJsonWork: {
@@ -3893,10 +3893,10 @@ export interface components {
             item_ordinal: components["schemas"]["Decimal"];
             rejection: string | null;
             acceptance_position: components["schemas"]["Decimal"] | null;
-            name: components["schemas"]["domainreport_full_shapeFullInline"];
-            call_id: components["schemas"]["domainreport_full_shapeFullInline"];
-            arguments: components["schemas"]["domainreport_full_shapeFullInline"];
-            rejection_result: components["schemas"]["domainreport_full_shapeFullInline"] | null;
+            name: components["schemas"]["domainreport_full_shapeFullAvailableInline"];
+            call_id: components["schemas"]["domainreport_full_shapeFullAvailableInline"];
+            arguments: components["schemas"]["domainreport_full_shapeFullAvailableInline"];
+            rejection_result: components["schemas"]["domainreport_full_shapeFullAvailableInline"] | null;
         };
         domainreport_full_shapeFullConversation: {
             ordinal: components["schemas"]["Decimal"];
@@ -3924,14 +3924,6 @@ export interface components {
             /** @constant */
             code: "session_stopped";
             command_key: string;
-        };
-        domainreport_full_shapeFullInline: {
-            /** @constant */
-            type: "text";
-            bytes: components["schemas"]["Decimal"];
-            sha256: string;
-            /** @description Text of any length, saved as content. */
-            text: string;
         };
         domainreport_full_shapeFullInterruption: {
             command_key: string;
@@ -3975,7 +3967,7 @@ export interface components {
             operation: components["schemas"]["Decimal"];
             call_ordinal: components["schemas"]["Decimal"];
             acceptance_position: components["schemas"]["Decimal"];
-            call_id: components["schemas"]["domainreport_full_shapeFullInline"];
+            call_id: components["schemas"]["domainreport_full_shapeFullAvailableInline"];
             code: string;
             result: components["schemas"]["domainreport_full_shapeFullStored"];
         };
