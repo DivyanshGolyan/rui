@@ -46,6 +46,7 @@ const View = @import("session_view.zig");
 const departure = @import("session_departure.zig");
 const ConsentPolicy = @import("session_consent.zig");
 const reader_policy = @import("session_reading.zig");
+const read_diagnostic = @import("read_diagnostic.zig");
 const chat_core = @import("chat_core.zig");
 const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
@@ -145,7 +146,7 @@ answering_read: ?host_link.Ticket = null,
 reading: struct {
     opening: feed_reads.Opening = .{},
     fills: FeedPolicy.Fills = .{},
-    pending_diagnostic: ?struct { failure: protocol_reply.ReadFailure, phase: ReadPhase, recoverable: bool } = null,
+    diagnostic: read_diagnostic.Owed(protocol_reply.ReadFailure) = .{},
 } = .{},
 inspection: struct {
     kind: Inspection = .requests,
@@ -2069,7 +2070,7 @@ pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and (self.presence.leaving == .returned or self.presence.leaving == .new_session));
     const plan = departure.exit(self.settle({}), null, .{});
     if (plan.failure) |err| return .{ .ended = err };
-    if (self.reading.pending_diagnostic != null) return .{ .ended = .detached };
+    if (self.reading.diagnostic.owing() != null) return .{ .ended = .detached };
     if (self.submission.view()) |held| if (held.state == .rejected) self.submission.discardRejected() catch unreachable;
     const recovery: original_state.Recovery = if (self.submission.view() != null) self.submission.recovery() else .none;
     if (recovery != .none and !room) return .{ .ended = .detached };
@@ -2118,15 +2119,15 @@ fn leaving(self: *const Self) departure.Leaving {
     return .{
         .unresolved = self.submission.view() != null,
         .action_view = self.screen.action_view != null,
-        .guidance = self.reading.pending_diagnostic != null or self.inspection.command_running,
+        .guidance = self.reading.diagnostic.owing() != null or self.inspection.command_running,
     };
 }
 
 pub fn writeDeparture(self: *Self, result: Departure) void {
-    if (self.reading.pending_diagnostic != null) {
+    if (self.reading.diagnostic.owing()) |owed| {
         var bytes: [1024]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
-        self.writePendingDiagnostic(&out) catch unreachable;
+        writeReadDiagnostic(owed.failure, &out) catch unreachable;
         stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
     }
     if (result.recovery_shown) self.recoveryGuide();
@@ -2819,7 +2820,7 @@ fn quiesceUpgrade(self: *Self) !void {
         if (!self.inspection.command_running) self.reader.cancel();
         if (self.reader.completed()) try self.settleReader();
     }
-    if (self.reading.pending_diagnostic != null and self.reader.thread == null) try self.presentReadDiagnostic();
+    if (self.reading.diagnostic.owing() != null and self.reader.thread == null) try self.presentReadDiagnostic();
     if (self.dropSkills()) |err| return err;
 }
 
@@ -2903,11 +2904,9 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
         try self.settleReader();
         self.withdrawDecided();
     }
-    if (self.reading.pending_diagnostic) |pending| {
-        if (pending.recoverable) {
-            changed = true;
-            try self.presentReadDiagnostic();
-        }
+    if (self.reading.diagnostic.recoverable()) {
+        changed = true;
+        try self.presentReadDiagnostic();
     }
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
@@ -3720,10 +3719,7 @@ fn settleReader(self: *Self) !void {
     try self.answerChatRead(end);
     const request = &self.job.request;
     const phase = request.phase;
-    const fenced = if (self.reading.pending_diagnostic) |pending|
-        pending.failure.status == 503 and std.mem.eql(u8, pending.failure.diagnostic.code.slice(), "dispatch_fenced")
-    else
-        false;
+    const fenced = self.reading.diagnostic.fenced();
     const inspection = self.readInspection();
     const plan = reader_policy.settle(.{
         .end = end,
@@ -3754,7 +3750,7 @@ fn settleReader(self: *Self) !void {
     if (plan.capture_failed) self.app_info.capture(.failed);
     switch (plan.then) {
         .lost => {
-            self.reading.pending_diagnostic = null;
+            self.reading.diagnostic.update(.lost);
             self.inspection.command_running = false;
             self.pace.update(.poll_now);
         },
@@ -4063,14 +4059,14 @@ fn joinReader(self: *Self) ReadEnd {
     const progress: ReadEnd.Progress = .{ .phase = self.job.request.phase, .rendering = self.job.result.rendering };
     const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
     if (joined.read_failure) |failure| {
-        std.debug.assert(self.reading.pending_diagnostic == null);
-        self.reading.pending_diagnostic = .{ .failure = failure, .phase = self.job.request.phase, .recoverable = end.preparationFailure() };
+        self.reading.diagnostic.update(.{ .joined = .{
+            .failure = failure,
+            .phase = self.job.request.phase,
+            .recoverable = end.preparationFailure(),
+            .fenced = failure.status == 503 and failure.diagnostic.code.eql("dispatch_fenced"),
+        } });
     }
     return end;
-}
-
-fn writePendingDiagnostic(self: *const Self, out: *std.Io.Writer) !void {
-    try writeReadDiagnostic(self.reading.pending_diagnostic.?.failure, out);
 }
 
 fn writeReadDiagnostic(failure: protocol_reply.ReadFailure, out: *std.Io.Writer) !void {
@@ -4099,16 +4095,16 @@ test "read diagnostic shows the Host's type and code as escaped line text" {
 }
 
 fn presentReadDiagnostic(self: *Self) !void {
-    const pending = self.reading.pending_diagnostic.?;
+    const pending = self.reading.diagnostic.owing().?;
     var out = self.notice.compose();
     try out.writeAll(switch (reader_policy.unavailable(pending.phase, self.readInspection())) {
         .say => |said| said.words,
         .copy => reader_policy.copy_unavailable.words,
     });
     try out.writeAll(" ");
-    try self.writePendingDiagnostic(&out);
+    try writeReadDiagnostic(pending.failure, &out);
     self.notice.update(.{ .post = Say.attention(out.buffered()) });
-    self.reading.pending_diagnostic = null;
+    self.reading.diagnostic.update(.presented);
 }
 
 test "frontend joined read diagnostic survives a worker reset and shows as the notice" {
@@ -4126,7 +4122,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
     self.input.init();
     try self.reader.start(std.testing.io, &self, Worker.fail);
     try self.settleReader();
-    try std.testing.expect(self.reading.pending_diagnostic != null);
+    try std.testing.expect(self.reading.diagnostic.owing() != null);
     try std.testing.expect(self.reader.read_failure == null);
     try self.reader.start(std.testing.io, &self, Worker.idle);
     try self.reader.join();
@@ -4137,7 +4133,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
     for ([_]anyerror{ error.WriteFailed, error.SystemResources }) |cause|
         try std.testing.expectEqual(cause, settled.failure(.final_exit, cause).?);
     try self.presentReadDiagnostic();
-    try std.testing.expect(self.reading.pending_diagnostic == null);
+    try std.testing.expect(self.reading.diagnostic.owing() == null);
     try say_text.expect("! Message unavailable. HTTP 503; type: busy; code: host_busy\\x1b\\n", self.notice.pending().?);
 }
 
@@ -4149,7 +4145,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         .end = end,
         .phase = phase,
         .feed_landed = read == .opening or read == .scan,
-        .diagnostic = self.reading.pending_diagnostic != null,
+        .diagnostic = self.reading.diagnostic.owing() != null,
         .hint_owed = self.hint == .unread and self.line.label == null,
         .same_first = if (self.line.first) |first| request.hint_first != null and std.meta.eql(first, request.hint_first.?) else false,
     });
@@ -6277,7 +6273,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     }.completed);
     try self.settleReader();
     try std.testing.expect(self.presence == .here);
-    try std.testing.expect(self.reading.pending_diagnostic == null);
+    try std.testing.expect(self.reading.diagnostic.owing() == null);
     try std.testing.expect(self.app_consent.ready() == null);
     try std.testing.expect(self.job.result.action == null);
     try std.testing.expect(!self.sendFacts().preparing);
@@ -7887,7 +7883,7 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
             try std.testing.expectEqual(@as(usize, 1), fault.lost);
             try std.testing.expect(self.reader.thread == null);
             try std.testing.expect(self.reading.opening.owed);
-            try std.testing.expect(self.reading.pending_diagnostic == null);
+            try std.testing.expect(self.reading.diagnostic.owing() == null);
             try std.testing.expect(self.presence == .here);
             try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         }
@@ -7913,7 +7909,7 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     try self.reader.start(std.testing.io, &fenced, Fault.run);
     try self.settleReader();
     try std.testing.expectEqual(@as(usize, 1), fenced.lost);
-    try std.testing.expect(self.reading.pending_diagnostic == null);
+    try std.testing.expect(self.reading.diagnostic.owing() == null);
     var cancelled: Fault = .{ .failure = error.Cancelled, .origin = .host_transport };
     self.app_hooks.host = .{ .context = &cancelled, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
     self.job.request.phase = .activity;

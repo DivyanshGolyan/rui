@@ -213,6 +213,7 @@ const cores = .{
     .{ "queue_horizon.zig", @import("queue_horizon.zig") },
     .{ "queue_lifecycle.zig", @import("queue_lifecycle.zig") },
     .{ "queued_line.zig", @import("queued_line.zig") },
+    .{ "read_diagnostic.zig", @import("read_diagnostic.zig") },
     .{ "read_image_arguments.zig", @import("read_image_arguments.zig") },
     .{ "release_schedule.zig", @import("release_schedule.zig") },
     .{ "replay_binding.zig", @import("replay_binding.zig") },
