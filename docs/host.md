@@ -84,8 +84,7 @@ See [Store format and upgrades](contracts/store.md#store-format-and-upgrades) fo
 ### Capacity and file limits
 
 A Host runs as many executions at once as its open-file limit leaves room for, beside a fixed reserve for the Store, the listener, clients at full intake, and lines.
-Executions past that count wait in the Store.
-There is no setting for the count: `execution.activeCapacity` is removed, and a settings file or `--set` that names it is refused as an unknown key.
+Executions past that count wait in the Store. The Host raises its soft open-file limit as far as the hard limit allows at start, so `ulimit -Hn` sets the ceiling.
 If you pass `--set` or `--settings` while a Host is running, or another start wins the race to launch one, `host start` connects to that Host unchanged and says so on stderr.
 
 A Host holds 32 live lines open at once by default.
