@@ -73,6 +73,40 @@ pub const Settle = struct {
     };
 };
 
+/// What a read that settled to its result knew about the chat it read.
+pub const Applied = struct {
+    end: departure.ReadEnd,
+    phase: ReadPhase,
+    /// The feed read was the opening read or a scan, which carry the chat's state.
+    feed_landed: bool,
+    /// A read diagnostic is pending and says what failed.
+    diagnostic: bool,
+    /// The chat still waits for a title hint and has no label.
+    hint_owed: bool,
+    /// The chat's first message is still the one the hint read.
+    same_first: bool,
+};
+
+/// Which parts of a read's result the chat takes in.
+pub const Apply = union(enum) {
+    none,
+    /// The read failed while preparing: a fill stops asking for its page, and without a
+    /// diagnostic the chat says what is unavailable.
+    unavailable: struct { fill: bool, say: bool },
+    result: struct { withdraw_notice: bool, adopt: bool, prepared_action: bool, hint: bool },
+};
+
+pub fn apply(read: Applied) Apply {
+    if (read.end.preparationFailure()) return .{ .unavailable = .{ .fill = read.phase == .fill, .say = !read.diagnostic } };
+    if (read.end != .complete) return .none;
+    return .{ .result = .{
+        .withdraw_notice = read.phase == .message or read.phase == .tool,
+        .adopt = read.phase == .permission or (read.phase == .activity and read.feed_landed),
+        .prepared_action = read.phase == .permission,
+        .hint = read.phase == .hint and read.hint_owed and read.same_first,
+    } };
+}
+
 pub fn settle(ended: Ended) Settle {
     const complete = ended.end == .complete;
     return .{
@@ -193,6 +227,37 @@ test "a settled read loses the Host, routes the panel, opens, reveals or shows b
         const lost = settle(with(base, .{ .end = end, .phase = phase, .host_failure = true, .reveal = true }));
         try std.testing.expect(lost.lose_host and lost.then == .lost);
     };
+}
+
+test "a read's result applies only when it completed, and its hint only to the first message still shown" {
+    const failed = struct {
+        fn at(phase: ReadPhase, rendering: bool) departure.ReadEnd {
+            return .{ .failed = .{ .err = error.FileNotFound, .progress = .{ .phase = phase, .rendering = rendering } } };
+        }
+    }.at;
+    const base: Applied = .{ .end = .complete, .phase = .activity, .feed_landed = true, .diagnostic = false, .hint_owed = true, .same_first = true };
+    const none: Apply = .{ .result = .{ .withdraw_notice = false, .adopt = false, .prepared_action = false, .hint = false } };
+    const Case = struct { name: []const u8, read: Applied, want: Apply };
+    const cases = [_]Case{
+        .{ .name = "a landed scan adopts the chat", .read = base, .want = .{ .result = with(none.result, .{ .adopt = true }) } },
+        .{ .name = "a fill adopts nothing", .read = with(base, .{ .phase = .fill }), .want = none },
+        .{ .name = "an activity read that did not land adopts nothing", .read = with(base, .{ .feed_landed = false }), .want = none },
+        .{ .name = "a permission read adopts and prepares its action", .read = with(base, .{ .phase = .permission, .feed_landed = false }), .want = .{ .result = with(none.result, .{ .adopt = true, .prepared_action = true }) } },
+        .{ .name = "a message withdraws the notice", .read = with(base, .{ .phase = .message }), .want = .{ .result = with(none.result, .{ .withdraw_notice = true }) } },
+        .{ .name = "a tool withdraws the notice", .read = with(base, .{ .phase = .tool }), .want = .{ .result = with(none.result, .{ .withdraw_notice = true }) } },
+        .{ .name = "an owed hint for the same first message applies", .read = with(base, .{ .phase = .hint }), .want = .{ .result = with(none.result, .{ .hint = true }) } },
+        .{ .name = "a hint for a replaced first message does not", .read = with(base, .{ .phase = .hint, .same_first = false }), .want = none },
+        .{ .name = "a hint no longer owed does not", .read = with(base, .{ .phase = .hint, .hint_owed = false }), .want = none },
+        .{ .name = "a cancelled read applies nothing", .read = with(base, .{ .end = departure.ReadEnd{ .cancelled = .{ .phase = .hint, .rendering = false } }, .phase = .hint }), .want = .none },
+        .{ .name = "an absent read applies nothing", .read = with(base, .{ .end = departure.ReadEnd.absent }), .want = .none },
+        .{ .name = "a failure while rendering applies nothing", .read = with(base, .{ .end = failed(.fill, true), .phase = .fill }), .want = .none },
+        .{ .name = "a fill that failed preparing stops and says so", .read = with(base, .{ .end = failed(.fill, false), .phase = .fill }), .want = .{ .unavailable = .{ .fill = true, .say = true } } },
+        .{ .name = "a pending diagnostic speaks instead", .read = with(base, .{ .end = failed(.message, false), .phase = .message, .diagnostic = true }), .want = .{ .unavailable = .{ .fill = false, .say = false } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.want, apply(case.read));
+    }
 }
 
 /// `base` with the fields `changes` names replaced.
