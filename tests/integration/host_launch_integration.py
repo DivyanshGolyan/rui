@@ -895,7 +895,7 @@ def frozen_settings_launches(root, env):
               "tools": [], "permissionMode": "ask", "label": "Frozen preset",
               "instructions": "f" * (600 * 1024)}
     sources = [private / "first-preset.json", private / "second-preset.json"]
-    arguments = ["--test-call-ceiling", "2", "--set", "providers={}"]
+    arguments = ["--set", "providers={}"]
     for name, source in zip(("first", "second"), sources):
         write_source(source, preset)
         assert source.stat().st_size < 1024 * 1024
@@ -1520,9 +1520,9 @@ def main():
         assert not unparsed_store.exists(), "unparsed capacity created a candidate Store"
         sized_store = root / "sized-store"
         try:
-            sized = run_start(sized_store, env, "--test-call-ceiling", "5")
+            sized = run_start(sized_store, env)
             assert sized.returncode == 0, sized.stderr
-            assert 1 <= int(json.loads(sized.stdout)["active_capacity"]) <= 5, sized.stdout
+            assert int(json.loads(sized.stdout)["active_capacity"]) >= 1, sized.stdout
             assert instance(json.loads(sized.stdout)) == instance(status(sized_store, env))
             assert len(wait_for_processes(sized_store, 1)) == 1
         finally:

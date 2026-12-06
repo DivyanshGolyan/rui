@@ -878,7 +878,7 @@ def refused_source_cases(root, binary, releases):
                     c.run("host", "pause", "--store", c.store, "--instance", previous["instance"])
 
                     path.write_text(json.dumps(settings))
-                    started = c.json("host", "start", "--store", c.store, "--test-call-ceiling", "2", *extra)
+                    started = c.json("host", "start", "--store", c.store, *extra)
                     previous = c.status()
                     old_pid = peer_pid(c.ready["socket"])
                     assert started["instance"] == previous["instance"] and previous["settings_digest"], previous
