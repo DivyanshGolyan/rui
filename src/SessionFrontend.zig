@@ -153,9 +153,6 @@ inspection: struct {
     command_running: bool = false,
 } = .{},
 panel: chat_panel.Panel = .{},
-admission: struct {
-    sent: u64 = 0,
-} = .{},
 queue: QueueHorizon = .{},
 live: struct {
     view: View.Live = .{},
@@ -3110,7 +3107,7 @@ fn beginMessage(self: *Self, message: Submission.Intent) !void {
         if (intent == .first_message) try self.input.restoreSubmitted(intent.first_message.ticket);
         return;
     }
-    self.admission.sent += 1;
+    _ = self.asks.update(.message_sent);
     self.toPanel(.message_sent);
     self.dropMessageRequest();
     try self.jumpToEnd();
@@ -3402,13 +3399,13 @@ fn pagePlace(self: *const Self) reader_policy.Place {
 }
 
 fn pageAsked(self: *const Self) reader_policy.Asked {
-    return self.asks.asked(self.pagePlace(), self.admission.sent);
+    return self.asks.asked(self.pagePlace());
 }
 
 /// The read to start with the reader free; a reveal first returns to the feed.
 fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
     const covered = self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
-    const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered, .sent = self.admission.sent }, self.feedState(), prefetch);
+    const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered }, self.feedState(), prefetch);
     if (next) |chosen| if (chosen == .reveal and self.screen.view != .feed) try self.screen.latest();
     return next;
 }
@@ -5526,7 +5523,7 @@ test "App Session draft handoff preserves valid overflow-rejected and malformed-
                 try std.testing.expectEqualStrings(case.bytes, a.self.input.composition().bytes);
                 try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
                 try a.keys("\r");
-                try std.testing.expectEqual(@as(u64, if (case.rejected == null) 1 else 0), a.self.admission.sent);
+                try std.testing.expectEqual(@as(u64, if (case.rejected == null) 1 else 0), a.self.asks.sent);
                 if (case.rejected) |why| try say_text.expect(refusedNotice(why), a.self.notice.current(a.self.nowMs()).?);
                 try std.testing.expectEqualStrings("", a.self.input.composition().bytes);
             }
@@ -5578,7 +5575,7 @@ test "App Session drafts survive switching chats with their caret and sending re
             try std.testing.expectEqual(@as(usize, "first\nαbe".len), a.self.input.composition().cursor);
             try std.testing.expect(drafts.take(std.testing.allocator, "aaaaaa") == null);
             try a.keys("\r");
-            try std.testing.expectEqual(@as(u64, 1), a.self.admission.sent);
+            try std.testing.expectEqual(@as(u64, 1), a.self.asks.sent);
             try std.testing.expectEqualStrings("", a.self.input.composition().bytes);
             try a.keys("\x03");
             try std.testing.expectEqual(Outcome.detached, a.left.?);
@@ -12759,7 +12756,7 @@ test "App Session composer click recovers submission from every drawn focus targ
             try std.testing.expect(held.self.submission.intent != null);
             try std.testing.expect(held.self.submission.intent.? == .message);
             try std.testing.expectEqualStrings("click recovered draft", try held.self.input.message(held.self.submission.intent.?.message));
-            try std.testing.expectEqual(@as(u64, 1), held.self.admission.sent);
+            try std.testing.expectEqual(@as(u64, 1), held.self.asks.sent);
             try std.testing.expect(held.left == null);
             try std.testing.expect(!modalFocus(&held.self));
             try std.testing.expect(held.root.input.layer == .main);
