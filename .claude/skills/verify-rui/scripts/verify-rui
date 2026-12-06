@@ -962,7 +962,7 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
         provider_sets += ["--set", f"providers.{provider}.endpoint={run.meta['fixture_url']}",
                           "--set", f"providers.{provider}.unauthenticated=true"]
     host_argv = [str(run.rui), "host", "serve", "--store", str(run.store),
-                 "--set", f"execution.activeCapacity={options['active_capacity']}",
+                 "--test-call-ceiling", str(options['active_capacity']),
                  "--set", "providers={}", *provider_sets]
     if not restartable:
         host_argv += ["--test-retry-waits-ms", "50,100,150"]
