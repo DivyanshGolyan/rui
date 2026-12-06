@@ -509,6 +509,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         });
     };
     self.stopApp();
+    if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
     app.deinit();
     return self.finishApp(ended);
 }
@@ -1930,9 +1931,9 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
 fn sendStatuses(self: *Self) void {
     if (self.state.left) return;
     const out = self.attention;
-    if (!out.statusesOwed(self.state.statusesSettled())) return;
+    if (!self.state.statusesOwed()) return;
     if (!(preferences.load(self.options.home) catch preferences.Values{}).notifications) {
-        out.clear() catch return;
+        if (self.state.statusesShown()) out.clear() catch return;
         self.state.statusesCleared();
         return;
     }
