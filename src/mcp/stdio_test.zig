@@ -439,10 +439,7 @@ fn runningInput(connection: *Connection, args: []const u8) Running.Input {
     return .{
         .target = .{ .stdio = connection },
         .client = test_client,
-        .name = "hello",
-        .input_schema = "{\"properties\":{\"args\":{}}}",
-        .arguments = args,
-        .caller = caller,
+        .request = .{ .call = .{ .name = "hello", .input_schema = "{\"properties\":{\"args\":{}}}", .arguments = args, .caller = caller } },
         .id = 7,
         .server_name = "fixture",
         .timeout_ms = 10_000,
@@ -506,6 +503,31 @@ test "MCP shared call distinguishes stdio deadlines by delivery evidence" {
         try testing.expectEqual(if (sent) result_text.Code.indeterminate else .spawn_failed, result_text.classify(expired));
     }
     try expectReply(connection, try connection.queue(.{ .list = null }), "{\"tools\":[]}");
+}
+
+test "MCP stdio asks about a server task without the dispatch handoff and reads the task's state" {
+    const connection = try begin(probe_script ++
+        \\IFS= read -r get || exit 13
+        \\case "$get" in *'"id":2,"method":"tasks/get"'*'"taskId":"t-1"'*) ;; *) exit 14 ;; esac
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","taskId":"t-1","status":"working","ttlMs":null,"pollIntervalMs":10}}'
+        \\wc -c >/dev/null
+    , null, 31);
+    defer connection.deinit();
+    try ready(connection);
+    var input = runningInput(connection, "{}");
+    input.request = .{ .task = .{ .method = .get, .task_id = "t-1" } };
+    var running: Running = undefined;
+    try running.start(testing.allocator, input, 0);
+    defer running.deinit();
+    try testing.expect(!running.mayWrite());
+    const ended = while (true) {
+        connection.step(0);
+        switch (running.step(0, .observe)) {
+            .ended => |ended| break ended.answer.ended,
+            .waiting, .progress => try waitForPipe(connection),
+        }
+    };
+    try testing.expectEqualDeep(reply.Task{ .id = "t-1", .status = .working, .ttl_ms = null, .poll_interval_ms = 10 }, ended.outcome.task);
 }
 
 const Listing = @import("Listing.zig");
