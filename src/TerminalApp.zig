@@ -2,39 +2,27 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const alert = @import("attention.zig");
 const session_id = @import("session_id.zig");
+const stop_signals = @import("stop_signals.zig");
 const Self = @This();
 
 app: vaxis.vxfw.App = undefined,
 output: [4096]u8 = undefined,
-previous: [Signals.handled.len]std.posix.Sigaction = undefined,
+previous: stop_signals.Previous = undefined,
 attention: Attention = undefined,
 
 /// Returns the terminal side channel, valid until deinit.
 pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attention {
     self.* = .{};
-    Signals.stopped.store(false, .release);
-    const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = Signals.handle },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    inline for (Signals.handled, 0..) |signal, index| std.posix.sigaction(signal, &action, &self.previous[index]);
-    errdefer self.restoreSignals(.all);
+    stop_signals.install(&self.previous);
+    errdefer stop_signals.restore(&self.previous, .all);
     self.app = try .init(io, std.heap.page_allocator, environ, &self.output);
     self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer() };
     return &self.attention;
 }
 
 pub fn deinit(self: *Self) void {
-    self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
     self.app.deinit();
-    self.restoreSignals(.keep_hangup);
-}
-
-fn restoreSignals(self: *Self, which: enum { all, keep_hangup }) void {
-    inline for (Signals.handled, 0..) |signal, index| {
-        if (which == .all or signal != std.posix.SIG.HUP) std.posix.sigaction(signal, &self.previous[index], null);
-    }
+    stop_signals.restore(&self.previous, .keep_hangup);
 }
 
 pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options) !void {
@@ -53,14 +41,12 @@ pub fn detached(store: []const u8, opened: ?[]const u8, action: ?u64) void {
 pub const Attention = struct {
     vx: *vaxis.Vaxis,
     out: *std.Io.Writer,
-    statuses_shown: bool = false,
 
     pub fn report(self: *Attention, session: *const [session_id.bytes]u8, name: []const u8, status: ?alert.Status) !bool {
         var id: ["rui/".len + session_id.bytes]u8 = undefined;
         @memcpy(id[0..4], "rui/");
         @memcpy(id[4..], session);
         if (status) |value| {
-            self.statuses_shown = true;
             const title = @import("session_line.zig").cut(alert.max_name_bytes, name);
             try self.vx.reportProgramStatus(self.out, .{
                 .id = &id,
@@ -80,10 +66,9 @@ pub const Attention = struct {
         return true;
     }
 
+    /// Clears every program status Rui put on the terminal.
     pub fn clear(self: *Attention) !void {
-        if (!self.statuses_shown) return;
         try self.vx.clearProgramStatus(self.out, "rui");
-        self.statuses_shown = false;
     }
 
     /// Asks for the terminal background colour; `reset` first drops the one Rui painted, as a scheme change needs.
@@ -109,25 +94,11 @@ pub const Attention = struct {
     pub fn widthMethod(self: *const Attention) vaxis.gwidth.Method {
         return self.vx.caps.unicode;
     }
-
-    /// Whether statuses must be sent: an unsettled list always does, a settled one only to clear a shown status.
-    pub fn statusesOwed(self: *const Attention, settled: bool) bool {
-        return !settled or self.statuses_shown;
-    }
 };
 
 pub fn interrupted() bool {
-    return Signals.stopped.load(.acquire);
+    return stop_signals.requested();
 }
-
-const Signals = struct {
-    const handled = .{ std.posix.SIG.INT, std.posix.SIG.TERM, std.posix.SIG.HUP };
-    var stopped: std.atomic.Value(bool) = .init(false);
-
-    fn handle(_: std.posix.SIG) callconv(.c) void {
-        stopped.store(true, .release);
-    }
-};
 
 const TestMemory = struct {
     used: usize = 0,
@@ -289,26 +260,4 @@ test "TerminalApp Attention paints, queries and copies through the terminal's by
     try std.testing.expectEqualStrings("\x1b]11;rgb:1212/3434/5656\x1b\\", out.buffered());
     vx.caps.unicode = .unicode;
     try std.testing.expectEqual(vaxis.gwidth.Method.unicode, attention.widthMethod());
-}
-
-test "TerminalApp Attention owes statuses from a shown status until it clears them" {
-    const allocator = std.testing.allocator;
-    var environment: std.process.Environ.Map = .init(allocator);
-    defer environment.deinit();
-    var discard_bytes: [4096]u8 = undefined;
-    var discard: std.Io.Writer.Discarding = .init(&discard_bytes);
-    var vx = try vaxis.init(std.testing.io, allocator, &environment, .{});
-    defer vx.deinit(allocator, &discard.writer);
-    var bytes: [512]u8 = undefined;
-    var out = std.Io.Writer.fixed(&bytes);
-    var attention: Attention = .{ .vx = &vx, .out = &out };
-
-    try std.testing.expect(!attention.statusesOwed(true));
-    try std.testing.expect(attention.statusesOwed(false));
-    const session: [session_id.bytes]u8 = @splat('a');
-    _ = try attention.report(&session, "name", .working);
-    try std.testing.expect(attention.statusesOwed(true));
-    try std.testing.expect(attention.statusesOwed(false));
-    try attention.clear();
-    try std.testing.expect(!attention.statusesOwed(true));
 }

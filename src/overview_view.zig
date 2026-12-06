@@ -1568,6 +1568,8 @@ pub const State = struct {
     seen: Vec(Seen) = .{},
 
     unsettled: usize = 0,
+    /// A program status was put on the terminal and not yet cleared, so turning statuses off owes a clear.
+    statuses_shown: bool = false,
 
     status_changes: u64 = 0,
 
@@ -2000,6 +2002,16 @@ pub const State = struct {
         return self.unsettled == 0;
     }
 
+    /// Whether statuses must be sent: an unsettled list always does, a settled one only to clear a shown status.
+    pub fn statusesOwed(self: *const State) bool {
+        return self.unsettled != 0 or self.statuses_shown;
+    }
+
+    /// Whether a status is on the terminal, so a clear has something to clear.
+    pub fn statusesShown(self: *const State) bool {
+        return self.statuses_shown;
+    }
+
     pub fn unsettledStatuses(self: *const State) Unsettled {
         return .{ .state = self, .left = self.unsettled };
     }
@@ -2027,6 +2039,7 @@ pub const State = struct {
     };
 
     pub fn statusTaken(self: *State, taken: StatusRecord.Taken) void {
+        if (taken.delivered != .none) self.statuses_shown = true;
         const entry = self.entryOf(taken.reference) orelse return;
         const was = entry.settled();
         entry.delivered = taken.delivered;
@@ -2040,6 +2053,7 @@ pub const State = struct {
     }
 
     pub fn statusesCleared(self: *State) void {
+        self.statuses_shown = false;
         self.recount(.none);
     }
 
@@ -6598,6 +6612,22 @@ test "listings give each Session one program status record that follows its chan
         .{ .reference = "b4n8wd".*, .name = "Busy", .status = .done },
         .{ .reference = "z9y8x7".*, .name = "New", .status = .failed },
     }, sentRecords(&state, &records));
+}
+
+test "statuses are owed while any is unsettled, and after a shown status until it is cleared" {
+    var state = try opened(&.{session("b4n8wd", .{ .working = ago(0) }, .{ .label = "Busy", .turn = 1 })});
+    defer state.deinit();
+    try std.testing.expect(state.statusesOwed() and !state.statusesShown());
+    var records: [8]StatusRecord = undefined;
+    _ = sentRecords(&state, &records);
+    try std.testing.expect(state.statusesSettled());
+    try std.testing.expect(state.statusesOwed() and state.statusesShown());
+    state.statusesCleared();
+    try std.testing.expect(!state.statusesShown());
+    _ = sentRecords(&state, &records);
+    state.statusesCleared();
+    _ = try refresh(&state, .full, testToken(2), &.{session("b4n8wd", .{ .idle = ago(0) }, .{ .label = "Busy" })});
+    try std.testing.expect(!state.statusesShown());
 }
 
 test "a later wait is a blocked record again, though no listing read the Session at work between" {

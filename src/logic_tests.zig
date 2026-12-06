@@ -4,7 +4,9 @@ const plain_value = @import("plain_value.zig");
 
 /// Client files that only decode input, run effects, draw and keep the clock and terminal. The
 /// deep-modules lints `shell-state` and `core-read` check them; a file joins once it passes.
-const shells = .{};
+const shells = .{
+    .{ "TerminalApp.zig", @import("TerminalApp.zig") },
+};
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
 const per_client = .{};
