@@ -144,9 +144,7 @@ pace: FeedPolicy.Pace = .{},
 answering_read: ?host_link.Ticket = null,
 reading: struct {
     opening: feed_reads.Opening = .{},
-    output_started: bool = false,
     fills: FeedPolicy.Fills = .{},
-    prepared_action: ?u64 = null,
     pending_diagnostic: ?struct { failure: protocol_reply.ReadFailure, phase: ReadPhase, recoverable: bool } = null,
 } = .{},
 inspection: struct {
@@ -335,7 +333,6 @@ fn dropSkills(self: *Self) ?anyerror {
 
 fn launch(self: *Self, job: *const Job, worker: Task.Run) !void {
     std.debug.assert(self.reader.thread == null and job == &self.job);
-    self.reading.output_started = false;
     try self.reader.start(self.init.io, &self.job, worker);
 }
 
@@ -866,7 +863,7 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owed or !self.firstReady(),
-        .preparing = self.reading.prepared_action != null or (self.reader.thread != null and self.job.request.phase == .permission),
+        .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.phase == .permission),
         .submitting = self.submission.intent != null or self.submission.messageHeld(),
     };
 }
@@ -1004,7 +1001,7 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 }
 
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
-    const action = self.screen.action_view != null or self.live.work.first_action != null or self.reading.prepared_action != null;
+    const action = self.screen.action_view != null or self.live.work.first_action != null or self.app_consent.preparing();
     return .{
         .held = if (self.submission.view()) |submission| submission.state else null,
         .published = !self.firstPending() and self.submission.published(),
@@ -1430,9 +1427,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
     const updated = try self.update(prefetch);
     if (updated.changed) ctx.redraw = true;
     const held = self.upgradeHeld() or self.hostHeld();
-    if (held and self.reading.prepared_action != null) {
-        self.reading.prepared_action = null;
-    }
+    if (held) self.app_consent.apply(.held);
     if (self.app_consent.request) |request| if (held or self.live.work.first_action != request) {
         self.app_consent.withdraw();
         self.screen.withdrawAction();
@@ -1440,11 +1435,10 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         try ctx.requestFocus(self.app_input.composer.widget());
         ctx.redraw = true;
     };
-    if (self.reader.thread == null) if (self.reading.prepared_action) |request| {
+    if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
-        self.reading.prepared_action = null;
         self.app_consent.adopt(request);
         self.app_hooks.root.input.invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
@@ -1704,7 +1698,7 @@ test "App Session retains the draft across a permission card arriving during pas
     root.input.pasting = true;
     try appKey(self, &ctx, .paste_start, pasted);
     try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "12" } }, pasted);
-    self.reading.prepared_action = 17;
+    self.app_consent.apply(.{ .prepared = 17 });
     self.live.work.first_action = 17;
     try widget_.handleEvent(&ctx, .tick);
     _ = try widget_.draw(draw_context);
@@ -1963,7 +1957,7 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = self.input.append("kept");
         self.input.editor().setCursor(0);
-        self.reading.prepared_action = 17;
+        self.app_consent.apply(.{ .prepared = 17 });
         self.live.work.first_action = 17;
         try widget_.handleEvent(&ctx, .tick);
         _ = try widget_.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
@@ -2917,7 +2911,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     }
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
-    if (self.reader.thread == null and self.reading.prepared_action == null) if (try self.nextRead(prefetch)) |next| switch (next) {
+    if (self.reader.thread == null and !self.app_consent.preparing()) if (try self.nextRead(prefetch)) |next| switch (next) {
         .reveal => |key| {
             const job = self.freeze(.fill);
             job.request.feed_read = .fill_below;
@@ -3393,7 +3387,7 @@ fn showRecalled(self: *Self) !void {
 fn settledView(self: *const Self) bool {
     const screen = self.screen;
     return screen.view == .feed and screen.anchor.following() and screen.action_view == null and self.live.work.first_action == null and
-        self.reading.prepared_action == null and !self.commandActive();
+        !self.app_consent.preparing() and !self.commandActive();
 }
 
 /// A message or tool output the user asked to open, or an Activity to reveal, from the ask to the
@@ -3902,7 +3896,6 @@ fn showStaged(self: *Self) !?Attached {
     } else {
         self.screen.anchor.append(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
-    self.reading.output_started = self.reading.output_started or rows.len != 0;
     return attached;
 }
 
@@ -4199,7 +4192,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         self.after_upgrade.update(.read_landed);
         self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.status.owed or self.tools.open } });
     }
-    if (result.prepared_action) self.reading.prepared_action = self.job.result.action;
+    if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
     if (result.hint) if (self.job.result.hint) |hint| {
         self.hint = hint;
     };
@@ -4626,7 +4619,7 @@ const HeldFrontend = struct {
         var line: [16]u8 = undefined;
         for (0..rows) |row| try file.writePositionalAll(std.testing.io, try std.fmt.bufPrint(&line, "row {d:0>3}\n", .{row}), row * 8);
         held.self.files.action = file;
-        held.self.reading.prepared_action = 0xa;
+        held.self.app_consent.apply(.{ .prepared = 0xa });
         held.self.live.work.first_action = 0xa;
         try held.settle();
         return file;
@@ -6285,7 +6278,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try self.settleReader();
     try std.testing.expect(self.presence == .here);
     try std.testing.expect(self.reading.pending_diagnostic == null);
-    try std.testing.expect(self.reading.prepared_action == null);
+    try std.testing.expect(self.app_consent.ready() == null);
     try std.testing.expect(self.job.result.action == null);
     try std.testing.expect(!self.sendFacts().preparing);
     try std.testing.expect(held.self.app_consent.request == null);
@@ -6968,12 +6961,12 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
             file = try held.adopt(3);
             try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
         } else {
-            self.reading.prepared_action = 0xa;
+            self.app_consent.apply(.{ .prepared = 0xa });
             self.live.work.first_action = 0xa;
         }
         held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
         if (ticked) try held.settle();
-        if (ticked) try std.testing.expect(self.app_input.permission == null and self.app_consent.request == null and self.reading.prepared_action == null);
+        if (ticked) try std.testing.expect(self.app_input.permission == null and self.app_consent.request == null and self.app_consent.ready() == null);
         try stepKeys(held, "\r");
         try std.testing.expect(self.submission.view() == null and self.submission.task.thread == null);
         try held.settle();

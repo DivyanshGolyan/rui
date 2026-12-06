@@ -4767,7 +4767,7 @@ test "Host recovery availability is independent of admission pause for the whole
         frontend.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
         frontend.queue.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
         try frontend.files.action.writePositionalAll(std.testing.io, "pending permission\n", 0);
-        frontend.reading.prepared_action = 0xa;
+        frontend.app_consent.apply(.{ .prepared = 0xa });
         overview.queue(.{ .host = null });
         try rig.lend();
         var ctx = rig.context();
@@ -7090,7 +7090,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                     held.submission.intent = .{ .message = held.input.submitText("pending message") };
                                     held.submission.progress.state = .submitting;
                                 },
-                                .action => held.reading.prepared_action = 42,
+                                .action => held.app_consent.apply(.{ .prepared = 42 }),
                                 .command => held.inspection.command_running = true,
                             }
                         }
@@ -7150,7 +7150,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                                     try std.testing.expectEqual(.submitting, held.submission.progress.state);
                                     try std.testing.expectEqualStrings("pending message", try held.input.message(held.submission.intent.?.message));
                                 },
-                                .action => try std.testing.expectEqual(@as(?u64, 42), held.reading.prepared_action),
+                                .action => try std.testing.expectEqual(@as(?u64, 42), held.app_consent.ready()),
                                 .command => try std.testing.expect(held.inspection.command_running),
                             }
                             if (notice) |reason| {
