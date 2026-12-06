@@ -4187,60 +4187,65 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
 }
 
 fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
-    if (end.preparationFailure()) {
-        if (self.job.request.phase == .fill) {
-            self.reading.fills = self.reading.fills.failed(self.job.request.feed_read, self.job.request.feed_page.?);
-            self.observeFeed();
-        }
-        if (self.reading.pending_diagnostic == null)
-            self.notice.update(.{ .post = switch (reader_policy.unavailable(self.job.request.phase, self.readInspection())) {
-                .say => |said| said,
-                .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
-            } });
-        return;
-    }
-    if (end != .complete) return;
-    var observed: ?struct { snapshot: session_list.Snapshot, opening: bool } = null;
-    const phase = self.job.request.phase;
-    if (phase == .message or phase == .tool) {
-        self.notice.update(.withdraw);
-    } else if (phase == .activity or phase == .permission) {
-        const read = self.job.request.feed_read;
-        if (read == .opening or read == .scan or phase == .permission) {
-            const result = &self.job.result;
-            observed = .{ .snapshot = .{ .read_version = result.work.read_version, .work = result.work.work }, .opening = read == .opening };
-            self.live.work = .fromCore(result.work.work);
-            if (if (result.queue_cutoff) |cutoff| self.queue_horizon.adopt(cutoff) else false) {
-                self.live.queued = result.queued;
-                if (result.queued_line) |shown| self.live.queued_line = shown;
+    const request = &self.job.request;
+    const phase = request.phase;
+    const read = request.feed_read;
+    const applied = reader_policy.apply(.{
+        .end = end,
+        .phase = phase,
+        .feed_landed = read == .opening or read == .scan,
+        .diagnostic = self.reading.pending_diagnostic != null,
+        .hint_owed = self.hint == .unread and self.line.label == null,
+        .same_first = if (self.line.first) |first| request.hint_first != null and std.meta.eql(first, request.hint_first.?) else false,
+    });
+    const result = switch (applied) {
+        .none => return,
+        .unavailable => |unavailable| {
+            if (unavailable.fill) {
+                self.reading.fills = self.reading.fills.failed(read, request.feed_page.?);
+                self.observeFeed();
             }
-            if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
-                _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
-            };
-            if (self.job.request.accepted) |probe| if (result.accepted) |verdict| self.settleAccepted(probe.key, verdict);
-            if (result.status or self.job.request.open_status or self.job.request.watch_status) try self.applyStatus();
-            if (result.line) |*line| self.line = line.*;
-            if (result.tools) |*rows| {
-                self.tool_rows = rows.*;
-                try self.toolsEvent(.rows);
-            }
-            self.live.view = result.live;
-            const cursor = result.cursor;
-            self.live.scan = self.live.scan.landed(self.job.request.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
-            self.reading.opening.on(.{ .landed = read });
-            self.after_upgrade.update(.read_landed);
-            self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
+            if (unavailable.say)
+                self.notice.update(.{ .post = switch (reader_policy.unavailable(phase, self.readInspection())) {
+                    .say => |said| said,
+                    .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
+                } });
+            return;
+        },
+        .result => |result| result,
+    };
+    if (result.withdraw_notice) self.notice.update(.withdraw);
+    var observed: ?session_list.Snapshot = null;
+    if (result.adopt) {
+        const adopted = &self.job.result;
+        observed = .{ .read_version = adopted.work.read_version, .work = adopted.work.work };
+        self.live.work = .fromCore(adopted.work.work);
+        if (if (adopted.queue_cutoff) |cutoff| self.queue_horizon.adopt(cutoff) else false) {
+            self.live.queued = adopted.queued;
+            if (adopted.queued_line) |shown| self.live.queued_line = shown;
         }
-        if (phase == .permission) {
-            self.reading.prepared_action = self.job.result.action;
-        }
-    }
-    if (phase == .hint and self.hint == .unread and self.line.label == null) {
-        if (self.line.first) |first| if (std.meta.eql(first, self.job.request.hint_first.?)) {
-            if (self.job.result.hint) |hint| self.hint = hint;
+        if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
+            _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
         };
+        if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe.key, verdict);
+        if (adopted.status or request.open_status or request.watch_status) try self.applyStatus();
+        if (adopted.line) |*line| self.line = line.*;
+        if (adopted.tools) |*rows| {
+            self.tool_rows = rows.*;
+            try self.toolsEvent(.rows);
+        }
+        self.live.view = adopted.live;
+        const cursor = adopted.cursor;
+        self.live.scan = self.live.scan.landed(request.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
+        self.reading.opening.on(.{ .landed = read });
+        self.after_upgrade.update(.read_landed);
+        self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
     }
-    if (observed) |read| try self.lender.observed(self.lender.context, read.snapshot, read.opening);
+    if (result.prepared_action) self.reading.prepared_action = self.job.result.action;
+    if (result.hint) if (self.job.result.hint) |hint| {
+        self.hint = hint;
+    };
+    if (observed) |snapshot| try self.lender.observed(self.lender.context, snapshot, read == .opening);
 }
 
 fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
