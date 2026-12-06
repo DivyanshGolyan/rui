@@ -163,9 +163,11 @@ def refuse_drifted_wire(sha, releases):
     if shipped is None:
         return
     version, contract = shipped
+    released_version = None
     if releases:
         last = max(releases, key=lambda tag: releases[tag][:2])
         released = wire_contract_at(".", releases[last][2])
+        released_version = released[0] if released is not None else None
         if released is not None and released[0] == version:
             if difference := wire_contract_difference(released[1], contract):
                 raise SystemExit(f"{sha} would ship {last}'s wire_version {version} with another wire contract "
@@ -175,10 +177,13 @@ def refuse_drifted_wire(sha, releases):
     ahead = wire_contract_at(".", main)
     if ahead is not None and ahead[0] == version:
         if difference := wire_contract_difference(contract, ahead[1]):
+            # Main may move past a released version only (test_wire_version.py), so an unreleased one ships from main.
+            fix = (f"merge a PR that sets {WIRE_OWNER} to {version + 1} and regenerates openapi.json, then rerun this "
+                   "promotion's failed jobs" if released_version == version else
+                   f"promote main instead, which releases wire_version {version} with main's contract")
             raise SystemExit(f"main at {main} changed the wire contract (first difference at {difference}) under "
                              f"wire_version {version}, which publishing {sha} would release, leaving main at a released "
-                             f"wire_version with another contract; merge a PR that sets {WIRE_OWNER} to {version + 1} "
-                             "and regenerates openapi.json, then rerun this promotion's failed jobs")
+                             f"wire_version with another contract; {fix}")
 
 
 class DownloadPolicy(NamedTuple):
