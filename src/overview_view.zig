@@ -6615,18 +6615,28 @@ test "listings give each Session one program status record that follows its chan
 }
 
 test "statuses are owed while any is unsettled, and after a shown status until it is cleared" {
-    var state = try opened(&.{session("b4n8wd", .{ .working = ago(0) }, .{ .label = "Busy", .turn = 1 })});
-    defer state.deinit();
-    try std.testing.expect(state.statusesOwed() and !state.statusesShown());
+    const ref = "b4n8wd".*;
+    const working = session(&ref, .{ .working = ago(0) }, .{ .label = "Busy", .turn = 1 });
+    const idle = session(&ref, .{ .idle = ago(0) }, .{ .label = "Busy" });
     var records: [8]StatusRecord = undefined;
+
+    // Settled and never shown: nothing is owed.
+    var quiet = try opened(&.{idle});
+    defer quiet.deinit();
+    try std.testing.expect(quiet.statusesSettled() and !quiet.statusesOwed() and !quiet.statusesShown());
+
+    var state = try opened(&.{working});
+    defer state.deinit();
+    // Unsettled: owed before anything is shown.
+    try std.testing.expect(!state.statusesSettled() and state.statusesOwed() and !state.statusesShown());
+    // A delivered status settles the list and stays owed, since a clear may follow.
     _ = sentRecords(&state, &records);
-    try std.testing.expect(state.statusesSettled());
-    try std.testing.expect(state.statusesOwed() and state.statusesShown());
+    try std.testing.expect(state.statusesSettled() and state.statusesOwed() and state.statusesShown());
+    // A clear forgets the shown status; the working chat is owed again.
     state.statusesCleared();
-    try std.testing.expect(!state.statusesShown());
-    _ = sentRecords(&state, &records);
-    state.statusesCleared();
-    _ = try refresh(&state, .full, testToken(2), &.{session("b4n8wd", .{ .idle = ago(0) }, .{ .label = "Busy" })});
+    try std.testing.expect(!state.statusesShown() and state.statusesOwed());
+    // A delivery of no status shows nothing.
+    state.statusTaken(.{ .reference = ref, .delivered = .none });
     try std.testing.expect(!state.statusesShown());
 }
 
