@@ -11,8 +11,12 @@ const Env = @import("Env.zig");
 const Clock = @import("Clock.zig");
 const Origin = @import("Origin.zig");
 const Waker = @import("os").Waker;
+const Reserved = @import("os").reserved.Reserved;
 const tls = @import("tls.zig");
 const Engine = @This();
+
+/// Connections the tables commit at a time, so the tables grow rarely.
+const growth_step = 64;
 
 allocator: std.mem.Allocator,
 options: http.Options,
@@ -23,10 +27,10 @@ pending: [http.max_endpoints]Record.Queue = undefined,
 origin_count: u8,
 endpoints: [http.max_endpoints]Endpoint = undefined,
 endpoint_count: u8,
-connections: []Connection,
+connections: Reserved(Connection),
 connections_len: u32,
-views: []policy.ConnectionView,
-pollfds: []std.c.pollfd,
+views: Reserved(policy.ConnectionView),
+pollfds: Reserved(std.c.pollfd),
 timers: Record.List,
 finished: Record.List,
 finished_count: usize,
@@ -66,13 +70,14 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: ht
     errdefer c.nghttp2_option_del(session_options);
     c.nghttp2_option_set_no_auto_window_update(session_options, 1);
 
-    const capacity = options.stream_capacity;
-    const connections = try allocUnwritten(allocator, Connection, capacity);
-    errdefer freeUnwritten(allocator, Connection, connections);
-    const views = try allocUnwritten(allocator, policy.ConnectionView, capacity);
-    errdefer freeUnwritten(allocator, policy.ConnectionView, views);
-    const pollfds = try allocUnwritten(allocator, std.c.pollfd, dial_policy.max_attempts * capacity + 1);
-    errdefer freeUnwritten(allocator, std.c.pollfd, pollfds);
+    const capacity: usize = options.stream_capacity;
+    var connections = Reserved(Connection).reserve(capacity) catch return error.OutOfMemory;
+    errdefer connections.release();
+    var views = Reserved(policy.ConnectionView).reserve(capacity) catch return error.OutOfMemory;
+    errdefer views.release();
+    var pollfds = Reserved(std.c.pollfd).reserve(dial_policy.max_attempts * capacity + 1) catch return error.OutOfMemory;
+    errdefer pollfds.release();
+    if (!commitTables(&connections, &views, &pollfds, growth_step)) return error.OutOfMemory;
     const scratch = &(try allocUnwritten(allocator, Env.Scratch, 1))[0];
     errdefer freeUnwritten(allocator, Env.Scratch, scratch[0..1]);
     scratch.chunk_count = 0;
@@ -169,12 +174,28 @@ fn settle(self: *Engine, record: *Record, outcome: policy.Settle) void {
 }
 
 fn active(self: *Engine) []Connection {
-    return self.connections[0..self.connections_len];
+    return self.connections.usable()[0..self.connections_len];
 }
 
 fn trimTable(self: *Engine) void {
-    while (self.connections_len > 0 and self.connections[self.connections_len - 1].available())
+    while (self.connections_len > 0 and self.connections.usable()[self.connections_len - 1].available())
         self.connections_len -= 1;
+}
+
+/// Commits the connection tables to hold `count` connections, rounded up to
+/// whole `growth_step`s, so growth is rare and pointers into the tables stay
+/// valid. False means a table could not grow: the caller treats it as full.
+fn commitTables(
+    connections: *Reserved(Connection),
+    views: *Reserved(policy.ConnectionView),
+    pollfds: *Reserved(std.c.pollfd),
+    count: usize,
+) bool {
+    const target = @min(std.mem.alignForward(usize, count, growth_step), connections.items.len);
+    connections.grow(target) catch return false;
+    views.grow(target) catch return false;
+    pollfds.grow(dial_policy.max_attempts * target + 1) catch return false;
+    return true;
 }
 
 /// Allocator.alloc, create and free fill the memory with `undefined`
@@ -206,9 +227,9 @@ pub fn deinit(self: *Engine) void {
     if (self.tls_context) |*context| context.deinit();
     if (self.proxy_route) |*via| via.deinit(self.allocator);
     freeUnwritten(self.allocator, Env.Scratch, self.scratch[0..1]);
-    freeUnwritten(self.allocator, std.c.pollfd, self.pollfds);
-    freeUnwritten(self.allocator, policy.ConnectionView, self.views);
-    freeUnwritten(self.allocator, Connection, self.connections);
+    self.pollfds.release();
+    self.views.release();
+    self.connections.release();
     c.nghttp2_option_del(self.session_options);
     c.nghttp2_session_callbacks_del(self.callbacks);
     self.waker.deinit();
@@ -365,7 +386,7 @@ fn pendingOf(self: *Engine, record: *const Record) *Record.Queue {
 }
 
 fn connectionOf(self: *Engine, record: *const Record) *Connection {
-    return &self.connections[record.route.open.connection - 1];
+    return &self.connections.usable()[record.route.open.connection - 1];
 }
 
 pub fn wake(self: *Engine) void {
@@ -399,16 +420,16 @@ fn pollReadiness(self: *Engine) http.DriveError!void {
     const count = self.fillPollfds();
     if (count == 0) return;
     while (true) {
-        const result = std.c.poll(self.pollfds[1..].ptr, @intCast(count), 0);
+        const result = std.c.poll(self.pollfds.usable()[1..].ptr, @intCast(count), 0);
         if (result >= 0) break;
         if (std.posix.errno(result) != .INTR) return error.PollFailed;
     }
-    for (self.active()) |*connection| connection.collect(self.pollfds);
+    for (self.active()) |*connection| connection.collect(self.pollfds.usable());
 }
 
 fn fillPollfds(self: *Engine) usize {
     var count: usize = 0;
-    for (self.active()) |*connection| count = connection.register(self.pollfds, count);
+    for (self.active()) |*connection| count = connection.register(self.pollfds.usable(), count);
     return count;
 }
 
@@ -461,7 +482,7 @@ fn submitPending(self: *Engine) void {
     for (self.pending[0..self.origin_count], 0..) |*pending, origin_index| {
         const origin = &self.origins[origin_index];
         while (pending.head) |record| {
-            const connection = &self.connections[self.route(@intCast(origin_index)) orelse break];
+            const connection = &self.connections.usable()[self.route(@intCast(origin_index)) orelse break];
             const stream_id = connection.submit(record, origin, self.endpoints[record.endpoint].path) orelse {
                 self.endStream(record, .local_failure);
                 continue;
@@ -483,7 +504,7 @@ fn submitPending(self: *Engine) void {
 }
 
 fn route(self: *Engine, origin_index: u8) ?usize {
-    const views = self.views[0..self.connections_len];
+    const views = self.views.usable()[0..self.connections_len];
     for (self.active(), views) |*connection, *view| {
         view.* = if (connection.origin == origin_index) connection.view() else .{ .ready = false, .draining = false, .streams = 0, .peer_max_streams = 0 };
     }
@@ -494,8 +515,10 @@ fn freeConnection(self: *Engine) ?*Connection {
     for (self.active()) |*connection| {
         if (connection.available()) return connection;
     }
-    if (self.connections_len < self.connections.len) {
-        const connection = &self.connections[self.connections_len];
+    if (self.connections_len < self.connections.items.len and
+        commitTables(&self.connections, &self.views, &self.pollfds, @as(usize, self.connections_len) + 1))
+    {
+        const connection = &self.connections.usable()[self.connections_len];
         connection.* = .vacant(&self.env, self.connections_len);
         self.connections_len += 1;
         return connection;
@@ -550,7 +573,7 @@ fn checkLiveness(self: *Engine) void {
 
 fn livenessFacts(self: *Engine, connection: *const Connection, time: u64) liveness.Facts {
     var only_idle = true;
-    for (self.connections[0..connection.index]) |*other| {
+    for (self.connections.usable()[0..connection.index]) |*other| {
         if (other.origin == connection.origin and other.state == .ready and other.inFlight() == 0) only_idle = false;
     }
     return .{
@@ -635,7 +658,7 @@ pub const Armed = struct {
 pub fn armWait(self: *Engine, timeout_ms: u32) Armed {
     std.debug.assert(self.receiver == null);
     const count = self.fillPollfds();
-    self.pollfds[0] = .{ .fd = self.waker.read_fd, .events = std.c.POLL.IN, .revents = 0 };
+    self.pollfds.usable()[0] = .{ .fd = self.waker.read_fd, .events = std.c.POLL.IN, .revents = 0 };
     var timeout = timeout_ms;
     for (self.active()) |*connection| {
         if (connection.tlsPending()) timeout = 0;
@@ -645,7 +668,7 @@ pub fn armWait(self: *Engine, timeout_ms: u32) Armed {
         const until = std.math.divCeil(u64, deadline -| time, std.time.ns_per_ms) catch unreachable;
         timeout = @intCast(@min(timeout, until));
     }
-    return .{ .pollfds = self.pollfds[0 .. count + 1], .timeout_ms = timeout, .waker = &self.waker };
+    return .{ .pollfds = self.pollfds.usable()[0 .. count + 1], .timeout_ms = timeout, .waker = &self.waker };
 }
 
 fn nextDeadline(self: *Engine) ?u64 {

@@ -46,7 +46,7 @@ const View = @import("session_view.zig");
 const departure = @import("session_departure.zig");
 const ConsentPolicy = @import("session_consent.zig");
 const reader_policy = @import("session_reading.zig");
-const chat_open = @import("chat_open.zig");
+const chat_core = @import("chat_core.zig");
 const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
 const FeedPolicy = feed_reads.Policy(feed_window.Key);
@@ -2920,47 +2920,41 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     }
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
-    if (self.reader.thread == null and self.reading.prepared_action == null) {
-        switch (try self.readerIdle()) {
-            .reveal => |key| {
-                const job = self.freeze(.fill);
-                job.request.feed_read = .fill_below;
-                job.request.reveal = key;
-                try self.launch(job, reads.reveal);
-            },
-            .launch => |request| {
-                const job = self.freeze(if (request.target == .tool) .tool else .message);
-                job.request.target = request.target;
-                try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
-            },
-            else => {},
-        }
-        if (self.reader.thread == null and !self.reading.opening.owed) if (self.input.nextStep()) |recall| {
+    if (self.reader.thread == null and self.reading.prepared_action == null) if (try self.nextRead(prefetch)) |next| switch (next) {
+        .reveal => |key| {
+            const job = self.freeze(.fill);
+            job.request.feed_read = .fill_below;
+            job.request.reveal = key;
+            try self.launch(job, reads.reveal);
+        },
+        .open => |request| {
+            const job = self.freeze(if (request.target == .tool) .tool else .message);
+            job.request.target = request.target;
+            try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
+        },
+        .recall => |step| {
             const job = self.freeze(.recall);
-            job.request.recall = recall;
+            job.request.recall = step;
             try self.launch(job, reads.recall);
-        };
-        if (self.reader.thread == null) {
-            const state = self.feedState();
-            if (FeedPolicy.nextRead(state, prefetch)) |read| switch (read) {
-                .permission => try self.launch(self.freeze(.permission), reads.permission),
-                .hint => {
-                    const job = self.freeze(.hint);
-                    job.request.hint_first = self.line.first.?;
-                    // A worker that cannot start has no result to retry.
-                    self.launch(job, reads.readTitleHint) catch {
-                        self.hint = .absent;
-                    };
-                },
-                else => {
-                    const job = self.freeze(if (read == .fill_above or read == .fill_below) .fill else .activity);
-                    job.request.feed_read = read;
-                    job.request.feed_page = FeedPolicy.request(read, state);
-                    try self.launch(job, reads.scan);
-                },
-            };
-        }
-    }
+        },
+        .feed => |feed| switch (feed.read) {
+            .permission => try self.launch(self.freeze(.permission), reads.permission),
+            .hint => {
+                const job = self.freeze(.hint);
+                job.request.hint_first = self.line.first.?;
+                // A worker that cannot start has no result to retry.
+                self.launch(job, reads.readTitleHint) catch {
+                    self.hint = .absent;
+                };
+            },
+            else => {
+                const job = self.freeze(if (feed.read == .fill_above or feed.read == .fill_below) .fill else .activity);
+                job.request.feed_read = feed.read;
+                job.request.feed_page = feed.page;
+                try self.launch(job, reads.scan);
+            },
+        },
+    };
     return .{ .phase = .active, .changed = changed };
 }
 
@@ -3407,7 +3401,8 @@ fn settledView(self: *const Self) bool {
 
 /// A message or tool output the user asked to open, or an Activity to reveal, from the ask to the
 /// read that answers it.
-const Asks = chat_open.Opening(reads.Target, feed_window.Key);
+const ReadSchedule = chat_core.Schedule(reads.Target, feed_window.Key, Input.Step);
+const Asks = ReadSchedule.Asks;
 
 fn pagePlace(self: *const Self) reader_policy.Place {
     return switch (self.screen.view) {
@@ -3420,12 +3415,12 @@ fn pageAsked(self: *const Self) reader_policy.Asked {
     return self.asks.asked(self.pagePlace(), self.admission.sent);
 }
 
-/// Steps the open and reveal asks with the reader free; a reveal first returns to the feed.
-fn readerIdle(self: *Self) !Asks.Effect {
-    const covered = self.reading.opening.owed or self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
-    const effect = self.asks.update(.{ .reader_idle = .{ .covered = covered, .sent = self.admission.sent } });
-    if (effect == .reveal and self.screen.view != .feed) try self.screen.latest();
-    return effect;
+/// The read to start with the reader free; a reveal first returns to the feed.
+fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
+    const covered = self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
+    const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered, .sent = self.admission.sent }, self.feedState(), prefetch);
+    if (next) |chosen| if (chosen == .reveal and self.screen.view != .feed) try self.screen.latest();
+    return next;
 }
 
 fn dropMessageRequest(self: *Self) void {
@@ -3751,57 +3746,73 @@ fn answerChatRead(self: *Self, end: ReadEnd) !void {
 fn settleReader(self: *Self) !void {
     const end = self.joinReader();
     try self.answerChatRead(end);
+    const request = &self.job.request;
+    const phase = request.phase;
     const fenced = if (self.reading.pending_diagnostic) |pending|
         pending.failure.status == 503 and std.mem.eql(u8, pending.failure.diagnostic.code.slice(), "dispatch_fenced")
     else
         false;
-    const lost = (fenced or (end == .failed and self.reader.result.failure_origin == .host_transport)) and self.hostFailure();
-    if (self.job.request.phase == .recall and end != .complete) self.input.abandonStep();
-    const phase = self.job.request.phase;
-    const panel_copy = phase == .inspection and self.panel.save == .copy;
-    if (phase == .inspection and self.panel.save == .configure and self.configureJob()) {
-        try self.settleConfigure();
-    } else if (panel_copy) {
-        self.toPanel(.{ .save = .{ .worker_done = .{ .kind = .copy, .ok = end == .complete and self.job.result.copied == .clipboard } } });
+    const inspection = self.readInspection();
+    const plan = reader_policy.settle(.{
+        .end = end,
+        .phase = phase,
+        .host_failure = (fenced or (end == .failed and self.reader.result.failure_origin == .host_transport)) and self.app_hooks.host != null,
+        .panel = switch (self.panel.save) {
+            .configure => if (self.configureJob()) .configure else .other,
+            .copy => .copy,
+            else => .other,
+        },
+        .copied = self.job.result.copied == .clipboard,
+        .status_read = request.opening or request.open_status or request.watch_status,
+        .reveal = request.reveal != null,
+        .inspection = inspection,
+    });
+    if (plan.lose_host) _ = self.hostFailure();
+    if (plan.abandon_recall) self.input.abandonStep();
+    switch (plan.panel) {
+        .none => {},
+        .configure => try self.settleConfigure(),
+        .copied => |ok| self.toPanel(.{ .save = .{ .worker_done = .{ .kind = .copy, .ok = ok } } }),
     }
     try self.settleConfigureObservations(end);
-    const opened: ?Asks.Request = if (phase == .message or phase == .tool) switch (self.asks.update(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
-        .show => |request| request,
+    const opened: ?Asks.Request = if (plan.settle_open) switch (self.asks.update(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
+        .show => |shown| shown,
         else => null,
     } else null;
-    if (end == .failed and (phase == .activity or phase == .permission) and (self.job.request.opening or self.job.request.open_status or self.job.request.watch_status))
-        self.app_info.capture(.failed);
-    if (lost) {
-        self.reading.pending_diagnostic = null;
-        self.inspection.command_running = false;
-        self.poll_at = 0;
-        return;
+    if (plan.capture_failed) self.app_info.capture(.failed);
+    switch (plan.then) {
+        .lost => {
+            self.reading.pending_diagnostic = null;
+            self.inspection.command_running = false;
+            self.poll_at = 0;
+        },
+        .reveal => |reveal| {
+            if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
+            if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
+                if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
+            }
+            if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
+        },
+        .show => |show| {
+            if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
+            var attached: ?Attached = null;
+            switch (show.shows) {
+                .none => {},
+                .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open),
+                .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
+                .recalled => try self.showRecalled(),
+                .staged => attached = try self.showStaged(),
+                .copy => try self.showCopy(if (plan.panel == .copied) .panel_copy else .other),
+                .page => try self.showInspection(),
+            }
+            if (show.command_settled) self.inspection.command_running = false;
+            if (show.command_shown and request.info == null) switch (slash_commands.parse(request.command_text[0..request.command_text_length])) {
+                .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
+                else => {},
+            };
+            try self.applyReader(end, attached);
+        },
     }
-    if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
-    const inspection = self.readInspection();
-    if (self.job.request.reveal != null and phase == .fill) {
-        if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
-            if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
-        }
-        if (end.preparationFailure()) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
-        return;
-    }
-    var attached: ?Attached = null;
-    if (end == .complete) switch (reader_policy.shows(phase, inspection)) {
-        .none => {},
-        .tool => if (opened) |request| try self.showTool(request.target.tool.key, request.target.tool.open),
-        .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
-        .recalled => try self.showRecalled(),
-        .staged => attached = try self.showStaged(),
-        .copy => try self.showCopy(if (panel_copy) .panel_copy else .other),
-        .page => try self.showInspection(),
-    };
-    if (reader_policy.commandSettled(end == .complete, phase)) self.inspection.command_running = false;
-    if (end == .complete and phase == .inspection and inspection == .command and self.job.request.info == null) switch (slash_commands.parse(self.job.request.command_text[0..self.job.request.command_text_length])) {
-        .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
-        else => {},
-    };
-    try self.applyReader(end, attached);
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
@@ -4049,7 +4060,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
         held.self.input.editor().setCursor(4);
         held.screen.view = view;
         held.self.revealActivity(key);
-        try std.testing.expectEqualDeep(key, (try held.self.readerIdle()).reveal);
+        try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
         try std.testing.expectEqual(.feed, held.screen.view);
         try std.testing.expect(reader_policy.messageShows(held.self.asks.reveal.reading, held.self.pageAsked()));
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
@@ -4065,7 +4076,9 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     defer file.close(std.testing.io);
     held.self.app_consent.highlight = .deny;
     held.self.revealActivity(key);
-    try std.testing.expect(try held.self.readerIdle() == .none);
+    const held_read = try held.self.nextRead(.allow_margin);
+    try std.testing.expect(held_read == null or held_read.? != .reveal);
+    try std.testing.expect(held.self.asks.reveal == .queued);
     try std.testing.expectEqual(.action, held.screen.view);
     try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
     try std.testing.expectEqual(.deny, held.self.app_consent.highlight);
@@ -4073,7 +4086,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     held.self.app_consent.withdraw();
     held.self.app_input.permission = null;
     held.screen.withdrawAction();
-    try std.testing.expectEqualDeep(key, (try held.self.readerIdle()).reveal);
+    try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
     try std.testing.expectEqual(.feed, held.screen.view);
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
 }
@@ -4174,60 +4187,65 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
 }
 
 fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
-    if (end.preparationFailure()) {
-        if (self.job.request.phase == .fill) {
-            self.reading.fills = self.reading.fills.failed(self.job.request.feed_read, self.job.request.feed_page.?);
-            self.observeFeed();
-        }
-        if (self.reading.pending_diagnostic == null)
-            self.notice.update(.{ .post = switch (reader_policy.unavailable(self.job.request.phase, self.readInspection())) {
-                .say => |said| said,
-                .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
-            } });
-        return;
-    }
-    if (end != .complete) return;
-    var observed: ?struct { snapshot: session_list.Snapshot, opening: bool } = null;
-    const phase = self.job.request.phase;
-    if (phase == .message or phase == .tool) {
-        self.notice.update(.withdraw);
-    } else if (phase == .activity or phase == .permission) {
-        const read = self.job.request.feed_read;
-        if (read == .opening or read == .scan or phase == .permission) {
-            const result = &self.job.result;
-            observed = .{ .snapshot = .{ .read_version = result.work.read_version, .work = result.work.work }, .opening = read == .opening };
-            self.live.work = .fromCore(result.work.work);
-            if (if (result.queue_cutoff) |cutoff| self.queue_horizon.adopt(cutoff) else false) {
-                self.live.queued = result.queued;
-                if (result.queued_line) |shown| self.live.queued_line = shown;
+    const request = &self.job.request;
+    const phase = request.phase;
+    const read = request.feed_read;
+    const applied = reader_policy.apply(.{
+        .end = end,
+        .phase = phase,
+        .feed_landed = read == .opening or read == .scan,
+        .diagnostic = self.reading.pending_diagnostic != null,
+        .hint_owed = self.hint == .unread and self.line.label == null,
+        .same_first = if (self.line.first) |first| request.hint_first != null and std.meta.eql(first, request.hint_first.?) else false,
+    });
+    const result = switch (applied) {
+        .none => return,
+        .unavailable => |unavailable| {
+            if (unavailable.fill) {
+                self.reading.fills = self.reading.fills.failed(read, request.feed_page.?);
+                self.observeFeed();
             }
-            if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
-                _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
-            };
-            if (self.job.request.accepted) |probe| if (result.accepted) |verdict| self.settleAccepted(probe.key, verdict);
-            if (result.status or self.job.request.open_status or self.job.request.watch_status) try self.applyStatus();
-            if (result.line) |*line| self.line = line.*;
-            if (result.tools) |*rows| {
-                self.tool_rows = rows.*;
-                try self.toolsEvent(.rows);
-            }
-            self.live.view = result.live;
-            const cursor = result.cursor;
-            self.live.scan = self.live.scan.landed(self.job.request.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
-            self.reading.opening.on(.{ .landed = read });
-            self.after_upgrade.update(.read_landed);
-            self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
+            if (unavailable.say)
+                self.notice.update(.{ .post = switch (reader_policy.unavailable(phase, self.readInspection())) {
+                    .say => |said| said,
+                    .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
+                } });
+            return;
+        },
+        .result => |result| result,
+    };
+    if (result.withdraw_notice) self.notice.update(.withdraw);
+    var observed: ?session_list.Snapshot = null;
+    if (result.adopt) {
+        const adopted = &self.job.result;
+        observed = .{ .read_version = adopted.work.read_version, .work = adopted.work.work };
+        self.live.work = .fromCore(adopted.work.work);
+        if (if (adopted.queue_cutoff) |cutoff| self.queue_horizon.adopt(cutoff) else false) {
+            self.live.queued = adopted.queued;
+            if (adopted.queued_line) |shown| self.live.queued_line = shown;
         }
-        if (phase == .permission) {
-            self.reading.prepared_action = self.job.result.action;
-        }
-    }
-    if (phase == .hint and self.hint == .unread and self.line.label == null) {
-        if (self.line.first) |first| if (std.meta.eql(first, self.job.request.hint_first.?)) {
-            if (self.job.result.hint) |hint| self.hint = hint;
+        if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
+            _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queueFacts() } });
         };
+        if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe.key, verdict);
+        if (adopted.status or request.open_status or request.watch_status) try self.applyStatus();
+        if (adopted.line) |*line| self.line = line.*;
+        if (adopted.tools) |*rows| {
+            self.tool_rows = rows.*;
+            try self.toolsEvent(.rows);
+        }
+        self.live.view = adopted.live;
+        const cursor = adopted.cursor;
+        self.live.scan = self.live.scan.landed(request.feed_page.?, if (cursor.position != 0) .{ .position = cursor.position, .ordinal = cursor.ordinal orelse std.math.maxInt(u64) } else null, cursor.end);
+        self.reading.opening.on(.{ .landed = read });
+        self.after_upgrade.update(.read_landed);
+        self.poll_at = feed_reads.scanDue(std.Io.Clock.awake.now(self.init.io).nanoseconds, self.panel.status.owed or self.tools.open);
     }
-    if (observed) |read| try self.lender.observed(self.lender.context, read.snapshot, read.opening);
+    if (result.prepared_action) self.reading.prepared_action = self.job.result.action;
+    if (result.hint) if (self.job.result.hint) |hint| {
+        self.hint = hint;
+    };
+    if (observed) |snapshot| try self.lender.observed(self.lender.context, snapshot, read == .opening);
 }
 
 fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
@@ -7903,8 +7921,10 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     defer fixture.deinit();
     const self = fixture.self;
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
+    // Every phase settles a lost Host the same way (session_reading's settle table); the shell
+    // runs it once per phase.
     for (std.enums.values(ReadPhase)) |phase| {
-        for ([_]anyerror{ error.FileNotFound, error.ConnectionRefused, error.UnixConnectFailed, error.ConnectionResetByPeer, error.BrokenPipe, error.TruncatedResponse, error.ResponseInactive, error.HostNotServing, error.HostStopping }) |failure| {
+        for ([_]anyerror{error.ConnectionRefused}) |failure| {
             var fault: Fault = .{ .failure = failure, .origin = .host_transport };
             self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
             self.job.request.phase = phase;

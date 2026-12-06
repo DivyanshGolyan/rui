@@ -795,7 +795,7 @@ test "a read cap defers expiry only for streams on that connection" {
             return bytes >= http.read_allowance_bytes;
         }
     };
-    const busy_socket = for (http.test_access.engineOf(&harness.client).connections[0..http.test_access.engineOf(&harness.client).connections_len]) |*connection| {
+    const busy_socket = for (http.test_access.engineOf(&harness.client).connections.usable()[0..http.test_access.engineOf(&harness.client).connections_len]) |*connection| {
         if (connection.inFlight() == busy.len) break connection.wire.socket;
     } else return error.TestUnexpectedResult;
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), busy_socket, Busy.queued);
@@ -1081,7 +1081,7 @@ fn launchAnswered(harness: *Harness, stream: *http.Stream, sink: []u8, addresses
     try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
     try harness.client.drive(&harness.receiver);
     const engine = http.test_access.engineOf(&harness.client);
-    try std.testing.expectEqual(Connection.State.resolving, engine.connections[0].state);
+    try std.testing.expectEqual(Connection.State.resolving, engine.connections.usable()[0].state);
     const origin = &engine.origins[0];
     origin.lookup.job.?.release();
     origin.lookup.job = Resolver.answered(&engine.waker, addresses) orelse return error.OutOfMemory;
@@ -1758,7 +1758,7 @@ test "a large table stays unwritten until connections need it" {
     defer client.deinit();
     const engine = http.test_access.engineOf(&client);
     const page = std.heap.pageSize();
-    for ([_][]u8{ std.mem.sliceAsBytes(engine.connections), std.mem.sliceAsBytes(engine.views), std.mem.sliceAsBytes(engine.pollfds) }) |table| {
+    for ([_][]u8{ std.mem.sliceAsBytes(engine.connections.items), std.mem.sliceAsBytes(engine.views.items), std.mem.sliceAsBytes(engine.pollfds.items) }) |table| {
         const start = std.mem.alignForward(usize, @intFromPtr(table.ptr), page);
         const end = std.mem.alignBackward(usize, @intFromPtr(table.ptr) + table.len, page);
         if (end <= start) continue;
@@ -1771,6 +1771,53 @@ test "a large table stays unwritten until connections need it" {
         try std.testing.expectEqual(@as(usize, 0), resident);
     }
     try std.testing.expectEqual(@as(u32, 0), engine.connections_len);
+}
+
+test "a 100,000-stream engine commits one step of its tables and grows by steps" {
+    const harness = try Harness.create(.{ .capacity = 100_000, .peer = .{ .on_request = hold } });
+    defer harness.destroy();
+    const engine = http.test_access.engineOf(&harness.client);
+    try std.testing.expectEqual(@as(usize, 100_000), engine.connections.items.len);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
+    try std.testing.expectEqual(@as(usize, 64), engine.views.committed);
+    try std.testing.expectEqual(@as(usize, 2 * 64 + 1), engine.pollfds.committed);
+
+    var stream: http.Stream = .idle;
+    defer stream.deinit();
+    var sink: [8]u8 = undefined;
+    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
+    try harness.runUntilPeerStreams(1);
+    try std.testing.expectEqual(@as(u32, 1), engine.connections_len);
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
+    harness.peer.respond(harness.peer.streams.items[0], 200, "ok");
+    try harness.runUntilFinished(1);
+    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+}
+
+test "opening more connections than one step keeps earlier connection pointers valid" {
+    const harness = try Harness.create(.{ .capacity = 200, .peer = .{ .max_concurrent_streams = 1, .on_request = hold } });
+    defer harness.destroy();
+    const engine = http.test_access.engineOf(&harness.client);
+    var streams: [65]http.Stream = @splat(.idle);
+    var sinks: [65][8]u8 = undefined;
+    try harness.launch(&streams[0], bytesRequest(harness.endpoint, "x", &sinks[0]));
+    try harness.runUntilPeerStreams(1);
+    const first = &engine.connections.usable()[0];
+    try std.testing.expectEqual(@as(usize, 64), engine.connections.committed);
+
+    for (streams[1..], sinks[1..]) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
+    try harness.runUntilPeerStreams(65);
+    try std.testing.expectEqual(@as(u32, 65), engine.connections_len);
+    try std.testing.expectEqual(@as(usize, 128), engine.connections.committed);
+    try std.testing.expectEqual(@as(usize, 128), engine.views.committed);
+    try std.testing.expectEqual(@as(usize, 2 * 128 + 1), engine.pollfds.committed);
+    try std.testing.expectEqual(first, &engine.connections.usable()[0]);
+
+    for (harness.peer.streams.items) |stream| harness.peer.respond(stream, 200, "ok");
+    try harness.runUntilFinished(65);
+    while (harness.client.nextFinished()) |stream| {
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, stream.end().?);
+    }
 }
 
 test "drives walk only as far as the last connection not free" {
