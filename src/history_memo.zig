@@ -102,7 +102,7 @@ pub const Table = struct {
         links: Links = .{},
     };
 
-    pub const Place = enum(u8) { free = 0, held, stranded };
+    pub const Place = enum(u8) { free = 0, held, stranded, writing };
 
     pub const Links = struct {
         prev: ?u32 = null,
@@ -148,6 +148,7 @@ pub const Table = struct {
     bytes: u64 = 0,
     lru: List = .{},
     stranded: List = .{},
+    writing: List = .{},
     free: List = .{},
     index: std.HashMapUnmanaged(u32, void, SessionContext, std.hash_map.default_max_load_percentage) = .{},
     touches: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
@@ -212,7 +213,9 @@ pub const Table = struct {
         }
         const slot = self.claim(current) orelse return null;
         self.unhold(slot);
-        self.park(.stranded, slot);
+        // A slot being written sits on its own list, which no sweep or claim reads, so another Preparation's
+        // begin cannot take it while this write yields.
+        self.park(.writing, slot);
         const old = self.entries[slot].file_bytes;
         const peak = @max(old, next.length);
         while (self.bytes - old + peak > self.byte_limit) {
@@ -262,7 +265,7 @@ pub const Table = struct {
         std.debug.assert(write.done());
         write.file.close(io);
         const slot = write.slot;
-        std.debug.assert(self.entries[slot].place == .stranded and self.entries[slot].memo == null);
+        std.debug.assert(self.entries[slot].place == .writing and self.entries[slot].memo == null);
         const ctx: SessionContext = .{ .entries = self.entries };
         self.index.ensureUnusedCapacityContext(std.heap.c_allocator, 1, ctx) catch {
             _ = self.drop(io, slot);
@@ -283,6 +286,7 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table, io: std.Io) void {
+        while (self.writing.head) |slot| _ = self.drop(io, slot);
         while (self.lru.head) |slot| _ = self.drop(io, slot);
         self.sweepStranded(io);
         self.index.deinit(std.heap.c_allocator);
@@ -353,6 +357,7 @@ pub const Table = struct {
             .free => &self.free,
             .held => &self.lru,
             .stranded => &self.stranded,
+            .writing => &self.writing,
         };
     }
 
@@ -556,6 +561,31 @@ test "a Session lookup touches only the entry it finds" {
     table.touches = 0;
     try std.testing.expectEqual(@as(?u32, null), table.sessionSlot("zz"));
     try std.testing.expectEqual(@as(u64, 0), table.touches);
+}
+
+test "a write in progress keeps its slot while other Preparations begin, sweep and commit" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abc", 0);
+    var entries: [2]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    defer table.deinit(std.testing.io);
+    var first = table.begin(std.testing.io, try testMemo("a", "m", null, 2, 1), 0, null).?;
+    // "b" takes the other free slot and commits; "c" then has no free or stranded slot, so it takes "b"'s, never "a"'s.
+    try testKeep(&table, try testMemo("b", "m", null, 2, 1), request, 1, null);
+    var third = table.begin(std.testing.io, try testMemo("c", "m", null, 2, 1), 1, null).?;
+    try std.testing.expect(third.slot != first.slot);
+    try std.testing.expectEqual(@as(?u32, null), table.sessionSlot("b"));
+    table.abandon(std.testing.io, &third);
+    try std.testing.expectEqual(Table.Place.writing, table.entries[first.slot].place);
+    var window: [8]u8 = undefined;
+    while (!first.done()) _ = try table.writeChunk(std.testing.io, &first, request, 3, &window);
+    table.commit(std.testing.io, &first);
+    try std.testing.expect(table.sessionSlot("a") != null);
 }
 
 test "memo slots grow past the first size and keep held Sessions findable" {
