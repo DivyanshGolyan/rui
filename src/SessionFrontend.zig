@@ -3746,57 +3746,76 @@ fn answerChatRead(self: *Self, end: ReadEnd) !void {
 fn settleReader(self: *Self) !void {
     const end = self.joinReader();
     try self.answerChatRead(end);
+    const request = &self.job.request;
+    const phase = request.phase;
     const fenced = if (self.reading.pending_diagnostic) |pending|
         pending.failure.status == 503 and std.mem.eql(u8, pending.failure.diagnostic.code.slice(), "dispatch_fenced")
     else
         false;
-    const lost = (fenced or (end == .failed and self.reader.result.failure_origin == .host_transport)) and self.hostFailure();
-    if (self.job.request.phase == .recall and end != .complete) self.input.abandonStep();
-    const phase = self.job.request.phase;
-    const panel_copy = phase == .inspection and self.panel.save == .copy;
-    if (phase == .inspection and self.panel.save == .configure and self.configureJob()) {
-        try self.settleConfigure();
-    } else if (panel_copy) {
-        self.toPanel(.{ .save = .{ .worker_done = .{ .kind = .copy, .ok = end == .complete and self.job.result.copied == .clipboard } } });
+    const inspection = self.readInspection();
+    const plan = reader_policy.settle(.{
+        .end = end,
+        .phase = phase,
+        .host_failure = (fenced or (end == .failed and self.reader.result.failure_origin == .host_transport)) and self.app_hooks.host != null,
+        .panel = switch (self.panel.save) {
+            .configure => if (self.configureJob()) .configure else .other,
+            .copy => .copy,
+            else => .other,
+        },
+        .copied = self.job.result.copied == .clipboard,
+        .status_read = request.opening or request.open_status or request.watch_status,
+        .reveal = request.reveal != null,
+        .inspection = inspection,
+    });
+    if (plan.lose_host) {
+        const host = self.app_hooks.host.?;
+        host.lost(host.context);
+    }
+    if (plan.abandon_recall) self.input.abandonStep();
+    switch (plan.panel) {
+        .none => {},
+        .configure => try self.settleConfigure(),
+        .copied => |ok| self.toPanel(.{ .save = .{ .worker_done = .{ .kind = .copy, .ok = ok } } }),
     }
     try self.settleConfigureObservations(end);
-    const opened: ?Asks.Request = if (phase == .message or phase == .tool) switch (self.asks.update(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
-        .show => |request| request,
+    const opened: ?Asks.Request = if (plan.settle_open) switch (self.asks.update(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
+        .show => |shown| shown,
         else => null,
     } else null;
-    if (end == .failed and (phase == .activity or phase == .permission) and (self.job.request.opening or self.job.request.open_status or self.job.request.watch_status))
-        self.app_info.capture(.failed);
-    if (lost) {
-        self.reading.pending_diagnostic = null;
-        self.inspection.command_running = false;
-        self.poll_at = 0;
-        return;
+    if (plan.capture_failed) self.app_info.capture(.failed);
+    switch (plan.then) {
+        .lost => {
+            self.reading.pending_diagnostic = null;
+            self.inspection.command_running = false;
+            self.poll_at = 0;
+        },
+        .reveal => |reveal| {
+            if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
+            if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
+                if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
+            }
+            if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
+        },
+        .show => |show| {
+            if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
+            var attached: ?Attached = null;
+            switch (show.shows) {
+                .none => {},
+                .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open),
+                .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
+                .recalled => try self.showRecalled(),
+                .staged => attached = try self.showStaged(),
+                .copy => try self.showCopy(if (plan.panel == .copied) .panel_copy else .other),
+                .page => try self.showInspection(),
+            }
+            if (show.command_settled) self.inspection.command_running = false;
+            if (show.command_shown and request.info == null) switch (slash_commands.parse(request.command_text[0..request.command_text_length])) {
+                .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
+                else => {},
+            };
+            try self.applyReader(end, attached);
+        },
     }
-    if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
-    const inspection = self.readInspection();
-    if (self.job.request.reveal != null and phase == .fill) {
-        if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
-            if (self.job.result.reveal_detail) try self.screen.showMessage(self.init.io, self.files.inspection) else _ = try self.showStaged();
-        }
-        if (end.preparationFailure()) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
-        return;
-    }
-    var attached: ?Attached = null;
-    if (end == .complete) switch (reader_policy.shows(phase, inspection)) {
-        .none => {},
-        .tool => if (opened) |request| try self.showTool(request.target.tool.key, request.target.tool.open),
-        .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
-        .recalled => try self.showRecalled(),
-        .staged => attached = try self.showStaged(),
-        .copy => try self.showCopy(if (panel_copy) .panel_copy else .other),
-        .page => try self.showInspection(),
-    };
-    if (reader_policy.commandSettled(end == .complete, phase)) self.inspection.command_running = false;
-    if (end == .complete and phase == .inspection and inspection == .command and self.job.request.info == null) switch (slash_commands.parse(self.job.request.command_text[0..self.job.request.command_text_length])) {
-        .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
-        else => {},
-    };
-    try self.applyReader(end, attached);
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
@@ -7900,8 +7919,10 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     defer fixture.deinit();
     const self = fixture.self;
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
+    // Every phase settles a lost Host the same way (session_reading's settle table); the shell
+    // runs it once per phase.
     for (std.enums.values(ReadPhase)) |phase| {
-        for ([_]anyerror{ error.FileNotFound, error.ConnectionRefused, error.UnixConnectFailed, error.ConnectionResetByPeer, error.BrokenPipe, error.TruncatedResponse, error.ResponseInactive, error.HostNotServing, error.HostStopping }) |failure| {
+        for ([_]anyerror{error.ConnectionRefused}) |failure| {
             var fault: Fault = .{ .failure = failure, .origin = .host_transport };
             self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
             self.job.request.phase = phase;
