@@ -300,3 +300,102 @@ test "agents md a reload appends a replacement for each changed file, nothing fo
         }
     }.run);
 }
+
+test "an AGENTS.md file or bound skill a database team deleted reaches the model as its stand-in and an AGENTS.md file is captured again, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const Target = enum { agents_md, skill };
+        const Damage = enum { deleted, private };
+        /// `projected` damages the row after the request that projected it and reads that request again; `latest`,
+        /// `door` and `reload` are the AGENTS.md reads that compare a capture with the file. A row deleted before its
+        /// projection is not provoked here: a unit test's strict Store refuses the projected entry's foreign key.
+        const Reader = enum { projected, latest, door, reload };
+        const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+        const skill = "demo body";
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Target)) |target| for (std.enums.values(Damage)) |damage| for (std.enums.values(Reader)) |reader| {
+                if (target == .skill and (reader == .latest or reader == .door or reader == .reload)) continue;
+                damaged(case, target, damage, reader) catch |err| {
+                    std.debug.print("{s} {s} read by {s}\n", .{ @tagName(damage), @tagName(target), @tagName(reader) });
+                    return err;
+                };
+            };
+        }
+
+        fn text(target: Target) []const u8 {
+            return switch (target) {
+                .agents_md => root,
+                .skill => skill,
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, target: Target, damage: Damage, reader: Reader) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var path: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try store_testing.completeConfiguration("agents-gone-config", "", try store_testing.canonicalCwd(std.testing.io, &path), "model-a");
+            create.configuration.tools = try .of(&.{"skill"});
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            try submit(&storage, &tmp, session.slice(), .{ .key = "agents-gone-first", .text = "first /demo", .capture = .{ .bound = .{
+                .skills = &.{.{ .name = "demo", .bytes = skill }},
+                .agents_md = &.{.{ .directory = "/repo", .text = root }},
+            } } });
+            const content_id = switch (target) {
+                .agents_md => try store_testing.queryU64(&storage, "SELECT content_id FROM agents_md_capture WHERE session_ref=?1", .{session.slice()}),
+                .skill => try store_testing.queryU64(&storage, "SELECT content_id FROM message_skill", .{}),
+            };
+            var before_buffer: [1024]u8 = undefined;
+            const projected = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const before = try shared_fixtures.renderTestingRequest(&storage, projected, &before_buffer);
+            try std.testing.expect(std.mem.indexOf(u8, before, text(target)) != null);
+            switch (damage) {
+                .deleted => try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id}),
+                .private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id}),
+            }
+            var rendered: [1024]u8 = undefined;
+            switch (reader) {
+                .projected => {
+                    const request = shared_fixtures.renderTestingRequest(&storage, projected, &rendered);
+                    if (damage == .private) return expectFenced(&storage, request);
+                    try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena.allocator(), before, text(target), ""), try request);
+                },
+                .latest => {
+                    const latest = storage.readAgentsMdLatest(arena.allocator(), session.slice());
+                    if (damage == .private) return expectFenced(&storage, latest);
+                    const found = try latest;
+                    try std.testing.expectEqual(@as(usize, 1), found.len);
+                    try std.testing.expect(found[0].text == .unavailable and !found[0].holds(root));
+                },
+                .door, .reload => {
+                    const again: []const agents_md_domain.Candidate = &.{.{ .directory = "/repo", .text = root }};
+                    if (reader == .door) {
+                        const reply = try offer(&storage, &tmp, session.slice(), .{ .key = "agents-gone-again", .text = "again", .capture = .{ .bound = .{ .agents_md = again } } });
+                        if (damage == .private) return expectFenced(&storage, if (reply == .accepted) {} else error.CorruptStore);
+                        try std.testing.expect(reply == .accepted);
+                    } else {
+                        var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+                        try reload.key.set("agents-gone-reload");
+                        const capture: skills_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = again } };
+                        const reply = try storage.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{});
+                        if (damage == .private) return expectFenced(&storage, if (reply == .accepted) {} else error.CorruptStore);
+                        try std.testing.expect(reply == .accepted);
+                    }
+                    // The file is captured again, so the next request shows it.
+                    try std.testing.expectEqual(@as(u64, 2), try captures(&storage, session.slice()));
+                    try std.testing.expect((try storage.readAgentsMdLatest(arena.allocator(), session.slice()))[0].holds(root));
+                },
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+
+        fn expectFenced(storage: *Store, result: anytype) !void {
+            try std.testing.expectError(error.CorruptStore, result);
+            try std.testing.expect(storage.isFenced());
+        }
+    }.run);
+}

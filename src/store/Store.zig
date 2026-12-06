@@ -603,7 +603,7 @@ pub const Store = struct {
     }
 
     fn readSkillsOn(a: anytype, allocator: std.mem.Allocator, session: []const u8, out: *SkillsState) !void {
-        var row: skills_domain.latest.Row = .{ .workspace = &out.workspace, .session = undefined, .catalog_content_id = null, .byte_length = null, .digest = null };
+        var row: skills_domain.latest.Row = .{ .workspace = &out.workspace, .session = undefined };
         var found: store_access.Found = .missing;
         a.readInto(skills_domain.latest, .{ .session = session }, &row, &found);
         try a.run();
@@ -655,19 +655,22 @@ pub const Store = struct {
     fn readAgentsMdLatestHeld(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{SessionNotFound}) = .open(&entry);
+        var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
+        return entry.finish(error{ SessionNotFound, OutOfMemory }, readAgentsMdLatestOn(&access, arena, session));
+    }
+
+    fn readAgentsMdLatestOn(a: anytype, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         const workspace = try arena.create(Bounded(workspace_path.max_bytes));
         var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
         var found: store_access.Found = .missing;
-        access.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
+        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
         const latest = try arena.create(agents_md_domain.LatestList);
         latest.* = .{ .arena = arena };
-        access.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
-        try entry.finish(error{SessionNotFound}, access.run());
+        a.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
+        try a.run();
         if (!found.get()) return error.SessionNotFound;
-        if (latest.failed) return error.OutOfMemory;
-        return latest.items.items;
+        return latest.result();
     }
 
     pub fn configure(
