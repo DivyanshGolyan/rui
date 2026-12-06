@@ -883,6 +883,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     const call_capacity = run.calls.slots.items.len;
     run.turn_states.init(served_names, run.shared.usage);
     defer run.turn_states.deinit();
+    // Fix each table's base before the transport thread starts; coverNextCall then only publishes lengths.
+    for (run.calls.turn_states[0..run.calls.served], 0..) |*region, index| run.turn_states.extend(index, region.usable());
     // Its slots come from `calls.memos` as custody grows, in coverNextCall. The deferred
     // deinit runs before `calls.release`, while the slots are still mapped.
     run.history_memos = .of(run.calls.memos.usable(), run.shared.lease.paths.scratch.slice());

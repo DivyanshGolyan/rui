@@ -73,6 +73,8 @@ pub const TurnStates = struct {
     /// mapped, and the transport thread reads it under the reactor's lock, so the two never race on the slice.
     storage: [*]Entry = undefined,
     length: std.atomic.Value(usize) = .init(0),
+    /// Set and read on the run thread only.
+    based: bool = false,
     /// Turn id to the index of its entry.
     index: std.AutoHashMapUnmanaged(u64, u32) = .{},
     held: usize = 0,
@@ -100,16 +102,21 @@ pub const TurnStates = struct {
     };
 
     /// Gives the table its storage. Storage only grows: the new slice starts with the old one, so entries keep their indices.
+    /// The first call fixes the storage's base; the Host makes it before the transport thread starts
+    /// (`executionMain`), so later calls only publish a longer length and the base is never written again.
     pub fn extend(self: *TurnStates, grown: []Entry) void {
-        const now = self.length.load(.acquire);
-        std.debug.assert(grown.len >= now);
-        std.debug.assert(now == 0 or grown.ptr == self.storage);
-        self.storage = grown.ptr;
+        if (self.based) {
+            std.debug.assert(grown.ptr == self.storage);
+        } else {
+            self.storage = grown.ptr;
+            self.based = true;
+        }
+        std.debug.assert(grown.len >= self.length.load(.monotonic));
         self.length.store(grown.len, .release);
     }
 
     pub fn of(given: []Entry) TurnStates {
-        return .{ .storage = given.ptr, .length = .init(given.len) };
+        return .{ .storage = given.ptr, .length = .init(given.len), .based = true };
     }
 
     pub fn entries(self: *const TurnStates) []Entry {
