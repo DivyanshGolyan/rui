@@ -2232,7 +2232,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     defer settings.deinit();
     const doc = try saved(init, arena.allocator(), dir, settings, &failure);
     try std.testing.expectEqual(@as(u64, 7), settings.execution.background_after_ms.value);
-    var expected =(try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
+    var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
     try put(arena.allocator(), &expected, "label", .{ .string = "Alpha renamed" });
     try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[1]);
 

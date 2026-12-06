@@ -958,9 +958,9 @@ pub noinline fn serve(
             stderr.print(
                 "rui: descriptor capacity insufficient: required={d} soft_limit={d} inherited={d} fixed_host={d} clients={d} execution={d} authentication={d} self_wake={d} lines={d} (required is for one running call; RLIMIT_NOFILE).\n",
                 .{
-                    one_call.total,   descriptor_observation.soft_limit, one_call.inherited,
-                    one_call.fixed_host, one_call.clients,              one_call.execution,
-                    one_call.authentication, one_call.self_wake,        one_call.lines,
+                    one_call.total,          descriptor_observation.soft_limit, one_call.inherited,
+                    one_call.fixed_host,     one_call.clients,                  one_call.execution,
+                    one_call.authentication, one_call.self_wake,                one_call.lines,
                 },
             );
         }
@@ -1283,7 +1283,7 @@ fn finishServing(storage: *const store_module.Store, failure: *?start_report.Fai
 noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
     var detail: [256]u8 = undefined;
     writer.record("capacity", try std.fmt.bufPrint(&detail, "active_capacity={d} ordinary_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
-        active_capacity, product_defaults.intake_capacity,
+        active_capacity,        product_defaults.intake_capacity,
         descriptor_requirement, descriptor_limit_text,
     }));
 }
