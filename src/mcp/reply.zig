@@ -587,7 +587,6 @@ fn task(object: Object) Invalid!Task {
 fn milliseconds(value: Value) Invalid!u64 {
     if (!value.complete or value.kind() != .number) return error.InvalidResult;
     return std.fmt.parseInt(u64, value.bytes, 10) catch error.InvalidResult;
-<<<<<<< HEAD
 }
 
 /// A `tasks/get` answer: the task's status, its final result or error once terminal, and
@@ -631,8 +630,6 @@ fn innerObject(result: []const u8, name: []const u8) Invalid!Object {
     const value = document.member(result, name) orelse return error.InvalidResult;
     if (document.kind(value) != .object) return error.InvalidResult;
     return .whole(value);
-=======
->>>>>>> origin/main
 }
 
 fn callResult(object: Object) Invalid!CallResult {
@@ -921,7 +918,6 @@ test "a progress notice reads as its token, numbers and message, and a malformed
     try std.testing.expectEqualDeep(Progress{ .token = "3", .progress = "1", .total = "2", .message = null }, stdio.progress);
     try std.testing.expectEqual(StdioMessage.ignored, try readStdio(dropped[2]));
 }
-<<<<<<< HEAD
 
 test "a tasks/get answer reads as the task's status, with its result or error once terminal" {
     const head = "{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"createdAt\":\"2026-12-05T00:00:00Z\",\"lastUpdatedAt\":\"2026-12-05T00:00:01Z\",";
@@ -951,5 +947,3 @@ test "a tasks/get answer reads as the task's status, with its result or error on
     };
     for (refused) |case| try std.testing.expectError(case[1], readTask(case[0], "t-1"));
 }
-=======
->>>>>>> origin/main
