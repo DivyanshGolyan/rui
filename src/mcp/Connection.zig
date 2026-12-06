@@ -539,7 +539,7 @@ fn endRead(self: *Connection, why: Failure, now_ms: u64) void {
 fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
     const frame = reply.readStdio(bytes) catch return self.retire(.invalid_frame, now_ms);
     switch (frame) {
-        .ignored => {},
+        .ignored, .progress => {},
         .response => |response| {
             const slot = self.slotFor(response.id) orelse return;
             const exchange = &slot.*.?;
@@ -548,7 +548,7 @@ fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
                 const content = switch (response.content) {
                     .result => |result| result,
                     .rpc_error => |failure| return self.retire(if (failure.code == -32022) .unsupported_version else .{ .probe_rejected = failure.code }, now_ms),
-                    .notification => unreachable,
+                    .notification, .progress => unreachable,
                 };
                 switch (reply.discovery(content, message.protocol_version) catch return self.retire(.probe_malformed, now_ms)) {
                     .supported => self.transition(.ready, now_ms),
