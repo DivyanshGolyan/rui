@@ -161,11 +161,11 @@ def measure(rui, admin, socket, password, label):
     preset = {"model": "gpt-6.1-sol", "effort": "low", "compactAt": 100000, "tools": [], "permissionMode": "ask", "label": "Rounds"}
     value = {"store": {"mysql": {"url": {"value": f"mysql://root:{quote(password, safe='')}@{quote(str(root / 'relay.sock'), safe='')}/{database}"}}},
              "interface": {"dir": str(runtime), "lifetime": "stdin"},
-             "execution": {"activeCapacity": 1}, "presets": {"rounds": preset},
+             "presets": {"rounds": preset},
              "network": {"caFile": str(root / "cert.pem")},
              "providers": {"openai": {"endpoint": f"https://localhost:{endpoint.server_address[1]}/v1/responses", "key": {"value": "sk-rounds"}}}}
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
-    host = subprocess.Popen([rui, "host", "serve", "--settings", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    host = subprocess.Popen([rui, "host", "serve", "--settings", "-", "--test-call-ceiling", "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=open(root / "host.err", "wb"), env=env)
     host.stdin.write(frame_host.frame(value))
     host.stdin.flush()

@@ -160,7 +160,7 @@ def prove_stdin(state):
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = None
     try:
-        host = fixture.start_host(store, url, active_capacity=2)
+        host = fixture.start_host(store, url, call_ceiling=2)
         recipient = configure(state, store, "stdin-recipient-config", workspace=workspace)
         for name, input_text in (("empty-send", ""), ("null-send", None)):
             command = shlex.join([str(fixture.RUI), "session", "send", "--session", recipient,
@@ -185,7 +185,7 @@ def prove_stdin(state):
             if name == "large":
                 fixture.stop_host(host)
                 host = None
-                host = fixture.start_host(store, url, active_capacity=2)
+                host = fixture.start_host(store, url, call_ceiling=2)
                 assert saved_arguments() == descriptors[name].encode(), "restarted Action changed input"
             fixture.wait_for(lambda: execution_custody_idle(store, session), f"{name} model custody release")
             baseline = int(fixture.command("session", "inspect", "--store", store, "--session", session)
@@ -237,7 +237,7 @@ def prove_stdin(state):
             assert [item["output"] for item in continuation["input"] if item.get("type") == "function_call_output"] == [result]
         fixture.stop_host(host)
         host = None
-        host = fixture.start_host(store, url, active_capacity=2)
+        host = fixture.start_host(store, url, call_ceiling=2)
         assert (workspace / "input.bin").read_bytes() == large.encode()
         assert len(endpoint.requests) == len(cases) * 2, "recovery replayed a settled command"
         print("Bash stdin passed: decoded exact-limit bytes including NUL/Unicode, output-before-input pressure, EOF, "
@@ -322,7 +322,7 @@ def prove_reused_session(state):
             cleanup_gate,
             "--test-phase-trace",
             accelerated_retries=False,
-            active_capacity=5,
+            call_ceiling=5,
             observations="bash_cleanup",
         )
         milestones = HostDiagnostics(host)
@@ -1123,7 +1123,7 @@ def main():
             "--test-bash-cleanup-gate-path",
             success_cleanup_gate,
             "--test-phase-trace",
-            active_capacity=3,
+            call_ceiling=3,
             observations="bash_cleanup",
         )
         success_milestones = HostDiagnostics(host)
@@ -1346,7 +1346,7 @@ def main():
         assert_cleanup_population(success_milestones, actions=[success_action["action"]],
                                   models=2, inspection_limit=321 + 2)
         success_milestones = None
-        host = fixture.start_host(store, endpoint_url, "--test-phase-trace", active_capacity=0)
+        host = fixture.start_host(store, endpoint_url, "--test-phase-trace", "--set", "execution.paused=true")
         HostDiagnostics(host).wait("lifecycle_service_observation", timeout=5)
         assert host.poll() is None, host.returncode
         session = configure(state, store, "rollback-config")
@@ -1515,7 +1515,7 @@ def main():
         before_launch_binding = fixture.observe(store, "before-launch-message")["binding"]
         fixture.stop_host(host)
         host, milestones = None, None
-        host = fixture.start_host(store, endpoint_url, active_capacity=0)
+        host = fixture.start_host(store, endpoint_url, "--set", "execution.paused=true")
         allow(state, store, "before-launch-allow", session, pending["action"])
         fixture.stop_host(host)
         assert rows(
@@ -2109,7 +2109,7 @@ def main():
             ("import", "content-import", import_marker),
             ("commit", "result-before-commit", commit_marker),
         ):
-            host = fixture.start_host(store, endpoint_url, active_capacity=0)
+            host = fixture.start_host(store, endpoint_url, "--set", "execution.paused=true")
             session = configure(state, store, f"{name}-config")
             fixture.stop_host(host)
             host = fixture.start_host(store, endpoint_url)
@@ -2185,7 +2185,7 @@ def main():
         fixture.stop_host(host)
         host = None
 
-        host = fixture.start_host(store, endpoint_url, active_capacity=2)
+        host = fixture.start_host(store, endpoint_url, call_ceiling=2)
         session = configure(state, store, "sibling-config", "bypass")
         fixture.message(state, store, "sibling-message", session, "execute")
         def second_sibling_settled():

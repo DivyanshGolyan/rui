@@ -18,7 +18,6 @@ function settings(store: string, extra: Partial<HostSettings> = {}): HostSetting
 	return {
 		store: store.startsWith("mysql://") ? { mysql: { url: store } } : { sqlite: { dir: store } },
 		providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key } },
-		execution: { activeCapacity: 2 },
 		...extra,
 	};
 }

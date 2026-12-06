@@ -181,7 +181,6 @@ function settings(directory: string): HostSettings {
 	return {
 		store: { sqlite: { dir: join(directory, "store") } },
 		providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key: "sk-store-failed-test" } },
-		execution: { activeCapacity: 2 },
 	};
 }
 

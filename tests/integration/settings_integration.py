@@ -131,17 +131,17 @@ def source_modes(root, good):
         runtime.mkdir(mode=0o700)
         target = str(root / (source + "-store"))
         document = {"store": {"sqlite": {"dir": target}}, "providers": {},
-                    "interface": {"dir": str(runtime)}, "execution": {"activeCapacity": 1}}
+                    "interface": {"dir": str(runtime)}}
         if source == "file":
             document["interface"]["lifetime"] = "stdin"
-            process = file_host(document, "--set", 'execution.activeCapacity=3')
+            process = file_host(document, "--test-call-ceiling", "3")
         else:
             process = launch(frame(document))
             host_process.close_stdin(process)
         path = runtime / "rui.sock"
         wait_for_host(path, target, process)
         info = host_info(path, target)
-        assert info["active_capacity"] == ("3" if source == "file" else "1"), info
+        assert (info["active_capacity"] == "3") if source == "file" else (int(info["active_capacity"]) >= 1), info
         if source == "file":
             host_process.close_stdin(process)
         else:
@@ -393,14 +393,13 @@ def main(network, ci):
     runtime.mkdir(mode=0o700)
     good = {"store": {"sqlite": {"dir": str(store)}},
             "interface": {"dir": str(runtime), "lifetime": "stdin"},
-            "execution": {"activeCapacity": 2},
             "providers": {"openai": {"endpoint": "https://api.openai.com/v1/responses", "key": {"value": "sk-launch-test"}}}}
 
     host = launch(frame(good))
     sock = runtime / "rui.sock"
     wait_for_host(sock, store, host)
     info = host_info(sock, str(store))
-    assert info["active_capacity"] == "2", info
+    assert int(info["active_capacity"]) >= 1, info
     assert host_process.capability_routes(info["capabilities"])["openai"] == "key_file", info
     for name, data in (os_semantics.launch_records(host.pid) or {}).items():
         assert b"sk-launch-test" not in data, name

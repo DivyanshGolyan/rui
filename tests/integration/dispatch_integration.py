@@ -1832,7 +1832,7 @@ def main(mode="all", correlation_case="all"):
         continuation_host = start_host(
             continuation_store,
             f"http://127.0.0.1:{continuation_endpoint.server_port}/responses",
-            active_capacity=0,
+            "--set", "execution.paused=true",
         )
         processes.append(continuation_host)
         command(
@@ -1855,7 +1855,7 @@ def main(mode="all", correlation_case="all"):
         continuation_host = start_host(
             continuation_store,
             f"http://127.0.0.1:{continuation_endpoint.server_port}/responses",
-            active_capacity=0,
+            "--set", "execution.paused=true",
         )
         processes.append(continuation_host)
         command(
@@ -2000,7 +2000,7 @@ def main(mode="all", correlation_case="all"):
         continuation_host = start_host(
             continuation_store,
             f"http://127.0.0.1:{continuation_endpoint.server_port}/responses",
-            active_capacity=0,
+            "--set", "execution.paused=true",
         )
         processes.append(continuation_host)
         message(
@@ -3244,7 +3244,7 @@ def main(mode="all", correlation_case="all"):
         concurrent_thread.start()
         concurrent_store = state / "concurrent-failed-responses"
         concurrent_host = start_host(
-            concurrent_store, f"http://127.0.0.1:{concurrent_endpoint.server_port}/responses", active_capacity=500,
+            concurrent_store, f"http://127.0.0.1:{concurrent_endpoint.server_port}/responses", call_ceiling=500,
         )
         processes.append(concurrent_host)
         concurrent_sessions = {}
@@ -4367,7 +4367,7 @@ def main(mode="all", correlation_case="all"):
         backlog_host = start_host(
             backlog_store,
             f"http://127.0.0.1:{backlog_endpoint.server_port}/responses",
-            "--set", 'execution.activeCapacity=101',
+            "--test-call-ceiling", "101",
             "--test-retry-waits-ms",
             "2000,60000,60000",
         )
@@ -4439,7 +4439,7 @@ def main(mode="all", correlation_case="all"):
         recovery_host = start_host(
             recovery_store,
             f"http://127.0.0.1:{recovery_endpoint.server_port}/responses",
-            "--set", 'execution.activeCapacity=2',
+            "--test-call-ceiling", "2",
             "--test-retry-waits-ms",
             "60000,60000,60000",
         )
@@ -4528,7 +4528,7 @@ def main(mode="all", correlation_case="all"):
         recovery_host = start_host(
             recovery_store,
             f"http://127.0.0.1:{recovery_endpoint.server_port}/responses",
-            "--set", 'execution.activeCapacity=101',
+            "--test-call-ceiling", "101",
             "--test-retry-recovery-gate-path",
             str(recovery_gate.path),
             "--test-retry-waits-ms",
@@ -4747,7 +4747,7 @@ def main(mode="all", correlation_case="all"):
         host = start_host(
             capacity_store,
             f"http://127.0.0.1:{capacity_endpoint.server_port}/responses",
-            "--set", 'execution.activeCapacity=101',
+            "--test-call-ceiling", "101",
         )
         processes.append(host)
         capacity_a_session = configure(state, capacity_store, "capacity-config-a", None, "gpt-6-sol")
@@ -4792,7 +4792,7 @@ def main(mode="all", correlation_case="all"):
         mcs1_host = start_host(
             mcs1_store,
             f"http://127.0.0.1:{mcs1_endpoint.server_port}/responses",
-            "--set", 'execution.activeCapacity=2',
+            "--test-call-ceiling", "2",
         )
         processes.append(mcs1_host)
         mcs1_first_session = configure(state, mcs1_store, "mcs1-config-first", None, "gpt-6-sol")
@@ -4833,7 +4833,7 @@ def main(mode="all", correlation_case="all"):
             f"http://127.0.0.1:{slow_endpoint.server_port}/responses",
             "--test-provider-inactivity-seconds", "1",
             "--test-retry-waits-ms", "60000,60000,60000",
-            active_capacity=2,
+            call_ceiling=2,
         )
         processes.append(slow_host)
         slow_first_session = configure(state, slow_store, "slow-config-first", None, "gpt-6-sol")
@@ -5512,7 +5512,7 @@ def main(mode="all", correlation_case="all"):
                 "host", "serve",
                 "--store",
                 str(report_unlink_store),
-                "--set", 'execution.activeCapacity=1',
+                "--test-call-ceiling", "1",
                 "--set", "providers={}",
                 "--fault",
                 "startup-cleanup",
@@ -5580,7 +5580,7 @@ def main(mode="all", correlation_case="all"):
                     "host", "serve",
                     "--store",
                     str(owned_store),
-                    "--set", 'execution.activeCapacity=1',
+                    "--test-call-ceiling", "1",
                     "--set", "providers={}",
                     "--fault",
                     "startup-cleanup",
