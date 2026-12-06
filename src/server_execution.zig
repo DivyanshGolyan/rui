@@ -185,6 +185,8 @@ const CallRegions = struct {
     slots: Reserved(SlotTable.Entry) = .{ .items = &.{} },
     bash_work: Reserved(BashWork) = .{ .items = &.{} },
     bash_places: Reserved(bash_paths.Places) = .{ .items = &.{} },
+    /// The history memo slots, grown with custody so the table never holds more slots than calls.
+    memos: Reserved(model_adapter.HistoryMemos.Entry) = .{ .items = &.{} },
     /// One region per served name, in the order the names were given to `turn_states.init`; the first `served` are reserved.
     turn_states: [connection.max_served]Reserved(turn_states_module.TurnStates.Entry) = @splat(.{ .items = &.{} }),
     served: usize = 0,
@@ -196,6 +198,7 @@ const CallRegions = struct {
         regions.slots = try .reserve(calls);
         regions.bash_work = try .reserve(calls);
         regions.bash_places = try .reserve(calls);
+        regions.memos = try .reserve(calls);
         for (regions.turn_states[0..served]) |*region| region.* = try .reserve(calls);
         regions.served = served;
         return regions;
@@ -205,6 +208,7 @@ const CallRegions = struct {
         self.slots.release();
         self.bash_work.release();
         self.bash_places.release();
+        self.memos.release();
         for (&self.turn_states) |*region| region.release();
     }
 };
@@ -216,15 +220,17 @@ fn coverNextCall(run: *Run) bool {
     // A run with no reserved regions was handed its arrays whole, sized for its fixed custody.
     if (run.calls.slots.items.len == 0) return true;
     const wanted = run.custody.grown();
-    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len, run.turn_states.capacity())) return true;
+    if (wanted <= @min(run.slots.entries.len, run.bash_work.len, run.bash_places.len, run.history_memos.entries.len, run.turn_states.capacity())) return true;
     run.calls.slots.grow(wanted) catch return false;
     run.calls.bash_work.grow(wanted) catch return false;
     run.calls.bash_places.grow(wanted) catch return false;
+    run.calls.memos.grow(wanted) catch return false;
     const turn_states = run.calls.turn_states[0..run.calls.served];
     for (turn_states) |*region| region.grow(wanted) catch return false;
     run.slots.extend(run.calls.slots.usable());
     run.bash_work = run.calls.bash_work.usable();
     run.bash_places = run.calls.bash_places.usable();
+    run.history_memos.extend(run.calls.memos.usable());
     for (turn_states, 0..) |*region, index| run.turn_states.extend(index, region.usable());
     return true;
 }
@@ -877,15 +883,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     const call_capacity = run.calls.slots.items.len;
     run.turn_states.init(served_names, run.shared.usage);
     defer run.turn_states.deinit();
-    const history_memos = mapZeroed(model_adapter.HistoryMemos.Entry, call_capacity) catch |err| {
-        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
-        return;
-    };
-    run.history_memos = .{ .entries = history_memos, .scratch_path = run.shared.lease.paths.scratch.slice() };
-    defer {
-        run.history_memos.deinit(run.shared.io);
-        unmapZeroed(history_memos);
-    }
+    // Its slots come from `calls.memos` as custody grows, in coverNextCall. The deferred
+    // deinit runs before `calls.release`, while the slots are still mapped.
+    run.history_memos = .of(run.calls.memos.usable(), run.shared.lease.paths.scratch.slice());
+    defer run.history_memos.deinit(run.shared.io);
     const budget = run.shared.retention.sharedBudget().narrowed(
         if (run.shared.probes.fails(.request_scratch_acquire)) 0 else run.settings.limits.request_scratch_limit_bytes,
     );
@@ -1698,6 +1699,7 @@ test "call state covers every token custody hands out as both grow, after a part
     run.turn_states.init(&names, null);
     defer run.turn_states.deinit();
     run.slots = .init(run.calls.slots.usable());
+    run.history_memos = .of(run.calls.memos.usable(), "");
     // As if the Bash work region failed to grow after the slot region and custody had grown.
     try custody.growWhenFull();
     try run.calls.slots.grow(custody.grown());
@@ -1706,10 +1708,15 @@ test "call state covers every token custody hands out as both grow, after a part
         const token = custody.reserve().?;
         try std.testing.expect(token.index < run.slots.entries.len and token.index < run.bash_work.len and token.index < run.bash_places.len);
         try std.testing.expect(token.index < run.turn_states.get(names[0]).entries().len);
+        try std.testing.expect(token.index < run.history_memos.entries.len);
         try std.testing.expect(run.slots.at(token.index).* == .free);
     }
     try std.testing.expect(coverNextCall(&run));
     try std.testing.expectEqual(custody.records.len, run.bash_places.len);
+    // Memo slots grow with custody, past the first growth step too.
+    try std.testing.expectEqual(custody.records.len, run.history_memos.entries.len);
+    try std.testing.expect(custody.records.len > execution.CustodyPool.growth_step);
+    for (run.history_memos.entries) |entry| try std.testing.expectEqual(model_adapter.HistoryMemos.Place.free, entry.place);
 }
 
 test "heap release is due once per return to all slots free" {
@@ -1865,7 +1872,7 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
     for (memos) |entry| {
         try std.testing.expect(entry.memo == null);
         try std.testing.expectEqual(@as(u64, 0), entry.file_bytes);
-        try std.testing.expectEqual(@as(u64, 0), entry.used);
+        try std.testing.expectEqual(model_adapter.HistoryMemos.Place.free, entry.place);
     }
     try std.testing.expectEqual(@as(usize, 0), (try mapZeroed(ExecutionSlot, 0)).len);
 }
