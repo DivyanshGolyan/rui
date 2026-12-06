@@ -41,7 +41,7 @@ def main():
               "tools": [], "permissionMode": "ask", "label": "Review"}
     good = {"store": {"mysql": {"url": {"value": url}}},
             "interface": {"dir": str(runtime), "lifetime": "stdin"},
-            "execution": {"activeCapacity": 2}, "presets": {"review": preset},
+            "presets": {"review": preset},
             "providers": {"openai": {"endpoint": "https://api.openai.com/v1/responses", "key": {"value": "sk-mysql-launch-test"}}}}
     children = []
     limited_logins = [("rui_ro_" + secrets.token_hex(6), "SELECT"),
@@ -73,7 +73,7 @@ def main():
             raise AssertionError(f"the Host exited {child.returncode} before it answered Host info: stdout={out!r} stderr={err!r}")
         info = frame_host.host_info(sock, "")
         assert re.fullmatch("[0-9a-f]{32}", info["store"]), "readiness did not report a Store id"
-        assert info["active_capacity"] == "2"
+        assert int(info["active_capacity"]) >= 1, info
         assert info["innodb_doublewrite"] == sql("SELECT @@global.innodb_doublewrite")
         assert not (runtime / "host.lock").exists(), "MySQL must not use a filesystem Store lock"
         return info["store"]

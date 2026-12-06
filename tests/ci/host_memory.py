@@ -138,7 +138,7 @@ def served(endpoint, args, **options):
 
 
 def codex_args(binary, root, store, endpoint, capacity):
-    return [binary, "host", "serve", "--store", store, "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--set", "execution.activeCapacity=" + str(capacity),
+    return [binary, "host", "serve", "--store", store, "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--test-call-ceiling", str(capacity),
             "--set", "providers={}",
                 "--set", "providers.codex.endpoint=" + str(f"https://localhost:{endpoint.server_address[1]}/responses"),
                 "--set", "providers.codex.unauthenticated=true",
@@ -262,7 +262,7 @@ def model_listing(binary, root, store):
     environment = {**os.environ, "RUI_OPENAI_KEY_FILE": str(root / "openai.key"),
                    **os_semantics.system_trust(root / "cert.pem")}
     with served(endpoint, [binary, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}',
-                           "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--set", "execution.activeCapacity=" + str(PUBLISH_AGENTS)], env=environment) as (host, _):
+                           "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--test-call-ceiling", str(PUBLISH_AGENTS)], env=environment) as (host, _):
         host_process.wait_for(lambda: any(headers[b":path"] == b"/v1/models" for headers in list(endpoint.request_headers)),
                               "the OpenAI model listing held open", timeout=10)
         yield host.pid
@@ -278,7 +278,6 @@ def mcp_listing(binary, root, store):
         runtime = Path(tempfile.mkdtemp(dir=root))
         document = {"store": {"sqlite": {"dir": str(store)}},
                     "interface": {"dir": str(runtime), "lifetime": "stdin"},
-                    "execution": {"activeCapacity": PUBLISH_AGENTS},
                     "providers": {"openai": {"endpoint": "https://127.0.0.1:1/v1/responses", "key": {"value": "sk-synthetic"}}},
                     "tools": {"mcp": {"silent": {"url": f"http://127.0.0.1:{silent.getsockname()[1]}/mcp",
                                                  "bearerToken": {"value": "t"}}}}}

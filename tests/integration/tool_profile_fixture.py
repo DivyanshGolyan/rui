@@ -51,7 +51,7 @@ class MysqlStore:
         return subprocess.run([self.admin], input=text, env=env, text=True, capture_output=True,
                               check=True, timeout=30).stdout.strip()
 
-    def start_host(self, store, endpoint, *, active_capacity):
+    def start_host(self, store, endpoint, *, call_ceiling):
         for setting, value in (("store.mysql.url", "env:RUI_TOOL_PROFILE_MYSQL_URL"),
                                ("interface.dir", str(self.runtime))):
             subprocess.run([str(fixture.RUI), "host", "set", "--store", str(store), setting, value],
@@ -59,7 +59,7 @@ class MysqlStore:
         url = (f"mysql://root:{quote(self.password, safe='')}@"
                f"{quote(self.socket, safe='')}/{self.database}")
         env = dict(os.environ, RUI_TOOL_PROFILE_MYSQL_URL=url)
-        args = fixture.host_arguments(store, endpoint, active_capacity=active_capacity)
+        args = fixture.host_arguments(store, endpoint, call_ceiling=call_ceiling)
         host, _ = start_ready_process(args, env=env,
                                      required_fields=READY_TRANSPORT)
         return host
@@ -71,7 +71,7 @@ class MysqlStore:
 
 
 @contextmanager
-def mysql_world(inputs, prefix, responses_by_input=None, *, active_capacity=1):
+def mysql_world(inputs, prefix, responses_by_input=None, *, call_ceiling=None):
     with short_interface_directory() as runtime:
         store = MysqlStore(inputs, runtime)
         created = False
@@ -81,7 +81,7 @@ def mysql_world(inputs, prefix, responses_by_input=None, *, active_capacity=1):
             ddl = subprocess.run([str(fixture.RUI), "store", "schema", "--engine", "mysql"],
                                  text=True, capture_output=True, check=True, timeout=20).stdout
             store.sql(f"USE {store.database};" + ddl)
-            with overview_fixture.world(prefix, responses_by_input, active_capacity=active_capacity,
+            with overview_fixture.world(prefix, responses_by_input, call_ceiling=call_ceiling,
                                         host_factory=store.start_host) as world:
                 status = json.loads(world.run("host", "status", "--store", world.store))
                 identity = store.sql(f"SELECT meta_value FROM {store.database}.store_meta WHERE meta_key='store_id'")

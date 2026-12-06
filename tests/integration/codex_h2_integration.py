@@ -29,22 +29,23 @@ def catalog_unusable_proxy_run():
     env = {**os.environ, "HOME": str(home), "HTTPS_PROXY": "socks5://127.0.0.1:1080"}
     complete = False
     try:
-        for capacity in (0, 1):
-            store = root / f"store-{capacity}"
-            log = root / f"host-{capacity}.stderr"
+        for paused in (True, False):
+            store = root / ("store-paused" if paused else "store-running")
+            log = root / ("host-paused.stderr" if paused else "host-running.stderr")
             host = None
             try:
                 host, ready = start_ready_process([
                     "sh", "-c", 'log=$1; shift; exec "$@" 2>"$log"', "rui-catalog-proxy", log,
-                    *fixture.host_arguments(store, None, active_capacity=capacity),
+                    *fixture.host_arguments(store, None, call_ceiling=1),
+                    *(["--set", "execution.paused=true"] if paused else []),
                     "--set", "models.catalogUrl=https://127.0.0.1:1/api.json",
-                ], env=env, required_fields={"execution": "unavailable", "active_capacity": str(capacity)})
+                ], env=env, required_fields={"execution": "unavailable", "active_capacity": "1"})
                 diagnostic = b"rui: models.dev catalog unavailable (HttpsProxySchemeUnsupported); the saved catalog stands\n"
                 for _ in range(3):
                     listed = h2_fixture.closed_host_request(ready["socket"], store, "model_list")
                     assert listed["connections"] == [], listed
                     info = h2_fixture.closed_host_request(ready["socket"], store, "host_info")
-                    assert info["active_capacity"] == str(capacity), info
+                    assert info["active_capacity"] == "1", info
                 assert host.poll() is None, host.returncode
             finally:
                 if host is not None:

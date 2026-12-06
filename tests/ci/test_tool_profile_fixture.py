@@ -76,14 +76,14 @@ class LaunchTest(unittest.TestCase):
         host = Mock()
         with patch.object(fixture.subprocess, "run") as command, \
                 patch.object(fixture, "start_ready_process", return_value=(host, {})) as launch:
-            self.assertIs(store.start_host(Path("/tmp/profile-store"), "http://127.0.0.1:1/responses", active_capacity=2), host)
+            self.assertIs(store.start_host(Path("/tmp/profile-store"), "http://127.0.0.1:1/responses", call_ceiling=2), host)
         self.assertEqual(command.call_count, 2)
         saved_url, saved_interface = command.call_args_list
         self.assertEqual(saved_url.args[0][-2:], ["store.mysql.url", "env:RUI_TOOL_PROFILE_MYSQL_URL"])
         self.assertEqual(saved_interface.args[0][-2:], ["interface.dir", str(runtime)])
         self.assertNotIn("env", saved_url.kwargs)
         args = launch.call_args.args[0]
-        self.assertIn("execution.activeCapacity=2", args)
+        self.assertEqual(args[args.index("--test-call-ceiling") + 1], "2")
         self.assertIn("providers.codex.endpoint=http://127.0.0.1:1/responses", args)
         url = launch.call_args.kwargs["env"]["RUI_TOOL_PROFILE_MYSQL_URL"]
         self.assertEqual(url, f"mysql://root:p%40ss%3A%2Fword@%2Ftmp%2Fmysql%20socket.sock/{store.database}")
@@ -141,7 +141,7 @@ class LifecycleTest(unittest.TestCase):
         @contextmanager
         def world(*args, **kwargs):
             self.assertIs(kwargs["host_factory"], store.start_host)
-            self.assertEqual(kwargs["active_capacity"], 2)
+            self.assertEqual(kwargs["call_ceiling"], 2)
             events.append("start Host")
             try:
                 with tempfile.TemporaryDirectory() as directory:
@@ -161,7 +161,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_host_stops_before_database_and_runtime_cleanup(self):
         with self.scope() as (events, store):
-            with fixture.mysql_world(INPUTS, "test", active_capacity=2):
+            with fixture.mysql_world(INPUTS, "test", call_ceiling=2):
                 events.append("journey")
         self.assertLess(events.index("stop Host"), events.index("drop database"))
         self.assertLess(events.index("drop database"), events.index("remove runtime"))
@@ -171,7 +171,7 @@ class LifecycleTest(unittest.TestCase):
     def test_schema_failure_drops_the_new_database(self):
         with self.scope(schema_failure=True) as (events, store):
             with self.assertRaises(subprocess.CalledProcessError):
-                with fixture.mysql_world(INPUTS, "test", active_capacity=2):
+                with fixture.mysql_world(INPUTS, "test", call_ceiling=2):
                     self.fail("schema failure yielded a World")
         store.drop.assert_called_once_with()
         self.assertNotIn("start Host", events)
@@ -179,7 +179,7 @@ class LifecycleTest(unittest.TestCase):
     def test_body_failure_remains_primary_when_database_cleanup_also_fails(self):
         with self.scope(cleanup_failure=True) as (events, store):
             with self.assertRaisesRegex(AssertionError, "journey failed") as failure:
-                with fixture.mysql_world(INPUTS, "test", active_capacity=2):
+                with fixture.mysql_world(INPUTS, "test", call_ceiling=2):
                     raise AssertionError("journey failed")
         self.assertTrue(any("drop failed" in note for note in failure.exception.__notes__))
         store.drop.assert_called_once_with()
@@ -188,7 +188,7 @@ class LifecycleTest(unittest.TestCase):
     def test_database_cleanup_failure_fails_a_successful_journey(self):
         with self.scope(cleanup_failure=True):
             with self.assertRaisesRegex(RuntimeError, "drop failed"):
-                with fixture.mysql_world(INPUTS, "test", active_capacity=2):
+                with fixture.mysql_world(INPUTS, "test", call_ceiling=2):
                     pass
 
     def test_failed_host_start_closes_the_endpoint_and_fixture_root(self):

@@ -2586,7 +2586,7 @@ def main(selected="all"):
         assert counter.read_text() == "x" and len(endpoint.requests) == 3
 
         fixture.stop_host(host)
-        host = fixture.start_host(store, url, active_capacity=2)
+        host = fixture.start_host(store, url, call_ceiling=2)
         sibling_config = admit(home, "session", "configure", "--store", store,
             "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
             "--tools", "bash", "--permission-mode", "ask")["admission"]

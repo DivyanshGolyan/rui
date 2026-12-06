@@ -503,7 +503,7 @@ def finish_command(process, expect=0):
     return json.loads(stdout)
 
 
-def host_arguments(store, endpoint, *extra, accelerated_retries=True, active_capacity=1):
+def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceiling=None):
     explicit = {str(argument) for argument in extra}
     args = [
         str(RUI),
@@ -511,7 +511,8 @@ def host_arguments(store, endpoint, *extra, accelerated_retries=True, active_cap
         "--store",
         str(store),
     ]
-    args += ["--set", f"execution.activeCapacity={active_capacity}"]
+    if call_ceiling is not None:
+        args += ["--test-call-ceiling", str(call_ceiling)]
     if endpoint is None and "--settings" not in explicit:
         args += ["--set", "providers={}"]
     if endpoint is not None:
@@ -522,13 +523,13 @@ def host_arguments(store, endpoint, *extra, accelerated_retries=True, active_cap
     return args
 
 
-def start_host(store, endpoint, *extra, accelerated_retries=True, active_capacity=1, observations=None, stderr_pipe=None, pause=None):
+def start_host(store, endpoint, *extra, accelerated_retries=True, call_ceiling=None, observations=None, stderr_pipe=None, pause=None):
     args = host_arguments(
         store,
         endpoint,
         *extra,
         accelerated_retries=accelerated_retries,
-        active_capacity=active_capacity,
+        call_ceiling=call_ceiling,
     )
     process, _ = start_ready_process(
         args,
