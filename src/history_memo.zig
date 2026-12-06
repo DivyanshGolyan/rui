@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
 const codecs = @import("codecs.zig");
@@ -70,7 +71,7 @@ pub const Prefix = struct {
 };
 
 pub const Write = struct {
-    slot: usize,
+    slot: u32,
     file: std.Io.File,
     memo: Memo,
     span_start: u64,
@@ -89,49 +90,93 @@ pub fn appendOffset(held: ?*const Memo, copied: ?*const Memo) u64 {
     return if (current.identical(memo)) memo.length else 0;
 }
 
-pub fn sessionSlot(entries: []const Table.Entry, session: []const u8) ?usize {
-    for (entries, 0..) |entry, slot| if (entry.memo) |memo| if (memo.key.session.eql(session)) return slot;
-    return null;
-}
-
-pub fn chooseSlot(entries: []const Table.Entry, session: []const u8) usize {
-    std.debug.assert(entries.len != 0);
-    if (sessionSlot(entries, session)) |slot| return slot;
-    var stranded: ?usize = null;
-    var oldest: ?usize = null;
-    for (entries, 0..) |entry, slot| {
-        if (entry.memo == null) {
-            if (entry.file_bytes == 0) return slot;
-            if (stranded == null) stranded = slot;
-        } else if (oldest == null or entry.used < entries[oldest.?].used) oldest = slot;
-    }
-    return stranded orelse oldest.?;
-}
-
-pub fn nextVictim(entries: []const Table.Entry, except: usize) ?usize {
-    var result: ?usize = null;
-    for (entries, 0..) |entry, slot| {
-        if (slot == except or entry.memo == null) continue;
-        if (result == null or entry.used < entries[result.?].used) result = slot;
-    }
-    return result;
-}
-
+/// Every slot is on exactly one list: `free` (no file), `held` (a committed
+/// memo, oldest commit at the head), or `stranded` (a span being written, or
+/// a file whose removal was not confirmed). `index` maps a held Session to
+/// its slot.
 pub const Table = struct {
     pub const Entry = struct {
         memo: ?Memo = null,
         file_bytes: u64 = 0,
-        used: u64 = 0,
+        place: Place = .free,
+        links: Links = .{},
+    };
+
+    pub const Place = enum(u8) { free = 0, held, stranded, writing };
+
+    pub const Links = struct {
+        prev: ?u32 = null,
+        next: ?u32 = null,
+    };
+
+    pub const List = struct {
+        head: ?u32 = null,
+        tail: ?u32 = null,
+    };
+
+    const SessionContext = struct {
+        entries: []const Entry,
+
+        pub fn hash(self: SessionContext, slot: u32) u64 {
+            return Hasher.hash(0, self.entries[slot].memo.?.key.session.slice());
+        }
+
+        pub fn eql(_: SessionContext, a: u32, b: u32) bool {
+            return a == b;
+        }
+    };
+
+    const SessionAdapter = struct {
+        table: *Table,
+
+        pub fn hash(_: SessionAdapter, session: []const u8) u64 {
+            return Hasher.hash(0, session);
+        }
+
+        pub fn eql(self: SessionAdapter, session: []const u8, slot: u32) bool {
+            const same = self.table.entries[slot].memo.?.key.session.eql(session);
+            if (builtin.is_test) {
+                if (same) self.table.touches += 1;
+            }
+            return same;
+        }
     };
 
     entries: []Entry = &.{},
     byte_limit: u64 = default_byte_limit,
     scratch_path: []const u8 = "",
     bytes: u64 = 0,
-    uses: u64 = 0,
+    lru: List = .{},
+    stranded: List = .{},
+    writing: List = .{},
+    free: List = .{},
+    index: std.HashMapUnmanaged(u32, void, SessionContext, std.hash_map.default_max_load_percentage) = .{},
+    touches: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
-    pub fn held(self: *const Table, session: []const u8) ?Memo {
-        const slot = sessionSlot(self.entries, session) orelse return null;
+    pub fn of(entries: []Entry, scratch_path: []const u8) Table {
+        var table: Table = .{ .scratch_path = scratch_path };
+        table.extend(entries);
+        return table;
+    }
+
+    /// Takes over a longer slice whose prefix is the current entries, such as
+    /// a committed region that grew in place. New slots start free.
+    pub fn extend(self: *Table, entries: []Entry) void {
+        const old = self.entries.len;
+        std.debug.assert(entries.len >= old);
+        self.entries = entries;
+        for (old..entries.len) |slot| {
+            entries[slot] = .{};
+            self.attach(.free, @intCast(slot));
+        }
+    }
+
+    pub fn sessionSlot(self: *Table, session: []const u8) ?u32 {
+        return self.index.getKeyAdapted(session, SessionAdapter{ .table = self });
+    }
+
+    pub fn held(self: *Table, session: []const u8) ?Memo {
+        const slot = self.sessionSlot(session) orelse return null;
         return self.entries[slot].memo.?;
     }
 
@@ -157,10 +202,8 @@ pub const Table = struct {
 
     pub fn begin(self: *Table, io: std.Io, next: Memo, span_start: u64, prefix: ?*const Prefix) ?Write {
         if (self.entries.len == 0) return null;
-        for (self.entries, 0..) |entry, slot| if (entry.memo == null and entry.file_bytes != 0) {
-            _ = self.drop(io, slot);
-        };
-        const current = sessionSlot(self.entries, next.key.session.slice());
+        self.sweepStranded(io);
+        const current = self.sessionSlot(next.key.session.slice());
         const held_memo: ?*const Memo = if (current) |slot| &self.entries[slot].memo.? else null;
         if (prefix) |value| std.debug.assert(held_memo != null and held_memo.?.identical(&value.memo));
         const append = appendOffset(held_memo, if (prefix) |value| &value.memo else null);
@@ -168,21 +211,26 @@ pub const Table = struct {
             if (current) |slot| _ = self.drop(io, slot);
             return null;
         }
-        const slot = chooseSlot(self.entries, next.key.session.slice());
-        const entry = &self.entries[slot];
-        entry.memo = null;
-        const old = entry.file_bytes;
+        const slot = self.claim(current) orelse return null;
+        self.unhold(slot);
+        // A slot being written sits on its own list, which no sweep or claim reads, so another Preparation's
+        // begin cannot take it while this write yields.
+        self.park(.writing, slot);
+        const old = self.entries[slot].file_bytes;
         const peak = @max(old, next.length);
         while (self.bytes - old + peak > self.byte_limit) {
-            const victim = nextVictim(self.entries, slot);
-            if (victim) |other| _ = self.drop(io, other);
-            if (victim == null or self.entries[victim.?].file_bytes != 0) {
+            const victim = self.lru.head orelse {
+                _ = self.drop(io, slot);
+                return null;
+            };
+            _ = self.drop(io, victim);
+            if (self.entries[victim].file_bytes != 0) {
                 _ = self.drop(io, slot);
                 return null;
             }
         }
         self.bytes = self.bytes - old + peak;
-        entry.file_bytes = peak;
+        self.entries[slot].file_bytes = peak;
         var write: Write = .{
             .slot = slot,
             .file = undefined,
@@ -216,13 +264,20 @@ pub const Table = struct {
     pub fn commit(self: *Table, io: std.Io, write: *Write) void {
         std.debug.assert(write.done());
         write.file.close(io);
-        const entry = &self.entries[write.slot];
+        const slot = write.slot;
+        std.debug.assert(self.entries[slot].place == .writing and self.entries[slot].memo == null);
+        const ctx: SessionContext = .{ .entries = self.entries };
+        self.index.ensureUnusedCapacityContext(std.heap.c_allocator, 1, ctx) catch {
+            _ = self.drop(io, slot);
+            return;
+        };
         self.bytes -= write.peak - write.memo.length;
+        const entry = &self.entries[slot];
         entry.file_bytes = write.memo.length;
-        self.uses += 1;
-        entry.used = self.uses;
         entry.memo = write.memo;
         entry.memo.?.digest = write.hasher.final();
+        self.park(.held, slot);
+        self.index.putAssumeCapacityContext(slot, {}, ctx);
     }
 
     pub fn abandon(self: *Table, io: std.Io, write: *Write) void {
@@ -231,20 +286,84 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table, io: std.Io) void {
-        for (0..self.entries.len) |slot| _ = self.drop(io, slot);
+        while (self.writing.head) |slot| _ = self.drop(io, slot);
+        while (self.lru.head) |slot| _ = self.drop(io, slot);
+        self.sweepStranded(io);
+        self.index.deinit(std.heap.c_allocator);
         self.* = .{};
     }
 
     const path_capacity = protocol.max_store_bytes + 64;
 
-    fn slotOf(self: *const Table, memo: *const Memo) ?usize {
-        const slot = sessionSlot(self.entries, memo.key.session.slice()) orelse return null;
+    fn slotOf(self: *Table, memo: *const Memo) ?u32 {
+        const slot = self.sessionSlot(memo.key.session.slice()) orelse return null;
         return if (self.entries[slot].memo.?.identical(memo)) slot else null;
     }
 
-    fn filePath(self: *const Table, buffer: []u8, slot: usize) ![]const u8 {
+    /// Claims the Session's own slot, then a free slot, then a stranded one,
+    /// then the least recently committed memo's slot.
+    fn claim(self: *Table, current: ?u32) ?u32 {
+        return current orelse self.free.head orelse self.stranded.head orelse self.lru.head;
+    }
+
+    /// Retries every stranded slot once. Each slot's successor is read before
+    /// its drop, which may park it back on the list, so the walk stops at the
+    /// tail seen on entry.
+    fn sweepStranded(self: *Table, io: std.Io) void {
+        const last = self.stranded.tail orelse return;
+        var cursor = self.stranded.head;
+        while (cursor) |slot| {
+            const next = self.entries[slot].links.next;
+            _ = self.drop(io, slot);
+            if (slot == last) break;
+            cursor = next;
+        }
+    }
+
+    /// Removes a held slot from the index and clears its memo. Its place and
+    /// file bytes are unchanged, so the caller parks it.
+    fn unhold(self: *Table, slot: u32) void {
+        if (self.entries[slot].place == .held) {
+            const ctx: SessionContext = .{ .entries = self.entries };
+            std.debug.assert(self.index.removeContext(slot, ctx));
+        }
+        self.entries[slot].memo = null;
+    }
+
+    fn park(self: *Table, place: Place, slot: u32) void {
+        self.detach(slot);
+        self.attach(place, slot);
+    }
+
+    fn attach(self: *Table, place: Place, slot: u32) void {
+        const list = self.listOf(place);
+        const entry = &self.entries[slot];
+        entry.place = place;
+        entry.links = .{ .prev = list.tail, .next = null };
+        if (list.tail) |tail| self.entries[tail].links.next = slot else list.head = slot;
+        list.tail = slot;
+    }
+
+    fn detach(self: *Table, slot: u32) void {
+        const entry = &self.entries[slot];
+        const list = self.listOf(entry.place);
+        if (entry.links.prev) |prev| self.entries[prev].links.next = entry.links.next else list.head = entry.links.next;
+        if (entry.links.next) |next| self.entries[next].links.prev = entry.links.prev else list.tail = entry.links.prev;
+        entry.links = .{};
+    }
+
+    fn listOf(self: *Table, place: Place) *List {
+        return switch (place) {
+            .free => &self.free,
+            .held => &self.lru,
+            .stranded => &self.stranded,
+            .writing => &self.writing,
+        };
+    }
+
+    fn filePath(self: *const Table, buffer: []u8, slot: u32) ![]const u8 {
         var name_buffer: [64]u8 = undefined;
-        const name = try named_scratch.NumericName.@"history-memo".format(&name_buffer, slot + 1, 1);
+        const name = try named_scratch.NumericName.@"history-memo".format(&name_buffer, @as(u64, slot) + 1, 1);
         return std.fmt.bufPrint(buffer, "{s}/{s}", .{ self.scratch_path, name });
     }
 
@@ -264,18 +383,28 @@ pub const Table = struct {
         return file;
     }
 
-    fn drop(self: *Table, io: std.Io, slot: usize) ?std.Io.File {
+    /// Frees a slot's memo and file. A file whose removal is not confirmed
+    /// keeps its bytes counted and the slot stays stranded for a later sweep.
+    fn drop(self: *Table, io: std.Io, slot: u32) ?std.Io.File {
+        self.unhold(slot);
         const entry = &self.entries[slot];
-        entry.memo = null;
-        if (entry.file_bytes == 0) return null;
-        var path_buffer: [path_capacity]u8 = undefined;
-        const file_path = self.filePath(&path_buffer, slot) catch return null;
-        std.Io.Dir.cwd().deleteFile(io, file_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return null,
-        };
-        self.bytes -= entry.file_bytes;
-        entry.file_bytes = 0;
+        if (entry.file_bytes != 0) {
+            var path_buffer: [path_capacity]u8 = undefined;
+            const file_path = self.filePath(&path_buffer, slot) catch {
+                self.park(.stranded, slot);
+                return null;
+            };
+            std.Io.Dir.cwd().deleteFile(io, file_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => {
+                    self.park(.stranded, slot);
+                    return null;
+                },
+            };
+            self.bytes -= entry.file_bytes;
+            entry.file_bytes = 0;
+        }
+        self.park(.free, slot);
         return null;
     }
 };
@@ -339,34 +468,6 @@ test "a span appends only to the exact memo it copied" {
     try std.testing.expectEqual(@as(u64, 0), appendOffset(&changed, &copied));
 }
 
-test "a new memo takes its Session's slot, an empty slot, a stranded file, then the oldest" {
-    var entries: [4]Table.Entry = @splat(.{});
-    try std.testing.expectEqual(@as(usize, 0), chooseSlot(&entries, "a"));
-    entries[0] = .{ .memo = try testMemo("a", "m", null, 2, 3), .file_bytes = 3, .used = 5 };
-    entries[1] = .{ .memo = try testMemo("b", "m", null, 2, 3), .file_bytes = 3, .used = 2 };
-    entries[2] = .{ .memo = try testMemo("c", "m", null, 2, 3), .file_bytes = 3, .used = 7 };
-    try std.testing.expectEqual(@as(usize, 2), chooseSlot(&entries, "c"));
-    try std.testing.expectEqual(@as(usize, 3), chooseSlot(&entries, "d"));
-    entries[3] = .{ .memo = try testMemo("d", "m", null, 2, 3), .file_bytes = 3, .used = 9 };
-    try std.testing.expectEqual(@as(usize, 1), chooseSlot(&entries, "e"));
-    entries[2] = .{ .file_bytes = 3 };
-    try std.testing.expectEqual(@as(usize, 2), chooseSlot(&entries, "e"));
-    entries[3] = .{};
-    try std.testing.expectEqual(@as(usize, 3), chooseSlot(&entries, "e"));
-}
-
-test "byte pressure reclaims the least recently used other memo" {
-    var entries: [3]Table.Entry = @splat(.{});
-    try std.testing.expectEqual(@as(?usize, null), nextVictim(&entries, 0));
-    entries[0] = .{ .memo = try testMemo("a", "m", null, 2, 3), .file_bytes = 3, .used = 1 };
-    entries[1] = .{ .memo = try testMemo("b", "m", null, 2, 3), .file_bytes = 3, .used = 2 };
-    try std.testing.expectEqual(@as(?usize, 0), nextVictim(&entries, 1));
-    try std.testing.expectEqual(@as(?usize, 1), nextVictim(&entries, 0));
-    entries[0] = .{ .file_bytes = 4 };
-    try std.testing.expectEqual(@as(?usize, null), nextVictim(&entries, 1));
-    try std.testing.expectEqual(@as(?usize, 1), nextVictim(&entries, 2));
-}
-
 fn testFileBytes(table: *Table, session: []const u8, buffer: []u8) ![]const u8 {
     const memo = table.held(session) orelse return error.TestUnexpectedResult;
     const file = table.open(std.testing.io, &memo) orelse return error.TestUnexpectedResult;
@@ -386,50 +487,130 @@ fn testKeep(table: *Table, memo: Memo, request: std.Io.File, span_start: u64, pr
     table.commit(std.testing.io, &write);
 }
 
-test "the table keeps span files bounded by capacity and bytes and removes them" {
+test "a Session's slot, a free slot, a stranded slot, then the least recently committed memo are claimed in that order" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
     defer request.close(std.testing.io);
-    try request.writePositionalAll(std.testing.io, "[aaaabbbbccdddddd", 0);
-    var entries: [2]Table.Entry = @splat(.{});
-    var table: Table = .{ .entries = &entries, .byte_limit = 10, .scratch_path = root };
+    try request.writePositionalAll(std.testing.io, "aaaabbbbbbbbbb", 0);
+    var entries: [3]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    table.byte_limit = 10;
     defer table.deinit(std.testing.io);
+
+    try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 0, null);
+    try testKeep(&table, try testMemo("b", "m", null, 2, 4), request, 4, null);
+    try std.testing.expect(table.held("a") != null);
+    try std.testing.expectEqual(@as(u64, 8), table.bytes);
+
+    // Looking up a does not reorder it: c takes the free slot and evicts a,
+    // the oldest commit.
+    try testKeep(&table, try testMemo("c", "m", null, 2, 4), request, 8, null);
     try std.testing.expect(table.held("a") == null);
-    try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 1, null);
-    try testKeep(&table, try testMemo("b", "m", null, 2, 4), request, 5, null);
-    try testKeep(&table, try testMemo("c", "m", null, 2, 2), request, 9, null);
-    try std.testing.expect(table.held("a") == null);
-    try std.testing.expectEqual(@as(u64, 6), table.bytes);
-    var buffer: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("cc", try testFileBytes(&table, "c", &buffer));
-    try testKeep(&table, try testMemo("d", "m", null, 2, 6), request, 11, null);
+    try std.testing.expect(table.held("b") != null);
+    try std.testing.expect(table.held("c") != null);
+    try std.testing.expectEqual(@as(u64, 8), table.bytes);
+
+    // An abandoned span evicts b, keeps no memo for d and releases its bytes.
+    var pending = table.begin(std.testing.io, try testMemo("d", "m", null, 2, 4), 0, null).?;
     try std.testing.expect(table.held("b") == null);
-    try std.testing.expectEqualStrings("dddddd", try testFileBytes(&table, "d", &buffer));
-    try testKeep(&table, try testMemo("e", "m", null, 2, 11), request, 1, null);
-    try std.testing.expect(table.held("e") == null);
-    try request.writePositionalAll(std.testing.io, "ccXY", 20);
-    var prefix: Prefix = .{ .memo = table.held("c").?, .hasher = newHasher() };
-    prefix.hasher.update("cc");
-    try testKeep(&table, try testMemo("c", "m", null, 3, 4), request, 20, &prefix);
-    try std.testing.expectEqualStrings("ccXY", try testFileBytes(&table, "c", &buffer));
-    try std.testing.expectEqual(@as(u64, 10), table.bytes);
-    const memo = table.held("c").?;
-    var path_buffer: [Table.path_capacity]u8 = undefined;
-    const file = try std.Io.Dir.cwd().openFile(std.testing.io, try table.filePath(&path_buffer, sessionSlot(&entries, "c").?), .{ .mode = .read_write });
-    try file.setLength(std.testing.io, 3);
-    file.close(std.testing.io);
-    try std.testing.expect(table.open(std.testing.io, &memo) == null);
+    try std.testing.expectEqual(@as(u64, 8), table.bytes);
+    table.abandon(std.testing.io, &pending);
+    try std.testing.expect(table.held("d") == null);
+    try std.testing.expectEqual(@as(u64, 4), table.bytes);
+
+    // Forgetting c releases its file.
+    const c = table.held("c").?;
+    table.forget(std.testing.io, &c);
     try std.testing.expect(table.held("c") == null);
-    try std.testing.expectEqual(@as(u64, 6), table.bytes);
-    table.deinit(std.testing.io);
-    var iterator = tmp.dir.iterate();
-    while (try iterator.next(std.testing.io)) |entry| try std.testing.expectEqualStrings("request", entry.name);
-    var empty: Table = .{ .scratch_path = root };
-    try testKeep(&empty, try testMemo("a", "m", null, 2, 1), request, 1, null);
-    try std.testing.expect(empty.held("a") == null);
+    try std.testing.expectEqual(@as(u64, 0), table.bytes);
+
+    // A memo's own Session keeps its slot when it is written again.
+    try testKeep(&table, try testMemo("e", "m", null, 2, 4), request, 0, null);
+    try std.testing.expectEqual(@as(?u32, 1), table.sessionSlot("e"));
+    try testKeep(&table, try testMemo("e", "m", null, 3, 4), request, 0, null);
+    try std.testing.expectEqual(@as(?u32, 1), table.sessionSlot("e"));
+    try std.testing.expectEqual(@as(u64, 4), table.bytes);
+
+    // A memo over the byte limit evicts nothing and drops its own Session's memo.
+    try testKeep(&table, try testMemo("e", "m", null, 4, 11), request, 0, null);
+    try std.testing.expect(table.held("e") == null);
+    try std.testing.expectEqual(@as(u64, 0), table.bytes);
+}
+
+test "a Session lookup touches only the entry it finds" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abc", 0);
+    var entries: [3]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    defer table.deinit(std.testing.io);
+    try testKeep(&table, try testMemo("a", "m", null, 2, 1), request, 0, null);
+    try testKeep(&table, try testMemo("b", "m", null, 2, 1), request, 1, null);
+    try testKeep(&table, try testMemo("c", "m", null, 2, 1), request, 2, null);
+
+    table.touches = 0;
+    try std.testing.expectEqual(@as(?u32, 1), table.sessionSlot("b"));
+    try std.testing.expectEqual(@as(u64, 1), table.touches);
+    table.touches = 0;
+    try std.testing.expectEqual(@as(?u32, null), table.sessionSlot("zz"));
+    try std.testing.expectEqual(@as(u64, 0), table.touches);
+}
+
+test "a write in progress keeps its slot while other Preparations begin, sweep and commit" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abc", 0);
+    var entries: [2]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    defer table.deinit(std.testing.io);
+    var first = table.begin(std.testing.io, try testMemo("a", "m", null, 2, 1), 0, null).?;
+    // "b" takes the other free slot and commits; "c" then has no free or stranded slot, so it takes "b"'s, never "a"'s.
+    try testKeep(&table, try testMemo("b", "m", null, 2, 1), request, 1, null);
+    var third = table.begin(std.testing.io, try testMemo("c", "m", null, 2, 1), 1, null).?;
+    try std.testing.expect(third.slot != first.slot);
+    try std.testing.expectEqual(@as(?u32, null), table.sessionSlot("b"));
+    table.abandon(std.testing.io, &third);
+    try std.testing.expectEqual(Table.Place.writing, table.entries[first.slot].place);
+    var window: [8]u8 = undefined;
+    while (!first.done()) _ = try table.writeChunk(std.testing.io, &first, request, 3, &window);
+    table.commit(std.testing.io, &first);
+    try std.testing.expect(table.sessionSlot("a") != null);
+}
+
+test "memo slots grow past the first size and keep held Sessions findable" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abcd", 0);
+    var all: [70]Table.Entry = @splat(.{});
+    var table = Table.of(all[0..2], root);
+    defer table.deinit(std.testing.io);
+    try testKeep(&table, try testMemo("a", "m", null, 2, 1), request, 0, null);
+    try testKeep(&table, try testMemo("b", "m", null, 2, 1), request, 1, null);
+    table.extend(&all);
+    for (0..68) |index| {
+        var name_buffer: [16]u8 = undefined;
+        const session = try std.fmt.bufPrint(&name_buffer, "s{d}", .{index});
+        try testKeep(&table, try testMemo(session, "m", null, 2, 1), request, 2, null);
+    }
+    try std.testing.expect(table.held("a") != null);
+    try std.testing.expect(table.held("b") != null);
+    try std.testing.expect((table.sessionSlot("s67") orelse 0) >= 64);
+    try std.testing.expectEqual(@as(u64, 70), table.bytes);
 }
 
 test "an unconfirmed removal stays counted until a retry confirms it" {
@@ -441,7 +622,8 @@ test "an unconfirmed removal stays counted until a retry confirms it" {
     defer request.close(std.testing.io);
     try request.writePositionalAll(std.testing.io, "aaaabbbbbb", 0);
     var entries: [2]Table.Entry = @splat(.{});
-    var table: Table = .{ .entries = &entries, .byte_limit = 10, .scratch_path = root };
+    var table = Table.of(&entries, root);
+    table.byte_limit = 10;
     defer table.deinit(std.testing.io);
     try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 0, null);
     const memo = table.held("a").?;
@@ -466,6 +648,53 @@ test "an unconfirmed removal stays counted until a retry confirms it" {
     try std.testing.expectEqual(@as(u64, 7), table.bytes);
 }
 
+test "the table keeps span files bounded by capacity and bytes and removes them" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "[aaaabbbbccdddddd", 0);
+    var entries: [2]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    table.byte_limit = 10;
+    defer table.deinit(std.testing.io);
+    try std.testing.expect(table.held("a") == null);
+    try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 1, null);
+    try testKeep(&table, try testMemo("b", "m", null, 2, 4), request, 5, null);
+    try testKeep(&table, try testMemo("c", "m", null, 2, 2), request, 9, null);
+    try std.testing.expect(table.held("a") == null);
+    try std.testing.expectEqual(@as(u64, 6), table.bytes);
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("cc", try testFileBytes(&table, "c", &buffer));
+    try testKeep(&table, try testMemo("d", "m", null, 2, 6), request, 11, null);
+    try std.testing.expect(table.held("b") == null);
+    try std.testing.expectEqualStrings("dddddd", try testFileBytes(&table, "d", &buffer));
+    try testKeep(&table, try testMemo("e", "m", null, 2, 11), request, 1, null);
+    try std.testing.expect(table.held("e") == null);
+    try request.writePositionalAll(std.testing.io, "ccXY", 20);
+    var prefix: Prefix = .{ .memo = table.held("c").?, .hasher = newHasher() };
+    prefix.hasher.update("cc");
+    try testKeep(&table, try testMemo("c", "m", null, 3, 4), request, 20, &prefix);
+    try std.testing.expectEqualStrings("ccXY", try testFileBytes(&table, "c", &buffer));
+    try std.testing.expectEqual(@as(u64, 10), table.bytes);
+    const memo = table.held("c").?;
+    var path_buffer: [Table.path_capacity]u8 = undefined;
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, try table.filePath(&path_buffer, table.sessionSlot("c").?), .{ .mode = .read_write });
+    try file.setLength(std.testing.io, 3);
+    file.close(std.testing.io);
+    try std.testing.expect(table.open(std.testing.io, &memo) == null);
+    try std.testing.expect(table.held("c") == null);
+    try std.testing.expectEqual(@as(u64, 6), table.bytes);
+    table.deinit(std.testing.io);
+    var iterator = tmp.dir.iterate();
+    while (try iterator.next(std.testing.io)) |entry| try std.testing.expectEqualStrings("request", entry.name);
+    var empty: Table = .{ .scratch_path = root };
+    try testKeep(&empty, try testMemo("a", "m", null, 2, 1), request, 1, null);
+    try std.testing.expect(empty.held("a") == null);
+}
+
 test "an abandoned span keeps no memo and releases its bytes" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -475,7 +704,8 @@ test "an abandoned span keeps no memo and releases its bytes" {
     defer request.close(std.testing.io);
     try request.writePositionalAll(std.testing.io, "aaaabbbbbbbbbb", 0);
     var entries: [2]Table.Entry = @splat(.{});
-    var table: Table = .{ .entries = &entries, .byte_limit = 16, .scratch_path = root };
+    var table = Table.of(&entries, root);
+    table.byte_limit = 16;
     defer table.deinit(std.testing.io);
     try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 0, null);
     try testKeep(&table, try testMemo("b", "m", null, 2, 4), request, 4, null);
