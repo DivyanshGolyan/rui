@@ -1617,7 +1617,7 @@ pub const migrations = [_]Migration{
             "CREATE TABLE action_task(\n action_id INTEGER PRIMARY KEY NOT NULL,\n server TEXT NOT NULL,\n task_id TEXT NOT NULL,\n ttl_ms INTEGER,\n poll_interval_ms INTEGER,\n handed_at INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
         },
         .mysql = &.{
-            "CREATE TABLE action_task(\n action_id BIGINT NOT NULL,\n server VARCHAR(64) NOT NULL,\n task_id VARCHAR(256) NOT NULL,\n ttl_ms BIGINT,\n poll_interval_ms BIGINT,\n handed_at BIGINT NOT NULL,\n PRIMARY KEY(action_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "CREATE TABLE action_task(\n action_id BIGINT NOT NULL,\n server TEXT NOT NULL,\n task_id TEXT NOT NULL,\n ttl_ms BIGINT,\n poll_interval_ms BIGINT,\n handed_at BIGINT NOT NULL,\n PRIMARY KEY(action_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
 };
@@ -3872,6 +3872,23 @@ test "open admits a Store of either form and refuses a Store with another object
         try openExisting(std.testing.io, database, root, null, null);
         try sqlite.exec(database, "CREATE TABLE stray(a INTEGER)");
         try std.testing.expectError(error.WrongStoreSchema, openExisting(std.testing.io, database, root, null, null));
+    }
+}
+
+test "a step from format 106 on creates each catalog table exactly as a fresh Store does" {
+    @setEvalBranchQuota(4 * objects_quota);
+    const plain_mysql = comptime objectsIn(.mysql, .plain);
+    const plain_sqlite = comptime objectsIn(.sqlite, .plain);
+    const strict_sqlite = comptime objectsIn(.sqlite, .strict);
+    for (migrations[106 - migration_baseline ..]) |step| {
+        for (step.mysql) |statement| for (plain_mysql) |object| {
+            if (object.kind == .table and std.mem.startsWith(u8, statement["CREATE TABLE ".len..], object.name) and statement["CREATE TABLE ".len + object.name.len] == '(')
+                try std.testing.expectEqualStrings(object.sql, statement);
+        };
+        for (step.sqlite) |statement| for (plain_sqlite, strict_sqlite) |plain, strict| {
+            if (plain.kind == .table and std.mem.startsWith(u8, statement, "CREATE TABLE ") and std.mem.startsWith(u8, statement["CREATE TABLE ".len..], plain.name) and statement["CREATE TABLE ".len + plain.name.len] == '(')
+                try std.testing.expect(std.mem.eql(u8, plain.sql, statement) or std.mem.eql(u8, strict.sql, statement));
+        };
     }
 }
 
