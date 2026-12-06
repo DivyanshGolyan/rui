@@ -481,14 +481,14 @@ test "seeded faults: a stream the peer reads after queueing GOAWAY above its las
     client.launch(&requests[0].stream);
 
     var steps: u32 = 0;
-    while (http.test_access.engineOf(&client).connections_len == 0 or http.test_access.engineOf(&client).connections[0].inFlight() == 0) : (steps += 1) {
+    while (http.test_access.engineOf(&client).connections_len == 0 or http.test_access.engineOf(&client).connections.usable()[0].inFlight() == 0) : (steps += 1) {
         if (steps > 2000) return error.Timeout;
         try client.drive(&run);
-        if (http.test_access.engineOf(&client).connections_len > 0 and http.test_access.engineOf(&client).connections[0].inFlight() > 0) break;
+        if (http.test_access.engineOf(&client).connections_len > 0 and http.test_access.engineOf(&client).connections.usable()[0].inFlight() > 0) break;
         try peer.pump();
         try client.wait(1);
     }
-    try Peer.awaitSocketDelivery(http.test_access.engineOf(&client).connections[0].wire.socket);
+    try Peer.awaitSocketDelivery(http.test_access.engineOf(&client).connections.usable()[0].wire.socket);
     try std.testing.expectEqual(@as(usize, 0), peer.streams.items.len);
     run.goaway(peer, peer.connections.items[0]);
     try std.testing.expectEqual(@as(i32, 0), run.goaways.items[0].last);

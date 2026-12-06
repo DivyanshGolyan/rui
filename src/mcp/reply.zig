@@ -35,7 +35,7 @@ pub const Invalid = error{
     WrongId,
     ServerRequest,
     InvalidResult,
-    InputRequired,
+    NotComplete,
     UnknownResultType,
 };
 
@@ -54,6 +54,7 @@ pub const CallOutcome = union(enum) {
 
 pub const Message = union(enum) {
     notification,
+    progress: Progress,
     result: []const u8,
     rpc_error: RpcError,
 };
@@ -61,7 +62,46 @@ pub const Message = union(enum) {
 pub fn readMessage(bytes: []const u8, id: u64) (document.Error || Invalid)!Message {
     try document.check(bytes);
     const object: Object = .whole(bytes);
-    return readEnvelope(object, .wholeMember(object, .@"error"), id);
+    const message = try readEnvelope(object, .wholeMember(object, .@"error"), id);
+    if (message != .notification or !object.get(.method).?.stringIs(progress_method)) return message;
+    return if (progressIn(bytes)) |found| .{ .progress = found } else .notification;
+}
+
+/// A `notifications/progress` notice. Numbers stay as their JSON text; `message` is the
+/// string's escaped contents.
+pub const Progress = struct {
+    token: []const u8,
+    progress: []const u8,
+    total: ?[]const u8,
+    message: ?[]const u8,
+};
+
+pub const max_progress_number_bytes = 32;
+const progress_method = "notifications/progress";
+
+/// A malformed progress notice is dropped like any other notification; it never fails a call.
+fn progressIn(bytes: []const u8) ?Progress {
+    const params = (paramsOf(bytes) catch return null) orelse return null;
+    const token = document.member(params, "progressToken") orelse return null;
+    switch (document.kind(token)) {
+        .string, .number => {},
+        else => return null,
+    }
+    const message: ?[]const u8 = if (document.member(params, "message")) |value|
+        (if (document.kind(value) == .string) document.contents(value) else return null)
+    else
+        null;
+    return .{
+        .token = token,
+        .progress = progressNumber(document.member(params, "progress") orelse return null) orelse return null,
+        .total = if (document.member(params, "total")) |value| progressNumber(value) orelse return null else null,
+        .message = message,
+    };
+}
+
+fn progressNumber(value: []const u8) ?[]const u8 {
+    if (document.kind(value) != .number or value.len > max_progress_number_bytes) return null;
+    return value;
 }
 
 const subscription_key = "io.modelcontextprotocol/subscriptionId";
@@ -82,7 +122,7 @@ pub fn readNotice(bytes: []const u8, id: u64) (document.Error || Invalid)!listen
     return switch (message) {
         .result => |result| if (isComplete(result)) .{ .ended = try subscriptionIn(result) } else .dropped,
         .rpc_error => |failure| .{ .refused = .{ .status = null, .rpc_code = failure.code } },
-        .notification => error.NotJsonRpc,
+        .notification, .progress => error.NotJsonRpc,
     };
 }
 
@@ -101,6 +141,7 @@ pub const StdioMessage = union(enum) {
     acknowledged: struct { id: u64, tools: bool },
     tools_changed: u64,
     cancelled: u64,
+    progress: Progress,
     ignored,
 };
 
@@ -122,6 +163,7 @@ pub fn readStdio(bytes: []const u8) (document.Error || Invalid)!StdioMessage {
             const id = numericId(document.member(params, "requestId") orelse return .ignored) orelse return .ignored;
             return .{ .cancelled = id };
         }
+        if (method.stringIs(progress_method)) return if (progressIn(checked)) |found| .{ .progress = found } else .ignored;
         return switch (try notice(checked, method)) {
             .acknowledged => |ack| .{ .acknowledged = .{ .id = ack.subscription orelse return .ignored, .tools = ack.tools } },
             .tools_changed => |id| .{ .tools_changed = id orelse return .ignored },
@@ -205,7 +247,7 @@ fn honoursTools(filter: ?[]const u8) bool {
     return document.kind(value) == .true_value;
 }
 
-const Field = enum { jsonrpc, id, method, result, @"error", resultType, content, isError, structuredContent, code, message, data };
+const Field = enum { jsonrpc, id, method, result, @"error", resultType, content, isError, structuredContent, inputRequests, requestState, taskId, status, ttlMs, pollIntervalMs, code, message, data };
 const Value = struct {
     bytes: []const u8,
     complete: bool,
@@ -285,12 +327,19 @@ fn rpcError(object: Object) Invalid!RpcError {
     };
 }
 
-fn checkComplete(object: Object) Invalid!void {
-    const value = (try object.defaulted(.resultType)) orelse return;
+const ResultType = enum { complete, input_required, task };
+
+fn resultType(object: Object) Invalid!ResultType {
+    const value = (try object.defaulted(.resultType)) orelse return .complete;
     if (!value.complete or value.kind() != .string) return error.InvalidResult;
-    if (value.stringIs("complete")) return;
-    if (value.stringIs("input_required")) return error.InputRequired;
+    inline for (comptime std.enums.values(ResultType)) |found| {
+        if (value.stringIs(@tagName(found))) return found;
+    }
     return error.UnknownResultType;
+}
+
+fn checkComplete(object: Object) Invalid!void {
+    if (try resultType(object) != .complete) return error.NotComplete;
 }
 
 pub const Code = enum { succeeded, failed, indeterminate };
@@ -330,9 +379,13 @@ fn callAnswer(answer: Answer) CallOutcome {
         if (err != error.UnexpectedJsonEnd or answer.extent != .cut) return refused;
     };
     return switch (readEnvelope(fields.envelope, fields.failure, answer.id) catch return refused) {
-        .notification => refused,
+        .notification, .progress => refused,
         .rpc_error => |failure| .{ .server_error = failure },
-        .result => .{ .result = callResult(fields.result) catch return refused },
+        .result => switch (callReply(fields.result) catch return refused) {
+            .complete => |result| .{ .result = result },
+            // Parsed but not acted on yet (#1911, #1674): the call stays indeterminate.
+            .input_required, .task => refused,
+        },
     };
 }
 
@@ -458,12 +511,85 @@ pub const CallResult = struct {
     structured: ?[]const u8,
 };
 
-pub fn readCall(result: []const u8) Invalid!CallResult {
-    return callResult(.whole(result));
+/// What a `tools/call` result asks of Rui: take the final result, answer the server's
+/// questions and call again, or follow the server task it started.
+pub const Reply = union(enum) {
+    complete: CallResult,
+    input_required: InputRequired,
+    task: Task,
+};
+
+/// `requests` is the raw `inputRequests` object; `request_state` is the opaque
+/// `requestState` string's escaped contents, sent back unchanged.
+pub const InputRequired = struct {
+    requests: ?[]const u8,
+    request_state: ?[]const u8,
+};
+
+pub const TaskStatus = enum { working, input_required, completed, failed, cancelled };
+
+/// A task handle (`io.modelcontextprotocol/tasks`). `id` is the escaped string contents,
+/// sent back unchanged. A null `ttl_ms` means the server keeps the task without limit.
+pub const Task = struct {
+    id: []const u8,
+    status: TaskStatus,
+    ttl_ms: ?u64,
+    poll_interval_ms: ?u64,
+};
+
+pub const max_task_id_bytes = 256;
+
+pub fn readCall(result: []const u8) Invalid!Reply {
+    return callReply(.whole(result));
+}
+
+fn callReply(object: Object) Invalid!Reply {
+    return switch (try resultType(object)) {
+        .complete => .{ .complete = try callResult(object) },
+        .input_required => .{ .input_required = try inputRequired(object) },
+        .task => .{ .task = try task(object) },
+    };
+}
+
+fn inputRequired(object: Object) Invalid!InputRequired {
+    const requests = try object.defaulted(.inputRequests);
+    const state = try object.defaulted(.requestState);
+    if (requests == null and state == null) return error.InvalidResult;
+    if (requests) |value| if (!value.complete or value.kind() != .object) return error.InvalidResult;
+    if (state) |value| if (!value.complete or value.kind() != .string) return error.InvalidResult;
+    return .{
+        .requests = if (requests) |value| value.bytes else null,
+        .request_state = if (state) |value| document.contents(value.bytes) else null,
+    };
+}
+
+fn task(object: Object) Invalid!Task {
+    const id = (try object.defaulted(.taskId)) orelse return error.InvalidResult;
+    if (!id.complete or id.kind() != .string) return error.InvalidResult;
+    const id_text = document.contents(id.bytes);
+    if (id_text.len == 0 or id_text.len > max_task_id_bytes) return error.InvalidResult;
+    const status = (try object.defaulted(.status)) orelse return error.InvalidResult;
+    const ttl = (try object.defaulted(.ttlMs)) orelse return error.InvalidResult;
+    if (!ttl.complete) return error.InvalidResult;
+    return .{
+        .id = id_text,
+        .status = status: {
+            inline for (comptime std.enums.values(TaskStatus)) |found| {
+                if (status.stringIs(@tagName(found))) break :status found;
+            }
+            return error.InvalidResult;
+        },
+        .ttl_ms = if (ttl.kind() == .null_value) null else try milliseconds(ttl),
+        .poll_interval_ms = if (try object.defaulted(.pollIntervalMs)) |value| try milliseconds(value) else null,
+    };
+}
+
+fn milliseconds(value: Value) Invalid!u64 {
+    if (!value.complete or value.kind() != .number) return error.InvalidResult;
+    return std.fmt.parseInt(u64, value.bytes, 10) catch error.InvalidResult;
 }
 
 fn callResult(object: Object) Invalid!CallResult {
-    try checkComplete(object);
     const content = try object.defaulted(.content);
     if (content) |value| if (value.kind() != .array) {
         return error.InvalidResult;
@@ -636,17 +762,116 @@ test "a tool lists the same with or without a readOnlyHint" {
 }
 
 test "a tools/call result carries content, structured content and isError" {
-    const done = try readCall("{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"72F\"}],\"structuredContent\":{\"t\":72},\"isError\":false}");
+    const done = (try readCall("{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"72F\"}],\"structuredContent\":{\"t\":72},\"isError\":false}")).complete;
     try std.testing.expect(!done.is_error);
     try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"72F\"}]", done.content);
     try std.testing.expectEqualStrings("{\"t\":72}", done.structured.?);
-    const failed = try readCall("{\"content\":[{\"type\":\"text\",\"text\":\"no such city\"}],\"isError\":true}");
+    const failed = (try readCall("{\"content\":[{\"type\":\"text\",\"text\":\"no such city\"}],\"isError\":true}")).complete;
     try std.testing.expect(failed.is_error);
     try std.testing.expectEqual(null, failed.structured);
-    const bare = try readCall("{\"structuredContent\":[1,2]}");
+    const bare = (try readCall("{\"structuredContent\":[1,2]}")).complete;
     try std.testing.expectEqualStrings("[]", bare.content);
-    try std.testing.expectError(error.InputRequired, readCall("{\"resultType\":\"input_required\",\"inputRequests\":{}}"));
     try std.testing.expectError(error.UnknownResultType, readCall("{\"resultType\":\"later\"}"));
     try std.testing.expectError(error.InvalidResult, readCall("{\"content\":\"text\"}"));
     try std.testing.expectError(error.InvalidResult, readCall("{\"content\":[],\"isError\":1}"));
+}
+
+test "a tools/call result that asks questions keeps its requests and opaque state" {
+    const both = (try readCall("{\"resultType\":\"input_required\",\"inputRequests\":{\"ok\":{\"method\":\"elicitation/create\",\"params\":{}}},\"requestState\":\"s\\u0031\"}")).input_required;
+    try std.testing.expectEqualStrings("{\"ok\":{\"method\":\"elicitation/create\",\"params\":{}}}", both.requests.?);
+    try std.testing.expectEqualStrings("s\\u0031", both.request_state.?);
+    const state_only = (try readCall("{\"resultType\":\"input_required\",\"requestState\":\"retry\"}")).input_required;
+    try std.testing.expectEqual(null, state_only.requests);
+    try std.testing.expectEqualStrings("retry", state_only.request_state.?);
+    const requests_only = (try readCall("{\"resultType\":\"input_required\",\"inputRequests\":{}}")).input_required;
+    try std.testing.expectEqualStrings("{}", requests_only.requests.?);
+    try std.testing.expectEqual(null, requests_only.request_state);
+
+    const malformed = [_][]const u8{
+        "{\"resultType\":\"input_required\"}",
+        "{\"resultType\":\"input_required\",\"inputRequests\":[]}",
+        "{\"resultType\":\"input_required\",\"inputRequests\":null}",
+        "{\"resultType\":\"input_required\",\"requestState\":{}}",
+        "{\"resultType\":\"input_required\",\"inputRequests\":{},\"requestState\":7}",
+    };
+    for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, readCall(bytes));
+}
+
+test "a tools/call result that starts a server task reads as its handle" {
+    const cases = [_]struct { []const u8, Task }{
+        .{ "{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"createdAt\":\"2026-12-05T00:00:00Z\",\"lastUpdatedAt\":\"2026-12-05T00:00:00Z\",\"ttlMs\":1800000,\"pollIntervalMs\":5000}", .{ .id = "t-1", .status = .working, .ttl_ms = 1_800_000, .poll_interval_ms = 5000 } },
+        .{ "{\"resultType\":\"task\",\"taskId\":\"t\\u002d2\",\"status\":\"input_required\",\"ttlMs\":null}", .{ .id = "t\\u002d2", .status = .input_required, .ttl_ms = null, .poll_interval_ms = null } },
+        .{ "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"completed\",\"ttlMs\":0,\"pollIntervalMs\":0}", .{ .id = "t", .status = .completed, .ttl_ms = 0, .poll_interval_ms = 0 } },
+        .{ "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"failed\",\"ttlMs\":18446744073709551615}", .{ .id = "t", .status = .failed, .ttl_ms = std.math.maxInt(u64), .poll_interval_ms = null } },
+        .{ "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"cancelled\",\"ttlMs\":1}", .{ .id = "t", .status = .cancelled, .ttl_ms = 1, .poll_interval_ms = null } },
+    };
+    for (cases) |case| try std.testing.expectEqualDeep(case[1], (try readCall(case[0])).task);
+
+    const longest = "{\"resultType\":\"task\",\"taskId\":\"" ++ &@as([max_task_id_bytes]u8, @splat('x')) ++ "\",\"status\":\"working\",\"ttlMs\":1}";
+    try std.testing.expectEqual(max_task_id_bytes, (try readCall(longest)).task.id.len);
+    const over = "{\"resultType\":\"task\",\"taskId\":\"" ++ &@as([max_task_id_bytes + 1]u8, @splat('x')) ++ "\",\"status\":\"working\",\"ttlMs\":1}";
+    try std.testing.expectError(error.InvalidResult, readCall(over));
+
+    const malformed = [_][]const u8{
+        "{\"resultType\":\"task\",\"status\":\"working\",\"ttlMs\":1}",
+        "{\"resultType\":\"task\",\"taskId\":\"\",\"status\":\"working\",\"ttlMs\":1}",
+        "{\"resultType\":\"task\",\"taskId\":7,\"status\":\"working\",\"ttlMs\":1}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"ttlMs\":1}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"done\",\"ttlMs\":1}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":3,\"ttlMs\":1}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\"}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":-1}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":1.5}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":\"1\"}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":18446744073709551616}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":1,\"pollIntervalMs\":null}",
+        "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":1,\"pollIntervalMs\":1e3}",
+    };
+    for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, readCall(bytes));
+}
+
+test "a tools/call answer with questions or a task still ends indeterminate" {
+    const answers = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":null}}",
+    };
+    for (answers) |bytes| {
+        const outcome = readCallAnswer(.{ .bytes = bytes, .id = 7 });
+        try std.testing.expectEqualStrings(bytes, outcome.refused.body);
+        try std.testing.expectEqual(Code.indeterminate, classify(outcome));
+    }
+}
+
+test "only a final result answers tools/list and server/discover" {
+    try std.testing.expectError(error.NotComplete, readList("{\"resultType\":\"input_required\",\"requestState\":\"s\",\"tools\":[]}"));
+    try std.testing.expectError(error.NotComplete, readList("{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":1,\"tools\":[]}"));
+    try std.testing.expectError(error.NotComplete, discovery("{\"resultType\":\"task\",\"supportedVersions\":[\"v\"],\"capabilities\":{}}", "v"));
+}
+
+test "a progress notice reads as its token, numbers and message, and a malformed one is dropped" {
+    const progressed = try readMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"a1\",\"progress\":2.5,\"total\":10,\"message\":\"rows\\n\"}}", 4);
+    try std.testing.expectEqualDeep(Progress{ .token = "\"a1\"", .progress = "2.5", .total = "10", .message = "rows\\n" }, progressed.progress);
+    const bare = try readMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":0}}", 4);
+    try std.testing.expectEqualDeep(Progress{ .token = "7", .progress = "0", .total = null, .message = null }, bare.progress);
+    const widest = &@as([max_progress_number_bytes]u8, @splat('1'));
+    const wide = try readMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":" ++ widest ++ "}}", 4);
+    try std.testing.expectEqualStrings(widest, wide.progress.progress);
+
+    const dropped = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":[]}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":null,\"progress\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":\"1\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":1,\"total\":null}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":1,\"message\":3}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":1" ++ &@as([max_progress_number_bytes]u8, @splat('1')) ++ "}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"progressToken\":7,\"progress\":1}}",
+    };
+    for (dropped) |bytes| try std.testing.expectEqual(Message.notification, try readMessage(bytes, 4));
+
+    const stdio = try readStdio("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":3,\"progress\":1,\"total\":2}}\n");
+    try std.testing.expectEqualDeep(Progress{ .token = "3", .progress = "1", .total = "2", .message = null }, stdio.progress);
+    try std.testing.expectEqual(StdioMessage.ignored, try readStdio(dropped[2]));
 }
