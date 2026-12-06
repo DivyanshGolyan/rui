@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const socket = @import("socket.zig");
 pub const Waker = @import("Waker.zig");
+pub const reserved = @import("reserved.zig");
 
 pub const tag = builtin.os.tag;
 
