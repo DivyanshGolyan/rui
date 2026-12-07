@@ -8,33 +8,26 @@ const media = @import("input_media.zig");
 const parts = @import("input_parts.zig");
 const protocol = @import("protocol.zig");
 
-pub const max_image_bytes = 16 * 1024 * 1024;
-pub const image_budget = 64 * 1024 * 1024;
+/// A pasted image as the draft holds it: its identity alone. Its bytes live in the TUI's draft image store, named by
+/// the digest, so a draft holds any size of image without holding its bytes.
 pub const Image = struct {
-    bytes: []const u8,
     identity: parts.Identity,
 
+    /// Checks `bytes` is a whole PNG or JPEG within the per-message image limit the Host enforces.
     pub fn validate(bytes: []const u8) !Image {
-        var scanner = try media.Scanner.init(bytes.len, null, .{ .max_bytes = max_image_bytes });
+        var scanner = try media.Scanner.init(bytes.len, null, .{});
         var allowance = bytes.len;
         _ = try scanner.advance(bytes, &allowance);
-        return .{
-            .bytes = bytes,
-            .identity = .{ .length = bytes.len, .digest = protocol.contentDigest(bytes), .kind = .{ .image = .{ .media = try scanner.finish() } } },
-        };
+        return .{ .identity = .{ .length = bytes.len, .digest = protocol.contentDigest(bytes), .kind = .{ .image = .{ .media = try scanner.finish() } } } };
     }
 
-    pub fn clone(self: Image) !Image {
-        return .{ .bytes = try std.heap.page_allocator.dupe(u8, self.bytes), .identity = self.identity };
-    }
-
-    pub fn deinit(self: Image) void {
-        std.heap.page_allocator.free(self.bytes);
+    pub fn digest(self: Image) [32]u8 {
+        return self.identity.digest;
     }
 };
 
 pub const max_images = 5;
-/// The images a draft holds, in paste order; the draft owns each image's bytes.
+/// The images a draft holds, in paste order.
 pub const Images = struct {
     items: [max_images]Image = undefined,
     len: u8 = 0,
@@ -45,23 +38,13 @@ pub const Images = struct {
 
     pub fn of(source: []const Image) !Images {
         var copied: Images = .{};
-        errdefer copied.deinit();
         if (source.len > max_images) return error.TooManyImages;
-        for (source) |each| {
-            copied.items[copied.len] = try each.clone();
-            copied.len += 1;
-        }
+        @memcpy(copied.items[0..source.len], source);
+        copied.len = @intCast(source.len);
         return copied;
     }
 
-    pub fn byteCount(self: *const Images) usize {
-        var total: usize = 0;
-        for (self.slice()) |each| total += each.bytes.len;
-        return total;
-    }
-
     pub fn deinit(self: *Images) void {
-        for (self.slice()) |each| each.deinit();
         self.len = 0;
     }
 };
@@ -284,13 +267,10 @@ pub fn clear(self: *Self) void {
     self.dropImages();
 }
 
-/// Takes ownership of `attachment`, or frees it when the draft already holds `max_images`.
+/// Adds `attachment` after the held images, unless the draft already holds `max_images`.
 pub fn addImage(self: *Self, attachment: Image) error{TooManyImages}!void {
     const held = &self.attachments[self.active];
-    if (held.len == max_images) {
-        attachment.deinit();
-        return error.TooManyImages;
-    }
+    if (held.len == max_images) return error.TooManyImages;
     held.items[held.len] = attachment;
     held.len += 1;
     self.changed();
@@ -300,7 +280,6 @@ pub fn addImage(self: *Self, attachment: Image) error{TooManyImages}!void {
 pub fn dropImage(self: *Self, index: usize) void {
     const held = &self.attachments[self.active];
     if (index >= held.len) return;
-    held.items[index].deinit();
     std.mem.copyForwards(Image, held.items[index .. held.len - 1], held.items[index + 1 .. held.len]);
     held.len -= 1;
     self.changed();
@@ -319,27 +298,9 @@ pub fn draftEmpty(self: *const Self) bool {
     return self.images().len == 0 and self.composition().bytes.len == 0;
 }
 
-/// The image bytes this composer holds: the draft being typed and a submitted Message not yet released.
-pub fn heldImageBytes(self: *const Self) usize {
-    return self.attachments[0].byteCount() + self.attachments[1].byteCount();
-}
-
-test "held image bytes count the typed draft's images and a submitted Message's" {
-    const self = try std.testing.allocator.create(Self);
-    defer std.testing.allocator.destroy(self);
-    self.init();
-    defer self.deinit();
-    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
-    const image = try Image.validate(png);
-    for (1..max_images + 1) |count| {
-        try self.addImage(try image.clone());
-        try std.testing.expectEqual(count * png.len, self.heldImageBytes());
-    }
-    const ticket = self.submitText("caption");
-    try self.addImage(try image.clone());
-    try std.testing.expectEqual((max_images + 1) * png.len, self.heldImageBytes());
-    try self.release(ticket);
-    try std.testing.expectEqual(png.len, self.heldImageBytes());
+/// Every image this composer holds: the draft being typed and a submitted Message not yet released.
+pub fn heldImages(self: *const Self) [2][]const Image {
+    return .{ self.attachments[0].slice(), self.attachments[1].slice() };
 }
 
 test "dropping an image by its place keeps the others in paste order and ignores a place past the end" {
@@ -348,18 +309,19 @@ test "dropping an image by its place keeps the others in paste order and ignores
     self.init();
     defer self.deinit();
     const image = try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    var pasted: [3][*]const u8 = undefined;
-    for (&pasted) |*at| {
-        const copy = try image.clone();
-        at.* = copy.bytes.ptr;
+    var pasted: [3][32]u8 = undefined;
+    for (&pasted, 0..) |*at, seed| {
+        var copy = image;
+        copy.identity.digest = @splat(@intCast(seed));
+        at.* = copy.digest();
         try self.addImage(copy);
     }
     self.dropImage(3);
     try std.testing.expectEqual(3, self.images().len);
     self.dropImage(1);
     try std.testing.expectEqual(2, self.images().len);
-    try std.testing.expectEqual(pasted[0], self.images()[0].bytes.ptr);
-    try std.testing.expectEqual(pasted[2], self.images()[1].bytes.ptr);
+    try std.testing.expectEqual(pasted[0], self.images()[0].digest());
+    try std.testing.expectEqual(pasted[2], self.images()[1].digest());
     self.dropImage(1);
     self.dropImage(0);
     try std.testing.expectEqual(0, self.images().len);
