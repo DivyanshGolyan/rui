@@ -189,7 +189,11 @@ pub const Item = struct {
         first_event_ms: ?u64,
         status: Bounded(outcome_code.max_bytes),
         attempts: u64,
+        /// The tools offered to the model, or null when the call offered none.
+        tools: ?ToolSet = null,
     };
+    /// A tool set's identity (tool_set.digest) and its number of tools.
+    pub const ToolSet = struct { digest: [32]u8, count: u64 };
 };
 
 pub const CallActivity = struct {

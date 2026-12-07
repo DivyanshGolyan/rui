@@ -239,10 +239,12 @@ pub fn pointHostToolSet(a: anytype, set_id: u64) void {
     a.write(update_host_tool_set, .{ .set = set_id });
 }
 
+const ToolSetHead = struct { tool_set_id: rsql.Positive, member_count: u64 };
+
 const saved_tool_set = rsql.Read(.{
     .sql = "SELECT host.tool_set_id,tool_set.member_count FROM host_tool_set host JOIN tool_set ON tool_set.tool_set_id=host.tool_set_id",
     .Args = struct {},
-    .Row = struct { tool_set_id: rsql.Positive, member_count: u64 },
+    .Row = ToolSetHead,
     .cardinality = .optional,
 });
 
@@ -251,6 +253,21 @@ pub const SavedHostToolSet = saved_tool_set.Result;
 pub fn savedHostToolSetOf(a: anytype) !SavedHostToolSet {
     var set: SavedHostToolSet = null;
     a.read(saved_tool_set, .{}, &set);
+    try a.run();
+    return set;
+}
+
+const tool_set_by_digest = rsql.Read(.{
+    .sql = "SELECT tool_set_id,member_count FROM tool_set WHERE digest=?1",
+    .Args = struct { digest: [32]u8 },
+    .Row = ToolSetHead,
+    .cardinality = .optional,
+});
+
+/// The tool set with `digest`, any set a model call offered, or null.
+pub fn savedToolSetByDigest(a: anytype, digest: [32]u8) !SavedHostToolSet {
+    var set: SavedHostToolSet = null;
+    a.read(tool_set_by_digest, .{ .digest = digest }, &set);
     try a.run();
     return set;
 }

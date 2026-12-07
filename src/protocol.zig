@@ -2501,6 +2501,19 @@ pub const FailureReportJson = struct {
     }
 };
 
+/// The tool set a model call offered: its identity and size. The definitions are that row's content.
+pub const ToolSetJson = struct {
+    value: activity_facts.Item.ToolSet,
+
+    pub const openapi_name = "OfferedToolSet";
+    pub const json_shape = .{ "{\"sha256\":\"", Hole{ .hex = 32 }, "\",\"count\":\"", Hole.decimal, "\"}" };
+    pub const max_json_bytes = shapeBytes(json_shape);
+
+    pub fn writeJson(self: *const ToolSetJson, out: *std.Io.Writer) !void {
+        try writeShape(out, json_shape, .{ self.value.digest, self.value.count });
+    }
+};
+
 pub const ContentValueJson = struct {
     value: content_value.Value,
 

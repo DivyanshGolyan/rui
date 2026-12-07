@@ -316,8 +316,29 @@ pub const Store = struct {
         };
     }
 
+    /// The tool set a model call offered, by its digest (a `model_call` row's `tools`), records in offer order.
+    pub fn readToolSet(self: *Store, allocator: std.mem.Allocator, digest: [32]u8) !SavedHostToolSet {
+        const head = (try self.queue().run(readToolSetHeadHeld, .{ self, digest })) orelse return error.ContentNotFound;
+        return self.readToolSetChecked(allocator, head) catch |err| switch (err) {
+            error.CorruptStore => fence(self, error.CorruptStore),
+            else => err,
+        };
+    }
+
+    fn readToolSetHeadHeld(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: Access(.read, error{}) = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, tool_set_domain.savedToolSetByDigest(&access, digest));
+    }
+
     fn readHostToolSetChecked(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
         const head = (try self.readHostToolSetSet()) orelse return null;
+        return try self.readToolSetChecked(allocator, head);
+    }
+
+    fn readToolSetChecked(self: *Store, allocator: std.mem.Allocator, head: @typeInfo(tool_set_domain.SavedHostToolSet).optional.child) !SavedHostToolSet {
         const count = std.math.cast(usize, head.member_count) orelse return error.CorruptStore;
         if (count > tool_record.max_host_tool_records) return error.CorruptStore;
         const rows = try allocator.alloc(tool_set_domain.host_tool_records.Row, count);
@@ -1132,6 +1153,19 @@ pub const Store = struct {
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.page, reads_domain.searchActivity(&access, request, out));
+    }
+
+    pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
+        return self.queue().run(openActivityBodyHeld, .{ self, request });
+    }
+
+    fn openActivityBodyHeld(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
+        if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
     }
 
     pub fn openActivityContent(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {

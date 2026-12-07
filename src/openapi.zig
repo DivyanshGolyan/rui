@@ -2436,10 +2436,10 @@ test "model_call Activity schema requires nullable metrics and final attempt des
     const built = try document.build();
     const schemas = built.object.get("components").?.object.get("schemas").?.object;
     const schema = schemas.get("ActivityItem").?;
-    const row = "{\"position\":\"4\",\"ordinal\":\"0\",\"at\":\"7\",\"value\":{\"model_call\":{\"operation\":\"3\",\"model\":\"requested\",\"served_model\":null,\"input_tokens\":null,\"output_tokens\":null,\"cached_tokens\":null,\"latency_ms\":\"0\",\"first_event_ms\":null,\"status\":\"cancelled\",\"attempts\":\"2\"}}}";
+    const row = "{\"position\":\"4\",\"ordinal\":\"0\",\"at\":\"7\",\"value\":{\"model_call\":{\"operation\":\"3\",\"model\":\"requested\",\"served_model\":null,\"input_tokens\":null,\"output_tokens\":null,\"cached_tokens\":null,\"latency_ms\":\"0\",\"first_event_ms\":null,\"status\":\"cancelled\",\"attempts\":\"2\",\"tools\":null}}}";
     const parsed = try std.json.parseFromSliceLeaky(Value, allocator, row, .{});
     try std.testing.expect(conforms(schemas, schema, parsed));
-    inline for (.{ "operation", "served_model", "input_tokens", "output_tokens", "cached_tokens", "latency_ms", "first_event_ms" }) |field| {
+    inline for (.{ "operation", "served_model", "input_tokens", "output_tokens", "cached_tokens", "latency_ms", "first_event_ms", "tools" }) |field| {
         var missing = try std.json.parseFromSliceLeaky(Value, allocator, row, .{});
         _ = missing.object.getPtr("value").?.object.getPtr("model_call").?.object.swapRemove(field);
         try std.testing.expect(!conforms(schemas, schema, missing));
