@@ -1850,8 +1850,9 @@ test "an execution slot is sized for a model Attempt, not for Bash" {
 }
 
 test "a waiting model call's records fit half the per-agent memory budget" {
-    // A waiting model call writes its slot, its history memo and one Turn entry; the other half is its heap.
-    const records = @sizeOf(SlotTable.Entry) + @sizeOf(model_adapter.HistoryMemos.Entry) + @sizeOf(turn_states_module.TurnStates.Entry);
+    // A waiting model call writes its custody record, its slot, its history memo and one Turn entry; the other half is its heap.
+    const records = @sizeOf(execution.CustodyRecord) + @sizeOf(SlotTable.Entry) + @sizeOf(model_adapter.HistoryMemos.Entry) +
+        @sizeOf(turn_states_module.TurnStates.Entry);
     try std.testing.expect(records <= memory_budget.per_agent / 2);
 }
 
