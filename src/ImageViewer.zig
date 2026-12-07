@@ -12,8 +12,8 @@ const Self = @This();
 pub const Props = struct {
     /// The shown image as the terminal holds it; null when the terminal has none for it, so its label stands in.
     image: ?vaxis.Image,
-    at: u8,
-    count: u8,
+    at: usize,
+    count: usize,
     caps: Caps,
 };
 
