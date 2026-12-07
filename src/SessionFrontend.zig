@@ -1491,19 +1491,17 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
     const updated = try self.update(prefetch);
     if (updated.changed) ctx.redraw = true;
     const held = self.upgradeHeld() or self.hostHeld();
-    if (held) self.app_consent.apply(.held);
-    if (self.app_consent.request) |request| if (held or self.live.work.awaited() != request) {
-        self.app_consent.apply(.withdraw);
+    if (self.app_consent.observe(.{ .held = held, .awaited = self.live.work.awaited() })) {
         self.screen.withdrawAction();
         self.app_input.permission = null;
         try ctx.requestFocus(self.app_input.composer.widget());
         ctx.redraw = true;
-    };
+    }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
-        self.app_consent.adopt(request);
+        self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input.invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
         if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input.layer.settingsOpen())
@@ -5180,7 +5178,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
 
         switch (context) {
             .consent => {
-                held.self.app_consent.adopt(41);
+                held.self.app_consent.apply(.{ .adopt = 41 });
                 held.self.app_input.permission = &held.self.app_card;
             },
             .info => held.self.panel.open = true,
@@ -5244,7 +5242,7 @@ test "Session deadlines advance only the live document surface and expire hidden
         view.handler.?.on_scroll = Probe.scroll;
         held.screen.view = if (case == .document) .inspection else .action;
         if (case != .document) {
-            self.app_consent.adopt(41);
+            self.app_consent.apply(.{ .adopt = 41 });
             self.app_input.permission = &self.app_card;
         }
         try held.screen.browsing.append("first\nsecond\nthird\n");
@@ -10907,7 +10905,7 @@ test "chat info captures keys before a waiting permission card without deciding 
     const held = try HeldFrontend.create();
     defer held.destroy();
     try captureInfo(held, "Fix retry deadline");
-    held.self.app_consent.adopt(10);
+    held.self.app_consent.apply(.{ .adopt = 10 });
     held.self.app_input.permission = &held.self.app_card;
     held.self.live.work.first_action = 10;
     const choice = held.self.app_consent.highlight;
@@ -11951,7 +11949,7 @@ test "App Session palette refuses clicks on stale drafts closed lists and during
     try std.testing.expect(events.consume_event);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
     held.root.input.pasting = false;
-    held.self.app_consent.adopt(41);
+    held.self.app_consent.apply(.{ .adopt = 41 });
     try widget_.handleEvent(&events, click);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
     held.self.app_consent.apply(.withdraw);

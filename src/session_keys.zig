@@ -518,7 +518,7 @@ test "every key Root hands the Session means one thing in each Session state" {
         var footer_state: session_chrome.Footer = .{};
         const focus = focus_owner.field;
         var consent: ActionConsent = .{};
-        consent.adopt(17);
+        consent.apply(.{ .adopt = 17 });
         if (setup == .draft_row) consent.row = .draft;
         const before = consent.row;
         const waits = setup == .selector or setup == .draft_row;
@@ -628,7 +628,7 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         var focus_owner: @import("app_input.zig").State = .{ .field = case.focus };
         var footer_state: session_chrome.Footer = .{};
         var consent: ActionConsent = .{};
-        consent.adopt(17);
+        consent.apply(.{ .adopt = 17 });
         consent.row = case.consent orelse .selector;
         try std.testing.expectEqualDeep(case.expected, step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (case.consent != null) &consent else null }, .{
             .info_open = case.info,
