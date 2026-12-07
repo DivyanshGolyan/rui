@@ -33,7 +33,9 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      GH_TOKEN: ${{ github.token }}
+      # A push or PR made with github.token starts no workflows, so the regeneration PR would get no CI.
+      # STATEMENT_TABLE_TOKEN is a fine-grained token (contents and pull requests: write) whose events do.
+      GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN || github.token }}
       TARGETS: '["test-native","test-store","session-list-integration"]'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,7 +54,7 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           # 1: stale, regenerate below. 2: a key holds over a changed rendering, so a key misses an input.
           if [ "$status" -ge 2 ]; then exit "$status"; fi
-      - name: Regenerate the table and open a draft PR
+      - name: Regenerate the table and open its PR
         if: ${{ steps.check.outputs.status == '1' }}
         run: |
           set -euo pipefail
@@ -79,8 +81,9 @@ jobs:
             echo "from main                 ${GITHUB_SHA}"
             echo '```'
             echo
-            echo "Mark ready for review to start CI, then merge on green."
+            echo "It merges itself once CI is green."
           } > "${RUNNER_TEMP}/body.md"
-          gh pr create --draft --base main --head "$branch" \
+          gh pr create --base main --head "$branch" \
             --title "Regenerate the Store statement table" \
             --body-file "${RUNNER_TEMP}/body.md"
+          gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --auto --squash
