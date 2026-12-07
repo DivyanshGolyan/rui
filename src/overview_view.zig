@@ -409,6 +409,8 @@ const ParentClick = struct {
 pub const Event = union(enum) {
     input: InputDelivery,
     list_settled: struct { wide: bool, focused: bool, click_clock_ms: ?u64 = null },
+    /// The keyboard moved into the list.
+    list_entered,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
     viewport: Viewport,
@@ -721,6 +723,8 @@ const Cursor = struct {
         conversation: struct { was_at: ?usize },
         /// A page of the held Archived window no longer holds this Session.
         window_trimmed: Reference,
+        /// The keyboard moved into the list. With nothing selected it lands where Down would, so it has a row to act on.
+        entered,
     };
 
     fn apply(self: *Cursor, event: Transition, shown: Shown) void {
@@ -759,6 +763,7 @@ const Cursor = struct {
             .window_trimmed => |reference| if (self.selected == .session and std.mem.eql(u8, &self.selected.session, &reference)) {
                 self.selected = .none;
             },
+            .entered => if (self.selected == .none) self.move(.next, shown),
         }
         if (self.browse) |target| {
             if (self.selected != .session or !std.mem.eql(u8, &self.selected.session, &target)) self.browse = null;
@@ -2260,7 +2265,7 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
 
 fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
+        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_entered, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -2301,6 +2306,11 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 state.presentation_revision +%= 1;
                 try activateList(state, .browse, &effects);
             }
+        },
+        .list_entered => {
+            const before = state.cursor.selected;
+            selectCursor(state, .entered);
+            if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
         },
         .tick => |now_ms| try tick(state, now_ms, &effects),
         .list => |reply| {
@@ -7446,6 +7456,30 @@ fn segmentText(arena: Allocator, segments: []const Segment) ![]const u8 {
     var texts = try arena.alloc([]const u8, segments.len);
     for (segments, 0..) |segment, n| texts[n] = segment.text;
     return std.mem.concat(arena, u8, texts);
+}
+
+test "the keyboard entering the list lands where Down would only when nothing is selected" {
+    const rows = [_]Listed{
+        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
+        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
+    };
+    const Case = struct { rows: []const Listed, before: Selection, after: Selection };
+    for ([_]Case{
+        .{ .rows = &rows, .before = .none, .after = .{ .session = rows[0].reference } },
+        .{ .rows = &.{}, .before = .none, .after = .settings },
+        .{ .rows = &rows, .before = .{ .session = rows[1].reference }, .after = .{ .session = rows[1].reference } },
+        .{ .rows = &rows, .before = .new_session, .after = .new_session },
+        .{ .rows = &rows, .before = .sessions, .after = .sessions },
+        .{ .rows = &rows, .before = .settings, .after = .settings },
+    }) |case| {
+        var state = try opened(case.rows);
+        defer state.deinit();
+        state.cursor.selected = case.before;
+        const revision = state.presentation_revision;
+        try expectEffects(&.{}, try step(&state, .list_entered));
+        try std.testing.expectEqual(case.after, state.cursor.selected);
+        try std.testing.expectEqual(!std.meta.eql(case.before, case.after), state.presentation_revision != revision);
+    }
 }
 
 test "SUI-132 overview removal clears activation and arrows re-enter current rows" {

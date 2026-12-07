@@ -54,6 +54,8 @@ tickets: ticket_ledger.Ledger = .{},
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
+/// Hears every move of the keyboard into the list, so the list can give it a row.
+list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque) anyerror!void } = null,
 /// Set only in test runs: fence keys are taken here and each settled fence is reported.
 settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void } = null,
 
@@ -262,6 +264,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
         .settings => self.settings_page.widget(),
         .sign_in => self.sign_in.?,
     });
+    if (effects.focus == .list) if (self.list_entered) |hook| try hook.entered(hook.context);
     switch (effects.route) {
         .pass => {},
         .sign_in => {
