@@ -525,9 +525,7 @@ fn notifyReader(raw: *anyopaque, io: std.Io) void {
 
 fn reportSettled(raw: *anyopaque, fence: u16) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const settle = @import("tui_settle.zig");
-    try self.attention.out.print(settle.report_prefix ++ "{d}" ++ settle.report_suffix, .{fence});
-    try self.attention.out.flush();
+    try self.attention.settled(fence);
 }
 
 fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
