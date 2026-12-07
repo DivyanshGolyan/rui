@@ -3030,12 +3030,7 @@ fn menuSource(self: *Self) slash_menu.Source {
     const draft = self.input.composition();
     if (draft.bytes.len != 0) return .{ .draft = .{ .bytes = draft.bytes, .caret = draft.cursor, .revision = self.input.revision, .context = context, .skills = &self.skills } };
     const rows = self.requestList() orelse return .none;
-    var named = std.hash.Wyhash.init(0);
-    for (rows.shown()) |entry| {
-        named.update(entry.word);
-        named.update("\n");
-    }
-    return .{ .requests = .{ .revision = self.input.revision, .source = named.final(), .list = rows } };
+    return .{ .requests = .{ .revision = self.input.revision, .source = rows.identity(), .list = rows } };
 }
 
 fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?slash_menu.Accepted {
