@@ -824,19 +824,19 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
 }
 
 fn clickCommand(self: *Self, text: []const u8) !void {
-    if (self.pending.command() != null) return self.sayBusy(null, false);
+    if (!self.pending.admitsCommand()) return self.sayBusy(null, false);
     try self.slashCommand(text);
 }
 
 /// A submit from the draft starts a slash command only while none waits for the reader.
 fn admits(self: *const Self, message: bool) Input.Admits {
-    return .{ .message = message, .command = self.pending.command() == null };
+    return .{ .message = message, .command = self.pending.admitsCommand() };
 }
 
 fn sendFacts(self: *const Self) session_keys.Facts.Send {
     const held = self.heldOriginal();
     return .{
-        .command_active = self.pending.command() != null or self.inspection.running(),
+        .command_active = !self.pending.admitsCommand() or self.inspection.running(),
         .upgrade = self.upgradeHeld(),
         .saving = self.pending.edit() != null,
         .rejected = held != null and held.?.state == .rejected,
@@ -3513,7 +3513,7 @@ test "prospective composer sends again after first admission outcomes" {
 }
 
 fn inspectionQueued(self: *const Self) bool {
-    return self.pending.queued();
+    return self.pending.edit() != null or !self.pending.admitsCommand();
 }
 
 fn commandActive(self: *const Self) bool {
@@ -3797,14 +3797,14 @@ fn runLine(self: *Self) !void {
         if (configure) try self.finishConfigure(.{});
         return err;
     };
-    if (configure and self.pending.command() == null) try self.finishConfigure(.{});
+    if (configure and self.pending.admitsCommand()) try self.finishConfigure(.{});
 }
 
 fn takeRow(self: *Self, shown: *const slash_commands_shared.Shown) !void {
     const draft = self.input.composition();
     const refused = switch (skill_completion.enter(draft.bytes, draft.cursor, shown)) {
         .run => |change| {
-            if (self.pending.command() != null) return self.sayBusy(null, false);
+            if (!self.pending.admitsCommand()) return self.sayBusy(null, false);
             switch (self.input.replace(.{ .start = change.start, .end = change.end, .text = change.text })) {
                 .refused => |why| self.notice.update(.{ .post = refusedNotice(why) }),
                 else => try self.runLine(),

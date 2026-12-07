@@ -4,7 +4,7 @@ const std = @import("std");
 const status = @import("status_page.zig");
 const catalog = @import("model_catalog.zig");
 
-/// The longest command text: the composer's draft capacity.
+/// The longest command text; the composer's draft is sized to match.
 pub const command_capacity = 65_536;
 
 /// One chat info setting the person changed.
@@ -33,9 +33,14 @@ pub const Pending = struct {
     edit_bytes: [@max(status.max_label_bytes, status.max_model_bytes)]u8 = undefined,
     held_edit: ?Edit = null,
 
-    /// Holds `text` until the reader stops; a second command waits until the first is taken.
+    /// A new slash command may start only while none waits: one command runs at a time.
+    pub fn admitsCommand(self: *const Pending) bool {
+        return self.command_length == null;
+    }
+
+    /// Holds `text` until the reader stops; call only while admitsCommand.
     pub fn queueCommand(self: *Pending, text: []const u8) void {
-        std.debug.assert(self.command_length == null and text.len <= command_capacity);
+        std.debug.assert(self.admitsCommand() and text.len <= command_capacity);
         @memcpy(self.command_bytes[0..text.len], text);
         self.command_length = text.len;
     }
@@ -65,30 +70,25 @@ pub const Pending = struct {
         defer self.held_edit = null;
         return self.held_edit;
     }
-
-    pub fn queued(self: *const Pending) bool {
-        return self.command_length != null or self.held_edit != null;
-    }
 };
 
 test "pending work keeps its own copies until taken, and each slot empties on take" {
     var pending: Pending = .{};
-    try std.testing.expect(!pending.queued());
+    try std.testing.expect(pending.admitsCommand() and pending.edit() == null);
     var draft = "/requests".*;
     pending.queueCommand(&draft);
     draft[1] = 'x';
-    try std.testing.expect(pending.queued());
+    try std.testing.expect(!pending.admitsCommand());
     var label = "Renamed".*;
     try pending.queueEdit(.{ .label = &label });
     label[0] = 'x';
     try std.testing.expectEqualStrings("Renamed", pending.edit().?.label);
     try std.testing.expectEqualStrings("/requests", pending.takeCommand().?);
     try std.testing.expectEqual(null, pending.command());
-    try std.testing.expect(pending.queued());
+    try std.testing.expect(pending.admitsCommand());
     try std.testing.expectEqualStrings("Renamed", pending.takeEdit().?.label);
     try std.testing.expectEqual(null, pending.edit());
-    try std.testing.expect(!pending.queued());
     const long: [status.max_label_bytes + status.max_model_bytes]u8 = @splat('a');
     try std.testing.expectError(error.ValueTooLong, pending.queueEdit(.{ .model = &long }));
-    try std.testing.expect(!pending.queued());
+    try std.testing.expectEqual(null, pending.edit());
 }
