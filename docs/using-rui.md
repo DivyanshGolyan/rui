@@ -22,6 +22,8 @@ Use the chat’s **Account** row to switch connections.
 
 Open **Settings › Keys** for the shortcut reference. Press End then Enter from the overview to open Settings.
 
+The page lists every shortcut, with the shortcuts that work on one screen under that screen's heading: **Connections**, **Sign-in**, and **Chat with Host stopped**. Each letter there is the key that acts on that screen, for example `c` checks a connection and `r` starts the Host on a stopped chat. In the connection list, `↑` and `↓` scroll, and `↑` moves back to an earlier message when the box is empty.
+
 ## Commands
 
 At the chat prompt, type `/` to see available commands and skills.

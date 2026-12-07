@@ -132,7 +132,7 @@ pub const list = [_]Reference{
     .{ .key = "tab", .meaning = "next focus", .keys = &.{.{ .key = .tab }} },
     .{ .key = "⇧tab", .meaning = "previous focus", .keys = &.{.{ .key = .shift_tab }} },
     .{ .key = "ctrl+x", .meaning = "stop", .keys = &.{.{ .key = .ctrl_x }} },
-    .{ .key = "↑↓", .meaning = "scroll", .keys = &.{ .{ .key = .up }, .{ .key = .down } }, .aliases = &.{ .shift_up, .shift_down, .page_up, .page_down, .home, .end, .ctrl_end } },
+    .{ .key = "↑↓", .meaning = "scroll · earlier message (empty box)", .keys = &.{ .{ .key = .up }, .{ .key = .down } }, .aliases = &.{ .shift_up, .shift_down, .page_up, .page_down, .home, .end, .ctrl_end } },
     .{ .key = "←→", .meaning = "open chat · info actions", .keys = &.{.{ .key = .right }} },
     .{ .key = "alt+←→", .meaning = "fold / expand tree", .keys = &.{ .{ .key = .alt_left }, .{ .key = .alt_right } } },
     .{ .key = "ctrl+o", .meaning = "tool output", .keys = &.{.{ .key = .ctrl_o }} },
@@ -144,6 +144,41 @@ pub const list = [_]Reference{
     .{ .key = "alt+↑↓", .meaning = "switch chat", .keys = &.{ .{ .key = .alt_up }, .{ .key = .alt_down } } },
     .{ .key = "ctrl+c", .meaning = "leave", .keys = &.{.{ .key = .ctrl_c }}, .aliases = &.{.ctrl_d} },
 };
+
+/// A letter that acts on one screen only. Each row is the one owner of its letter: the screen reads the letter with
+/// `letter`, and the Keys page lists the row under the screen's title, so the page and the screen cannot disagree.
+pub const Screen = enum { connections, sign_in, host_stopped_chat };
+
+pub const Local = enum { check, up, down, restart, add, edit, remove, copy_code, start_host };
+
+pub const LocalRow = struct { screen: Screen, action: Local, letter: u21, meaning: []const u8 };
+
+pub const screen_rows = [_]LocalRow{
+    .{ .screen = .connections, .action = .check, .letter = 'c', .meaning = "check" },
+    .{ .screen = .connections, .action = .up, .letter = 'u', .meaning = "up" },
+    .{ .screen = .connections, .action = .down, .letter = 'd', .meaning = "down" },
+    .{ .screen = .connections, .action = .restart, .letter = 'r', .meaning = "restart" },
+    .{ .screen = .connections, .action = .add, .letter = 'a', .meaning = "add" },
+    .{ .screen = .connections, .action = .edit, .letter = 'e', .meaning = "edit" },
+    .{ .screen = .connections, .action = .remove, .letter = 'x', .meaning = "remove" },
+    .{ .screen = .sign_in, .action = .copy_code, .letter = 'c', .meaning = "copy code" },
+    .{ .screen = .host_stopped_chat, .action = .start_host, .letter = 'r', .meaning = "start Host" },
+};
+
+/// The letter a screen reads for `action`, as a comptime-known codepoint.
+pub fn letter(comptime action: Local) u21 {
+    inline for (screen_rows) |row| if (row.action == action) return row.letter;
+    @compileError("no screen key for " ++ @tagName(action));
+}
+
+/// The Keys page heading for a screen's rows.
+pub fn screenTitle(screen: Screen) []const u8 {
+    return switch (screen) {
+        .connections => "Connections",
+        .sign_in => "Sign-in",
+        .host_stopped_chat => "Chat with Host stopped",
+    };
+}
 
 pub const retry_hint = hint("ctrl+r", "retries");
 
@@ -274,4 +309,18 @@ test "the retry hint names the listed retry key and what it does" {
     try std.testing.expectEqualStrings("ctrl+r retries", retry_hint);
     for (list) |row| if (std.mem.eql(u8, row.key, "ctrl+r")) return try std.testing.expectEqualStrings("retry", row.meaning);
     return error.RetryKeyNotListed;
+}
+
+test "each screen key names one action, and a screen's letters are distinct" {
+    for (std.enums.values(Local)) |action| {
+        var count: usize = 0;
+        for (screen_rows) |row| count += @intFromBool(row.action == action);
+        try std.testing.expectEqual(@as(usize, 1), count);
+    }
+    for (screen_rows, 0..) |row, index| for (screen_rows[index + 1 ..]) |other| {
+        if (row.screen == other.screen) try std.testing.expect(row.letter != other.letter);
+    };
+    try std.testing.expectEqual(@as(u21, 'c'), letter(.check));
+    try std.testing.expectEqual(@as(u21, 'c'), letter(.copy_code));
+    try std.testing.expectEqual(@as(u21, 'r'), letter(.start_host));
 }

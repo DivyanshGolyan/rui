@@ -1095,7 +1095,13 @@ fn appDecision(raw: *anyopaque, ctx: *vxfw.EventContext, decision: ConsentPolicy
 }
 
 pub fn hostStartKey(key: vaxis.Key) bool {
-    return key.matchExact('r', .{});
+    return key.matchExact(keymap.letter(.start_host), .{});
+}
+
+test "the Host start key is the letter the Keys page shows for Chat with Host stopped" {
+    try std.testing.expect(hostStartKey(.{ .codepoint = keymap.letter(.start_host) }));
+    try std.testing.expect(!hostStartKey(.{ .codepoint = 'R' }));
+    try std.testing.expect(!hostStartKey(.{ .codepoint = keymap.letter(.check) }));
 }
 
 fn hostHeld(self: *const Self) bool {

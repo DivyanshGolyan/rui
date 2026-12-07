@@ -2233,7 +2233,7 @@
         "[ Open browser ]",
         "[ Change method ]",
         "[ Back ]",
-        "C copies code"
+        "c copies code"
       ],
       "absent": [
         "Provider: [c]",
@@ -4929,25 +4929,60 @@
           ]
         },
         {
-          "wait": "ctrl+n   new chat"
+          "wait": "new chat"
         }
       ],
       "expect": [
-        "enter    open / send",
-        "esc      back",
-        "⇧enter   new line",
-        "ctrl+x   stop",
-        "↑↓       scroll",
-        "ctrl+o   tool output",
-        "ctrl+n   new chat",
-        "ctrl+r   retry",
-        "/        skills",
-        "ctrl+c   leave",
         "next focus",
         "previous focus",
-        "open chat · info actions",
         "fold / expand tree"
       ],
+      "expect_regex": [
+        "enter[ ]+open / send",
+        "esc[ ]+back",
+        "⇧enter[ ]+new line",
+        "ctrl\\+x[ ]+stop",
+        "↑↓[ ]+scroll",
+        "ctrl\\+o[ ]+tool output",
+        "ctrl\\+n[ ]+new chat",
+        "ctrl\\+r[ ]+retry",
+        "/[ ]+skills",
+        "ctrl\\+c[ ]+leave"
+      ],
+      "expect_viewport": {
+        "140x40": {
+          "expect": [
+            "next focus",
+            "previous focus",
+            "open chat · info actions",
+            "fold / expand tree",
+            "Connections",
+            "Sign-in",
+            "Chat with Host stopped"
+          ],
+          "expect_regex": [
+            "enter[ ]+open / send",
+            "esc[ ]+back",
+            "⇧enter[ ]+new line",
+            "ctrl\\+x[ ]+stop",
+            "↑↓[ ]+scroll · earlier message \\(empty box\\)",
+            "ctrl\\+o[ ]+tool output",
+            "ctrl\\+n[ ]+new chat",
+            "ctrl\\+r[ ]+retry",
+            "/[ ]+skills",
+            "ctrl\\+c[ ]+leave",
+            "\\bc[ ]+check",
+            "\\bu[ ]+up",
+            "\\bd[ ]+down",
+            "\\br[ ]+restart",
+            "\\ba[ ]+add",
+            "\\be[ ]+edit",
+            "\\bx[ ]+remove",
+            "\\bc[ ]+copy code",
+            "\\br[ ]+start Host"
+          ]
+        }
+      },
       "absent": [
         "/help",
         "Ctrl-X twice",
@@ -5199,7 +5234,7 @@
       "expect": [
         "codex",
         "no model list to check",
-        "c check · u/d move"
+        "c check · u up · d down · r restart · esc"
       ],
       "absent": [
         "Browsing",
@@ -5262,7 +5297,7 @@
       "expect": [
         "codex",
         "not in host.json; can't move",
-        "c check · u/d move"
+        "c check · u up · d down · r restart · esc"
       ],
       "absent": [
         "Browsing",

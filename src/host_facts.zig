@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const host_restart = @import("host_restart.zig");
+const keymap = @import("keymap.zig");
+const start_label = std.fmt.comptimePrint("{u} start", .{keymap.letter(.start_host)});
 const start_report = @import("start_report.zig");
 const view = @import("overview_view.zig");
 
@@ -51,7 +53,7 @@ pub const Launch = union(enum) {
 
         pub fn label(self: Launch.Next) []const u8 {
             return switch (self) {
-                .start => "r start",
+                .start => start_label,
                 .retry => "r retry",
             };
         }

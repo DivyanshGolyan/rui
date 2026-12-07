@@ -19,6 +19,7 @@ const Dialog = @import("Dialog.zig");
 const line = @import("widgets/cell_line.zig");
 const Editor = @import("DraftEditor.zig");
 const protocol = @import("protocol.zig");
+const keymap = @import("keymap.zig");
 const Self = @This();
 const host_launch = @import("host_launch.zig");
 
@@ -947,7 +948,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.redraw = true;
     } else if (key.matchExact(vaxis.Key.enter, .{})) {
         if (focused_action) |action| try self.activateDrawn(ctx, action);
-    } else if (key.matchExact('c', .{}) and self.drawn.copy != null) {
+    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.drawn.copy != null) {
         try self.activateDrawn(ctx, .{ .copy = self.drawn.copy.? });
     }
 }
@@ -1162,7 +1163,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var footer_surface: ?vxfw.Surface = null;
     if (width > 6 and self.state.page == .device) {
         const footer = try a.create(vxfw.Text);
-        footer.* = .{ .text = "C copies code. Esc back.", .style = look.quiet, .width_basis = .parent };
+        footer.* = .{ .text = comptime std.fmt.comptimePrint("{u} copies code. Esc back.", .{keymap.letter(.copy_code)}), .style = look.quiet, .width_basis = .parent };
         const natural = try footer.draw(ctx.withConstraints(.{}, .{ .width = width - 6 }));
         if (natural.size.height + 3 + size.height - fit.height <= size.height) footer_surface = natural;
     }
@@ -1962,7 +1963,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
             try std.testing.expectEqualStrings(url, readable.items);
             try std.testing.expectEqual(@as(usize, if (width == 46) 2 else 1), url_rows);
             try std.testing.expectEqualStrings("ABCD-1234", page.drawn.copy.?.slice());
-            try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "C copies code. Esc back.") != null);
+            try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "c copies code. Esc back.") != null);
             try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
             var copied = false;
             for (page.drawn.hits) |hit| if (hit.action == .copy) {
@@ -1993,7 +1994,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         const tiny = try testingDraw(&page, ctx.alloc, 72, 3);
         try std.testing.expect(page.drawn.copy == null);
         try std.testing.expect(std.mem.indexOf(u8, try testingText(tiny, ctx.alloc), "ABCD-1234") == null);
-        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'c', .text = "c" } });
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = keymap.letter(.copy_code), .text = "c" } });
         try std.testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
         for ([_]u16{ 0, 1, 2, 3 }) |height| for ([_]u16{ 0, 1, 8, 9, 28, 72 }) |width| {
             page.state.focus = .copy_code;
@@ -2187,7 +2188,7 @@ test "SUI-7 Sign-in Escape cancels waiting browser and device journeys and retur
             try std.testing.expect(std.mem.indexOf(u8, text, "BDL9-KI88H") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "auth.openai.com/codex/device") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "[ Copy code ]") != null);
-            try std.testing.expect(std.mem.indexOf(u8, text, "C copies code") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "c copies code") != null);
         }
         try rig.page.widget().handleEvent(&rig.ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
         try std.testing.expect(rig.page.state.page == .stopping);
