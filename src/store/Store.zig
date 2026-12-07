@@ -1478,14 +1478,17 @@ pub const Store = struct {
 
     /// Admits a continuation from the Session the ready set picks, while it is trusted, and every other kind from
     /// the Store. A pick whose Session's work ended without a commit touching it (a parent's stop owed to it) is read
-    /// again, applied, and the next pick taken.
+    /// again, applied, and the next pick taken; a second miss in one call forgets the set and reads the Store.
     fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
         const store = entry.store;
         const ready = &store.identities().ready;
-        var refreshed: ?change_ring.Id = null;
+        var refreshed = false;
         while (true) {
             const picked: ?change_ring.Id = if (admission_kind == .tool_continuation and ready.trusted())
-                ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses())).continuation orelse return null
+                ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses())).continuation orelse {
+                    preparation.deinit();
+                    return null;
+                }
             else
                 null;
             var missed = false;
@@ -1498,12 +1501,12 @@ pub const Store = struct {
             const outcome = if (due) admitModelAttemptOnce(entry, admission_kind, .over, faults, starting, preparation, if (picked) |*id| id else null, &missed) else first;
             const stale = picked orelse return outcome;
             if (!missed) return outcome;
-            if (refreshed) |last| if (std.mem.eql(u8, &last, &stale)) {
+            if (refreshed) {
                 ready.distrust();
                 continue;
-            };
+            }
             try refreshStale(entry, stale);
-            refreshed = stale;
+            refreshed = true;
         }
     }
 

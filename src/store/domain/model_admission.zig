@@ -1475,6 +1475,8 @@ pub const AdmitModel = struct {
     fn decide(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const selection = if (t.found) |*value| value else {
             t.missed = true;
+            // A picked Session's miss is the set's stale entry, not an empty Store: the next pick may use what is prepared.
+            if (t.input.picked != null) return .{ .done = null };
             t.input.preparation.deinit();
             return .{ .done = null };
         };
