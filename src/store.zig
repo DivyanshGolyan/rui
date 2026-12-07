@@ -146,6 +146,8 @@ test {
     _ = @import("store/domain/action.zig");
     _ = @import("store/domain/sourced_input.zig");
     _ = @import("store/domain/action_read.zig");
+    _ = @import("store/domain/app_call.zig");
+    _ = @import("store/domain/app_call_steps.zig");
     _ = @import("store/domain/history_floor.zig");
     _ = @import("store/domain/model_admission.zig");
     _ = @import("store/domain/session_list_read.zig");
