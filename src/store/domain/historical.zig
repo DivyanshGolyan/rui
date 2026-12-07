@@ -22,6 +22,7 @@ const historical_domain = @This();
 const operation_effort = @import("operation_effort.zig");
 const action_read_domain = @import("action_read.zig");
 const content_domain = @import("content.zig");
+const configuration_domain = @import("configuration.zig");
 const content_parts = @import("content_parts.zig");
 const input_parts = @import("../../input_parts.zig");
 const Mapped = @import("../../os/pages.zig").Mapped;
@@ -692,18 +693,18 @@ const ToolRow = struct {
     description_digest: ?[32]u8,
     description_private: ?bool,
     description_form: ?u8,
-    description_bytes: ?Page.Bytes,
+    description_bytes: ?InlineBytes,
     input_schema_ref: rsql.Positive,
     input_schema_length: ?u64,
     input_schema_digest: ?[32]u8,
     input_schema_private: ?bool,
     input_schema_form: ?u8,
-    input_schema_bytes: ?Page.Bytes,
+    input_schema_bytes: ?InlineBytes,
 };
 
 const set_tools = rsql.Read(.{
     .sql = "SELECT " ++ tool_columns ++ "FROM " ++ declared_members_from ++ " " ++ tool_texts ++
-        "WHERE member.tool_set_id=?1 AND member.ordinal>=?2 ORDER BY member.ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{Page.tool_batch}),
+        "WHERE member.tool_set_id=?1 AND member.ordinal>=?2 ORDER BY member.ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{tool_batch}),
     .Args = struct { set: u64, ordinal: u64 },
     .Row = ToolRow,
     .cardinality = .each,
@@ -712,7 +713,7 @@ const set_tools = rsql.Read(.{
 const declared_tools = rsql.Read(.{
     .sql = "SELECT " ++ tool_columns ++ "FROM model_operation current JOIN " ++ declared_members_from ++ " " ++ tool_texts ++
         "WHERE current.operation_id=?1 AND member.ordinal>=?3 AND " ++ declared_members_where("?2", "?4", "?5") ++ " ORDER BY member.ordinal " ++
-        std.fmt.comptimePrint("LIMIT {d}", .{Page.tool_batch}),
+        std.fmt.comptimePrint("LIMIT {d}", .{tool_batch}),
     .Args = struct { operation: u64, set: u64, ordinal: u64, position: u64, anchor: u64 },
     .Row = ToolRow,
     .cardinality = .each,
@@ -738,7 +739,7 @@ fn toolsFrom(a: *ReadAccess, view: *RequestPage, walk: Page.ToolWalk, ordinal: u
         page.tools_walk = .{};
         return err;
     };
-    page.tools_complete = page.tools_end < Page.tool_batch;
+    page.tools_complete = page.tools_end < tool_batch;
 }
 
 const historical_provider_tool = rsql.Read(.{
@@ -827,7 +828,7 @@ const historical_settings = rsql.Read(.{
         instructions_digest: ?[32]u8,
         instructions_private: ?bool,
         instructions_form: ?u8,
-        instructions_bytes: ?Page.Bytes,
+        instructions_bytes: ?InlineBytes,
         output_schema_ref: ?rsql.Positive,
         output_schema_length: ?u64,
         output_schema_digest: ?[32]u8,
@@ -1463,7 +1464,7 @@ const historical_entries = rsql.Read(.{
         source_ordinal: ?rsql.Positive,
         tool_set_id: ?rsql.Positive,
         declares: ?bool,
-        bytes: ?Page.Bytes,
+        bytes: ?InlineBytes,
     },
     .cardinality = .each,
     .compound = true,
@@ -1598,7 +1599,7 @@ const BatchRead = struct {
         if (view.entries_end < RequestPage.entry_batch)
             view.entries_done_after = if (view.entries_end == 0) after_position else view.entries[view.entries_end - 1].position;
         page.parts_complete = read.parts.past or page.parts_end < Page.part_batch;
-        if (read.ahead) page.tools_complete = page.tools_end < Page.tool_batch;
+        if (read.ahead) page.tools_complete = page.tools_end < tool_batch;
     }
 };
 
@@ -1616,6 +1617,15 @@ fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_positio
 
 /// The largest content a page carries inline; longer content is read through a window.
 const page_inline_bytes = 16 * 1024;
+
+/// A column's bytes, read inline when they fit a page.
+const InlineBytes = rsql.Blob(page_inline_bytes);
+
+// Rows one page read takes of each kind. The statements that read them and the Page that holds them
+// share these, so a statement never needs the Page itself.
+const tool_batch = 16;
+const group_batch = 16;
+const result_batch = 16;
 
 fn pageBytesSql(comptime table: []const u8, comptime name: []const u8) []const u8 {
     return "CASE WHEN " ++ table ++ ".byte_length BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{page_inline_bytes}) ++ " THEN @payload(" ++ table ++ ") END AS " ++ name;
@@ -1651,31 +1661,31 @@ const page_items = rsql.Read(.{
         bag_digest: ?[32]u8,
         bag_private: ?bool,
         bag_form: ?u8,
-        bag_bytes: ?Page.Bytes,
+        bag_bytes: ?InlineBytes,
         message_ref: ?rsql.Positive,
         message_length: ?u64,
         message_digest: ?[32]u8,
         message_private: ?bool,
         message_form: ?u8,
-        message_bytes: ?Page.Bytes,
+        message_bytes: ?InlineBytes,
         name_ref: ?rsql.Positive,
         name_length: ?u64,
         name_digest: ?[32]u8,
         name_private: ?bool,
         name_form: ?u8,
-        name_bytes: ?Page.Bytes,
+        name_bytes: ?InlineBytes,
         call_id_ref: ?rsql.Positive,
         call_id_length: ?u64,
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
         call_id_form: ?u8,
-        call_id_bytes: ?Page.Bytes,
+        call_id_bytes: ?InlineBytes,
         arguments_ref: ?rsql.Positive,
         arguments_length: ?u64,
         arguments_digest: ?[32]u8,
         arguments_private: ?bool,
         arguments_form: ?u8,
-        arguments_bytes: ?Page.Bytes,
+        arguments_bytes: ?InlineBytes,
     },
     .cardinality = .each,
 });
@@ -1704,13 +1714,13 @@ const page_parts = rsql.Read(.{
         own_digest: ?[32]u8,
         own_private: ?bool,
         own_form: ?u8,
-        own_bytes: ?Page.Bytes,
+        own_bytes: ?InlineBytes,
         bag_ref: rsql.Positive,
         bag_length: ?u64,
         bag_digest: ?[32]u8,
         bag_private: ?bool,
         bag_form: ?u8,
-        bag_bytes: ?Page.Bytes,
+        bag_bytes: ?InlineBytes,
     },
     .cardinality = .each,
 });
@@ -1740,12 +1750,9 @@ const Page = struct {
     bytes: [arena_bytes]u8,
 
     const inline_bytes = page_inline_bytes;
-    const Bytes = rsql.Blob(inline_bytes);
+    const Bytes = InlineBytes;
     const part_batch = 32;
-    const tool_batch = 16;
-    const group_batch = 16;
     const call_batch = 64;
-    const result_batch = 16;
 
     const Group = struct { source: u64, expected: u64, called: u64, whole: bool, seen: u64, position: u64, last_item: ?u64 };
     const arena_bytes = 128 * 1024;
@@ -2109,7 +2116,7 @@ const group_sources_from = "FROM model_operation current JOIN model_operation so
     "ON source.session_ref=current.session_ref WHERE current.operation_id=?1 AND source.operation_id>=?2 " ++
     "AND source.operation_id<current.operation_id AND source.admission_position>?3 AND " ++
     store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " ORDER BY source.operation_id LIMIT " ++
-    std.fmt.comptimePrint("{d}", .{Page.group_batch});
+    std.fmt.comptimePrint("{d}", .{group_batch});
 
 const group_sources = rsql.Read(.{
     .sql = "SELECT " ++ outputSourceColumns("current.admission_position") ++ "," ++ reads_domain.expectedCallsSql("source.operation_id") ++ "," ++
@@ -2264,7 +2271,7 @@ const GroupRead = struct {
         read.sources = .{ .view = view };
         read.calls = .{ .view = view, .decoded = page.decoded(GroupCallRow) };
         a.read(group_bounds, .{ .operation = operation }, &read.bounds);
-        a.readEach(group_sources, .{ .operation = operation, .from = from, .floor = keys.floor }, Page.group_batch, &read.sources);
+        a.readEach(group_sources, .{ .operation = operation, .from = from, .floor = keys.floor }, group_batch, &read.sources);
         a.readEach(group_calls, .{ .operation = operation, .from = from, .floor = keys.floor, .call = scan.calls }, Page.call_batch, &read.calls);
     }
 
@@ -2294,7 +2301,7 @@ const GroupRead = struct {
             }
             if (!group.whole or group.expected == 0 or group.position == 0 or group.position >= bounds.boundary.get()) return error.CorruptStore;
         }
-        if (read.sources.rows < Page.group_batch) {
+        if (read.sources.rows < group_batch) {
             scan.done = true;
             scan.passed = if (bounds.last_source) |last| last.get() else 0;
         }
@@ -2505,7 +2512,7 @@ const group_results = rsql.Read(.{
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("output", output_reference) ++
         "WHERE current.operation_id=?1 AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
         "AND " ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ "<current.admission_position " ++
-        "AND tool_call.call_ordinal>=?3 ORDER BY tool_call.call_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{Page.result_batch}),
+        "AND tool_call.call_ordinal>=?3 ORDER BY tool_call.call_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{result_batch}),
     .Args = struct { operation: u64, source: u64, from: u64 },
     .Row = struct {
         call_ordinal: u64,
@@ -2514,13 +2521,13 @@ const group_results = rsql.Read(.{
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
         call_id_form: ?u8,
-        call_id_bytes: ?Page.Bytes,
+        call_id_bytes: ?InlineBytes,
         output_ref: ?rsql.Positive,
         output_length: ?u64,
         output_digest: ?[32]u8,
         output_private: ?bool,
         output_form: ?u8,
-        output_bytes: ?Page.Bytes,
+        output_bytes: ?InlineBytes,
     },
     .cardinality = .each,
 });
@@ -2532,7 +2539,7 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
         var results: Page.Results = undefined;
         page.queueResults(a, view, &results);
         try store_access.runAs(a, error.HistoricalEntryReadFailed);
-        page.results_complete = page.results_end < Page.result_batch;
+        page.results_complete = page.results_end < result_batch;
     }
     if (page.results_next == page.results_end) {
         if (view.active_tool_group_count != view.active_tool_group_expected) return error.CorruptStore;

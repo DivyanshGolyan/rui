@@ -4829,7 +4829,7 @@ test "Host recovery availability is independent of admission pause for the whole
         frontend.reader.join() catch {};
         frontend.inspection.busy = false;
         _ = frontend.input.takeCommand();
-        frontend.app_consent.withdraw();
+        frontend.app_consent.apply(.withdraw);
         frontend.app_input.permission = null;
         rig.screen.withdrawAction();
         frontend.live.work.first_action = null;

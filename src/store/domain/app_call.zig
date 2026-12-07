@@ -9,6 +9,68 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 
+pub const handle_bytes = 32;
+
+/// A range of claim handles, `low` inclusive and `high` exclusive.
+pub const Range = struct { low: [handle_bytes]u8, high: [handle_bytes]u8 };
+
+/// Who holds a claimed call. Its handle is the attempt's `sender_handle`: 8 hex digits of the Host
+/// instance, 8 of the claimant line, then 16 of the claim. So the settle guard checks a claimant like
+/// any attempt's sender, and a line's or an instance's claims are one prefix range of the handle index.
+pub const Claimant = struct {
+    instance: u32,
+    line: u32,
+
+    pub fn handle(self: Claimant, claim: u64) [handle_bytes]u8 {
+        var out: [handle_bytes]u8 = undefined;
+        _ = std.fmt.bufPrint(&out, "{x:0>8}{x:0>8}{x:0>16}", .{ self.instance, self.line, claim }) catch unreachable;
+        return out;
+    }
+
+    /// Every claim this line made.
+    pub fn lineRange(self: Claimant) Range {
+        var prefix: [16]u8 = undefined;
+        _ = std.fmt.bufPrint(&prefix, "{x:0>8}{x:0>8}", .{ self.instance, self.line }) catch unreachable;
+        return prefixRange(&prefix);
+    }
+
+    /// Every claim any line of this Host instance made.
+    pub fn instanceRange(instance: u32) Range {
+        var prefix: [8]u8 = undefined;
+        _ = std.fmt.bufPrint(&prefix, "{x:0>8}", .{instance}) catch unreachable;
+        return prefixRange(&prefix);
+    }
+
+    fn prefixRange(prefix: []const u8) Range {
+        var range: Range = .{ .low = @splat('0'), .high = @splat('0') };
+        @memcpy(range.low[0..prefix.len], prefix);
+        @memcpy(range.high[0..prefix.len], prefix);
+        // 'g' sorts after every hex digit, so the range holds exactly the handles with this prefix.
+        range.high[prefix.len] = 'g';
+        return range;
+    }
+};
+
+test "a claimant's handles fall in its line's range and its instance's, and no other line's" {
+    const claimant: Claimant = .{ .instance = 0xa1b2c3d4, .line = 7 };
+    const handle = claimant.handle(0xffff_ffff_ffff_ffff);
+    try std.testing.expectEqualStrings("a1b2c3d400000007ffffffffffffffff", &handle);
+    const inside = struct {
+        fn check(range: Range, value: []const u8) bool {
+            return std.mem.order(u8, &range.low, value) != .gt and std.mem.order(u8, value, &range.high) == .lt;
+        }
+    }.check;
+    try std.testing.expect(inside(claimant.lineRange(), &handle));
+    try std.testing.expect(inside(claimant.lineRange(), &claimant.handle(0)));
+    try std.testing.expect(inside(Claimant.instanceRange(0xa1b2c3d4), &handle));
+    try std.testing.expect(!inside((Claimant{ .instance = 0xa1b2c3d4, .line = 8 }).lineRange(), &handle));
+    try std.testing.expect(!inside((Claimant{ .instance = 0xa1b2c3d4, .line = 6 }).lineRange(), &handle));
+    try std.testing.expect(!inside(Claimant.instanceRange(0xa1b2c3d5), &handle));
+}
+
+/// What the model reads when the line that claimed a call closed before the app answered.
+pub const cut_off_text = "The app's connection closed while it held this call. The app may have run it; it was not automatically repeated.";
+
 const insert = rsql.Write(.{
     .sql = "INSERT INTO app_call(action_id,wait_ms,wait_until) SELECT ?1,tool.wait_ms,CASE WHEN ?4 THEN @now*1000+tool.wait_ms END " ++
         "FROM model_operation operation JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
@@ -58,30 +120,39 @@ pub fn allowed(a: anytype, action_id: u64) void {
     noteWaits(a);
 }
 
-pub const max_expired_text_bytes = 64;
+pub const max_expired_text_bytes = 96;
+
+/// Whether an app claimed the call before its wait ended.
+pub const Stage = enum { unclaimed, claimed };
 
 /// The result the model reads when no app answered in time. It names the stage and the limit.
-pub fn expiredText(wait_ms: u64, buffer: *[max_expired_text_bytes]u8) []const u8 {
+pub fn expiredText(stage: Stage, wait_ms: u64, buffer: *[max_expired_text_bytes]u8) []const u8 {
+    const lead = switch (stage) {
+        .unclaimed => "No app claimed this call within",
+        .claimed => "The app claimed this call but did not answer within",
+    };
     const Unit = struct { ms: u64, name: []const u8 };
     const units = [_]Unit{ .{ .ms = 3_600_000, .name = "hour" }, .{ .ms = 60_000, .name = "minute" }, .{ .ms = 1_000, .name = "second" } };
     for (units) |unit| if (wait_ms % unit.ms == 0) {
         const count = wait_ms / unit.ms;
-        return std.fmt.bufPrint(buffer, "No app claimed this call within {d} {s}{s}.", .{ count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
+        return std.fmt.bufPrint(buffer, "{s} {d} {s}{s}.", .{ lead, count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
     };
-    return std.fmt.bufPrint(buffer, "No app claimed this call within {d} ms.", .{wait_ms}) catch unreachable;
+    return std.fmt.bufPrint(buffer, "{s} {d} ms.", .{ lead, wait_ms }) catch unreachable;
 }
 
-test "the expiry text names the wait in its largest whole unit" {
+test "the expiry text names the stage and the wait in its largest whole unit" {
     var buffer: [max_expired_text_bytes]u8 = undefined;
-    const cases = [_]struct { u64, []const u8 }{
-        .{ 900_000, "No app claimed this call within 15 minutes." },
-        .{ 60_000, "No app claimed this call within 1 minute." },
-        .{ 3_600_000, "No app claimed this call within 1 hour." },
-        .{ 7_200_000, "No app claimed this call within 2 hours." },
-        .{ 90_000, "No app claimed this call within 90 seconds." },
-        .{ 1_000, "No app claimed this call within 1 second." },
-        .{ 1_500, "No app claimed this call within 1500 ms." },
-        .{ std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
+    const cases = [_]struct { Stage, u64, []const u8 }{
+        .{ .unclaimed, 900_000, "No app claimed this call within 15 minutes." },
+        .{ .unclaimed, 60_000, "No app claimed this call within 1 minute." },
+        .{ .unclaimed, 3_600_000, "No app claimed this call within 1 hour." },
+        .{ .unclaimed, 7_200_000, "No app claimed this call within 2 hours." },
+        .{ .unclaimed, 90_000, "No app claimed this call within 90 seconds." },
+        .{ .unclaimed, 1_000, "No app claimed this call within 1 second." },
+        .{ .unclaimed, 1_500, "No app claimed this call within 1500 ms." },
+        .{ .unclaimed, std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
+        .{ .claimed, 600_000, "The app claimed this call but did not answer within 10 minutes." },
+        .{ .claimed, std.math.maxInt(u64), "The app claimed this call but did not answer within 18446744073709551615 ms." },
     };
-    for (cases) |case| try std.testing.expectEqualStrings(case[1], expiredText(case[0], &buffer));
+    for (cases) |case| try std.testing.expectEqualStrings(case[2], expiredText(case[0], case[1], &buffer));
 }
