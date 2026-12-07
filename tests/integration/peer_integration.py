@@ -492,7 +492,15 @@ def main():
         assert rows[session_a]["peers"]["from_person_at"] is not None, rows[session_a]
         assert rows[session_b]["peers"]["from_person_at"] is not None, rows[session_b]
         assert B_LABEL not in json.dumps(b_requests), b_requests
-        session_link_journey(installed, store, home, session_a)
+        failures = 0
+        for attempt in range(60):
+            try:
+                session_link_journey(installed, store, home, session_a)
+            except AssertionError as error:
+                failures += 1
+                print(f"DIAG3223 attempt {attempt} failed: {str(error)[:300]}", file=sys.stderr, flush=True)
+        print(f"DIAG3223 failures={failures}/60", file=sys.stderr, flush=True)
+        assert failures == 0, failures
         assert all(fixture.request_system_prompt(request) == model_instructions(workspace, session_b) for request in b_requests)
         assert run(installed, "host", "status", "--store", store, home=home)["instance"] == instance
         (state / "leak-home").mkdir()
