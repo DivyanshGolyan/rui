@@ -262,7 +262,11 @@ Screen = collections.namedtuple("Screen", "columns lines cursor display")
 BACKGROUND = (0x28, 0x2c, 0x34)
 
 
-class Frame(collections.namedtuple("Frame", "columns lines cursor visible cells background foreground cursor_color")):
+Placement = collections.namedtuple("Placement", "x y columns rows png")
+
+
+class Frame(collections.namedtuple("Frame", "columns lines cursor visible cells background foreground cursor_color images",
+                                   defaults=((),))):
     __slots__ = ()
 
     @property
@@ -432,6 +436,49 @@ def fence_key(fence):
     return f"\x1b[{FENCE_BASE + fence}u".encode()
 
 
+class KittyGraphics:
+    """The kitty graphics a terminal holds: PNG uploads by id and the placements drawn at the cursor.
+
+    libghostty-vt answers the graphics query but exposes no images, so the capture reads the APC commands itself
+    and draws each placement over the cells. Only what Rui sends is modelled: PNG (f=100) uploads, chunked with
+    m=1, placements (a=p) with c and r, and deletes (a=d, all placements or one image with d=i/I)."""
+
+    def __init__(self):
+        self.images, self.placements = {}, []
+        self.loading = None
+
+    def command(self, control, payload, cursor):
+        keys = dict(part.split("=", 1) for part in control.split(",") if "=" in part)
+        action = keys.get("a", "t")
+        if self.loading is not None and action == "t" and "i" not in keys:
+            identifier, chunks = self.loading
+        else:
+            identifier, chunks = keys.get("i"), []
+        if action in ("t", "T"):
+            if keys.get("f", "100" if self.loading else None) != "100" or identifier is None:
+                self.loading = None
+                return
+            chunks.append(payload)
+            if keys.get("m") == "1":
+                self.loading = identifier, chunks
+            else:
+                self.loading = None
+                self.images[identifier] = "".join(chunks)
+        elif action == "p" and identifier in self.images:
+            self.placements.append(Placement(cursor.x, cursor.y, int(keys.get("c", 0)), int(keys.get("r", 0)), identifier))
+        elif action == "d":
+            target = keys.get("d", "a")
+            if target in ("a", "A"):
+                self.placements = []
+            elif target in ("i", "I"):
+                self.placements = [p for p in self.placements if p.png != identifier]
+                if target == "I":
+                    self.images.pop(identifier, None)
+
+    def shown(self):
+        return tuple(p._replace(png=self.images[p.png]) for p in self.placements if p.png in self.images)
+
+
 class ScreenCapture:
 
     def __init__(self, columns=80, rows=24, *, reply=None, background=None, foreground=None, color_scheme="dark"):
@@ -442,6 +489,8 @@ class ScreenCapture:
         self.terminal, self.state = Handle(), Handle()
         self.rows_iterator, self.row_cells = Handle(), Handle()
         assert lib.ghostty_terminal_new(None, ctypes.byref(self.terminal), columns, rows) == 0
+        # The cell pixel size a resize gives, so in-band size reports carry pixels from the first frame.
+        assert lib.ghostty_terminal_resize(self.terminal, columns, rows, 8, 16) == 0
         for create, handle in ((lib.ghostty_render_state_new, self.state),
                                (lib.ghostty_render_state_row_iterator_new, self.rows_iterator),
                                (lib.ghostty_render_state_row_cells_new, self.row_cells)):
@@ -481,6 +530,8 @@ class ScreenCapture:
         self.settle_pending = b""
         self.settled = None
         self.settled_frame = None
+        self.graphics = KittyGraphics()
+        self.graphics_pending = b""
 
     @property
     def title(self):
@@ -577,6 +628,28 @@ class ScreenCapture:
                 self.reply(data)
 
     def cells(self, data):
+        """Writes data to the terminal, reading each kitty graphics command at the cursor it was sent at."""
+        data, self.graphics_pending = self.graphics_pending + data, b""
+        while (start := data.find(b"\x1b_G")) >= 0:
+            end = data.find(b"\x1b\\", start)
+            if end < 0:
+                self.graphics_pending = data[start:]
+                assert len(self.graphics_pending) < 64 * LIMIT, "unbounded graphics command"
+                data = data[:start]
+                break
+            self.write_cells(data[:start])
+            control, _, payload = data[start + 3:end].decode("ascii", "replace").partition(";")
+            x, y = ctypes.c_uint16(), ctypes.c_uint16()
+            assert library().ghostty_terminal_get(self.terminal, DATA_CURSOR_X, ctypes.byref(x)) == 0
+            assert library().ghostty_terminal_get(self.terminal, DATA_CURSOR_Y, ctypes.byref(y)) == 0
+            self.graphics.command(control, payload, Cursor(x.value, y.value))
+            self.write_cells(data[start:end + 2])
+            data = data[end + 2:]
+        self.write_cells(data)
+
+    def write_cells(self, data):
+        if not data:
+            return
         library().ghostty_terminal_vt_write(self.terminal, data, len(data))
         if not self.synchronized:
             self.view = None
@@ -686,7 +759,7 @@ class ScreenCapture:
         assert result in (0, -4), result
         self.frame = Frame(self.columns, self.lines, self.view.cursor, visible.value, tuple(self.cells_by_row),
                            bytes(background).hex(), bytes(foreground).hex(),
-                           bytes(cursor).hex() if result == 0 else bytes(foreground).hex())
+                           bytes(cursor).hex() if result == 0 else bytes(foreground).hex(), self.graphics.shown())
         self.frame_reset_generation = self.reset_generation
         self.generation += 1
         self.completed = self.frame.text
