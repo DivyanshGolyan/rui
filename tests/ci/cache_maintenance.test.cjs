@@ -458,7 +458,7 @@ test('a new runner cache retires the old archive only on the matching CPU', asyn
   const runner = (id, version, cpu, suffix = '') => ({
     ...cache(id, main), key: `rui-runner-v${version}-Linux-X64-0.17.1-${'a'.repeat(64)}-${cpu.repeat(16)}-${'b'.repeat(64)}${suffix}`,
   });
-  const result = await run([runner(1, 3, 'a'), runner(2, 2, 'a'), runner(3, 2, 'a', '-partial-12-1'), runner(4, 2, 'b')]);
+  const result = await run([runner(1, 4, 'a'), runner(2, 3, 'a'), runner(3, 2, 'a', '-partial-12-1'), runner(4, 3, 'b')]);
   assert.ifError(result.error);
   assert.deepEqual(result.ids, [1, 4]);
 });
@@ -471,7 +471,7 @@ test('runner caches transfer only the global compiler cache', () => {
     assert.match(step, /^        path: ~\/\.cache\/zig$/m);
     assert.doesNotMatch(step, /ci-compiled|\.zig-cache/);
   }
-  assert.match(action, /^        CPU: rui-runner-v3-/m);
+  assert.match(action, /^        CPU: rui-runner-v4-/m);
 });
 
 test('an unreadable inventory deletes nothing', async () => {
@@ -979,7 +979,7 @@ test('partial compilation restores by existing prefixes without claiming an exac
   const digest = 'a'.repeat(64);
   for (const [kind, key, prefix] of [
     ['build', `rui-build-v2-Linux-X64-0.17.1-${digest}-compiled.${digest}-${digest}`, `rui-build-v2-Linux-X64-0.17.1-${digest}-compiled.${digest}-`],
-    ['runner', `rui-runner-v3-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-${digest}`, `rui-runner-v3-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-`],
+    ['runner', `rui-runner-v4-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-${digest}`, `rui-runner-v4-Linux-X64-0.17.1-${digest}-${'b'.repeat(16)}-`],
   ]) {
     const partial = saveKey({kind, key, setupOutcome: 'success', workOutcome: 'failure', runId: '123', runAttempt: '1'});
     assert.ok(partial.startsWith(prefix));
