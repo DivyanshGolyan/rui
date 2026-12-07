@@ -16,8 +16,10 @@ pub const Environment = struct {
     lang: ?[]const u8 = null,
     no_color: ?[]const u8 = null,
     colorterm: ?[]const u8 = null,
-    /// Set by terminals in `known`; a set, non-empty variable names the terminal.
+    /// The value of each `known` entry's variable.
     recognised: [known.len]?[]const u8 = @splat(null),
+    /// `TERM_PROGRAM_VERSION`, which an entry with `since` reads.
+    version: ?[]const u8 = null,
 
     /// `variables` is the process environment, or anything else with `get(name) ?[]const u8`.
     pub fn read(variables: anytype) Environment {
@@ -28,6 +30,7 @@ pub const Environment = struct {
             .lang = variables.get("LANG"),
             .no_color = variables.get("NO_COLOR"),
             .colorterm = variables.get("COLORTERM"),
+            .version = variables.get("TERM_PROGRAM_VERSION"),
         };
         for (known, &environment.recognised) |entry, *value| value.* = variables.get(entry.variable);
         return environment;
@@ -61,7 +64,7 @@ pub const Environment = struct {
     }
 
     fn knownTerminal(self: Environment) ?Known {
-        for (known, self.recognised) |entry, value| if (nonEmpty(value)) return entry;
+        for (known, self.recognised) |entry, value| if (entry.matches(value, self.version)) return entry;
         return null;
     }
 };
@@ -71,12 +74,50 @@ fn nonEmpty(value: ?[]const u8) bool {
 }
 
 /// A terminal whose differences Rui knows, recognised by a variable it sets in the environment
-/// of the programs it runs. `depth` is the colour depth it supports when `COLORTERM` is absent.
-const Known = struct { name: []const u8, variable: []const u8, depth: Caps.Depth };
+/// of the programs it runs. `depth` is the colour depth it supports when `COLORTERM` is absent,
+/// which SSH and some terminals leave unset; `TERM` is the one variable SSH passes on.
+const Known = struct {
+    name: []const u8,
+    variable: []const u8,
+    value: Value = .set,
+    /// The lowest leading number of `TERM_PROGRAM_VERSION` the entry covers.
+    since: ?u32 = null,
+    depth: Caps.Depth,
+
+    const Value = union(enum) { set, equals: []const u8, ends_with: []const u8 };
+
+    fn matches(self: Known, found: ?[]const u8, version: ?[]const u8) bool {
+        const text = found orelse return false;
+        const named = switch (self.value) {
+            .set => text.len != 0,
+            .equals => |want| std.mem.eql(u8, text, want),
+            .ends_with => |want| std.mem.endsWith(u8, text, want),
+        };
+        const since = self.since orelse return named;
+        return named and leadingNumber(version orelse return false) >= since;
+    }
+};
+
+fn leadingNumber(text: []const u8) u32 {
+    const end = std.mem.indexOfNone(u8, text, "0123456789") orelse text.len;
+    return std.fmt.parseInt(u32, text[0..end], 10) catch 0;
+}
 
 const known = [_]Known{
     // WSL forwards WT_SESSION from Windows Terminal but drops COLORTERM.
     .{ .name = "Windows Terminal", .variable = "WT_SESSION", .depth = .direct },
+    // terminfo's convention for entries whose colours are RGB, such as xterm-direct.
+    .{ .name = "direct-colour terminfo", .variable = "TERM", .value = .{ .ends_with = "-direct" }, .depth = .direct },
+    .{ .name = "kitty", .variable = "TERM", .value = .{ .equals = "xterm-kitty" }, .depth = .direct },
+    .{ .name = "Ghostty", .variable = "TERM", .value = .{ .equals = "xterm-ghostty" }, .depth = .direct },
+    .{ .name = "WezTerm", .variable = "TERM", .value = .{ .equals = "wezterm" }, .depth = .direct },
+    .{ .name = "Alacritty", .variable = "TERM", .value = .{ .equals = "alacritty" }, .depth = .direct },
+    .{ .name = "iTerm2", .variable = "TERM_PROGRAM", .value = .{ .equals = "iTerm.app" }, .depth = .direct },
+    .{ .name = "WezTerm", .variable = "TERM_PROGRAM", .value = .{ .equals = "WezTerm" }, .depth = .direct },
+    .{ .name = "Ghostty", .variable = "TERM_PROGRAM", .value = .{ .equals = "ghostty" }, .depth = .direct },
+    .{ .name = "VS Code", .variable = "TERM_PROGRAM", .value = .{ .equals = "vscode" }, .depth = .direct },
+    // Terminal on macOS 26 (version 470) is the first to draw RGB colours; older ones misread them.
+    .{ .name = "Terminal", .variable = "TERM_PROGRAM", .value = .{ .equals = "Apple_Terminal" }, .since = 470, .depth = .direct },
 };
 
 pub const Caps = struct {
@@ -125,6 +166,37 @@ test "caps follow the locale that sets the character set, NO_COLOR, COLORTERM an
         .{ .{ .recognised = windowsTerminal("") }, .{ .depth = .indexed } },
         .{ .{ .recognised = windowsTerminal(session), .no_color = "1" }, .{ .depth = .none } },
     }) |case| try std.testing.expectEqual(case[1], case[0].caps());
+}
+
+test "colour depth follows the TERM and TERM_PROGRAM of terminals that draw RGB colours" {
+    const Pairs = struct {
+        pairs: []const [2][]const u8,
+        fn get(self: @This(), name: []const u8) ?[]const u8 {
+            for (self.pairs) |pair| if (std.mem.eql(u8, pair[0], name)) return pair[1];
+            return null;
+        }
+    };
+    for ([_]struct { []const [2][]const u8, Caps.Depth }{
+        .{ &.{.{ "TERM", "xterm-256color" }}, .indexed },
+        .{ &.{.{ "TERM", "xterm-direct" }}, .direct },
+        .{ &.{.{ "TERM", "direct" }}, .indexed },
+        .{ &.{.{ "TERM", "xterm-kitty" }}, .direct },
+        .{ &.{.{ "TERM", "xterm-ghostty" }}, .direct },
+        .{ &.{.{ "TERM", "wezterm" }}, .direct },
+        .{ &.{.{ "TERM", "alacritty" }}, .direct },
+        .{ &.{ .{ "TERM", "xterm-kitty" }, .{ "NO_COLOR", "1" } }, .none },
+        .{ &.{.{ "TERM_PROGRAM", "iTerm.app" }}, .direct },
+        .{ &.{.{ "TERM_PROGRAM", "WezTerm" }}, .direct },
+        .{ &.{.{ "TERM_PROGRAM", "ghostty" }}, .direct },
+        .{ &.{.{ "TERM_PROGRAM", "vscode" }}, .direct },
+        .{ &.{.{ "TERM_PROGRAM", "tmux" }}, .indexed },
+        .{ &.{.{ "TERM_PROGRAM", "Apple_Terminal" }}, .indexed },
+        .{ &.{ .{ "TERM_PROGRAM", "Apple_Terminal" }, .{ "TERM_PROGRAM_VERSION", "455.1" } }, .indexed },
+        .{ &.{ .{ "TERM_PROGRAM", "Apple_Terminal" }, .{ "TERM_PROGRAM_VERSION", "470" } }, .direct },
+        .{ &.{ .{ "TERM_PROGRAM", "Apple_Terminal" }, .{ "TERM_PROGRAM_VERSION", "471.2" } }, .direct },
+        .{ &.{ .{ "TERM_PROGRAM", "Apple_Terminal" }, .{ "TERM_PROGRAM_VERSION", "beta" } }, .indexed },
+        .{ &.{ .{ "TERM_PROGRAM", "iTerm.app" }, .{ "TERM_PROGRAM_VERSION", "1" } }, .direct },
+    }) |case| try std.testing.expectEqual(case[1], Environment.read(Pairs{ .pairs = case[0] }).caps().depth);
 }
 
 test "the environment is read once from the names each terminal sets" {
