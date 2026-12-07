@@ -47,7 +47,8 @@ A PR that merely trails `main` merges as it is.
 
 Codex is the review ([Review](../../CODING_STANDARDS.md#review)).
 While Codex is out of allowance, the [pr-reviewer agent](../../.claude/agents/pr-reviewer.md) gives each PR one review, once per PR and not per push: start it with the PR number, then post its verdict with `python3 tests/ci/open_pr.py review` (see its `--help`).
-Fix each finding at its class, post `open_pr.py review --reviewer MODEL --fixed`, and merge on green. There is no second review, and the gate is per PR, not per head.
+Fix each finding at its class and post `open_pr.py review --reviewer MODEL --fixed`. There is no second review, and the gate is per PR, not per head.
+A clean verdict or `--fixed` marks the draft ready and arms squash auto-merge on a PR based on `main`, so it merges once `admission` is green with no further step.
 A revert or fix-forward PR for a red `main` needs that one review too; run it as soon as the PR is open, since the review is short.
 The merge hook ([review_before_merge.py](../../.claude/hooks/review_before_merge.py)) refuses a merge without a clean latest review; it lets a merge through with a warning when GitHub cannot be read.
 When Codex reviews again, delete the interim paragraph then.
@@ -70,6 +71,7 @@ That next PR merges as it is, with no push, when its head contains its parent's 
 Otherwise it first merges its parent's final head, or `origin/main` on a conflict, and waits for the new head's CI.
 The ancestry check matters because squash merging gives the parent new commits on `main`: a stacked PR missing the parent's last fix merges cleanly yet brings back what that fix removed.
 Arm auto-merge only on a PR whose base is `main`; on a stacked PR it would merge into the parent's branch.
+After each merge, [Arm reviewed PRs](../../.github/workflows/arm-reviewed.yml) arms every ready PR into `main` whose latest review is clean and that holds the final head of each merged PR sharing its commits, so a reviewed stacked PR is armed once GitHub retargets it and a stale one is left for its owner.
 
 ## CI failures
 

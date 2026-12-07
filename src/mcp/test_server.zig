@@ -214,14 +214,27 @@ pub fn stop(self: *Script) void {
     self.stopping.store(true, .release);
     const gated = self.gated_fd.swap(-1, .acq_rel);
     if (gated >= 0) _ = std.c.close(gated);
-    var address = std.Io.net.IpAddress.parseLiteral("127.0.0.1:0") catch unreachable;
-    address.setPort(self.port);
-    if (address.connect(std.testing.io, .{ .mode = .stream })) |stream| stream.close(std.testing.io) else |_| {}
+    wake(self.port);
     if (self.thread) |thread| thread.join();
     const late = self.gated_fd.swap(-1, .acq_rel);
     if (late >= 0) _ = std.c.close(late);
     if (self.listening) |listening| listening.close();
     _ = std.c.close(self.listener);
+}
+
+/// Connects to the listener once, so a blocked accept returns. Raw, because
+/// std.Io's connect retries after EINTR and Darwin then answers EISCONN, which it
+/// takes for a programmer bug and panics: an interrupted connect is already made.
+fn wake(port: u16) void {
+    const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    var address: std.c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    if (std.posix.errno(std.c.connect(fd, @ptrCast(&address), @sizeOf(std.c.sockaddr.in))) == .INTR) {
+        // The handshake goes on; wait for it before closing.
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+        _ = std.posix.poll(&fds, 1_000) catch {};
+    }
 }
 
 pub fn jsonReply(comptime body: []const u8) []const u8 {

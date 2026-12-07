@@ -127,7 +127,8 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     if (@import("os").full_fsync) try sqlite.exec(database.?, "PRAGMA fullfsync=ON");
     const journal_mode = sqlite.diagnosticTextPragma(database.?, "PRAGMA journal_mode=WAL") orelse return error.StoreJournalModeFailed;
     if (!std.mem.eql(u8, journal_mode.slice(), "wal")) return error.StoreJournalModeFailed;
-    try sqlite.exec(database.?, "PRAGMA journal_size_limit=4194304");
+    try sqlite.exec(database.?, "PRAGMA wal_autocheckpoint=" ++ std.fmt.comptimePrint("{d}", .{checkpoint_frames}));
+    try sqlite.exec(database.?, "PRAGMA journal_size_limit=" ++ std.fmt.comptimePrint("{d}", .{wal_size_limit}));
     if (!existing) try store_schema.bootstrap(database.?, selector);
     const sender_sweep = "UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL";
     if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, sender_sweep));
@@ -138,6 +139,13 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     if (@import("builtin").is_test) try sqlite.createTouchOracleForTesting(database.?);
     return .{ .database = database.? };
 }
+
+/// Each WAL checkpoint costs the execution loop two syncs, and the next commit a third.
+/// Checkpointing every 16,384 frames (64 MB of pages) instead of SQLite's 1,000 pays them 16 times less often.
+pub const checkpoint_frames = 16384;
+/// A restart keeps the WAL file at the size one checkpoint interval fills, plus a quarter for the
+/// transaction that crosses it, so the file stops growing and its appends change no size metadata.
+pub const wal_size_limit = (checkpoint_frames + checkpoint_frames / 4) * (4096 + 24) + 32;
 
 pub fn abandon(self: *const Sqlite) void {
     _ = c.sqlite3_close(self.database);
@@ -306,17 +314,31 @@ pub fn openSink(self: *Sqlite, content_id: u64, length: u64) Failure!ContentSink
     return .{ .blob = blob.? };
 }
 
-pub fn settle(self: *Sqlite, synced: *u32) Failure!void {
+/// Moves whenever this connection or another commits.
+pub fn dataVersion(self: *Sqlite) Failure!u32 {
     var version: u32 = 0;
     if (c.sqlite3_file_control(self.database, "main", c.SQLITE_FCNTL_DATA_VERSION, &version) != c.SQLITE_OK) return error.StatementFailed;
-    if (version == synced.*) return;
+    return version;
+}
+
+/// Syncs the WAL through SQLite itself, which also syncs the directory entry of a new WAL once.
+pub fn syncWal(self: *Sqlite) Failure!void {
     var file: ?*c.sqlite3_file = null;
     if (c.sqlite3_file_control(self.database, "main", c.SQLITE_FCNTL_JOURNAL_POINTER, @ptrCast(&file)) != c.SQLITE_OK) return error.StatementFailed;
     if (file) |wal| if (wal.pMethods) |methods| {
         const flags: c_int = if (@import("os").full_fsync) c.SQLITE_SYNC_FULL else c.SQLITE_SYNC_NORMAL;
         if (methods.*.xSync.?(wal, flags) != c.SQLITE_OK) return error.StatementFailed;
     };
-    synced.* = version;
+}
+
+/// A descriptor of its own on the WAL file, for syncing it from another thread.
+/// The file keeps its inode while the connection is open in exclusive locking mode.
+pub fn openWal(self: *Sqlite) error{WalOpenFailed}!std.posix.fd_t {
+    const database_path = c.sqlite3_db_filename(self.database, "main") orelse return error.WalOpenFailed;
+    const wal_path = c.sqlite3_filename_wal(database_path) orelse return error.WalOpenFailed;
+    const fd = std.c.open(wal_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.WalOpenFailed;
+    return fd;
 }
 
 pub fn control(self: *Sqlite, comptime which: Control) engine.ControlError!void {

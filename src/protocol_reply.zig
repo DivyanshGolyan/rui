@@ -65,7 +65,6 @@ pub const ActivityPage = struct {
     pub fn parse(bytes: []const u8, cursor: ActivityCursor) !ActivityPage {
         try cursor.validate();
         if (bytes.len > activity_reply.max_page_bytes) return error.InvalidActivityPage;
-        const Ref = JsonContentValue;
         const Fact = protocol.ActivityItem;
         const Message = struct { admission: JsonString(20), key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), state: JsonEnum(@FieldType(Fact.Message, "state")), admitted_at: JsonString(20), origin: JsonOrigin, content: JsonAvailableContent };
         const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]JsonAvailableContent, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
@@ -73,7 +72,7 @@ pub const ActivityPage = struct {
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
         const Compacted = struct { operation: JsonString(20), dropped: JsonString(20), summary: ?JsonAvailableContent };
-        const HostedAction = struct { kind: JsonEnum(hosted_action.HostedAction), targets: JsonArray(Ref, protocol.HostedActionJson.max_served), targets_total: JsonString(20), pattern: ?Ref };
+        const HostedAction = struct { kind: JsonEnum(hosted_action.HostedAction), targets: JsonArray(JsonAvailableContent, protocol.HostedActionJson.max_served), targets_total: JsonString(20), pattern: ?JsonAvailableContent };
         const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: JsonAvailableContent };
         const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
         const AgentsMd = struct { turn: JsonString(20), content: JsonAvailableContent };
@@ -192,8 +191,8 @@ pub const ActivityPage = struct {
                     const served = call.action.targets.slice();
                     if (call.action.kind.value == .none and (total != 0 or call.action.pattern != null)) return error.InvalidActivityPage;
                     if (total > hosted_action.max_targets or served.len != @min(total, protocol.HostedActionJson.max_served)) return error.InvalidActivityPage;
-                    var action: Fact.HostedAction = .{ .kind = call.action.kind.value, .targets_total = total, .pattern = if (call.action.pattern) |pattern| try textOf(pattern) else null };
-                    for (served) |target| action.targets.append(try textOf(target)) catch return error.InvalidActivityPage;
+                    var action: Fact.HostedAction = .{ .kind = call.action.kind.value, .targets_total = total, .pattern = if (call.action.pattern) |pattern| try hostedTextOf(pattern) else null };
+                    for (served) |target| action.targets.append(try hostedTextOf(target)) catch return error.InvalidActivityPage;
                     fact.value = .{ .hosted_call = .{ .presentation = call.presentation.value, .action = action } };
                 },
                 .call => |call| {
@@ -283,8 +282,14 @@ pub const ActivityPage = struct {
         if (result > std.math.maxInt(i64)) return error.InvalidActivityPage;
         return result;
     }
-    fn textOf(value: JsonContentValue) !content_value.Reference {
-        return value.text() catch error.InvalidActivityPage;
+    fn hostedTextOf(value: JsonAvailableContent) !protocol.ActivityItem.HostedAction.Text {
+        return switch (value.value) {
+            .value => |found| switch (found) {
+                .text => |text| .{ .text = text },
+                .parts => error.InvalidActivityPage,
+            },
+            .unavailable => .unavailable,
+        };
     }
 };
 
@@ -781,7 +786,43 @@ pub const ReadFailure = struct {
     pub fn err(self: ReadFailure) error{ CanonicalStoreFailure, HostInvocationFailed } {
         return if (self.diagnostic.code.eql("canonical_store_failure")) error.CanonicalStoreFailure else error.HostInvocationFailed;
     }
+
+    /// Whether the Host fenced this client's dispatch, because another client now owns the Store.
+    pub fn fenced(self: ReadFailure) bool {
+        return self.status == 503 and self.diagnostic.code.eql("dispatch_fenced");
+    }
+
+    /// The status, type and code, with the Host's text escaped onto one line.
+    pub fn write(self: ReadFailure, out: *std.Io.Writer) !void {
+        try out.print("HTTP {d}; type: ", .{self.status});
+        var text: @import("TerminalText.zig") = .{ .mode = .line };
+        try text.feed(out, self.diagnostic.type.slice());
+        try text.finish(out);
+        try out.writeAll("; code: ");
+        try text.feed(out, self.diagnostic.code.slice());
+        try text.finish(out);
+    }
 };
+
+test "a read failure writes the Host's type and code as escaped line text, and knows a fenced dispatch" {
+    var failure: ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
+    try failure.diagnostic.type.set("busy");
+    var bytes: [1024]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "classification_capacity_exhausted", "HTTP 503; type: busy; code: classification_capacity_exhausted" },
+        .{ "other\x1b\n", "HTTP 503; type: busy; code: other\\x1b\\n" },
+    }) |case| {
+        try failure.diagnostic.code.set(case[0]);
+        var out = std.Io.Writer.fixed(&bytes);
+        try failure.write(&out);
+        try std.testing.expectEqualStrings(case[1], out.buffered());
+        try std.testing.expect(!failure.fenced());
+    }
+    try failure.diagnostic.code.set("dispatch_fenced");
+    try std.testing.expect(failure.fenced());
+    failure.status = 500;
+    try std.testing.expect(!failure.fenced());
+}
 
 pub const ReportReply = union(enum) {
     report: struct { bytes: u64 },
@@ -1812,11 +1853,13 @@ pub const CommandObservation = struct {
     revision: ?u64 = null,
     created: ?bool = null,
     choice: ?@import("chat_choice.zig").Choice = null,
-    input: ?content_value.Value = null,
+    /// A Message's input; `.unavailable` when a database team deleted it (#2371).
+    input: ?content_value.Available = null,
     state: ?protocol.MessageRequestState = null,
     queue: ?struct { admission: u64, admitted_at: u64 } = null,
     binding: ?struct { turn: u64, operation: u64, attempt: u64 } = null,
-    result: ?struct { status: enum { completed, failed, cancelled }, code: ?protocol.Bounded(protocol.max_code_bytes), text: ?ContentReference } = null,
+    /// A completed result's `text` is `.unavailable` when a database team deleted the answer (#2371).
+    result: ?struct { status: enum { completed, failed, cancelled }, code: ?protocol.Bounded(protocol.max_code_bytes), text: ?TextAnswer } = null,
     work: ?struct { state: protocol.WorkState, first_action: ?u64, actions: @import("session_work.zig").Actions } = null,
     recovery: ?Recovery = null,
     selection: ?struct { turn: ?u64, admission_cutoff: u64 } = null,
@@ -1831,6 +1874,7 @@ pub const CommandObservation = struct {
     resolution_position: ?u64 = null,
 
     pub const ContentReference = mutation_answer.ContentReference;
+    pub const TextAnswer = union(enum) { text: ContentReference, unavailable };
 
     pub const Recovery = struct {
         unknown_outcomes: [protocol.message_recovery_limit]protocol.MessageUnknownOutcome = undefined,
@@ -1864,7 +1908,7 @@ pub const CommandObservation = struct {
         if (self.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
         if (self.input) |input| {
             try writer.writeAll(",\"input\":");
-            try (protocol.MessageInputJson{ .value = input }).writeJson(writer);
+            try (protocol.AvailableMessageInputJson{ .value = input }).writeJson(writer);
         }
         if (self.queue) |queue| try writer.print(",\"queue\":{{\"admission\":\"{d}\",\"admitted_at\":\"{d}\"}}", .{ queue.admission, queue.admitted_at });
         if (self.binding) |binding| try writer.print(",\"binding\":{{\"turn\":\"{d}\",\"operation\":\"{d}\",\"attempt\":\"{d}\"}}", .{ binding.turn, binding.operation, binding.attempt });
@@ -1876,7 +1920,10 @@ pub const CommandObservation = struct {
             }
             if (result.text) |text| {
                 try writer.writeAll(",\"text\":");
-                try protocol.ContentValueJson.text(.{ .length = text.bytes, .digest = text.digest }).writeJson(writer);
+                try (protocol.AvailableTextJson{ .value = switch (text) {
+                    .text => |found| .{ .length = found.bytes, .digest = found.digest },
+                    .unavailable => null,
+                } }).writeJson(writer);
             }
             try writer.writeByte('}');
         }
@@ -1934,7 +1981,7 @@ pub const CommandObservation = struct {
         const universe = comptime shapes ++ .{ protocol.error_reply, protocol.session_pin_reply.accepted };
         const JsonTypes = struct {
             pub fn Type(comptime T: type) type {
-                if (T == protocol.MessageInputJson) return mutation_answer.InputWire;
+                if (T == protocol.AvailableContentJson or T == protocol.AvailableMessageInputJson or T == protocol.AvailableTextJson) return JsonAvailableContent;
                 if (T == protocol.WorkStateJson) return JsonWorkState;
                 if (T == protocol.WorkActionsJson) return JsonWorkActions;
                 if (T == protocol.MessageRecoveryJson) return JsonMessageRecovery;
@@ -1984,14 +2031,14 @@ pub const CommandObservation = struct {
         if (comptime @hasField(Facts, "revision")) observed.revision = try decimalId(facts.revision, false);
         if (comptime @hasField(Facts, "choice")) observed.choice = facts.choice.value;
         if (comptime @hasField(Facts, "retry_offer")) observed.retry_offer = try decimalId(facts.retry_offer, false);
-        if (comptime @hasField(Facts, "input")) observed.input = facts.input.contentValue(protocol.max_sqlite_content_bytes) catch return error.InvalidObservation;
+        if (comptime @hasField(Facts, "input")) observed.input = facts.input.value;
         if (comptime @hasField(Facts, "state")) observed.state = std.meta.stringToEnum(protocol.MessageRequestState, facts.state.slice()) orelse return error.InvalidObservation;
         if (comptime @hasField(Facts, "queue")) observed.queue = .{ .admission = try decimalId(facts.queue.admission, false), .admitted_at = try decimalId(facts.queue.admitted_at, false) };
         if (comptime @hasField(Facts, "binding")) observed.binding = .{ .turn = try decimalId(facts.binding.turn, false), .operation = try decimalId(facts.binding.operation, false), .attempt = try decimalId(facts.binding.attempt, true) };
         if (comptime @hasField(Facts, "result")) observed.result = .{
             .status = std.meta.stringToEnum(@FieldType(@typeInfo(@FieldType(CommandObservation, "result")).optional.child, "status"), facts.result.status.slice()) orelse return error.InvalidObservation,
             .code = if (@hasField(@TypeOf(facts.result), "code")) facts.result.code.value else null,
-            .text = if (@hasField(@TypeOf(facts.result), "text")) try decodeReference(facts.result.text) else null,
+            .text = if (@hasField(@TypeOf(facts.result), "text")) try textAnswer(facts.result.text.value) else null,
         };
         if (comptime @hasField(Facts, "work")) observed.work = .{ .state = facts.work.state.value, .first_action = if (facts.work.first_action) |action| try decimalId(action, false) else null, .actions = try readWorkActions(facts.work.actions) };
         if (comptime @hasField(Facts, "recovery")) {
@@ -2024,11 +2071,14 @@ pub const CommandObservation = struct {
         return .{ .observation = .{ .facts = observed, .since = since } };
     }
 
-    fn decodeReference(value: anytype) !ContentReference {
-        var result: ContentReference = .{ .bytes = try decimalId(value.bytes, true), .digest = undefined };
-        if (value.sha256.slice().len != 64) return error.InvalidObservation;
-        _ = std.fmt.hexToBytes(&result.digest, value.sha256.slice()) catch return error.InvalidObservation;
-        return result;
+    fn textAnswer(value: content_value.Available) !TextAnswer {
+        return switch (value) {
+            .value => |found| switch (found) {
+                .text => |text| .{ .text = .{ .bytes = text.length, .digest = text.digest } },
+                .parts => error.InvalidObservation,
+            },
+            .unavailable => .unavailable,
+        };
     }
 
     fn validate(self: *const CommandObservation) !void {
@@ -2050,7 +2100,8 @@ pub const CommandObservation = struct {
         }
         const input = self.input orelse return error.InvalidObservation;
         const queue = self.queue orelse return error.InvalidObservation;
-        if (state == .rejected or !mutation_answer.matchesMessageAdmission(input, queue.admission)) return error.InvalidObservation;
+        if (state == .rejected) return error.InvalidObservation;
+        if (input == .value and !mutation_answer.matchesMessageAdmission(input.value, queue.admission)) return error.InvalidObservation;
         if (self.result) |result| {
             if (self.work != null or !std.mem.eql(u8, @tagName(state), @tagName(result.status))) return error.InvalidObservation;
             if (result.status != .cancelled and self.binding == null) return error.InvalidObservation;
@@ -3173,7 +3224,7 @@ pub fn decodeReadFailure(reply: CommandReply, result_read: bool) !ReadFailure {
     const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = wire.type.value, .code = wire.code.value } };
     try validateInvocationDiagnostic(reply.status, wire.version.slice(), failure.diagnostic);
     if (wire.type.eql("result_unavailable") and (!result_read or reply.status != 409 or
-        (!wire.code.eql("result_not_found") and !wire.code.eql("result_not_ready") and !wire.code.eql("result_failed")))) return error.InvalidResponse;
+        (!wire.code.eql("result_not_found") and !wire.code.eql("result_not_ready") and !wire.code.eql("result_failed") and !wire.code.eql("result_deleted")))) return error.InvalidResponse;
     return failure;
 }
 
@@ -3873,6 +3924,15 @@ const testing_observation_binding = ",\"binding\":{\"turn\":\"37\",\"operation\"
 const testing_observation_prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"command_observation\",\"key\":\"k\",\"delta\":\"full\",\"since\":null,\"observation\":";
 const testing_observation_message = "{\"status\":\"accepted\",\"kind\":\"message\",\"target\":\"k7m2qx\"";
 
+test "an observation reads a deleted input and a deleted answer as unavailable (#2371)" {
+    const address = try MessageAddress.init("/store", "k7m2qx", "k");
+    const facts = testing_observation_message ++ ",\"state\":\"completed\",\"input\":{\"type\":\"unavailable\"}" ++ testing_observation_queue ++ testing_observation_binding ++
+        ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"unavailable\"}}}";
+    const observed = try (try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ facts ++ "}" }, "k")).forMessage(&address);
+    try std.testing.expect(observed.input.? == .unavailable);
+    try std.testing.expect(observed.result.?.text.? == .unavailable);
+}
+
 test "ADM-27 keyed observation preserves input identity across states" {
     const address = try MessageAddress.init("/store", "k7m2qx", "k");
     inline for (.{
@@ -3892,7 +3952,7 @@ test "ADM-27 keyed observation preserves input identity across states" {
             const facts = testing_observation_message ++ ",\"state\":\"" ++ case[0] ++ "\"" ++ input ++ testing_observation_queue ++ case[1] ++ case[2] ++ "}";
             const observed = try (try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ facts ++ "}" }, "k")).forMessage(&address);
             try std.testing.expectEqual(.accepted, observed.status);
-            const value = observed.input.?;
+            const value = observed.input.?.value;
             try std.testing.expectEqualStrings(form, @tagName(value));
             try std.testing.expectEqualDeep(content_value.Reference{ .length = 11, .digest = @splat(0xaa) }, value.identity());
             if (parts) try std.testing.expectEqualDeep(content_value.Owner{ .message = 23 }, value.parts.owner);
@@ -4249,7 +4309,7 @@ test "keyed observation read diagnostics are owned without claiming admission" {
     try std.testing.expectEqual(error.HostInvocationFailed, busy.err());
     const fatal = try decodeReadFailure(.{ .status = 500, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}" }, false);
     try std.testing.expectEqual(error.CanonicalStoreFailure, fatal.err());
-    inline for (.{ "result_not_found", "result_not_ready", "result_failed" }) |code| {
+    inline for (.{ "result_not_found", "result_not_ready", "result_failed", "result_deleted" }) |code| {
         const reply: CommandReply = .{ .status = 409, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"result_unavailable\",\"code\":\"" ++ code ++ "\"}" };
         try std.testing.expectEqualStrings(code, (try decodeReadFailure(reply, true)).diagnostic.code.slice());
         try std.testing.expectError(error.InvalidResponse, decodeReadFailure(reply, false));
@@ -4750,13 +4810,14 @@ test "a background Action's tool name a database team deleted travels as unavail
     }
 }
 
-test "a hosted call travels as its presentation alone, in the activity" {
+test "a hosted call travels as its presentation alone, in the activity, a deleted target as unavailable" {
     const presentation: protocol.ToolPresentation = .{ .line = try protocol.ToolLine.plain("Search \"zig\""), .code = .failed, .sign = .failed, .publication_position = 7 };
     var facts: protocol.ActivityFacts = .{ .end = 9, .aggregates = .{ .as_of = 9 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
     try facts.work.workspace.set("/w");
-    var action: protocol.ActivityItem.HostedAction = .{ .kind = .search, .targets_total = 2, .pattern = .{ .length = 1, .digest = @splat(3) } };
-    try action.targets.append(.{ .length = 4, .digest = @splat(1) });
-    try action.targets.append(.{ .length = 0, .digest = @splat(2) });
+    var action: protocol.ActivityItem.HostedAction = .{ .kind = .search, .targets_total = 3, .pattern = .unavailable };
+    try action.targets.append(.{ .text = .{ .length = 4, .digest = @splat(1) } });
+    try action.targets.append(.unavailable);
+    try action.targets.append(.{ .text = .{ .length = 0, .digest = @splat(2) } });
     facts.items[0] = .{ .position = 7, .at = 5, .value = .{ .hosted_call = .{ .presentation = presentation, .action = action } } };
     var activity_buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&activity_buffer);
@@ -4788,8 +4849,8 @@ test "a hosted call's action names nothing under none and serves as many targets
         .{ .kind = .find_in_page, .served = 1, .total = 1, .pattern = true, .valid = true },
         .{ .kind = .open_page, .served = 1, .total = 1, .valid = true },
     }) |case| {
-        var action: protocol.ActivityItem.HostedAction = .{ .kind = case.kind, .targets_total = case.total, .pattern = if (case.pattern) .{ .length = 2, .digest = @splat(9) } else null };
-        for (0..case.served) |index| try action.targets.append(.{ .length = index, .digest = @splat(1) });
+        var action: protocol.ActivityItem.HostedAction = .{ .kind = case.kind, .targets_total = case.total, .pattern = if (case.pattern) .{ .text = .{ .length = 2, .digest = @splat(9) } } else null };
+        for (0..case.served) |index| try action.targets.append(.{ .text = .{ .length = index, .digest = @splat(1) } });
         var facts: protocol.ActivityFacts = .{ .end = 9, .aggregates = .{ .as_of = 9 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         try facts.work.workspace.set("/w");
         facts.items[0] = .{ .position = 7, .at = 5, .value = .{ .hosted_call = .{ .presentation = presentation, .action = action } } };

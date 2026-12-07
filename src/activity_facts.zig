@@ -74,7 +74,7 @@ pub const Item = struct {
             .turn_ended => |*ended| if (ended.content) |content| .available(content) else if (!ended.report.isEmpty()) .{ .report = &ended.report } else .none,
             .hosted_call => |hosted| blk: {
                 const text = hosted.action.body();
-                break :blk if (text.len == 0) .none else .{ .hosted = text };
+                break :blk if (text.len != 0) .{ .hosted = text } else if (hosted.action.anyUnavailable()) .unavailable else .none;
             },
             .compacted => |compacted| if (compacted.summary) |summary| .available(summary) else .none,
             .stop, .approval_requested, .session_changed, .model_call => .none,
@@ -120,35 +120,55 @@ pub const Item = struct {
         kind: hosted_action.HostedAction,
         targets: Targets = .{},
         targets_total: u64 = 0,
-        pattern: ?content_value.Reference = null,
+        pattern: ?Text = null,
+
+        /// A target or pattern's text, or `unavailable` once a database team deleted it (#2371).
+        pub const Text = union(enum) {
+            text: content_value.Reference,
+            unavailable,
+
+            pub fn reference(self: Text) ?content_value.Reference {
+                return switch (self) {
+                    .text => |text| text,
+                    .unavailable => null,
+                };
+            }
+        };
 
         pub const Targets = struct {
-            list: [max_served]content_value.Reference = @splat(.{ .length = 0, .digest = @splat(0) }),
+            list: [max_served]Text = @splat(.unavailable),
             len: u8 = 0,
             pub const max_served = 8;
 
-            pub fn served(self: *const Targets) []const content_value.Reference {
+            pub fn served(self: *const Targets) []const Text {
                 return self.list[0..self.len];
             }
 
-            pub fn append(self: *Targets, reference: content_value.Reference) error{TooManyTargets}!void {
+            pub fn append(self: *Targets, target: Text) error{TooManyTargets}!void {
                 if (self.len == max_served) return error.TooManyTargets;
-                self.list[self.len] = reference;
+                self.list[self.len] = target;
                 self.len += 1;
             }
         };
 
+        /// The stored texts, targets then pattern; a deleted one is left out.
         pub fn body(self: *const HostedAction) HostedBody {
             var out: HostedBody = .{};
-            for (self.targets.served()) |reference| {
+            for (self.targets.served()) |target| if (target.reference()) |reference| {
                 out.list[out.len] = reference;
                 out.len += 1;
-            }
-            if (self.pattern) |reference| {
+            };
+            if (self.pattern) |pattern| if (pattern.reference()) |reference| {
                 out.list[out.len] = reference;
                 out.len += 1;
-            }
+            };
             return out;
+        }
+
+        /// True when a database team deleted any served target or the pattern.
+        fn anyUnavailable(self: *const HostedAction) bool {
+            for (self.targets.served()) |target| if (target == .unavailable) return true;
+            return if (self.pattern) |pattern| pattern == .unavailable else false;
         }
     };
     /// `content` is the answer's text, or `unavailable` once a database team deleted it (#2371).

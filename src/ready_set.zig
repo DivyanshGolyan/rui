@@ -150,6 +150,37 @@ pub const ReadySet = struct {
         return set.sessions.len;
     }
 
+    /// Whether `kept` equals `fresh`, except that a Session in `stale` may hold more in `kept` than in `fresh`:
+    /// work a commit that did not touch it ended.
+    pub fn matches(kept: *const ReadySet, fresh: *const ReadySet, stale: []const Id) bool {
+        for (kept.sessions.slice()) |entry| {
+            if (fresh.rowOf(entry.session) == null and !contains(stale, entry.session)) return false;
+        }
+        for (fresh.sessions.slice()) |entry| {
+            const want = &fresh.slots.items[entry.slot].row;
+            const have = kept.rowOf(entry.session) orelse return false;
+            if (!contains(stale, entry.session)) {
+                if (!std.meta.eql(have.*, want.*)) return false;
+                continue;
+            }
+            if (have.provider != want.provider) return false;
+            if (!keyCovered(have.message, want.message) or !keyCovered(have.open_turn_message, want.open_turn_message)) return false;
+            if (!keyCovered(have.continuation, want.continuation) or !keyCovered(have.declined, want.declined)) return false;
+            for (std.enums.values(Lane)) |lane| if (want.actions.get(lane)) |call| {
+                const held = have.actions.get(lane) orelse return false;
+                if (held.key != call.key or held.gone != call.gone) return false;
+            };
+            if ((want.retrying and !have.retrying) or (want.retry_waiting and !have.retry_waiting)) return false;
+        }
+        return true;
+    }
+
+    fn rowOf(set: *const ReadySet, session: Id) ?*const Readiness {
+        const at = lowerSession(set.sessions.slice(), session);
+        if (at == set.sessions.len or !std.mem.eql(u8, &set.sessions.items[at].session, &session)) return null;
+        return &set.slots.items[set.sessions.items[at].slot].row;
+    }
+
     fn claimSlot(set: *ReadySet, session: Id, at: usize) u32 {
         const slot: u32 = if (set.free.len > 0) blk: {
             set.free.len -= 1;
@@ -188,6 +219,15 @@ pub const ReadySet = struct {
         set.retry_waiting_count -= @intFromBool(row.retry_waiting);
     }
 };
+
+fn contains(ids: []const Id, id: Id) bool {
+    for (ids) |each| if (std.mem.eql(u8, &each, &id)) return true;
+    return false;
+}
+
+fn keyCovered(have: ?u64, want: ?u64) bool {
+    return want == null or have == want;
+}
 
 const Slot = struct { session: Id, row: Readiness };
 const SessionSlot = struct { session: Id, slot: u32 };

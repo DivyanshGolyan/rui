@@ -9,7 +9,6 @@ const start_report = @import("start_report.zig");
 const hex_value = @import("hex_value.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const defaults = @import("product_defaults.zig");
-const http = @import("http1").request;
 const endpoint_value = @import("endpoint_value.zig");
 const mysql_value = @import("mysql_url_value.zig");
 const MysqlValue = mysql_value.ValueWith(max_path_bytes);
@@ -91,18 +90,15 @@ fn PathKind(comptime capacity: usize, comptime rule: PathRule) type {
     };
 }
 pub const Path = PathWith(max_path_bytes);
-const UrlRule = enum { https_endpoint, loopback_http };
-pub fn Url(comptime rule: UrlRule) type {
-    return struct {
-        pub const kind: Kind = .url;
-        pub const url_rule = rule;
-        pub const max_bytes = if (rule == .loopback_http) http.max_url_bytes else max_base_url_bytes;
-        text: Text(max_bytes) = .{},
-        pub fn slice(self: *const @This()) []const u8 {
-            return self.text.slice();
-        }
-    };
-}
+/// HTTPS anywhere, or plain HTTP to a loopback host.
+pub const Url = struct {
+    pub const kind: Kind = .url;
+    pub const max_bytes = max_base_url_bytes;
+    text: Text(max_bytes) = .{},
+    pub fn slice(self: *const @This()) []const u8 {
+        return self.text.slice();
+    }
+};
 pub fn Count(comptime T: type, comptime low: T, comptime high: T, comptime initial: T) type {
     if (low > high or initial < low or initial > high) @compileError("invalid Host count bounds or default");
     return struct {
@@ -252,27 +248,27 @@ pub const Providers = struct {
 pub fn ProviderEntry(comptime credential: provider_name.Facts.Credential) type {
     return switch (credential) {
         .api_key => struct {
-            endpoint: ?Url(.https_endpoint) = null,
+            endpoint: ?Url = null,
             key: Secret(.provider_saved) = .{},
             unauthenticated: Flag = .{},
             pub const doc = .{ .endpoint = "Endpoint. Default: the provider's own.", .key = "API-key source. Default: the provider's saved key.", .unauthenticated = "Send no credential to a development endpoint." };
         },
         .sign_in => struct {
-            endpoint: ?Url(.https_endpoint) = null,
+            endpoint: ?Url = null,
             credential_file: ?Path = null,
-            token_endpoint: ?Url(.https_endpoint) = null,
+            token_endpoint: ?Url = null,
             unauthenticated: Flag = .{},
             pub const doc = .{ .endpoint = "Responses endpoint. Default: the provider's own.", .credential_file = "Sign-in file. Default: the Adapter's saved sign-in.", .token_endpoint = "Token refresh endpoint. Default: the provider's own.", .unauthenticated = "Send no credential to a development endpoint." };
         },
     };
 }
 pub const Models = struct {
-    catalog_url: ?Url(.https_endpoint) = null,
+    catalog_url: ?Url = null,
     pub const doc = .{ .catalog_url = "Model catalog URL. Default: models.dev." };
 };
 pub const Network = struct {
     ca_file: ?PathKind(max_path_bytes, .trust) = null,
-    pub const doc = .{ .ca_file = "Trust only this PEM file; absent uses system trust. Applies to every provider." };
+    pub const doc = .{ .ca_file = "Trust only this PEM file; absent uses system trust. Applies to every provider and MCP server." };
 };
 pub const Tools = struct {
     bash: struct {
@@ -284,14 +280,14 @@ pub const Tools = struct {
     pub const doc = .{ .bash = "The built-in Bash tool.", .mcp = "Named MCP servers whose tools Sessions may use." };
 };
 pub const McpServer = struct {
-    url: Url(.loopback_http) = .{},
+    url: Url = .{},
     bearer_token: Secret(.required) = .{},
     stdio: ?*McpStdio = null,
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
     background_after_ms: ?Count(u64, 0, std.math.maxInt(i64), default_background_after_ms) = null,
     pub const doc = .{
-        .url = "Plain HTTP to a loopback literal.",
-        .bearer_token = "HTTP bearer-token source.",
+        .url = "HTTPS, or plain HTTP to a loopback host.",
+        .bearer_token = "HTTP bearer-token source. Leave it unset for a server that needs no token.",
         .stdio = "Local MCP process. Select either stdio or the HTTP URL and token.",
         .call_timeout_ms = "The longest one tool call may run.",
         .background_after_ms = "Background this server's calls after this many milliseconds; 0 never backgrounds them. Default: execution.backgroundAfterMs.",
@@ -665,10 +661,10 @@ fn leafFor(comptime T: type, comptime value: T, comptime pattern: []const u8, co
         .url => {
             row.default = value.slice();
             row.json_schema.max_bytes = T.max_bytes;
-            row.json_schema.format = @tagName(T.url_rule);
+            row.json_schema.format = "https_endpoint";
             row.json_schema.nullable = nullable or value.text.len == 0;
-            row.sample_json = if (T.url_rule == .loopback_http) "\"http://127.0.0.1:3000/mcp\"" else "\"https://example.test/v1/responses\"";
-            row.sample_text = if (T.url_rule == .loopback_http) "http://127.0.0.1:3000/mcp" else "https://example.test/v1/responses";
+            row.sample_json = "\"https://example.test/v1/responses\"";
+            row.sample_text = "https://example.test/v1/responses";
         },
         .count => {
             row.default = std.fmt.comptimePrint("{d}", .{value.value});
@@ -1005,10 +1001,7 @@ fn readKind(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, r
                 return;
             }
             const text = try string(value, at, read);
-            switch (T.url_rule) {
-                .https_endpoint => endpoint_value.validateEndpoint(text) catch return refuse(read.failure, at, "must be a valid HTTPS or loopback HTTP endpoint"),
-                .loopback_http => _ = http.parseTarget(text) catch return refuse(read.failure, at, "must be plain HTTP to a loopback literal"),
-            }
+            endpoint_value.validateEndpoint(text) catch return refuse(read.failure, at, "must be a valid HTTPS or loopback HTTP endpoint");
             dest.text.set(text) catch return refuse(read.failure, at, "URL exceeds its byte bound");
         },
         .count => {
@@ -1546,7 +1539,8 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
         } else {
             if (server.url.slice().len == 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
-            if (!secret_value.valid(server.bearer_token.value()))
+            // No token source: the server needs none, or says how to sign in when it answers.
+            if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
         }
     }
@@ -1904,12 +1898,8 @@ fn validateShape(comptime T: type, value: *const T, at: []const u8, failure: *st
             },
             .url => {
                 if (value.text.len > T.max_bytes) return refuse(failure, at, "URL exceeds its byte bound");
-                switch (T.url_rule) {
-                    .https_endpoint => endpoint_value.validateEndpoint(value.slice()) catch return refuse(failure, at, "invalid provider endpoint"),
-                    .loopback_http => if (value.slice().len != 0) {
-                        _ = http.parseTarget(value.slice()) catch return refuse(failure, at, "must be plain HTTP to a loopback literal");
-                    },
-                }
+                // Empty is an unset URL, such as a stdio MCP server's.
+                if (value.slice().len != 0) endpoint_value.validateEndpoint(value.slice()) catch return refuse(failure, at, "invalid endpoint");
             },
             .count => if (value.value < T.min or value.value > T.max) return refuse(failure, at, "integer is outside its bounds"),
             .flag, .choice => {},
@@ -1981,7 +1971,7 @@ test "Host settings every derived bounded leaf refuses one byte or integer beyon
             try value.writer.print("{d}", .{@as(u128, leaf.json_schema.max.?) + 1});
         } else if (std.mem.eql(u8, leaf.kind, "path") or std.mem.eql(u8, leaf.kind, "url")) {
             try value.writer.writeByte('"');
-            try value.writer.writeAll(if (std.mem.eql(u8, leaf.kind, "path")) "/" else if (std.mem.eql(u8, leaf.json_schema.format.?, "loopback_http")) "http://127.0.0.1/" else "https://example.test/");
+            try value.writer.writeAll(if (std.mem.eql(u8, leaf.kind, "path")) "/" else "https://example.test/");
             try value.writer.splatByteAll('a', leaf.json_schema.max_bytes.? + 1);
             try value.writer.writeByte('"');
         } else if (leaf.secret) {
@@ -2017,7 +2007,8 @@ test "Host settings seal a single transport per MCP name after composition" {
     for ([_]Case{
         .{ .input = "\"web\":" ++ http_input ++ ",\"child\":" ++ stdio_input },
         .{ .input = "\"name\":{}", .at = "tools.mcp.name" },
-        .{ .input = "\"name\":{\"url\":\"http://127.0.0.1/mcp\"}", .at = "tools.mcp.name.bearerToken" },
+        .{ .input = "\"open\":{\"url\":\"http://127.0.0.1/mcp\"}" },
+        .{ .input = "\"name\":{\"url\":\"http://127.0.0.1/mcp\",\"bearerToken\":{\"env\":\"HTTP_KEY\"}}", .at = "tools.mcp.name.bearerToken" },
         .{ .input = "\"name\":{\"stdio\":{\"args\":[]}}", .at = "tools.mcp.name.stdio.command" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"url\":\"http://127.0.0.1/mcp\"}", .at = "tools.mcp.name" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"bearerToken\":{\"env\":\"HTTP_KEY\"}}", .at = "tools.mcp.name" },
@@ -2040,6 +2031,37 @@ test "Host settings seal a single transport per MCP name after composition" {
             try write(settings, &canonical.writer);
             try std.testing.expect(std.mem.indexOf(u8, canonical.written(), "http-secret") == null);
             try std.testing.expect(std.mem.indexOf(u8, canonical.written(), "stdio-secret") == null);
+        }
+    }
+}
+
+test "Host settings take an MCP URL over HTTPS anywhere and plain HTTP only to a loopback host" {
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(Settings);
+    defer gpa.destroy(settings);
+    const Case = struct { url: []const u8, taken: bool };
+    for ([_]Case{
+        .{ .url = "https://mcp.example.test/mcp", .taken = true },
+        .{ .url = "https://mcp.example.test:8443/v1/mcp?team=a", .taken = true },
+        .{ .url = "http://127.0.0.1:3000/mcp", .taken = true },
+        .{ .url = "http://[::1]:3000/mcp", .taken = true },
+        .{ .url = "http://localhost:3000/mcp", .taken = true },
+        .{ .url = "http://mcp.example.test/mcp", .taken = false },
+        .{ .url = "http://10.0.0.1/mcp", .taken = false },
+        .{ .url = "ftp://mcp.example.test/mcp", .taken = false },
+        .{ .url = "https://user:pass@mcp.example.test/mcp", .taken = false },
+    }) |case| {
+        settings.* = .{};
+        defer settings.deinit();
+        var failure: start_report.Failure = undefined;
+        const document = try std.fmt.allocPrint(gpa, "{{\"providers\":{{}},\"tools\":{{\"mcp\":{{\"web\":{{\"url\":\"{s}\",\"bearerToken\":{{\"value\":\"t\"}}}}}}}}}}", .{case.url});
+        defer gpa.free(document);
+        if (case.taken) {
+            try apply(settings, gpa, document, .pipe, checkSample, &failure);
+            try std.testing.expectEqualStrings(case.url, settings.tools.mcp.slice()[0].url.slice());
+        } else {
+            try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, document, .pipe, checkSample, &failure));
+            try std.testing.expect(std.mem.startsWith(u8, failure.message.slice(), "tools.mcp.web.url"));
         }
     }
 }

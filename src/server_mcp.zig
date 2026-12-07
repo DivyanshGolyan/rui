@@ -247,7 +247,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});
     const call: post.Call = .{
         .name = @import("tools.zig").remoteNameOf(input.runner.mcp.name.slice(), input.runner.mcp.remote_name.slice()),
-        .input_schema = try readContent(active.store, arena, input.runner.mcp.input_schema),
+        .input_schema = if (input.runner.mcp.input_schema) |schema| try readContent(active.store, arena, schema) else @import("tool_record.zig").unavailable(.mcp, .input_schema),
         .arguments = arguments,
         .caller = .{
             .session_id = input.session.slice(),

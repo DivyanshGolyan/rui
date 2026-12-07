@@ -448,14 +448,15 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             lane.configuration.tools = try .of(&.{});
             lane.configuration.app_tools = .{ .state = .value, .borrowed = declaration.ptr, .length = declaration.len, .digest = protocol.contentDigest(declaration) };
             const lane_session = (try storage.configure(&lane, .{})).accepted.session;
-            const lane_cases = [_]LineCase{.{ .name = "ask", .arguments = "{}", .expected = null }};
+            const lane_cases = [_]LineCase{.{ .name = "ask", .arguments = "{}", .expected = "ask" }};
             try settleLineCases(&storage, &tmp, lane_session.slice(), "line-lane-calls", &lane_cases);
             var request: protocol.ActivityPage = .{ .kinds = .initMany(&.{.call}) };
             try request.session.set(lane_session.slice());
             const lane_page = try store_core.activityPageForTesting(&storage, request);
             try std.testing.expectEqual(@as(usize, 1), lane_page.count);
-            try std.testing.expect(lane_page.items[0].value.call.description == null);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE session_ref=?1 AND label IS NULL AND subject IS NULL AND rejection_code IS NULL", .{lane_session.slice()}));
+            // An app call shows its tool's name, as an MCP call with no description does.
+            try std.testing.expectEqualStrings("ask", lane_page.items[0].value.call.description.?.slice());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE session_ref=?1 AND label='ask' AND subject IS NULL AND rejection_code IS NULL", .{lane_session.slice()}));
         }
     }.run);
 }

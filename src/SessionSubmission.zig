@@ -14,24 +14,7 @@ const Self = @This();
 
 pub const Choice = @import("chat_choice.zig").Choice;
 
-pub const FirstCreation = struct {
-    route: Choice,
-    workspace: protocol.Bounded(protocol.max_workspace_bytes),
-    preferences: ConfigureInput.Preferences,
-    defaults_revision: ?u64 = null,
-
-    fn configuration(self: *const FirstCreation, store: []const u8) ConfigureInput {
-        return .{
-            .store = store,
-            .session = .create,
-            .workspace = .{ .present = true, .value = self.workspace.slice() },
-            .provider = .{ .present = true, .value = self.route.connection.slice() },
-            .model = .{ .present = true, .value = self.route.model.slice() },
-            .reasoning_effort = if (self.route.effort) |effort| .{ .present = true, .value = @tagName(effort) } else .{},
-            .preferences = self.preferences,
-        };
-    }
-};
+pub const FirstCreation = @import("chat_creation.zig").FirstCreation;
 
 pub const Created = struct {
     reference: [session_id.bytes]u8,
@@ -45,7 +28,7 @@ pub const Intent = union(enum) {
     message: Input.Ticket,
     first_message: struct { ticket: Input.Ticket, creation: FirstCreation },
     message_then_deny: struct { ticket: Input.Ticket, action: u64 },
-    decision: struct { action: u64, decision: protocol.PermissionDecision },
+    decision: @import("session_consent.zig").Decision,
 
     pub fn kind(self: Intent) Kind {
         return switch (self) {
@@ -218,7 +201,7 @@ test "submission bounded gestures consume only the original and do not requeue f
             input.init();
             var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty };
             try self.requestRecovery(null);
-            self.intent = if (kind == 0) .{ .message = input.submitText("B") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+            self.intent = if (kind == 0) .{ .message = input.submitText("B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
             self.key = @splat('B');
             self.progress.state = .unconfirmed;
             self.progress.publication = .published;
@@ -267,7 +250,7 @@ test "submission bounded joined outcomes precede retry and retire original autho
                 var input: Input = undefined;
                 input.init();
                 var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = .published } };
-                self.intent = if (kind == 0) .{ .message = input.submitText("original B") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+                self.intent = if (kind == 0) .{ .message = input.submitText("original B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
                 self.reply = .{ .status = 200, .context = .{ .kind = if (kind == 0) .message else .permission_decision }, .target = if (kind == 0) .{ .message = .{ .bytes = 10, .digest = protocol.contentDigest("original B") } } else .{ .permission_decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } }, .answer = .{ .replayed = false, .result = switch (outcome) {
                     .accepted => .{ .accepted = if (kind == 0) .{ .message = .{ .admission = 37 } } else .permission_decision },
                     .rejected => .{ .rejected = .{} },
@@ -323,7 +306,7 @@ test "submission bounded joined outcomes precede retry and retire original autho
                         try self.discardRejected();
                     },
                 }
-                self.intent = if (kind == 0) .{ .message = input.submitText("replacement C") } else .{ .decision = .{ .action = 20, .decision = if (kind == 1) .allow_once else .deny } };
+                self.intent = if (kind == 0) .{ .message = input.submitText("replacement C") } else .{ .decision = .{ .action = 20, .choice = if (kind == 1) .allow_once else .deny } };
                 self.key = @splat('C');
                 self.progress.state = .unconfirmed;
                 self.progress.publication = .published;
@@ -558,7 +541,7 @@ fn submit(raw: *anyopaque, task: *Task) !void {
         .message, .message_then_deny => try self.captureDraft(task.io, intent.ticket().?, null),
         .first_message => |*first| try self.captureDraft(task.io, first.ticket, first.creation.configuration(self.store)),
         .session_retry => |offer| try client.captureSessionRetry(task.io, .{ .store = self.store, .session = self.sessionReference(), .retry_offer = offer }, self.target),
-        .decision => |decision| try client.capturePermissionDecision(task.io, .{ .store = self.store, .session = self.sessionReference(), .action_id = decision.action, .decision = decision.decision }, self.target),
+        .decision => |decision| try client.capturePermissionDecision(task.io, .{ .store = self.store, .session = self.sessionReference(), .action_id = decision.action, .decision = decision.choice }, self.target),
     };
     self.markPublished();
     self.reply = try task.requests().sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();
@@ -628,7 +611,7 @@ test "submission reservation failure retains unsent intent ahead of accepted his
         var input: Input = undefined;
         input.init();
         var self: Self = .{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .key = @splat('A'), .queue = .{ .message = .{ .key = @splat('A'), .before_newest = null, .phase = .represented } }, .accepted = .{ .kind = .message, .key = @splat('A') } };
-        const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 9, .decision = if (kind == 1) .allow_once else .deny } };
+        const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 9, .choice = if (kind == 1) .allow_once else .deny } };
         _ = input.typed("next té!\x1b[D");
         try std.testing.expectError(error.EntropyUnavailable, self.begin(intent, null));
         try std.testing.expectEqual(.not_started, self.view().?.state);
@@ -735,7 +718,7 @@ test "submission cancelled and failed joins preserve independent publication fac
                 var input: Input = undefined;
                 input.init();
                 var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .accepted = .{ .kind = .message, .key = @splat('A') }, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = publication } };
-                self.intent = if (kind == 0) .{ .message = input.submitText("original B café!") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+                self.intent = if (kind == 0) .{ .message = input.submitText("original B café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
                 _ = input.typed("newer té!\x1b[D");
                 try self.task.start(self.io, &self, run);
                 const end = self.join();
@@ -1009,7 +992,7 @@ test "submission recovery validates reopened originals and pins the saved reader
             vtable.fileSync = Failure.sync;
             var self: Self = .{ .io = .{ .userdata = io.userdata, .vtable = &vtable }, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .environment = .empty };
             defer self.close();
-            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
             try self.begin(intent, null);
             try std.testing.expectEqual(error.NoSpaceLeft, self.join().failed.err);
             const key = self.view().?.key;
@@ -1078,7 +1061,7 @@ fn resend(raw: *anyopaque, task: *Task) !void {
             .message, .message_then_deny => try self.draftTarget(self.intent.?.ticket().?),
             .first_message => unreachable,
             .session_retry => |offer| .{ .session_retry = .{ .retry_offer = offer } },
-            .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.decision } },
+            .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.choice } },
         };
         const expected: client.Binding = .{ .store = self.store, .session = self.sessionReference(), .key = &self.key, .target = original };
         if (!self.captured.?.matchesBinding(expected)) return error.OriginalBindingMismatch;
@@ -1132,7 +1115,7 @@ test "submission settles wire Admission only after join and releases only accept
                 _ = self.join();
                 self.close();
             }
-            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
             try self.begin(intent, null);
             const peer = try listener.accept(io);
             defer peer.close(io);
@@ -1297,7 +1280,7 @@ test "accepted reason presentation loan never delays or borrows the denial autho
     const end = try self.apply({});
     try std.testing.expectEqual(@as(?u64, 19), end.accepted.denies);
     try std.testing.expect(self.intent == null and self.messageHeld());
-    self.intent = .{ .decision = .{ .action = 19, .decision = .deny } };
+    self.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
     self.key = @splat('B');
     self.progress.state = .submitting;
     self.reply = .{ .status = 200, .context = .{ .kind = .permission_decision }, .target = .{ .permission_decision = .{ .action = 19, .decision = .deny } }, .answer = .{ .replayed = false, .result = .{ .accepted = .permission_decision } } };
@@ -1319,7 +1302,7 @@ test "leaving disposes accepted presentation custody without changing current or
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("accepted reason");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } };
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } };
     self.disposeMessage();
     self.disposeMessage();
     try std.testing.expect(input.submitted == null);

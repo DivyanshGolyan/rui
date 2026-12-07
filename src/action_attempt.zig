@@ -94,8 +94,13 @@ pub const Attempt = struct {
     }
 
     pub fn launch(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, context: anytype, comptime begin: anytype) Launch {
+        return self.launchDurable(start, now, null, context, begin);
+    }
+
+    /// Launches once `ticket` made this Attempt's commits durable; a null ticket syncs at the handoff.
+    pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, context: anytype, comptime begin: anytype) Launch {
         self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now, self.background_after_ms) catch |err| return .{ .authority = err };
-        self.parts.store.withActionLaunchHandoff(self.binding, .{ .attempt = self, .context = context }, struct {
+        self.parts.store.withActionLaunchHandoff(self.binding, ticket, .{ .attempt = self, .context = context }, struct {
             fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;
                 switch (start) {
