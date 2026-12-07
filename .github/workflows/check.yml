@@ -1414,9 +1414,9 @@ jobs:
             cp "$(ls .zig-cache/o/ci-compiled/rui-release-safe-check* | head -1)" .zig-cache/o/ci-compiled/rui-release-under-test
           fi
           mkdir -p "$RUI_FAILURE_ARTIFACTS"
-          for round in 0:a 3:b 0:c 3:d; do
+          for round in 3:a 0:b 3:c 3:d; do
             cap=${round%%:*}
-            export RUI_DIAG_CAP=$cap RUI_DIAG_READY_LOG=$RUNNER_TEMP/ready-$round.log
+            export RUI_DIAG_CAP=$cap RUI_DIAG_READY_LOG=/tmp/rui-diag-ready.log; rm -f /tmp/rui-diag-ready.log
             python3 -B tests/ci/stall_witness.py "$RUNNER_TEMP/stalls-$round.log" &
             witness=$!
             started=$(date +%s)
@@ -1425,7 +1425,8 @@ jobs:
               --quarantine off --execution-processes-only --overlap-darwin-execution --parallel-clock-witnesses > "$RUNNER_TEMP/run-$round.log" 2>&1 || status=$?
             kill "$witness" 2>/dev/null || true
             echo "DIAG round=$round cap=$cap status=$status elapsed=$(( $(date +%s) - started ))s"
-            grep -E "^Completed|readiness timed out|WaitTimeout|Traceback" "$RUNNER_TEMP/run-$round.log" | head -20 || true
+            grep -E "^Completed|readiness timed out|WaitTimeout|Error:|AssertionError|failed: exit|^error:|failed command" "$RUNNER_TEMP/run-$round.log" | grep -v "^failed command\|stderr" | head -60 || true
+            grep -B30 "failed: exit" "$RUNNER_TEMP/run-$round.log" | tail -120 || true
             python3 - "$RUI_DIAG_READY_LOG" <<'PY2'
           import sys
           rows = [line.split() for line in open(sys.argv[1])] if __import__("os").path.exists(sys.argv[1]) else []

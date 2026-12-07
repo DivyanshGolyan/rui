@@ -1379,8 +1379,8 @@ def isolated_host_arguments(args):
 
 
 def _diag_ready(kind, began, args):
-    path = os.environ.get("RUI_DIAG_READY_LOG")
-    if path:
+    path = "/tmp/rui-diag-ready.log"
+    if True:
         with open(path, "a") as log:
             log.write(f"{kind} {time.monotonic() - began:.3f} {os.path.basename(str(args[0]))} {os.path.basename(sys.argv[0])}\n")
 
