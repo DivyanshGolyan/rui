@@ -2889,7 +2889,7 @@ const Capture = struct {
         try self.write("{");
         var separator: []const u8 = "";
         inline for (@import("session_settings.zig").spec_entries) |entry| {
-            if (comptime entry.cli == null) continue;
+            if (comptime entry.kind == .app_tools or !@hasField(ConfigureInput, entry.field)) continue;
             const value = @field(input, entry.field);
             const present = switch (entry.kind) {
                 .content => value.state != .omitted,
@@ -6762,7 +6762,7 @@ test "Session settings client writes every setting and the Host parser preserves
     var missing_buffer: [4096]u8 = undefined;
     var missing: std.Io.Writer = .fixed(&missing_buffer);
     inline for (session_settings.entries) |entry| {
-        if (comptime entry.cli == null) continue;
+        if (comptime entry.kind == .app_tools or !@hasField(ConfigureInput, entry.field)) continue;
         if (@field(configuration, entry.field).state != .value)
             try missing.print("{s}: ConfigureInput fixture / client.Capture.writeConfiguration / Host Parser\n", .{entry.field});
     }

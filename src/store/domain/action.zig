@@ -939,24 +939,28 @@ pub const SettleAttempt = struct {
 /// Every attempted call no runner holds, after a Host start. App calls this Host instance's lines
 /// claimed (handles in `live`) are still held by their apps.
 const uncertain_actions = rsql.Read(.{
-    .sql = "SELECT action.action_id FROM action_operation action @index(action_operation_unresolved_attempt) " ++
+    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND NOT (action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
     .Args = struct { live_low: []const u8, live_high: []const u8 },
-    .Row = struct { action_id: rsql.Positive },
+    .Row = HeldRow,
     .cardinality = .each,
 });
 
-/// The app calls one claimant line holds, once that line has closed.
+/// One held call and its sender, so a sweep of closed lines can tell which line holds it.
+const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_call.handle_bytes) };
+
+/// The app calls a Host instance's claimant lines hold. A sweep rescans them from the start each
+/// pass: they number at most the open and just-closed lines' calls in flight.
 const line_claims = rsql.Read(.{
-    .sql = "SELECT action.action_id FROM action_operation action " ++
+    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
     .Args = struct { low: []const u8, high: []const u8 },
-    .Row = struct { action_id: rsql.Positive },
+    .Row = HeldRow,
     .cardinality = .each,
 });
 
@@ -1022,10 +1026,17 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
 
 const UncertainChoice = struct {
     active: ActiveOperationFilter,
+    /// Skips the claims of lines still open.
+    open: ?app_call.OpenLine = null,
     chosen: ?u64 = null,
 
-    pub fn visit(choice: *UncertainChoice, row: anytype) bool {
+    pub fn visit(choice: *UncertainChoice, row: *const HeldRow) bool {
         if (choice.active.contains(row.action_id.get())) return true;
+        if (choice.open) |open| {
+            const handle = row.sender_handle orelse return true;
+            const line = app_call.lineOf(handle.slice()) orelse return true;
+            if (open.contains(open.context, line)) return true;
+        }
         choice.chosen = row.action_id.get();
         return false;
     }
@@ -1037,8 +1048,10 @@ pub const RecoverUncertain = struct {
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     /// Which held calls have lost their runner: after a start, every attempted call except the app
-    /// claims this Host instance's lines hold; after a claimant line closes, the claims it held.
-    pub const Scope = union(enum) { host: app_call.Range, line: app_call.Range };
+    /// claims this Host instance's lines hold; after its lines close, the claims of every one of its
+    /// lines no longer open.
+    pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
+    pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
     pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
@@ -1058,7 +1071,10 @@ pub const RecoverUncertain = struct {
             const limit = try std.math.add(u64, t.input.active.maximum_exclusions, 1);
             switch (t.input.scope) {
                 .host => |*live| r.readEach(uncertain_actions, .{ .live_low = &live.low, .live_high = &live.high }, limit, &t.choice),
-                .line => |*held| r.readEach(line_claims, .{ .low = &held.low, .high = &held.high }, limit, &t.choice),
+                .closed => |*closed| {
+                    t.choice.open = closed.open;
+                    r.readEach(line_claims, .{ .low = &closed.instance.low, .high = &closed.instance.high }, std.math.maxInt(u64), &t.choice);
+                },
             }
             return .{ .round = .scan };
         };
@@ -1072,7 +1088,7 @@ pub const RecoverUncertain = struct {
                 const found = t.facts orelse return error.ActionSelectionChanged;
                 t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else switch (t.input.scope) {
                     .host => try recoveryContent(found.runner),
-                    .line => comptime blk: {
+                    .closed => comptime blk: {
                         @setEvalBranchQuota(1_000_000);
                         break :blk .ofBytes(app_call.cut_off_text, false);
                     },
@@ -1085,7 +1101,7 @@ pub const RecoverUncertain = struct {
                 const found = &t.facts.?;
                 const text = if (found.direct_stop) stopped_text else switch (t.input.scope) {
                     .host => indeterminateText(found.runner),
-                    .line => app_call.cut_off_text,
+                    .closed => app_call.cut_off_text,
                 };
                 const content_id = try content_domain.importBytes(r, &t.content, text);
                 try endHeld(r, &t.final_input, action_id, found, t.completion, content_id);

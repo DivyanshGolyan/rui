@@ -397,10 +397,11 @@ pub const creation_hint = rsql.Read(.{
 
 const parent_settings = rsql.Read(.{
     .sql = "SELECT workspace,provider,coalesce(" ++ tool_set.namesSql("session.tool_set_id") ++ ",'') AS tools,permission_mode,session.app_lane," ++
-        "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=session.session_ref AND m.revision<=session.revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id FROM session WHERE session_ref=?1 " ++
+        "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=session.session_ref AND m.revision<=session.revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id," ++
+        "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=session.session_ref AND i.sealed_at IS NULL) AS importing FROM session WHERE session_ref=?1 " ++
         "AND session.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
-    .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, tools: *Bounded(tool_set.max_names_bytes), permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64 },
+    .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, tools: *Bounded(tool_set.max_names_bytes), permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },
     .cardinality = .optional,
 });
 
@@ -428,7 +429,7 @@ pub const ParentFailure = struct {
 
 fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) void {
     reads.inherits_parent = true;
-    reads.inherited = .{ .workspace = &reads.next.workspace, .provider = undefined, .tools = &reads.saved_tools.names, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null };
+    reads.inherited = .{ .workspace = &reads.next.workspace, .provider = undefined, .tools = &reads.saved_tools.names, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined };
     a.readInto(parent_settings, .{ .session = reference }, &reads.inherited, &reads.parent_found);
 }
 
@@ -443,6 +444,8 @@ fn preferences(configuration: *const content_custody.Configuration) configuratio
 pub fn inheritParent(configuration: *const content_custody.Configuration, reads: *ConfigurationReads) !?configuration_admission.Rejection {
     if (!reads.inherits_parent) return null;
     if (!reads.parent_found.get()) return .unknown_session;
+    // An importing parent takes no input, so it can start no agent whose ending it would have to take.
+    if (reads.inherited.importing) return .session_importing;
     if (reads.parent_checked) return if (reads.parent_failure) |failure| failure.code else null;
     if (modelRejection(&configuration.model)) |code| return code;
     if (configuration.model.state != .value) return null;

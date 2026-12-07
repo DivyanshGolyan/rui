@@ -254,6 +254,8 @@ pub const Shared = struct {
     environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
     github_environment: ?*const std.process.Environ.Map = null,
+    /// The Host's open claimant lines; their closes drive the cut-off of the claims they held.
+    open_lines: ?*const @import("line_intake.zig").OpenLines = null,
 };
 
 pub const Settings = struct {
@@ -1348,6 +1350,20 @@ const NativeTurn = struct {
     pub noinline fn nextAppCallDue(self: *NativeTurn) error{Fence}!?u64 {
         return self.run.shared.store.nextAppCallDue() catch |err| {
             self.run.shared.lifecycle.fenceDispatch("app call deadline read", err);
+            self.fenced = true;
+            return error.Fence;
+        };
+    }
+
+    pub fn appLineCloses(self: *const NativeTurn) u64 {
+        const lines = self.run.shared.open_lines orelse return 0;
+        return lines.closeCount();
+    }
+
+    pub noinline fn cutOffAppCall(self: *NativeTurn) error{Fence}!bool {
+        const lines = self.run.shared.open_lines orelse return false;
+        return self.run.shared.store.cutOffAppCall(lines.openLine()) catch |err| {
+            self.run.shared.lifecycle.fenceDispatch("app call cut-off", err);
             self.fenced = true;
             return error.Fence;
         };

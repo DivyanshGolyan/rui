@@ -10,6 +10,17 @@ from urllib.request import Request, urlopen
 
 MARKER = '<!-- rui-screens'
 LIMIT = 64999
+SIZES = ('140x40', '46x30')
+
+
+def marker(gen, head):
+    return f'{MARKER} gen={gen} head={head} -->'
+
+
+def shown(body):
+    """The (generation, head SHA) a screens comment was rendered for, or None."""
+    match = re.search(r'^<!-- rui-screens gen=([0-9]{1,20}) head=([0-9a-f]+) -->$', body, re.M)
+    return (int(match[1]), match[2]) if match else None
 
 
 def text(value):
@@ -29,53 +40,72 @@ def image(record, repo, pr, head, gen, label):
     return '<br>'.join(images) if images else '—'
 
 
+def commit(repo, sha):
+    return f'[`{text(sha[:7])}`](https://github.com/{repo}/commit/{quote(sha)})'
+
+
+def summary(diff, repo, head, base):
+    if not base:
+        counts = [f"{len(diff['new'])} captures"]
+    else:
+        counts = [f"{len(diff[key])} {key}" for key in ('changed', 'new') if diff[key]]
+        if diff['same_count']:
+            counts.append(f"{diff['same_count']} unchanged")
+        if diff['removed']:
+            counts.append(f"{len(diff['removed'])} removed")
+    if diff['failed']:
+        counts.append(f"**{len(diff['failed'])} failed**")
+    against = f' against base {commit(repo, base)}' if base else ', no base build to compare'
+    return f"{commit(repo, head)}{against}: {', '.join(counts)}.\n"
+
+
+def grid(title, pairs, shots, cell):
+    """One row per state, one column per size, each cell showing the head capture."""
+    rows = {}
+    for pair in pairs:
+        rows.setdefault(pair['name'], {})[pair['size']] = pair['after']
+    for shot in shots:
+        if shot['name'] in rows:
+            rows[shot['name']].setdefault(shot['size'], shot)
+    seen = dict.fromkeys(size for sizes in rows.values() for size in sizes)
+    columns = [size for size in SIZES if size in seen] + [size for size in seen if size not in SIZES]
+    heading = f'\n### {title}\n' if title else ''
+    lines = [f'{heading}\n| State |' + ''.join(f' {text(size)} |' for size in columns),
+             '\n| --- |' + ' --- |' * len(columns) + '\n']
+    for name, sizes in sorted(rows.items()):
+        lines.append(f'| {text(name)} | ' + ' | '.join(cell(sizes.get(size)) for size in columns) + ' |\n')
+    return lines
+
 
 def render(diff, repo, pr, head, gen, base, shots=()):
-    groups = {key: diff[key] for key in ('changed', 'new', 'removed', 'failed')}
-    counts = f"{len(groups['changed'])} changed, {len(groups['new'])} new, {diff['same_count']} unchanged, {len(groups['failed'])} failed"
-    header = f'{MARKER} gen={gen} -->\n## Screens\n\nHead: `{text(head)}`  \nBase: `{text(base)}`\n\n{counts}\n'
+    """Markdown for the PR's screens comment: what changed first, unchanged screens only as a count."""
+    def shown_image(record, label='After'):
+        return image(record, repo, pr, head, gen, label)
     sections = []
-    if groups['failed']:
-        sections.append('\n### Failures\n\n')
-        for pair in groups['failed']:
-            failed = [r for r in (pair.get('before'), pair.get('after')) if r and not r.get('ok', True)]
-            for record in failed:
-                reason = text(record.get('reason') or 'Capture failed')
-                sections.append(f"- **{text(pair['name'])} ({text(pair['size'])})**: {reason}  \n  {image(record, repo, pr, head, gen, 'Last frame')}\n")
-    rows = {}
-    for category in ('changed', 'new', 'same'):
-        for pair in diff.get(category, []):
-            rows.setdefault(pair['name'], {})[pair['size']] = pair
-    current = {(r['name'], r['size']): r for r in shots}
-    seen_sizes = dict.fromkeys(r['size'] for r in shots if r['name'] in rows)
-    for sizes in rows.values():
-        seen_sizes.update(dict.fromkeys(sizes))
-    columns = [size for size in ('140x40', '46x30') if size in seen_sizes]
-    columns.extend(size for size in seen_sizes if size not in columns)
-    if rows:
-        title = 'Selected screens' if diff.get('same') else 'Changed and new screens'
-        headings = ''.join(f' {text(size)} before / after |' for size in columns)
-        sections.append(f'\n### {title}\n\n| State |{headings}\n| --- |' + ' --- |' * len(columns) + '\n')
-        for name, sizes in sorted(rows.items()):
-            cells = []
-            for size in columns:
-                pair = sizes.get(size)
-                if pair is None and (name, size) in current:
-                    pair = {'before': None, 'after': current[(name, size)]}
-                if pair is None:
-                    cells.append('—')
-                else:
-                    cells.append(image(pair.get('before'), repo, pr, head, gen, 'Before') + ' / ' +
-                                 image(pair.get('after'), repo, pr, head, gen, 'After'))
-            sections.append(f'| {text(name)} | ' + ' | '.join(cells) + ' |\n')
-    if groups['removed']:
-        sections.append('\n### Removed screens\n\n')
-        for pair in groups['removed']:
-            sections.append(f"- {text(pair['name'])} ({text(pair['size'])})\n")
-    unchanged_note = 'Other unchanged captures are omitted.' if diff.get('same') else 'Unchanged captures are omitted.'
-    sections.append(f"\n<details><summary>{diff['same_count']} unchanged captures</summary>\n\n{unchanged_note}\n\n</details>\n")
+    if diff['failed']:
+        sections.append('\n### Failed\n\n')
+        for pair in diff['failed']:
+            for side in ('before', 'after'):
+                record = pair.get(side)
+                if record and not record.get('ok', True):
+                    which = f' ({side})' if base else ''
+                    reason = text(record.get('reason') or 'Capture failed')
+                    sections.append(f"- **{text(pair['name'])}** {text(pair['size'])}{which}: {reason}  \n"
+                                    f"  {shown_image(record, 'Last frame')}\n")
+    if diff['changed']:
+        sections.append('\n### Changed\n\n| State | Size | Before | After |\n| --- | --- | --- | --- |\n')
+        for pair in sorted(diff['changed'], key=lambda pair: (pair['name'], pair['size'])):
+            sections.append(f"| {text(pair['name'])} | {text(pair['size'])} | "
+                            f"{shown_image(pair.get('before'), 'Before')} | {shown_image(pair.get('after'))} |\n")
+    if diff['new']:
+        sections += grid('New' if base else None, diff['new'], shots, shown_image)
+    if diff.get('same'):
+        sections += grid('Unchanged', diff['same'], (), shown_image)
+    if diff['removed']:
+        removed = ', '.join(f"{text(pair['name'])} {text(pair['size'])}" for pair in diff['removed'])
+        sections.append(f'\n**Removed:** {removed}\n')
     note = '\n\n*Comment truncated; see the screenshot artifact for the full comparison.*\n'
-    result = header
+    result = f'{marker(gen, head)}\n## Screens\n\n' + summary(diff, repo, head, base)
     for section in sections:
         if len(result) + len(section) + len(note) > LIMIT:
             return result[:LIMIT - len(note)] + note
@@ -110,10 +140,8 @@ def upsert(api, repo, pr, head, gen, body):
             or (current['head'].get('repo') or {}).get('full_name') != repo):
         raise ValueError('pull request closed, head changed, or head is a fork before screenshot comment update')
     if target is not None:
-        existing = target.get('body') or ''
-        old_gen = re.search(r'^<!-- rui-screens gen=([0-9]{1,20}) -->$', existing, re.M)
-        old_head = re.search(r'^Head: `([^`]+)`[ \t]*$', existing, re.M)
-        if old_gen and old_head and old_head[1] == head and int(old_gen[1]) > int(gen):
+        previous = shown(target.get('body') or '')
+        if previous and previous[1] == head and previous[0] > int(gen):
             return None
         return api('PATCH', f"repos/{repo}/issues/comments/{target['id']}", {'body': body})
     return api('POST', f'repos/{repo}/issues/{pr}/comments', {'body': body})
@@ -125,7 +153,7 @@ def main():
     parser.add_argument('--repo', required=True)
     parser.add_argument('--pr', required=True, type=int)
     parser.add_argument('--head', required=True)
-    parser.add_argument('--base', required=True)
+    parser.add_argument('--base', help='base SHA the captures were compared against; empty when none')
     parser.add_argument('--gen', required=True)
     parser.add_argument('--shots', help='merged shots.json for unchanged sizes')
     args = parser.parse_args()
@@ -136,7 +164,7 @@ def main():
             return []
         with open(path, encoding='utf-8') as source:
             return json.load(source)
-    body = render(diff, args.repo, args.pr, args.head, args.gen, args.base,
+    body = render(diff, args.repo, args.pr, args.head, args.gen, args.base or None,
                   load_optional(args.shots))
     token = os.environ['GITHUB_TOKEN']
     upsert(lambda method, path, body=None: github(method, path, token, body), args.repo, args.pr, args.head, args.gen, body)

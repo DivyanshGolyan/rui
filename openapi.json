@@ -5029,6 +5029,7 @@
                     "enum": [
                       "invalid_session_reference",
                       "unknown_session",
+                      "session_importing",
                       "unsupported_permission_mode",
                       "unknown_connection",
                       "invalid_model",
@@ -8091,6 +8092,7 @@
                     "type": "string",
                     "enum": [
                       "session_archiving",
+                      "session_importing",
                       "invalid_session_reference",
                       "unknown_session",
                       "unsupported_permission_mode",
@@ -8253,6 +8255,7 @@
                     "type": "string",
                     "enum": [
                       "session_archiving",
+                      "session_importing",
                       "invalid_session_reference",
                       "unknown_session",
                       "unsupported_permission_mode",
