@@ -225,6 +225,8 @@ pub const Kind = enum {
     action_background,
     action_stop,
     action_publish,
+    app_call_claim,
+    app_call_result,
     observe_command,
     read_result,
     read_action,
@@ -295,6 +297,22 @@ pub const PublicPartContent = struct {
     start: u64 = 0,
     stream: bool = false,
 };
+
+/// An app claims the oldest ready call in `lane` made against a record it serves. `line` is the claimant
+/// line's token from its hello, and `claim` the app's own number for this claim: a retry with the same
+/// pair answers the call that claim already holds.
+pub const AppCallClaim = struct {
+    store: Bounded(max_store_bytes) = .{},
+    lane: Bounded(max_session_bytes) = .{},
+    line: u64 = 0,
+    claim: u64 = 0,
+    served: [max_app_call_served][32]u8 = undefined,
+    served_len: usize = 0,
+};
+
+pub const max_app_call_served = 64;
+
+pub const AppCallOutcome = enum { succeeded, failed };
 
 pub const ReadActionArguments = struct {
     store: Bounded(max_store_bytes) = .{},
@@ -827,6 +845,9 @@ fn RequestOf(comptime Custody: type) type {
         action_background: command_input.ActionBackgroundCommand,
         action_stop: command_input.ActionStopCommand,
         action_publish: struct { store: Bounded(max_store_bytes) = .{}, handle: Bounded(32) = .{}, key: Bounded(max_key_bytes) = .{}, text: ContentField = .{} },
+        app_call_claim: AppCallClaim,
+        /// The answer to a claimed call, settled only while `handle` still holds it.
+        app_call_result: struct { store: Bounded(max_store_bytes) = .{}, handle: Bounded(32) = .{}, outcome: AppCallOutcome = .succeeded, text: ContentField = .{} },
         observe_command: ObserveCommand,
         read_result: ReadResult,
         read_action: @import("action_read.zig").Request,
@@ -856,7 +877,8 @@ fn RequestOf(comptime Custody: type) type {
                 .configure => |*command| try command.removeTemporaryContent(io),
                 .message => |*command| try command.removeTemporaryContent(io),
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
-                .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
+                .app_call_result => |*command| try command.text.removeTemporaryContent(io),
+                .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
             }
         }
 
@@ -995,6 +1017,14 @@ fn ParserOf(comptime Custody: type) type {
                     out.* = .{ .action_publish = .{ .store = store } };
                     try self.parseActionPublish(&out.action_publish, &members);
                 },
+                .app_call_claim => {
+                    out.* = .{ .app_call_claim = .{ .store = store } };
+                    try self.parseAppCallClaim(&out.app_call_claim, &members);
+                },
+                .app_call_result => {
+                    out.* = .{ .app_call_result = .{ .store = store } };
+                    try self.parseAppCallResult(&out.app_call_result, &members);
+                },
                 .read_action => {
                     out.* = .{ .read_action = .{ .store = store } };
                     try self.parseReadAction(&out.read_action, &members);
@@ -1110,8 +1140,8 @@ fn ParserOf(comptime Custody: type) type {
                         try self.scanContentEnvelope(true);
                     },
                     .value => {
-                        if (self.expected_kind) |expected| if (expected != .action_publish) return error.UnexpectedField;
-                        if (kind) |named| if (named != .action_publish) return error.UnexpectedField;
+                        if (self.expected_kind) |expected| if (!carriesValue(expected)) return error.UnexpectedField;
+                        if (kind) |named| if (!carriesValue(named)) return error.UnexpectedField;
                         var counted: ContentField = .{};
                         try self.readContentString(&counted);
                     },
@@ -1127,7 +1157,7 @@ fn ParserOf(comptime Custody: type) type {
             }
             if (!seen.contains(.version) or !seen.contains(.store)) return error.MissingField;
             const selected = kind orelse return error.MissingField;
-            if (seen.contains(.value) and selected != .action_publish) return error.UnexpectedField;
+            if (seen.contains(.value) and !carriesValue(selected)) return error.UnexpectedField;
             return .{ .kind = selected, .store = store };
         }
 
@@ -1635,6 +1665,54 @@ fn ParserOf(comptime Custody: type) type {
             };
             try require(Field, seen, &.{ .handle, .key, .value });
             if (out.key.len == 0) return error.InvalidKey;
+        }
+
+        fn parseAppCallClaim(self: *Parser, out: *AppCallClaim, members: *Members) !void {
+            const Field = enum { lane, line, claim, served };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .lane => try self.readSmallString(&out.lane),
+                .line => out.line = try self.readCanonicalU64(),
+                .claim => out.claim = try self.readCanonicalU64(),
+                .served => {
+                    try self.expectByte('[');
+                    out.served_len = 0;
+                    if (!try self.consumeIf(']')) while (true) {
+                        if (out.served_len == max_app_call_served) return error.InvalidJsonShape;
+                        var hex: Bounded(64) = .{};
+                        try self.readSmallString(&hex);
+                        if (hex.len != 64) return error.InvalidJsonShape;
+                        _ = std.fmt.hexToBytes(&out.served[out.served_len], hex.slice()) catch return error.InvalidJsonShape;
+                        out.served_len += 1;
+                        if (try self.consumeIf(']')) break;
+                        try self.expectByte(',');
+                    };
+                },
+            };
+            try require(Field, seen, &.{ .lane, .line, .claim, .served });
+            if (out.served_len == 0) return error.InvalidJsonShape;
+            if (!validSessionId(out.lane.slice())) return error.InvalidSession;
+        }
+
+        fn parseAppCallResult(self: *Parser, out: anytype, members: *Members) !void {
+            const Field = enum { handle, outcome, value };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .handle => try self.readSmallString(&out.handle),
+                .outcome => {
+                    var text: Bounded(16) = .{};
+                    try self.readSmallString(&text);
+                    out.outcome = std.meta.stringToEnum(AppCallOutcome, text.slice()) orelse return error.InvalidJsonShape;
+                },
+                .value => {
+                    try self.readContentString(&out.text);
+                    out.text.state = .value;
+                },
+            };
+            try require(Field, seen, &.{ .handle, .outcome, .value });
+            if (out.handle.len != 32) return error.InvalidJsonShape;
+            // An Action's result is never empty, so an empty answer is the app's mistake, not the Host's.
+            if (out.text.length == 0) return error.InvalidJsonShape;
         }
 
         fn parsePublicParts(self: *Parser, out: *PublicParts, members: *Members) !void {
@@ -2371,6 +2449,47 @@ pub const action_background_request = .{ "{\"version\":\"" ++ wire_version ++ "\
 pub const action_stop_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"action_stop\",\"store\":", store_hole, ",\"key\":", key_hole, ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"}" };
 pub const max_action_value_bytes = @import("action_value_limits.zig").max_value_bytes;
 pub const action_publish_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"action_publish\",\"store\":", store_hole, ",\"handle\":", Hole{ .string = 32 }, ",\"key\":", key_hole, ",\"value\":", Hole{ .string = max_action_value_bytes }, "}" };
+/// Kinds whose body carries a `value` the ingress spools to a file.
+pub fn carriesValue(kind: Kind) bool {
+    return kind == .action_publish or kind == .app_call_result;
+}
+
+pub const app_call_claim_request_head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"app_call_claim\",\"store\":", store_hole, ",\"lane\":", session_hole, ",\"line\":\"", Hole.decimal, "\",\"claim\":\"", Hole.decimal, "\",\"served\":[" };
+/// One served tool record's digest, as lowercase hex.
+pub const app_call_served_digest = .{ "\"", Hole{ .hex = 32 }, "\"" };
+pub const app_call_claim_request = app_call_claim_request_head ++ app_call_served_digest ++ .{"]}"};
+/// The shape names one served digest; a claim may name up to `max_app_call_served`.
+pub const app_call_claim_request_bytes = shapeBytes(app_call_claim_request) + (max_app_call_served - 1) * (",".len + shapeBytes(app_call_served_digest));
+/// `call` is null when no call waits for this claimant.
+pub const app_call_claim_reply = .{ "{\"call\":", Hole{ .optional_json = ClaimedAppCallJson }, "}" };
+
+/// A claimed call: the handle that answers it, and where to read its arguments (`/v1/read-action-arguments`).
+pub const ClaimedAppCall = struct {
+    handle: [32]u8,
+    session: [session_id_bytes]u8,
+    action_id: u64,
+    name: Bounded(max_tool_name_bytes),
+};
+
+pub const ClaimedAppCallJson = struct {
+    value: ClaimedAppCall,
+
+    pub const openapi_name = "ClaimedAppCall";
+    pub const json_shape = .{ "{\"handle\":", Hole{ .string = 32 }, ",\"session\":", Hole{ .string = session_id_bytes }, ",\"action\":\"", Hole.decimal, "\",\"name\":", Hole{ .string = max_tool_name_bytes }, "}" };
+    pub const max_json_bytes = shapeBytes(json_shape);
+
+    pub fn optional(value: ?ClaimedAppCall) ?ClaimedAppCallJson {
+        return if (value) |call| .{ .value = call } else null;
+    }
+
+    pub fn writeJson(self: *const ClaimedAppCallJson, out: *std.Io.Writer) !void {
+        const call = &self.value;
+        try writeShape(out, json_shape, .{ @as([]const u8, &call.handle), @as([]const u8, &call.session), call.action_id, call.name.slice() });
+    }
+};
+pub const app_call_result_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"app_call_result\",\"store\":", store_hole, ",\"handle\":", Hole{ .string = 32 }, ",\"outcome\":\"", Hole{ .tag = AppCallOutcome }, "\",\"value\":", Hole{ .string = max_sqlite_content_bytes }, "}" };
+/// `settled` is false when the handle no longer holds the call: it was answered, cut off, stopped or expired.
+pub const app_call_result_reply = .{ "{\"settled\":", Hole.boolean, "}" };
 pub const action_publish_reply = .{ "{\"action_id\":\"", Hole.decimal, "\",\"ordinal\":\"", Hole.decimal, "\",\"admission_id\":", Hole.optional_id, ",\"replayed\":", Hole.boolean, "}" };
 pub const observe_command_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"observe_command\",\"store\":", store_hole, ",\"key\":", key_hole };

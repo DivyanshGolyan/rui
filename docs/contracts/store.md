@@ -99,7 +99,7 @@ Four rules govern each Store format step, so a database team applies few stateme
 
 The target after v1 is zero rebuilds.
 
-The Store statement table (`store/rsql_table.zig`) is regenerated with `python3 tests/ci/rsql_table.py generate`; CI's `check` and `fingerprint` gates enforce it.
+The Store statement table (`store/rsql_table.zig`) is regenerated on main by the statement-table workflow (`python3 tests/ci/rsql_table.py generate`); a PR never regenerates it and takes main's copy on a conflict.
 A stale table only makes statements compile at comptime speed rather than failing, and no release waits on it.
 
 ## Store durability
