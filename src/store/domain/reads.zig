@@ -1362,8 +1362,9 @@ const reasoning_part = rsql.Read(.{
 const model_call_row = rsql.Read(.{
     .sql = "SELECT revision.model,o.model_evidence,o.usage_uncached_tokens AS uncached,o.usage_cache_read_tokens AS cached," ++
         "o.usage_cache_write_tokens AS cache_write,o.usage_output_tokens AS output,o.latency_ms,o.first_event_ms," ++
-        "o.resolution_code AS status,o.attempt_ordinal AS attempts,o.resolved_at " ++
+        "o.resolution_code AS status,o.attempt_ordinal AS attempts,o.resolved_at,tools.digest AS tools_digest,tools.member_count AS tools_count " ++
         "FROM model_operation o JOIN session_revision revision ON revision.session_ref=o.session_ref AND revision.revision=o.settings_revision " ++
+        "LEFT JOIN tool_set tools ON tools.tool_set_id=o.tool_set_id " ++
         "WHERE o.operation_id=?1 AND o.session_ref=?2 AND o.resolution_code IS NOT NULL",
     .Args = struct { operation: u64, session: []const u8 },
     .Row = struct {
@@ -1378,6 +1379,8 @@ const model_call_row = rsql.Read(.{
         status: Bounded(outcome_code.max_bytes),
         attempts: rsql.Positive,
         resolved_at: rsql.Positive,
+        tools_digest: ?[32]u8,
+        tools_count: ?u64,
     },
     .cardinality = .each,
 });
@@ -1406,6 +1409,7 @@ const ModelCallRead = struct {
             .first_event_ms = row.first_event_ms,
             .status = row.status,
             .attempts = row.attempts.get(),
+            .tools = if (row.tools_digest) |digest| .{ .digest = digest, .count = row.tools_count orelse return error.CorruptStore } else null,
         } };
     }
 };
@@ -2045,7 +2049,13 @@ noinline fn readItems(comptime max: usize, a: *ReadAccess, session: []const u8, 
     if (projection) |first| first.* = reads[0].projected();
 }
 
-pub fn openActivityContent(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ContentLocation {
+/// A row's body: stored content, or for a model call the tool set it offered, whose definitions the reader assembles.
+pub const ActivityBody = union(enum) {
+    content: struct { content_id: i64, reference: ContentReference },
+    tool_set: activity_facts.Item.ToolSet,
+};
+
+pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
     var guard: activity_sequence_guard.Result = undefined;
     a.read(activity_sequence_guard, .{ .session = request.session.slice() }, &guard);
     a.run() catch |err| return store_core.fence(a.store, if (err == error.StatementFailed) error.CorruptStore else err);
@@ -2057,11 +2067,12 @@ pub fn openActivityContent(a: *ReadAccess, request: *const activity_read.ReadAct
         else => return store_core.fence(a.store, err),
     };
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
+    if (item.value == .model_call) return .{ .tool_set = item.value.model_call.tools orelse return error.ContentNotFound };
     const content = projection.content orelse return error.ContentNotFound;
-    return .{ .store = a.store, .content_id = content.id, .reference = switch (content.value) {
+    return .{ .content = .{ .content_id = content.id, .reference = switch (content.value) {
         .text => |reference| reference,
         .parts => return error.ContentIsParts,
-    } };
+    } } };
 }
 
 pub const ActivityTool = struct {

@@ -619,7 +619,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         .{ .instruction = .{ .turn = max, .revision = max, .content = .{ .value = reference } } },
         .{ .agents_md = .{ .turn = max, .content = .{ .value = reference } } },
         .{ .skill = .{ .admission = max, .turn = max, .ordinal = max, .name = .{ .bytes = @splat(1), .len = @import("skill_reference.zig").max_name_bytes }, .content = .{ .value = reference } } },
-        .{ .model_call = .{ .operation = max, .model = .{ .bytes = @splat(1), .len = protocol.max_model_bytes }, .served_model = .{ .bytes = @splat(1), .len = protocol.max_model_bytes }, .input_tokens = max, .output_tokens = max, .cached_tokens = max, .latency_ms = max, .first_event_ms = max, .status = code, .attempts = max } },
+        .{ .model_call = .{ .operation = max, .model = .{ .bytes = @splat(1), .len = protocol.max_model_bytes }, .served_model = .{ .bytes = @splat(1), .len = protocol.max_model_bytes }, .input_tokens = max, .output_tokens = max, .cached_tokens = max, .latency_ms = max, .first_event_ms = max, .status = code, .attempts = max, .tools = .{ .digest = @splat(1), .count = max } } },
         .{ .reasoning = .{ .operation = max, .part = Worst.tag(protocol.ActivityItem.ReasoningPart), .content = .{ .value = reference } } },
     };
     try std.testing.expectEqual(std.meta.tags(std.meta.Tag(protocol.ActivityItem.Value)).len, values.len);
