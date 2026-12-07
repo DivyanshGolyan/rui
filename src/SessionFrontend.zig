@@ -1451,7 +1451,7 @@ fn imageCover(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
     const held = self.input.images().len;
     const at = image_viewer.shown(self.viewing, held) orelse return null;
-    self.image_view.present(.{ .image = self.thumbnails_shown[at], .at = at, .count = held, .caps = self.app_hooks.caps.* });
+    self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = held, .caps = self.app_hooks.caps.* });
     return self.image_view.widget();
 }
 
@@ -1600,7 +1600,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_input.composer.present(.{
         .caps = caps,
         .images = self.input.images().len,
-        .thumbnails = self.thumbnails_shown[0..self.input.images().len],
+        // Only the first images get thumbnails; the composer shows the rest as labels.
+        .thumbnails = self.thumbnails_shown[0..@min(self.input.images().len, self.thumbnails_shown.len)],
         .on_images = .{ .userdata = self, .removed = imageRemoved, .opened = imageOpened },
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
@@ -2283,6 +2284,22 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .mods = .{ .ctrl = true, .shift = true } }));
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .mods = .{ .alt = true, .shift = true } }));
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .text = "v" }));
+}
+
+test "a draft holding fewer, as many or more images than get thumbnails draws, and the viewer opens its last image" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    for ([_]usize{ composer_thumbnails.max_tiles - 1, composer_thumbnails.max_tiles, composer_thumbnails.max_tiles + 1 }) |count| {
+        errdefer std.debug.print("held images={d}\n", .{count});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        try held.settle();
+        var ctx = held.context();
+        for (0..count) |_| try held.self.input.addImage(image);
+        _ = try held.shown();
+        try imageOpened(&held.self, &ctx, count - 1);
+        try std.testing.expect((try rowWith(held, "Image")) != null);
+        try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewing);
+    }
 }
 
 test "an opened draft image takes the viewer's keys, and a place left by removals elsewhere never reopens it" {
