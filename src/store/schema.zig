@@ -1627,7 +1627,7 @@ pub const migrations = [_]Migration{
             "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1",
         },
         .mysql = &.{
-            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position)",
+            "ALTER TABLE model_output_item ADD COLUMN model_output_reasoning_history_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN item_kind=1 THEN session_ref END) STORED, ADD INDEX model_output_reasoning_history(model_output_reasoning_history_lead,session_position)",
         },
     },
 };
