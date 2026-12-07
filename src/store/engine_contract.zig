@@ -1379,7 +1379,7 @@ fn sh3_canonical_step_faults_fence_rather_than_reading(case: *store_testing.Case
                 break :blk switch (route) {
                     .view => openCheckedView(&storage, binding, &view),
                     .purpose => if (storage.modelOperationKind(binding)) |_| {} else |err| err,
-                    .handoff => storage.withDispatchHandoff(binding, {}, struct {
+                    .handoff => storage.withDispatchHandoff(binding, try storage.durableTicket(), {}, struct {
                         fn run(_: void) !void {
                             return error.TestUnexpectedResult;
                         }
@@ -1858,7 +1858,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     try std.testing.expect(try replies.keep(storage.operationSupersededByControl(binding)) == null);
     try meter.stop(.operationSupersededByControl);
     meter.start();
-    try storage.withDispatchHandoff(binding, {}, Launch.run);
+    try storage.withDispatchHandoff(binding, try storage.durableTicket(), {}, Launch.run);
     try meter.stop(.withDispatchHandoff);
     meter.start();
     _ = try replies.keep(storage.claimModelAuthRefresh(binding));
