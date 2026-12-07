@@ -34,6 +34,10 @@ pub const Record = struct {
     refresh_token: Bounded(max_token_bytes) = .{},
     /// Unix seconds the access token stops working; 0 when the server did not say.
     expires_at: i64 = 0,
+    /// The access token came from a refresh, not a sign-in: if the server refuses
+    /// it, refreshing again would loop, so only a sign-in can help. Kept here so
+    /// every Host and a restarted one agree.
+    refreshed: bool = false,
 
     pub fn client(self: *const Record) grant.Client {
         return .{ .id = self.client_id.slice(), .secret = if (self.client_secret.len == 0) null else self.client_secret.slice(), .method = self.auth_method };
@@ -90,7 +94,14 @@ pub fn apply(record: *Record, expected_generation: u64, event: Event, now_second
     record.state = state;
     record.generation = generation;
     switch (event) {
-        .refreshed, .signed_in => |tokens| take(record, tokens, now_seconds),
+        .refreshed => |tokens| {
+            take(record, tokens, now_seconds);
+            record.refreshed = true;
+        },
+        .signed_in => |tokens| {
+            take(record, tokens, now_seconds);
+            record.refreshed = false;
+        },
         // The client stays, so signing in again needs no new registration.
         .signed_out => {
             std.crypto.secureZero(u8, std.mem.asBytes(&record.access_token));
@@ -98,9 +109,20 @@ pub fn apply(record: *Record, expected_generation: u64, event: Event, now_second
             record.access_token.len = 0;
             record.refresh_token.len = 0;
             record.expires_at = 0;
+            record.refreshed = false;
         },
         .refresh_claimed, .refresh_rolled_back => {},
     }
+}
+
+/// Makes `fresh`, a whole new sign-in (perhaps with a new client), the record that
+/// replaces `current`: ready, one generation past it so an older writer is refused.
+pub fn replacing(current: ?*const Record, fresh: *Record) Error!void {
+    const after = if (current) |record| record.generation else 0;
+    fresh.generation = std.math.add(u64, after, 1) catch return error.GenerationExhausted;
+    fresh.state = .ready;
+    fresh.refreshed = false;
+    try validate(fresh);
 }
 
 /// Whether `take` can store every token as `encode` will write it.
@@ -127,12 +149,13 @@ fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) void {
     record.expires_at = if (tokens.expires_in) |seconds| now_seconds +| @as(i64, @intCast(@min(seconds, std.math.maxInt(i32)))) else 0;
 }
 
-const Field = enum { generation, state, resource, issuer, client_id, client_secret, auth_method, token_endpoint, revocation_endpoint, scope, access_token, refresh_token, expires_at };
+const Field = enum { generation, state, resource, issuer, client_id, client_secret, auth_method, token_endpoint, revocation_endpoint, scope, access_token, refresh_token, expires_at, refreshed };
 
 /// One field of a record, as the file's line for it reads and writes it.
 const Value = union(enum) {
     generation: *u64,
     expires_at: *i64,
+    refreshed: *bool,
     state: *State,
     auth_method: *grant.AuthMethod,
     text: struct { bytes: []u8, len: *usize },
@@ -142,6 +165,7 @@ fn fieldOf(record: *Record, field: Field) Value {
     return switch (field) {
         .generation => .{ .generation = &record.generation },
         .expires_at => .{ .expires_at = &record.expires_at },
+        .refreshed => .{ .refreshed = &record.refreshed },
         .state => .{ .state = &record.state },
         .auth_method => .{ .auth_method = &record.auth_method },
         .resource => text(&record.resource),
@@ -175,6 +199,7 @@ fn writeFields(writer: *std.Io.Writer, record: *const Record) std.Io.Writer.Erro
         switch (fieldOf(@constCast(record), field)) {
             .generation => |number| try writer.print("{d}", .{number.*}),
             .expires_at => |number| try writer.print("{d}", .{number.*}),
+            .refreshed => |flag| try writer.writeAll(if (flag.*) "yes" else "no"),
             .state => |state| try writer.print("{t}", .{state.*}),
             .auth_method => |method| try writer.print("{t}", .{method.*}),
             .text => |bounded| try writer.writeAll(bounded.bytes[0..bounded.len.*]),
@@ -197,6 +222,7 @@ pub fn parse(bytes: []const u8, record: *Record) Error!void {
         switch (fieldOf(record, field)) {
             .generation => |number| number.* = std.fmt.parseInt(u64, content, 10) catch return error.InvalidRecord,
             .expires_at => |number| number.* = std.fmt.parseInt(i64, content, 10) catch return error.InvalidRecord,
+            .refreshed => |flag| flag.* = if (std.mem.eql(u8, content, "yes")) true else if (std.mem.eql(u8, content, "no")) false else return error.InvalidRecord,
             .state => |state| state.* = std.meta.stringToEnum(State, content) orelse return error.InvalidRecord,
             .auth_method => |method| method.* = std.meta.stringToEnum(grant.AuthMethod, content) orelse return error.InvalidRecord,
             .text => |bounded| {
@@ -227,7 +253,7 @@ fn validate(record: *const Record) Error!void {
     if ((record.auth_method == .none) != (record.client_secret.len == 0)) return error.InvalidRecord;
     if (record.expires_at < 0) return error.InvalidRecord;
     switch (record.state) {
-        .signed_out => if (record.access_token.len != 0 or record.refresh_token.len != 0 or record.expires_at != 0) return error.InvalidRecord,
+        .signed_out => if (record.access_token.len != 0 or record.refresh_token.len != 0 or record.expires_at != 0 or record.refreshed) return error.InvalidRecord,
         .ready, .refresh_pending => {
             try printable(record.access_token.slice(), .required);
             try printable(record.refresh_token.slice(), .optional);
@@ -276,7 +302,8 @@ test "a record reads back exactly as written, and nothing else reads" {
         .{ .from = "access_token=access.one", .to = "access_token=", .err = error.InvalidRecord },
         .{ .from = "access_token=access.one", .to = "access_token=a b", .err = error.InvalidRecord },
         .{ .from = "auth_method=none", .to = "auth_method=client_secret_basic", .err = error.InvalidRecord },
-        .{ .from = "expires_at=1800000000\n", .to = "expires_at=1800000000\nextra=1\n", .err = error.InvalidRecord },
+        .{ .from = "refreshed=no\n", .to = "refreshed=no\nextra=1\n", .err = error.InvalidRecord },
+        .{ .from = "refreshed=no", .to = "refreshed=1", .err = error.InvalidRecord },
         .{ .from = "issuer=", .to = "resource=", .err = error.InvalidRecord },
     }) |case| {
         const at = std.mem.indexOf(u8, bytes, case.from).?;
@@ -307,6 +334,8 @@ test "a record's state moves only by its table, every move needs the generation 
     for (std.enums.values(State)) |state| for (std.enums.values(std.meta.Tag(Event))) |tag| {
         var record = try testRecord();
         record.state = state;
+        // Starts as a refresh's tokens, so a sign-in visibly clears the mark.
+        record.refreshed = state != .signed_out;
         if (state == .signed_out) {
             record.access_token.len = 0;
             record.refresh_token.len = 0;
@@ -331,6 +360,11 @@ test "a record's state moves only by its table, every move needs the generation 
             try std.testing.expectEqual(state_after, record.state);
             try std.testing.expectEqual(@as(u64, 2), record.generation);
             try std.testing.expectEqualStrings("https://ruicode.com/oauth/client.json", record.client_id.slice());
+            try std.testing.expectEqual(switch (tag) {
+                .refreshed => true,
+                .signed_in, .signed_out => false,
+                .refresh_claimed, .refresh_rolled_back => before.refreshed,
+            }, record.refreshed);
             switch (tag) {
                 .signed_out => try std.testing.expect(record.access_token.len == 0 and record.refresh_token.len == 0),
                 .refreshed, .signed_in => try std.testing.expectEqualStrings("access.two", record.access_token.slice()),
@@ -373,4 +407,22 @@ test "new tokens replace the old, keeping a refresh token and scope the answer l
     try std.testing.expectEqualStrings("refresh-two", record.refresh_token.slice());
     try std.testing.expectEqualStrings("files:read", record.scope.slice());
     try std.testing.expectEqual(@as(i64, 0), record.expires_at);
+}
+
+test "a new sign-in replaces any record one generation past it" {
+    var fresh = try testRecord();
+    try replacing(null, &fresh);
+    try std.testing.expectEqual(@as(u64, 1), fresh.generation);
+    var current = try testRecord();
+    current.generation = 7;
+    current.state = .refresh_pending;
+    fresh.refreshed = true;
+    try replacing(&current, &fresh);
+    try std.testing.expectEqual(@as(u64, 8), fresh.generation);
+    try std.testing.expect(!fresh.refreshed);
+    try std.testing.expectEqual(State.ready, fresh.state);
+    current.generation = std.math.maxInt(u64);
+    try std.testing.expectError(error.GenerationExhausted, replacing(&current, &fresh));
+    fresh.access_token.len = 0;
+    try std.testing.expectError(error.InvalidRecord, replacing(null, &fresh));
 }
