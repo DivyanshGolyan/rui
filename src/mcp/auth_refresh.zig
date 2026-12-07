@@ -33,10 +33,13 @@ pub fn refresh(io: std.Io, path: []const u8, generation: u64, room: *Room, trust
     _ = auth_file.change(path, &room.file, generation, .refresh_claimed, now_seconds) catch |err| return switch (err) {
         // Another Host's claim, a newer sign-in, or a sign-out: read what is there.
         error.Superseded, error.RefreshRequiresSignIn, error.SignedOut => current(path, room),
-        else => .refused,
+        else => .unknown,
     };
     const claimed = generation + 1;
-    const record = (auth_file.read(path, &room.file) catch return current(path, room)) orelse return .refused;
+    const record = (auth_file.read(path, &room.file) catch return .unknown) orelse return .unknown;
+    // Only the record this call claimed: a sign-in may have replaced it since, and
+    // its refresh token is not ours to spend.
+    if (record.generation != claimed or record.state != .refresh_pending) return current(path, room);
     room.current = record.*;
     const sent = send(io, room, trust, proxy, timeouts) orelse
         return settle(path, room, claimed, .refresh_rolled_back, now_seconds);
@@ -90,8 +93,11 @@ fn send(io: std.Io, room: *Room, trust: http.Trust, proxy: ?http.Proxy, timeouts
 }
 
 fn settle(path: []const u8, room: *Room, claimed: u64, event: auth_record.Event, now_seconds: i64) auth_machine.Ended {
-    _ = auth_file.change(path, &room.file, claimed, event, now_seconds) catch return current(path, room);
-    const record = (auth_file.read(path, &room.file) catch return .refused) orelse return .refused;
+    _ = auth_file.change(path, &room.file, claimed, event, now_seconds) catch |err| return switch (err) {
+        error.Superseded, error.RefreshRequiresSignIn, error.SignedOut, error.NotSignedIn => current(path, room),
+        else => .unknown,
+    };
+    const record = (auth_file.read(path, &room.file) catch return .unknown) orelse return .unknown;
     const loaded = auth_machine.Loaded.of(record);
     return switch (event) {
         .refreshed => .{ .refreshed = loaded },
@@ -101,7 +107,7 @@ fn settle(path: []const u8, room: *Room, claimed: u64, event: auth_record.Event,
 
 /// The record as it stands, for a refresh that did not change it.
 fn current(path: []const u8, room: *Room) auth_machine.Ended {
-    const record = (auth_file.read(path, &room.file) catch return .refused) orelse return .refused;
+    const record = (auth_file.read(path, &room.file) catch return .unknown) orelse return .unknown;
     return .{ .unsent = auth_machine.Loaded.of(record) };
 }
 
@@ -143,6 +149,8 @@ test "a refresh stores the server's new tokens, rolls back when unsent, and keep
         .{ .reply = Script.jsonReply("{\"access_token\":\"access.two\",\"token_type\":\"Bearer\",\"expires_in\":60}"), .want = .refreshed, .state = .ready, .access = "access.two" },
         .{ .reply = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n", .want = .unsent, .state = .ready, .access = "access.one" },
         .{ .reply = "HTTP/1.1 400 Bad\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"invalid_grant\"}", .want = .refused, .state = .refresh_pending, .access = "access.one" },
+        .{ .reply = "HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n\r\n", .want = .unsent, .state = .ready, .access = "access.one" },
+        .{ .reply = Script.jsonReply("{\"access_token\":\"\",\"token_type\":\"Bearer\"}"), .want = .refused, .state = .refresh_pending, .access = "access.one" },
         .{ .reply = null, .want = .unsent, .state = .ready, .access = "access.one" },
     }) |case| {
         // The first connection is http.exchange's HTTP/2 prior-knowledge try, which
@@ -180,4 +188,10 @@ test "a refresh stores the server's new tokens, rolls back when unsent, and keep
     _ = try auth_file.change(path, scratch, generation, .refresh_claimed, 0);
     const ended = refresh(io_for_tests, path, generation, room, .system, null, .{}, 0);
     try std.testing.expectEqual(auth_record.State.refresh_pending, ended.unsent.state);
+
+    // A file this Host cannot read is a local failure, never the server's refusal.
+    var private = try tmp.dir.openDir(io_for_tests, "private", .{});
+    defer private.close(io_for_tests);
+    try private.writeFile(io_for_tests, .{ .sub_path = std.fs.path.basename(path), .data = "not a record\n" });
+    try std.testing.expectEqual(auth_machine.Ended.unknown, refresh(io_for_tests, path, generation + 1, room, .system, null, .{}, 0));
 }
