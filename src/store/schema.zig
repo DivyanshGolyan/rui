@@ -1846,11 +1846,12 @@ pub fn carriesSessions(comptime table: []const u8) bool {
     return comptime session_ownership.get(table) orelse @compileError("schema: no table named " ++ table);
 }
 
-const session_ownership = std.StaticStringMap(bool).initComptime(blk: {
+const session_ownership = blk: {
+    @setEvalBranchQuota(20_000);
     var entries: [tables.len]struct { []const u8, bool } = undefined;
     for (tables, &entries) |table, *entry| entry.* = .{ table.name, tableCarriesSessions(table) };
-    break :blk entries;
-});
+    break :blk std.StaticStringMap(bool).initComptime(entries);
+};
 
 pub const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
 
