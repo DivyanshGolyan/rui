@@ -1319,7 +1319,7 @@ test "a Turn runs without the output text and bags a database team deleted, and 
     }.run);
 }
 
-test "a Session whose Message, answer, tool result, background receipt, rejection, call field or instructions a database team deleted admits its next request without them, and a private one answers SessionDamaged without fencing" {
+test "a Session whose Message, answer, tool result, background receipt, rejection, call field or instructions a database team deleted admits its next request without them, and a private one answers SessionDamaged, or fences when it is a call field" {
     try store_testing.forEachEngine(struct {
         /// `background` is the receipt a backgrounded Action's call answers with until it resolves.
         const Target = enum { message, answer, result, background, rejection, name, call_id, arguments, instructions };
@@ -1413,9 +1413,14 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
                 },
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
-                    // The private row is met by the request's history preparation, which answers SessionDamaged without fencing (#3221).
-                    try std.testing.expectError(error.SessionDamaged, admitAndRender(&storage, &rendered));
-                    try std.testing.expect(!storage.isFenced());
+                    // A private row met by the history preparation's reads answers SessionDamaged without fencing (#3221);
+                    // a call field is read through the content bytes path, which still fences.
+                    const call_field = switch (target) {
+                        .arguments, .call_id, .name, .rejection => true,
+                        else => false,
+                    };
+                    try std.testing.expectError(if (call_field) error.CorruptStore else error.SessionDamaged, admitAndRender(&storage, &rendered));
+                    try std.testing.expectEqual(call_field, storage.isFenced());
                 },
             }
         }
