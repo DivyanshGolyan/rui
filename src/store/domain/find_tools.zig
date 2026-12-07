@@ -23,7 +23,9 @@ const settings = rsql.Read(.{
     .cardinality = .one,
 });
 
-const Candidate = struct { name: Bounded(tools.max_name_bytes), content_id: rsql.Positive, byte_length: u64, digest: [32]u8 };
+/// A tool not yet loaded, with its description, which a database team may have deleted (#2371): such a
+/// tool still loads by name, and its listing has no description.
+const Candidate = struct { name: Bounded(tools.max_name_bytes), description: content.Field };
 
 const Candidates = struct {
     rows: [tool_name.max_tools]Candidate = undefined,
@@ -36,7 +38,11 @@ const Candidates = struct {
             self.invalid = true;
             return false;
         }
-        self.rows[self.count] = .{ .name = row.name, .content_id = row.content_id, .byte_length = row.byte_length, .digest = row.description };
+        const description = content.Field.of(row, "description") catch {
+            self.invalid = true;
+            return false;
+        };
+        self.rows[self.count] = .{ .name = row.name, .description = description };
         self.count += 1;
         return true;
     }
@@ -223,8 +229,12 @@ pub const FindTools = struct {
                 if (t.match()) break;
                 continue;
             }
+            const description = switch (row.description) {
+                .present => |found| found,
+                .unavailable => continue,
+            };
             for (words.words[0..words.count], 0..) |word, index| scratch.matchers[index].init(word);
-            t.early = .{ .reading = .{ .windows = .{ .content_id = row.content_id.get(), .reference = .{ .length = row.byte_length, .digest = row.digest }, .buffer = &scratch.window }, .first = undefined } };
+            t.early = .{ .reading = .{ .windows = .{ .content_id = description.content_id, .reference = .{ .length = description.metadata.byte_length, .digest = description.metadata.digest }, .buffer = &scratch.window }, .first = undefined } };
             if (try t.early.reading.windows.next(r)) return .{ .round = .search };
         }
         return t.includeLoadedFirst(r);
@@ -309,8 +319,15 @@ pub const FindTools = struct {
         while (t.index < t.matches.count) : (t.index += 1) {
             const row = &t.matches.rows[t.index];
             try grown(out.print("- {s}: ", .{row.name.slice()}));
+            const description = switch (row.description) {
+                .present => |found| found,
+                .unavailable => {
+                    try grown(out.writeAll("\n"));
+                    continue;
+                },
+            };
             t.early = .{ .reading = .{
-                .windows = .{ .content_id = row.content_id.get(), .reference = .{ .length = row.byte_length, .digest = row.digest }, .buffer = t.scratch.window[0..content.verified_window_bytes] },
+                .windows = .{ .content_id = description.content_id, .reference = .{ .length = description.metadata.byte_length, .digest = description.metadata.digest }, .buffer = t.scratch.window[0..content.verified_window_bytes] },
                 .first = .{ .writer = out },
             } };
             if (try t.early.reading.windows.next(r)) return .{ .round = .describe };

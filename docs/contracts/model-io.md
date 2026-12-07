@@ -18,7 +18,7 @@ MCP results:
 - Bash's confirmed local stop stays cancelled even when settlement races it.
 - An oversized or truncated answer keeps its raw JSON prefix as text, never interpreted as image parts, so it may contain base64.
 
-A named MCP server uses either loopback HTTP or one local stdio child shared by the Host.
+A named MCP server uses either HTTP (HTTPS, or plain HTTP to a loopback host) or one local stdio child shared by the Host.
 Stdio requires `server/discover` for MCP `2026-07-28`; there is no legacy fallback.
 Before starting a replacement, the Host reaps the old child and settles its outstanding requests.
 A complete final page received before exit can update the catalog; interrupted pagination leaves the saved catalog intact.
