@@ -166,7 +166,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = window.child(.{ .x_off = @intCast(right_end - title_cells), .height = 1 }).printSegment(.{ .text = title_text, .style = self.legend }, .{ .wrap = .none });
         }
     }
-    if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = imageLabels(self.images), .style = self.quiet }, .{ .wrap = .none });
+    if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = imageLabels(try ctx.cell_arena.create([image_labels_capacity]u8), self.images, inner), .style = self.quiet }, .{ .wrap = .none });
     if (self.draft == .shown and self.images == 0 and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
     if (self.caret and self.draft == .shown) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
     var children: [2]vxfw.SubSurface = undefined;
@@ -184,16 +184,26 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 }
 
 /// The chat name padded by a space each side; cut with an ellipsis when it cannot fit in `room` cells.
-/// The composer's image row: one compact label per held image, in paste order.
-fn imageLabels(count: u8) []const u8 {
-    const all = comptime blk: {
-        var text: []const u8 = "";
-        for (1..@import("SessionInput.zig").max_images + 1) |number| text = text ++ (if (number == 1) "" else " ") ++ std.fmt.comptimePrint("[Image {d}]", .{number});
-        break :blk text;
-    };
-    std.debug.assert(count != 0 and count <= @import("SessionInput.zig").max_images);
-    return all[0 .. "[Image 1]".len * count + count - 1];
+/// The composer's image row: one compact label per held image in paste order, as many whole labels as fit in `room` cells,
+/// then "+N" for the rest.
+fn imageLabels(buffer: *[image_labels_capacity]u8, count: u8, room: usize) []const u8 {
+    std.debug.assert(count != 0 and count <= max_images);
+    var shown = count;
+    while (true) : (shown -= 1) {
+        const labels = all_image_labels[0 .. label_len * shown + shown - 1];
+        const text = if (shown == count) labels else std.fmt.bufPrint(buffer, "{s} +{d}", .{ labels, count - shown }) catch unreachable;
+        if (text.len <= room or shown == 1) return text;
+    }
 }
+
+const max_images = @import("SessionInput.zig").max_images;
+const label_len = "[Image 1]".len;
+const all_image_labels = blk: {
+    var text: []const u8 = "";
+    for (1..max_images + 1) |number| text = text ++ (if (number == 1) "" else " ") ++ std.fmt.comptimePrint("[Image {d}]", .{number});
+    break :blk text;
+};
+const image_labels_capacity = all_image_labels.len + std.fmt.count(" +{d}", .{max_images});
 
 fn titleText(arena: std.mem.Allocator, title: []const u8, room: usize, method: vaxis.gwidth.Method) std.mem.Allocator.Error![]const u8 {
     const padded = try std.fmt.allocPrint(arena, " {s} ", .{title});
@@ -677,9 +687,20 @@ test "the composer is a closed line box on the page ground: rounded corners, the
             try std.testing.expectEqual(lit.fg, surface.readCell(width - 1, row).style.fg);
         }
         if (images != 0) {
-            // One label per image in paste order, cut at the right side's ground cell.
-            const labels = ([_][]const u8{ "", "[Image 1]", "[Image 1] [Image 2]", "", "", "[Image 1] [Image 2] [Image 3] [Image 4] [Image 5]" })[images];
-            try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1, 0, width, &row_storage), labels[0..@min(labels.len, width - 4)]) != null);
+            // Whole labels in paste order while they fit in the box's width - 4 inner cells, then how many more are held.
+            const all = "[Image 1] [Image 2] [Image 3] [Image 4] [Image 5]";
+            const labels: []const u8 = switch (images) {
+                1 => "[Image 1]",
+                2 => if (width == 20) "[Image 1] +1" else all[0..19],
+                5 => switch (width) {
+                    20 => "[Image 1] +4",
+                    40 => "[Image 1] [Image 2] [Image 3] +2",
+                    else => all,
+                },
+                else => unreachable,
+            };
+            const expected = try std.mem.concat(allocator, u8, &.{ vertical, " ", labels, try repeated(allocator, " ", width - 3 - labels.len), vertical });
+            try std.testing.expectEqualStrings(expected, rowCells(surface, 1, 0, width, &row_storage));
             try std.testing.expectEqualStrings(vertical, surface.readCell(0, 1).char.grapheme);
             try std.testing.expectEqualStrings(vertical, surface.readCell(width - 1, 1).char.grapheme);
         }
