@@ -510,6 +510,29 @@ pub const leaves: []const Leaf = blk: {
     @setEvalBranchQuota(200_000);
     break :blk collect(Settings, .{}, "", "Host settings.", false);
 };
+pub fn knows(leaf_path: []const u8) bool {
+    for (leaves) |leaf| if (patternCovers(leaf.pattern, leaf_path)) return true;
+    return false;
+}
+fn patternCovers(pattern: []const u8, leaf_path: []const u8) bool {
+    var wanted = std.mem.splitScalar(u8, pattern, '.');
+    var given = std.mem.splitScalar(u8, leaf_path, '.');
+    while (given.next()) |segment| {
+        const want = wanted.next() orelse return false;
+        if (segment.len == 0 or !(std.mem.eql(u8, want, "*") or std.mem.eql(u8, want, segment))) return false;
+    }
+    return true;
+}
+test "knows names settings, their groups and named entries, never removed or deeper paths" {
+    try std.testing.expect(knows("execution.paused"));
+    try std.testing.expect(knows("execution"));
+    try std.testing.expect(knows("providers"));
+    try std.testing.expect(knows("providers.codex.endpoint"));
+    try std.testing.expect(!knows("execution.activeCapacity"));
+    try std.testing.expect(!knows("execution.paused.deeper"));
+    try std.testing.expect(!knows(""));
+    try std.testing.expect(!knows("execution."));
+}
 pub fn path(comptime pattern: []const u8) []const u8 {
     const found = comptime blk: {
         for (leaves) |leaf| if (std.mem.eql(u8, pattern, leaf.pattern)) break :blk true;

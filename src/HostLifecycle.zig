@@ -165,7 +165,7 @@ fn confirmation(observed: client.HostControlObservation, confirmed: anyerror!cli
 }
 
 test "a Host is confirmed only by the same identity and start time, and a refusal names its cause" {
-    var observed: client.HostControlObservation = .{ .foreign = true, .pid = 7, .facts = .{ .instance = @splat(1), .active_capacity = 1 } };
+    var observed: client.HostControlObservation = .{ .foreign = true, .pid = 7, .facts = .{ .instance = @splat(1) } };
     try observed.facts.store.set("/store");
     var other_pid = observed;
     other_pid.pid = 8;
@@ -437,7 +437,6 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
     var probe: activation.Probe = .{ .stopped = .{
         .instance = plan.observed.facts.instance,
         .store = plan.observed.facts.store.slice(),
-        .capacity = plan.observed.facts.active_capacity,
     } };
     var before: ?identity.Snapshot = null;
     defer if (before) |*peer| peer.deinit(allocator);
@@ -460,7 +459,7 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
                 const parsed = if (result.term.success()) try client.parseUpgradeStatus(allocator, result.stdout) else null;
                 if (parsed) |value| {
                     facts = value;
-                    probe.status = .{ .answered = .{ .instance = facts.instance, .store = facts.store.slice(), .capacity = facts.active_capacity } };
+                    probe.status = .{ .answered = .{ .instance = facts.instance, .store = facts.store.slice() } };
                 } else probe.status = .unanswered;
             },
             .after => probe.after = if (client.observeUpgradePeer(allocator, init.io, directory, until)) |peer| peer: {
@@ -475,7 +474,7 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
             .own => probe.own = own: {
                 own = client.hostStatus(init.io, directory);
                 break :own switch (own) {
-                    .ready => |*ready| .{ .ready = .{ .instance = ready.instance, .store = ready.store.slice(), .capacity = ready.active_capacity } },
+                    .ready => |*ready| .{ .ready = .{ .instance = ready.instance, .store = ready.store.slice() } },
                     .incompatible => .incompatible,
                     .unavailable, .owned_unavailable, .access_failure => .unavailable,
                 };
