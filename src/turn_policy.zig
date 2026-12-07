@@ -46,6 +46,51 @@ pub fn outputFact(purpose: Purpose, calls: u64) OutputFact {
     return if (purpose == .compaction) .compacted else if (calls != 0) .tool_proposals else .answer;
 }
 
+/// Who writes a compaction: the provider's opaque compaction item, or the Host's summary request, whose accepted
+/// output is an ordinary message.
+pub const Writer = enum { provider, host };
+
+/// What an Operation's accepted output must be.
+pub const Candidate = enum {
+    assistant_response,
+    provider_compaction,
+    host_summary,
+
+    pub fn of(purpose: Purpose, writer: Writer) Candidate {
+        return switch (purpose) {
+            .assistant_response => .assistant_response,
+            .compaction => switch (writer) {
+                .provider => .provider_compaction,
+                .host => .host_summary,
+            },
+        };
+    }
+};
+
+/// The counts settlement reads from a candidate output's items and parts.
+pub const OutputShape = struct {
+    compactions: u64 = 0,
+    empty_compactions: u64 = 0,
+    calls: u64 = 0,
+    web_searches: u64 = 0,
+    messages: u64 = 0,
+    message_text_bytes: u64 = 0,
+    refusals: u64 = 0,
+};
+
+/// Whether `shape` is an acceptable output for `candidate`. A provider compaction is exactly one non-empty compaction
+/// item and no Actions; a Host summary is exactly one message with text, no refusal, and nothing else that acts or
+/// compacts; an assistant response carries no compaction item.
+pub fn accepts(candidate: Candidate, shape: OutputShape) bool {
+    if (shape.empty_compactions != 0) return false;
+    return switch (candidate) {
+        .assistant_response => shape.compactions == 0,
+        .provider_compaction => shape.compactions == 1 and shape.calls == 0 and shape.web_searches == 0,
+        .host_summary => shape.compactions == 0 and shape.calls == 0 and shape.web_searches == 0 and
+            shape.messages == 1 and shape.message_text_bytes != 0 and shape.refusals == 0,
+    };
+}
+
 pub fn completesTurn(output: OutputFact, pending_messages: u64) bool {
     return output == .answer and pending_messages == 0;
 }
@@ -243,5 +288,32 @@ test "a codec that does not compact is never admitted a compaction, over the tri
         const expected: Purpose = if (compacts and (case.previous.context_overflow or (case.pressure and trigger != null))) .compaction else .assistant_response;
         try std.testing.expectEqual(expected, nextPurpose(facts));
         try std.testing.expectEqual(compacts, recoversOverflow(.assistant_response, true, compacts));
+    };
+}
+
+test "each candidate accepts exactly its own output shape" {
+    try std.testing.expectEqual(Candidate.assistant_response, Candidate.of(.assistant_response, .host));
+    try std.testing.expectEqual(Candidate.provider_compaction, Candidate.of(.compaction, .provider));
+    try std.testing.expectEqual(Candidate.host_summary, Candidate.of(.compaction, .host));
+    const summary: OutputShape = .{ .messages = 1, .message_text_bytes = 5 };
+    const anchor: OutputShape = .{ .compactions = 1, .messages = 1, .message_text_bytes = 5 };
+    const answer_with_call: OutputShape = .{ .calls = 1, .messages = 1, .message_text_bytes = 5 };
+    const cases = [_]struct { shape: OutputShape, accepted: [3]bool }{
+        .{ .shape = summary, .accepted = .{ true, false, true } },
+        .{ .shape = anchor, .accepted = .{ false, true, false } },
+        .{ .shape = answer_with_call, .accepted = .{ true, false, false } },
+        .{ .shape = .{}, .accepted = .{ true, false, false } },
+        .{ .shape = .{ .messages = 1 }, .accepted = .{ true, false, false } },
+        .{ .shape = .{ .messages = 2, .message_text_bytes = 9 }, .accepted = .{ true, false, false } },
+        .{ .shape = .{ .messages = 1, .message_text_bytes = 5, .refusals = 1 }, .accepted = .{ true, false, false } },
+        .{ .shape = .{ .messages = 1, .message_text_bytes = 5, .web_searches = 1 }, .accepted = .{ true, false, false } },
+        .{ .shape = .{ .compactions = 2 }, .accepted = .{ false, false, false } },
+        .{ .shape = .{ .compactions = 1, .calls = 1 }, .accepted = .{ false, false, false } },
+        .{ .shape = .{ .compactions = 1, .web_searches = 1 }, .accepted = .{ false, false, false } },
+        .{ .shape = .{ .compactions = 1, .empty_compactions = 1 }, .accepted = .{ false, false, false } },
+        .{ .shape = .{ .empty_compactions = 1, .messages = 1, .message_text_bytes = 5 }, .accepted = .{ false, false, false } },
+    };
+    for (cases) |case| for (std.enums.values(Candidate), case.accepted) |candidate, expected| {
+        try std.testing.expectEqual(expected, accepts(candidate, case.shape));
     };
 }
