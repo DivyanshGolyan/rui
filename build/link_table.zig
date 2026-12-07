@@ -1,8 +1,8 @@
 //! The build graph's package links: for each top-level build step, the dependency packages (the names in
 //! build.zig.zon) that its artifacts compile or link. The walk reads the graph at configure time, so a
 //! package reached through a generated file, a translated header or a transitive dependency still counts.
-//! `zig build link-table` rewrites build/link_table.json (run on Linux with default options). The policy job
-//! fails while the table records other build inputs than the files hold. tests/ci/select_tests.py reads the
+//! `zig build link-table` rewrites build/link_table.json (run on Linux with default options), and
+//! `zig build link-table-check` fails when the file differs from the graph. tests/ci/select_tests.py reads the
 //! table to select every target a changed dependency reaches.
 const std = @import("std");
 const Step = std.Build.Step;
@@ -10,34 +10,6 @@ const Module = std.Build.Module;
 const LazyPath = std.Build.LazyPath;
 
 pub const table_path = "build/link_table.json";
-
-/// The files whose contents fingerprint the table. tests/ci/link_table.py recomputes the same digest, so
-/// `fingerprint` (a cheap policy check) fails when the build changed and the table was not regenerated.
-fn inputsDigest(b: *std.Build) []const u8 {
-    const io = b.graph.io;
-    var names: std.ArrayList([]const u8) = .empty;
-    names.appendSlice(b.allocator, &.{ "build.zig", "build.zig.zon" }) catch @panic("OOM");
-    var directory = b.root.openDir(io, "build", .{ .iterate = true }) catch @panic("Cannot open build/");
-    defer directory.close(io);
-    var walker = directory.walk(b.allocator) catch @panic("OOM");
-    defer walker.deinit();
-    while (walker.next(io) catch @panic("Cannot enumerate build/")) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        names.append(b.allocator, b.fmt("build/{s}", .{entry.path})) catch @panic("OOM");
-    }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    for (names.items) |name| {
-        const contents = b.root.root_dir.handle.readFileAlloc(io, b.pathJoin(&.{ b.root.sub_path, name }), b.allocator, .limited(64 * 1024 * 1024)) catch
-            std.debug.panic("cannot read link table input {s}", .{name});
-        hash.update(name);
-        hash.update(&.{0});
-        hash.update(contents);
-        hash.update(&.{0});
-    }
-    const digest = hash.finalResult();
-    return b.fmt("{x}", .{digest[0..16]});
-}
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
@@ -112,8 +84,7 @@ fn packagesOf(b: *std.Build, reached: *Step) []const []const u8 {
     return sorted;
 }
 
-/// The table's JSON text: the input digest and, for each top-level step that links a package, its
-/// packages. Names are build target names and build.zig.zon keys, so they need no escaping.
+/// The table's JSON text: for each top-level step that links a package, its packages. Names are build target names and build.zig.zon keys, so they need no escaping.
 fn render(b: *std.Build) []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     for (b.top_level_steps.keys()) |name| names.append(b.allocator, name) catch @panic("OOM");
@@ -130,7 +101,7 @@ fn render(b: *std.Build) []const u8 {
         entries.append(b.allocator, b.fmt("    \"{s}\": [{s}]", .{ name, quoted })) catch @panic("OOM");
     }
     const body = std.mem.join(b.allocator, ",\n", entries.items) catch @panic("OOM");
-    return b.fmt("{{\n  \"inputs\": \"{s}\",\n  \"targets\": {{\n{s}\n  }}\n}}\n", .{ inputsDigest(b), body });
+    return b.fmt("{{\n  \"targets\": {{\n{s}\n  }}\n}}\n", .{body});
 }
 
 fn quotedAll(b: *std.Build, names: []const []const u8) [][]const u8 {
@@ -139,14 +110,16 @@ fn quotedAll(b: *std.Build, names: []const []const u8) [][]const u8 {
     return quoted;
 }
 
-/// Adds `zig build link-table`, which rewrites build/link_table.json from this build graph. The walk reads
-/// the configured graph, so run it on Linux with default options (no -D flags): a -Dci-artifacts, -Dtarget
-/// or other non-default option changes which steps the walk reaches. Staleness is checked by
-/// tests/ci/link_table.py `fingerprint` (the policy job), which hashes the build inputs, not by re-walking.
-/// Call after every step is defined.
+/// Adds `zig build link-table`, which rewrites build/link_table.json from this build graph, and
+/// `zig build link-table-check`, which fails when the committed file differs from it. The walk reads the
+/// configured graph, so run both on Linux with default options (no -D flags): a -Dci-artifacts, -Dtarget
+/// or other non-default option changes which steps the walk reaches. Call after every step is defined.
 pub fn add(b: *std.Build) void {
-    const generated = b.addWriteFiles().add("link_table.json", render(b));
+    const rendered = render(b);
+    const generated = b.addWriteFiles().add("link_table.json", rendered);
     const update = b.addUpdateSourceFiles();
     update.addCopyFileToSource(generated, table_path);
     b.step("link-table", "Write build/link_table.json: the dependency packages each build target links").dependOn(&update.step);
+    const check = b.addCheckFile(b.path(table_path), .{ .expected_exact = rendered });
+    b.step("link-table-check", "Fail when build/link_table.json differs from the build graph (fix: zig build link-table)").dependOn(&check.step);
 }
