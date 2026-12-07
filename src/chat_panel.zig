@@ -59,6 +59,11 @@ pub const Panel = struct {
         };
     }
 
+    /// Whether the panel is up: it covers the chat, takes its keys and keeps the conversation where it is.
+    pub fn shown(self: *const Panel) bool {
+        return self.open;
+    }
+
     /// What the next read takes from the status page.
     pub fn statusRead(self: *Panel) chat_status.Status.Read {
         return self.status.read();

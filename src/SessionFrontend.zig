@@ -220,7 +220,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         const status = self.panel.statusRead();
         job.request.open_status = status.owed;
         job.request.watch_status = self.statusShown();
-        job.request.read_tools = self.tools.open;
+        job.request.read_tools = self.tools.shown();
         job.env.status_shown = status.shown;
         job.env.status_taken = status.taking;
         job.env.status_actions = self.files.actions[status.slot];
@@ -519,7 +519,7 @@ fn toPanel(self: *Self, event: chat_panel.Panel.Event) void {
 }
 
 fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.panel.open or self.prospective != null) return;
+    if (self.panel.shown() or self.prospective != null) return;
     self.closePresentation();
     self.toPanel(.open);
     self.app_hooks.root.input.invalidateClipboardDestination();
@@ -537,7 +537,7 @@ fn footerClick(self: *Self, ctx: *vxfw.EventContext, field: ?session_chrome.Foot
 }
 
 fn footerKeyFacts(self: *const Self) session_keys.FooterFacts {
-    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.open and self.app_info.pending == null and !self.firstPending() };
+    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.shown() and self.app_info.pending == null and !self.firstPending() };
 }
 
 fn hasEffort(self: *const Self) bool {
@@ -1133,8 +1133,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
         .quote_held = quote_held,
-        .tools_open = self.tools.open,
-        .info_open = self.panel.open,
+        .tools_open = self.tools.shown(),
+        .info_open = self.panel.shown(),
         .info_choice = self.app_info.hasChoice(),
         .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
         .has_effort = self.hasEffort(),
@@ -1272,7 +1272,7 @@ fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
 fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     // The draft is hidden under the open background list and comes back as it was.
-    if (self.tools.open) return;
+    if (self.tools.shown()) return;
     self.notice.update(.dismiss);
     self.notice.update(.withdraw);
     _ = self.app_content.cancelQuote();
@@ -1626,13 +1626,13 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .repair_details = original_presentation.repair_details,
         .facts = .{ .current = self.footerFacts(), .archive = self.line.archive() },
         .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice,
-        .info_footer = if (self.panel.open) self.app_info.footerWidget() else null,
+        .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
-        .overlay = if (self.panel.open)
+        .overlay = if (self.panel.shown())
             .{ .full = self.app_info.bodyWidget() }
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
-        else if (self.tools.open) blk: {
+        else if (self.tools.shown()) blk: {
             self.tools_stopping = said.stopping;
             break :blk .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, self.tools_stopping.slice()) };
         } else if (palette) |widget_|
@@ -4261,7 +4261,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         const cursor = adopted.cursor;
         self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
-        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.open } });
+        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.shown() } });
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
     if (result.hint) if (self.job.result.hint) |found| self.hint.update(.{ .found = found });
@@ -4449,11 +4449,11 @@ fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.panel.statusPage() == null) return;
     if (self.job.result.status) self.toPanel(.stored);
     if (self.job.request.open_status) self.toPanel(.served);
-    self.app_info.capture(if (self.panel.open or self.footer.waiting()) .shown else .retained);
+    self.app_info.capture(if (self.panel.covers(self.footer.waiting())) .shown else .retained);
 }
 
 fn leaveFor(self: *Self, _: Inspection) !void {
-    if (!self.panel.open) try self.screen.latest();
+    if (!self.panel.shown()) try self.screen.latest();
 }
 
 fn statusShown(self: *const Self) bool {
