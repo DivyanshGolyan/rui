@@ -73,6 +73,11 @@ pub const Field = union(enum) {
         return "@payload(" ++ alias ++ ")";
     }
 
+    /// The bytes `reference` names, as a scalar subquery: NULL once a database team deleted them.
+    pub fn bytesOf(comptime reference: []const u8) []const u8 {
+        return "(SELECT @payload(content) FROM content WHERE content_id=" ++ reference ++ ")";
+    }
+
     /// The first `count` bytes of `alias`'s content: NULL when it was deleted.
     pub fn head(comptime alias: []const u8, comptime count: usize) []const u8 {
         return "substr(" ++ bytes(alias) ++ ",1," ++ std.fmt.comptimePrint("{d}", .{count}) ++ ")";
