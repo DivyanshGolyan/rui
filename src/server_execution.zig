@@ -702,21 +702,13 @@ fn checkSlotCustodyAgreement(slots: []const SlotTable.Entry, custody: *execution
             .detached => try custody.checkDetached(token, slotBinding(slot)),
         }
         represented += 1;
-        if (mcp) |calls| for (calls.entries) |entry| if (entry) |active| {
-            if (std.meta.eql(active.attempt.token, token)) return error.DuplicateExecutionToken;
-        };
+        if (mcp) |calls| if (calls.holdsToken(token)) return error.DuplicateExecutionToken;
         for (slots[i + 1 ..]) |*later| {
             const other = slotToken(&later.slot) orelse continue;
             if (other.index == token.index and other.generation == token.generation) return error.DuplicateExecutionToken;
         }
     }
-    if (mcp) |calls| for (calls.entries, 0..) |entry, i| if (entry) |active| {
-        try custody.checkAttached(active.attempt.token, .{ .action = active.attempt.binding });
-        represented += 1;
-        for (calls.entries[i + 1 ..]) |later| if (later) |other| {
-            if (std.meta.eql(active.attempt.token, other.attempt.token)) return error.DuplicateExecutionToken;
-        };
-    };
+    if (mcp) |calls| represented += try calls.checkCustody(custody);
     if (represented != custody.occupied()) return error.OrphanedExecutionCustody;
 }
 
@@ -1214,7 +1206,7 @@ const NativeTurn = struct {
             }
         }
         const relist_progress = serviceRelist(self.run);
-        const mcp_progress = self.mcp.service(toolResults(self.run));
+        const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
@@ -1938,7 +1930,47 @@ fn advanceBash(run: *Run, workspace: *Workspace) bool {
             made_progress = serviceBash(run, slot, workspace) or made_progress;
         }
     }
-    return quiet.serviceReady(run, workspace) or made_progress;
+    made_progress = quiet.serviceReady(run, workspace) or made_progress;
+    return answerBashGroupChecks(run) or made_progress;
+}
+
+/// Leader checks owed by this pass's observations, answered by one shared /proc scan per batch.
+const BashGroupChecks = struct {
+    checks: [bash.group_check_batch]bash.GroupCheck = undefined,
+    owners: [bash.group_check_batch]*ExecutionSlot = undefined,
+    len: usize = 0,
+
+    fn add(self: *BashGroupChecks, slot: *ExecutionSlot, check: bash.GroupCheck) void {
+        self.checks[self.len] = check;
+        self.owners[self.len] = slot;
+        self.len += 1;
+    }
+
+    /// Answers every gathered check with one scan and applies each owner's answer.
+    fn answer(self: *BashGroupChecks) bool {
+        defer self.len = 0;
+        if (self.len == 0) return false;
+        var alone: [bash.group_check_batch]bool = undefined;
+        bash.groupsAlone(self.checks[0..self.len], alone[0..self.len]);
+        var made_progress = false;
+        for (self.owners[0..self.len], alone[0..self.len]) |owner, is_alone| {
+            made_progress = owner.bash.execution.answerGroupCheck(is_alone) or made_progress;
+        }
+        return made_progress;
+    }
+};
+
+/// Gathers every Bash slot owing a group check, answering them in batches of `bash.group_check_batch`.
+fn answerBashGroupChecks(run: *Run) bool {
+    var gathered: BashGroupChecks = .{};
+    var made_progress = false;
+    var walk = run.slots.each(.bash);
+    while (walk.next()) |slot| {
+        const check = slot.bash.execution.owedGroupCheck() orelse continue;
+        if (gathered.len == gathered.checks.len) made_progress = gathered.answer() or made_progress;
+        gathered.add(slot, check);
+    }
+    return gathered.answer() or made_progress;
 }
 
 /// Quiet Bash slots gathered for one poll; each slot's pipes sit next to each other.

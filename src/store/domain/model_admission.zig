@@ -299,6 +299,7 @@ fn currentRecipe(context: anytype, request: replay_binding.Binding) error{Corrup
         .position = position.get(),
         .floor = if (context.base_floor) |floor| floor.get() else 0,
         .binding = try replay_wire.optionalBinding(context.base_provider, context.base_codec, if (context.base_model) |*model| model.slice() else null),
+        .writer = .provider,
     } else null, 0);
 }
 
@@ -312,6 +313,7 @@ fn takeContext(compaction: *turn_policy.CompactionFacts, context: anytype, reque
             .position = position.get(),
             .floor = if (context.usage_base_floor) |floor| floor.get() else 0,
             .binding = try replay_wire.optionalBinding(context.usage_base_provider, context.usage_base_codec, if (context.usage_base_model) |*model| model.slice() else null),
+            .writer = .provider,
         } else null, if (context.usage_floor) |floor| floor.get() else 0);
         const counts: output_format.Usage = .{
             .uncached = uncached,

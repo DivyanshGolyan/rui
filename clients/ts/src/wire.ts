@@ -848,6 +848,7 @@ export interface components {
             at: components["schemas"]["Decimal"];
             value: {
                 model_call: {
+                    operation: components["schemas"]["Decimal"];
                     model: string;
                     served_model: string | null;
                     input_tokens: components["schemas"]["Decimal"] | null;

@@ -84,6 +84,8 @@ test {
     _ = @import("BashLifecycle.zig");
     _ = @import("word_search.zig");
     _ = @import("server_mcp.zig");
+    _ = @import("server_mcp_tasks.zig");
+    _ = @import("server_mcp_result.zig");
     _ = @import("server_mcp_relist.zig");
     _ = @import("api_key.zig");
     _ = @import("attempt.zig");
