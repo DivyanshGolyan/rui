@@ -69,6 +69,32 @@ test "a Store at the migration baseline with its rows takes every migration at o
     }
     try std.testing.expect(migrated_rows.written().len > 1000);
     try std.testing.expectEqualStrings(fresh_rows.written(), migrated_rows.written());
+    // The format number comes from the step count alone, so this is what refuses a bootstrap edit without a step:
+    // the steps must write exactly the objects a fresh Store of the form they produce (plain) starts with.
+    var plain_buffer: [platform.max_database_path_bytes]u8 = undefined;
+    const plain = try std.fmt.bufPrint(&plain_buffer, "{s}/plain.sqlite3", .{root});
+    {
+        const raw = try openRaw(plain);
+        defer _ = c.sqlite3_close(raw);
+        try store_schema.bootstrapIn(raw, root, .plain);
+    }
+    var migrated_objects: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer migrated_objects.deinit();
+    var fresh_objects: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer fresh_objects.deinit();
+    try writeObjects(migrated, &migrated_objects.writer);
+    try writeObjects(plain, &fresh_objects.writer);
+    try std.testing.expectEqualStrings(fresh_objects.written(), migrated_objects.written());
+}
+
+fn writeObjects(path: []const u8, out: *std.Io.Writer) !void {
+    const raw = try openRaw(path);
+    defer _ = c.sqlite3_close(raw);
+    const statement = try sqlite.prepare(raw, "SELECT type,name,ifnull(sql,'') FROM sqlite_schema ORDER BY type,name");
+    defer _ = c.sqlite3_finalize(statement);
+    while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
+        for (0..3) |column| try out.print("{s}\n", .{std.mem.span(c.sqlite3_column_text(statement, @intCast(column)))});
+    }
 }
 
 test "schema 79 preserves legacy refusal diagnostics without inventing input" {
