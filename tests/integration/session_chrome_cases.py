@@ -26,7 +26,6 @@ from human_cli_fixture import (
     model_choice_frame,
     model_choice_shown,
     run,
-    settle_screen,
     settled_frame,
     terminal_capture,
     terminal_exit,
@@ -208,7 +207,7 @@ def activity_case():
         chrome.answered(session, "seed")
         master, caller, _ = chrome.open(session, lambda screen: "SEED-ANSWER" in screen)
         try:
-            idle = settle_screen(master, quiet=0.5)
+            idle = chrome.settled(master)
             assert footer(idle).startswith("‹ ") and "▪ stop" not in footer(idle) and "◝" not in idle, idle
             os.write(master, b"HOLD-QUESTION\r")
             release.set()
