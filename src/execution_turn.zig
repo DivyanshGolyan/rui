@@ -59,6 +59,10 @@ pub const State = struct {
     retained_cleanup_at: ?std.Io.Clock.Timestamp = null,
     capacity_was_full: bool = false,
     retry_deadlines: ?struct { through: u64, generation: u64, next: ?u64 } = null,
+    /// The Store's app call wait count when `app_due` was read; 0 before the first read.
+    app_waits: u64 = 0,
+    /// When the earliest app call wait ends, in Unix milliseconds; null when no call waits.
+    app_due: ?u64 = null,
 
     pub fn retryOutlook(self: *const State, now_unix_ms: ?u64) @import("host_drain.zig").RetryOutlook {
         if (self.work) |work| if (!work.found.retry) return .none;
@@ -149,6 +153,7 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
             state.retry_deadlines = .{ .through = now_ms, .generation = read.generation, .next = read.next };
         }
     }
+    if (try expireAppCalls(state, context)) return true;
     const pending_model = context.pendingModelAdmission();
     const retries_absent = !work.retry and std.meta.eql(state.work.?.key, work_key);
     const retries_idle = keyIs(state.idle_exhausted, retry_key) and keyIs(state.idle_retry, retry_key);
@@ -241,6 +246,20 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
     }
     state.idle_admission = if (found_nothing) admission_key else null;
     return made_progress;
+}
+
+/// Rereads the next app call deadline only when a transaction changed a wait, so a Host with no app
+/// calls reads it once; then ends one wait that has passed.
+fn expireAppCalls(state: *State, context: anytype) error{Fence}!bool {
+    const waits = context.appCallWaits();
+    if (waits != state.app_waits) {
+        state.app_due = try context.nextAppCallDue();
+        state.app_waits = waits;
+    }
+    const due = state.app_due orelse return false;
+    const now_ms = context.unixMilliseconds() orelse return false;
+    if (now_ms < due) return false;
+    return context.expireAppCall(now_ms);
 }
 
 fn retryFellDue(due_unix_ms: ?u64, context: anytype) bool {
@@ -336,6 +355,10 @@ const Recording = struct {
     scheduled_retry: ScheduledRetry = .none,
     deadline_next: ?u64 = null,
     deadline_reads: usize = 0,
+    app_expiries: usize = 0,
+    app_waits: u64 = 1,
+    app_due_reads: usize = 0,
+    app_dues: []const u64 = &.{},
     unix_ms: ?u64 = 1_000_000,
     work: Work = .{},
     work_fence: bool = false,
@@ -442,6 +465,25 @@ const Recording = struct {
 
     fn dispatchFenced(self: *const Recording) bool {
         return self.fenced;
+    }
+
+    fn appCallWaits(self: *const Recording) u64 {
+        return self.app_waits;
+    }
+
+    fn nextAppCallDue(self: *Recording) error{Fence}!?u64 {
+        self.app_due_reads += 1;
+        return if (self.app_dues.len == 0) null else self.app_dues[0];
+    }
+
+    /// Ends the oldest wait, as the Store does: the commit moves the generation and the wait count.
+    fn expireAppCall(self: *Recording, now_ms: u64) error{Fence}!bool {
+        if (self.app_dues.len == 0 or now_ms < self.app_dues[0]) return false;
+        self.app_expiries += 1;
+        self.app_dues = self.app_dues[1..];
+        self.app_waits += 1;
+        self.generation += 1;
+        return true;
     }
 
     fn publishRetryCrossings(self: *Recording, _: u64, now_ms: u64) error{Fence}!DeadlineRead {
@@ -1378,5 +1420,27 @@ test "EXR-34 discovery_wakeup" {
         try std.testing.expectEqual(@as(u64, 1), context.generation);
         _ = run(&state, &context);
         try std.testing.expectEqual(@as(usize, 2), context.deadline_reads);
+    }
+}
+
+test "app call deadlines are read once per wait change and each passed wait ends once" {
+    const Case = struct { dues: []const u64, now: ?u64, passes: usize, expiries: usize, reads: usize };
+    for ([_]Case{
+        // No app call ever: one read at start, never again.
+        .{ .dues = &.{}, .now = 1_000_000, .passes = 3, .expiries = 0, .reads = 1 },
+        // A wait not yet passed: read once, nothing ends.
+        .{ .dues = &.{1_000_001}, .now = 1_000_000, .passes = 3, .expiries = 0, .reads = 1 },
+        // A wait passed exactly now, and one long passed: both end, one per pass, each followed by a reread.
+        .{ .dues = &.{ 999_000, 1_000_000 }, .now = 1_000_000, .passes = 4, .expiries = 2, .reads = 3 },
+        // Of two waits only the first passed.
+        .{ .dues = &.{ 999_000, 2_000_000 }, .now = 1_000_000, .passes = 4, .expiries = 1, .reads = 2 },
+        // No clock: nothing ends.
+        .{ .dues = &.{999_000}, .now = null, .passes = 3, .expiries = 0, .reads = 1 },
+    }) |case| {
+        var state: State = .{};
+        var context = Recording{ .unix_ms = case.now, .app_dues = case.dues };
+        for (0..case.passes) |_| _ = run(&state, &context);
+        try std.testing.expectEqual(case.expiries, context.app_expiries);
+        try std.testing.expectEqual(case.reads, context.app_due_reads);
     }
 }
