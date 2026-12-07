@@ -319,6 +319,7 @@ test {
     _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
+    _ = @import("code_digest.zig");
     _ = @import("github_discussion_compare_test.zig");
     _ = @import("github_discussion_fetch.zig");
     _ = @import("execution.zig");

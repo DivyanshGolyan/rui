@@ -12,6 +12,7 @@ const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
 const session_id = @import("../../session_id.zig");
+const app_call = @import("app_call.zig");
 const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
 const sourced_input = @import("sourced_input.zig");
@@ -158,9 +159,9 @@ fn builtinCallSql(comptime runner: tool_defs.Runner) []const u8 {
     return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner) ++ ")";
 }
 
-const offered_name_sql = "@bytes(tool.name)=@payload(name)";
+pub const offered_name_sql = "@bytes(tool.name)=@payload(name)";
 
-fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
+pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
     return "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation);
 }
 
@@ -257,7 +258,7 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
 }
 
 /// An authorized call that has not been attempted may still run.
-const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
+pub const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
 
 fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
@@ -476,7 +477,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
     };
 }
 
-const attempt_action = rsql.Write(.{
+pub const attempt_action = rsql.Write(.{
     .sql = "UPDATE action_operation SET " ++ action_attempted_sql ++ ",attempt_at=@now,attempt_timeout_ms=?2,sender_handle=?3 " ++
         "WHERE action_id=?1 AND session_ref=@session(?4) AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
     .Args = struct { action_id: u64, timeout_ms: u64, sender_handle: []const u8, session: rsql.SessionHead },
@@ -839,12 +840,12 @@ pub fn messageAfterLaunch(a: anytype, binding: ActionAttemptBinding, cutoff: u64
 const settle_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++
         attemptRunnerSql() ++ " AS runner," ++
-        rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop " ++
+        rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64 },
-    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool },
+    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(32) },
     .cardinality = .optional,
 });
 
@@ -861,7 +862,8 @@ pub const SettleAttempt = struct {
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     /// `captures` holds the AGENTS.md files the call reached; they commit with its result or not at all.
-    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io };
+    /// `claimant` is set when an app answers a call it claimed: the answer counts only while the claim is still its own.
+    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
     pub const Guards = store_core.Ordinary.action_attempt;
@@ -885,6 +887,12 @@ pub const SettleAttempt = struct {
         switch (at) {
             .facts => {
                 if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
+                // An app call settles only by its claimant's answer, and only an app call has a claimant.
+                if (found.runner == .app) {
+                    const claimant = t.input.claimant orelse return error.StaleActionAttemptBinding;
+                    const held = found.sender_handle orelse return error.StaleActionAttemptBinding;
+                    if (!std.mem.eql(u8, held.slice(), claimant)) return error.StaleActionAttemptBinding;
+                } else if (t.input.claimant != null) return error.StaleActionAttemptBinding;
                 const stopped = found.direct_stop or (found.stopped and found.runner != tool_defs.Runner.mcp);
                 t.code = if (stopped) .cancelled else t.input.code;
                 if (stopped) {
@@ -928,17 +936,31 @@ pub const SettleAttempt = struct {
     }
 };
 
+/// Every attempted call no runner holds, after a Host start. App calls this Host instance's lines
+/// claimed (handles in `live`) are still held by their apps.
 const uncertain_actions = rsql.Read(.{
     .sql = "SELECT action.action_id FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++ " AND NOT " ++ builtinCallSql(.app) ++
+        "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
+        " AND NOT (action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
-    .Args = struct {},
+    .Args = struct { live_low: []const u8, live_high: []const u8 },
     .Row = struct { action_id: rsql.Positive },
     .cardinality = .each,
 });
 
-const uncertain_facts = rsql.Read(.{
+/// The app calls one claimant line holds, once that line has closed.
+const line_claims = rsql.Read(.{
+    .sql = "SELECT action.action_id FROM action_operation action " ++
+        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+        "WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
+        " AND " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
+    .Args = struct { low: []const u8, high: []const u8 },
+    .Row = struct { action_id: rsql.Positive },
+    .cardinality = .each,
+});
+
+pub const held_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
@@ -970,7 +992,10 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(kind.indeterminateText(), false);
         },
-        .app => error.CorruptStore,
+        .app => comptime blk: {
+            @setEvalBranchQuota(1_000_000);
+            break :blk .ofBytes(tool_defs.Runner.app.indeterminateText(), false);
+        },
         .core, .provider => unreachable,
     };
 }
@@ -980,11 +1005,25 @@ fn attemptRunnerSql() []const u8 {
     return "(" ++ offeredCallSelectSql("action", "operation", tool_defs.sql.runnerOf("tool.owner", "tool.name")) ++ ")";
 }
 
+pub const stopped_text = "Action was stopped.";
+
+/// Resolves an attempted call that no runner will settle: its Host restarted, its claimant line
+/// closed, or its claimed wait passed. A stopped call resolves `cancelled`, any other `indeterminate`.
+/// `found` comes from `held_facts`, and `completion` from `turn_domain.stopped_turn`, in earlier rounds.
+pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64) !void {
+    const turn_id = found.turn_id.get();
+    const positions = try r.positions(found.session);
+    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else .indeterminate });
+    try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
+    try turn_domain.queueStopCompletion(r, completion, turn_id);
+    turn_domain.queueContinuation(r, turn_id, found.session);
+}
+
 const UncertainChoice = struct {
     active: ActiveOperationFilter,
     chosen: ?u64 = null,
 
-    pub fn visit(choice: *UncertainChoice, row: *const uncertain_actions.Row) bool {
+    pub fn visit(choice: *UncertainChoice, row: anytype) bool {
         if (choice.active.contains(row.action_id.get())) return true;
         choice.chosen = row.action_id.get();
         return false;
@@ -996,7 +1035,10 @@ pub const RecoverUncertain = struct {
     pub const round_budget = 4;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { active: ActiveOperationFilter };
+    /// Which held calls have lost their runner: after a start, every attempted call except the app
+    /// claims this Host instance's lines hold; after a claimant line closes, the claims it held.
+    pub const Scope = union(enum) { host: app_call.Range, line: app_call.Range };
+    pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -1005,39 +1047,47 @@ pub const RecoverUncertain = struct {
     input: Input,
     final_input: sourced_input.Final = .{},
     choice: UncertainChoice = undefined,
-    facts: uncertain_facts.Result = undefined,
+    facts: held_facts.Result = undefined,
     content: content_domain.Import = undefined,
     completion: turn_domain.stopped_turn.Result = undefined,
 
     pub fn step(t: *RecoverUncertain, r: *transition.Round(RecoverUncertain), ran: ?rounds.At) !transition.Next(RecoverUncertain) {
         const at = ran orelse {
             t.choice = .{ .active = t.input.active };
-            r.readEach(uncertain_actions, .{}, try std.math.add(u64, t.input.active.maximum_exclusions, 1), &t.choice);
+            const limit = try std.math.add(u64, t.input.active.maximum_exclusions, 1);
+            switch (t.input.scope) {
+                .host => |*live| r.readEach(uncertain_actions, .{ .live_low = &live.low, .live_high = &live.high }, limit, &t.choice),
+                .line => |*held| r.readEach(line_claims, .{ .low = &held.low, .high = &held.high }, limit, &t.choice),
+            }
             return .{ .round = .scan };
         };
         const action_id = t.choice.chosen orelse return .{ .done = false };
         switch (at) {
             .scan => {
-                r.read(uncertain_facts, .{ .action_id = action_id }, &t.facts);
+                r.read(held_facts, .{ .action_id = action_id }, &t.facts);
                 return .{ .round = .facts };
             },
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
-                t.content = if (found.direct_stop) .ofBytes("Action was stopped.", false) else try recoveryContent(found.runner);
+                t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else switch (t.input.scope) {
+                    .host => try recoveryContent(found.runner),
+                    .line => comptime blk: {
+                        @setEvalBranchQuota(1_000_000);
+                        break :blk .ofBytes(app_call.cut_off_text, false);
+                    },
+                };
                 content_domain.lookup(r, &t.content);
                 r.read(turn_domain.stopped_turn, .{ .turn_id = found.turn_id.get(), .resolving_action_id = action_id }, &t.completion);
                 return .{ .round = .completion };
             },
             .completion => {
                 const found = &t.facts.?;
-                const turn_id = found.turn_id.get();
-                const positions = try r.positions(found.session);
-                const text = if (found.direct_stop) "Action was stopped." else indeterminateText(found.runner);
+                const text = if (found.direct_stop) stopped_text else switch (t.input.scope) {
+                    .host => indeterminateText(found.runner),
+                    .line => app_call.cut_off_text,
+                };
                 const content_id = try content_domain.importBytes(r, &t.content, text);
-                r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else .indeterminate });
-                try t.final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
-                try turn_domain.queueStopCompletion(r, t.completion, turn_id);
-                turn_domain.queueContinuation(r, turn_id, found.session);
+                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id);
                 return .commit;
             },
         }
