@@ -159,9 +159,9 @@ fn builtinCallSql(comptime runner: tool_defs.Runner) []const u8 {
     return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner) ++ ")";
 }
 
-const offered_name_sql = "@bytes(tool.name)=@payload(name)";
+pub const offered_name_sql = "@bytes(tool.name)=@payload(name)";
 
-fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
+pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
     return "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation);
 }
 

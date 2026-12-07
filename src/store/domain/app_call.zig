@@ -273,11 +273,8 @@ const offered = rsql.Read(.{
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-        "JOIN content name ON name.content_id=tool_call.name_content_id " ++
-        "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND @bytes(tool.name)=@payload(name) AND tool.owner='app' " ++
-        "JOIN content description ON description.content_id=tool.description_content_id " ++
-        "JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
+        action.callOfferJoinsSql("operation") ++ "AND " ++ action.offered_name_sql ++ " AND tool.owner='app' " ++
+        content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE s.app_lane=?1 AND waiting.wait_until>?2 AND " ++ action.ready_sql ++ " " ++
         "ORDER BY waiting.action_id",
     .Args = struct { lane: []const u8, now_ms: u64 },
@@ -291,8 +288,8 @@ const offered = rsql.Read(.{
         replay: Bounded(6),
         restart_limit: u64,
         record_wait_ms: u64,
-        description: [32]u8,
-        input_schema: [32]u8,
+        description: ?[32]u8,
+        input_schema: ?[32]u8,
     },
     .cardinality = .each,
 });
@@ -318,13 +315,16 @@ const OfferedChoice = struct {
             choice.corrupt = true;
             return false;
         };
+        // A record whose text a database team deleted (#2371) matches no declaration, so no app claims its calls.
+        const description = row.description orelse return true;
+        const input_schema = row.input_schema orelse return true;
         const identity: tool_record.RecordIdentity = .{
             .name = row.name.slice(),
             .remote_name = row.remote_name.slice(),
             .owner = row.owner,
             .server = row.server.slice(),
-            .description = row.description,
-            .input_schema = row.input_schema,
+            .description = description,
+            .input_schema = input_schema,
             .app = policy,
         };
         const digest = identity.digest();
