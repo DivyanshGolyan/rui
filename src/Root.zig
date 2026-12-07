@@ -264,7 +264,9 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
         .settings => self.settings_page.widget(),
         .sign_in => self.sign_in.?,
     });
-    if (effects.focus == .list) if (self.list_entered) |hook| try hook.entered(hook.context);
+    // A click picks its own row, or none when its row is gone, so only the keyboard is given one.
+    const pointed = if (routed) |input| input == .mouse else false;
+    if (effects.focus == .list and !pointed) if (self.list_entered) |hook| try hook.entered(hook.context);
     switch (effects.route) {
         .pass => {},
         .sign_in => {
