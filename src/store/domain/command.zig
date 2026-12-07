@@ -294,6 +294,8 @@ pub const SubmitMessage = struct {
         parts_saving: ?*content_parts.Saving = null,
         reply: *MessageReply,
         receipt: ?*command_reply.CreationConfiguration,
+        /// Set when this Message is an item of the Session's own unsealed history import.
+        import_step: ?*const history_import_domain.Step = null,
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.none;
@@ -303,6 +305,7 @@ pub const SubmitMessage = struct {
     input: Input,
     scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row } = undefined,
     target: target_session.Result = null,
+    import_next: history_import_domain.Step.Next = .{ .fits = false },
     model_selection: *selected_model.Row = undefined,
     selected_found: store_access.Found = .missing,
     creation: *configuration_domain.ConfigurationReads = undefined,
@@ -321,7 +324,8 @@ pub const SubmitMessage = struct {
     admission_id: u64 = 0,
     receipt_found: store_access.Found = .missing,
     pending: enum { accepted, rejected } = .accepted,
-    refusal_diagnostic: ?u64 = null,
+    /// The refusal's diagnostic content, 0 for none (content ids are positive).
+    refusal_diagnostic: u64 = 0,
 
     pub fn step(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?rounds.At) !transition.Next(SubmitMessage) {
         const at = ran orelse return t.start(r);
@@ -386,6 +390,7 @@ pub const SubmitMessage = struct {
             configuration_domain.prepareConfiguration(r, "", configuration, t.creation);
         } else {
             readTarget(r, command.session.slice(), &t.target);
+            if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
             if (session_id.valid(command.session.slice())) {
                 t.model_selection = try r.declarationArena().create(selected_model.Row);
                 r.readInto(selected_model, .{ .session = command.session.slice() }, t.model_selection, &t.selected_found);
@@ -427,7 +432,7 @@ pub const SubmitMessage = struct {
             .unknown_session
         else if (target.?.archive_state == .archiving)
             .session_archiving
-        else if (target.?.importing)
+        else if (!history_import_domain.Step.admits(t.input.import_step, command.key.slice(), target.?.importing, t.import_next.fits))
             .session_importing
         else if (command.require_model and !target.?.served)
             .model_capability_unavailable
@@ -568,7 +573,7 @@ pub const SubmitMessage = struct {
     }
 
     fn reject(t: *SubmitMessage, r: *transition.Round(SubmitMessage), outcome_id: ?u64) !transition.Next(SubmitMessage) {
-        t.refusal_diagnostic = outcome_id;
+        t.refusal_diagnostic = outcome_id orelse 0;
         t.pending = .rejected;
         if (t.input.parts_saving != null) return t.continueInput(r);
         if (t.input.command.configuration != null) {
@@ -594,7 +599,7 @@ pub const SubmitMessage = struct {
         const message = t.reads();
         t.answer = .{ .accepted = false, .missing = if (t.rejection == .missing_settings) t.missing.? else null };
         try t.answer.code.set(@tagName(t.rejection));
-        try queueCommand(r, command.key.slice(), .message, command.session.slice(), &message.digest, content_id, t.refusal_diagnostic, &t.answer);
+        try queueCommand(r, command.key.slice(), .message, command.session.slice(), &message.digest, content_id, if (t.refusal_diagnostic == 0) null else t.refusal_diagnostic, &t.answer);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -615,6 +620,7 @@ pub const SubmitMessage = struct {
         t.answer = .{ .accepted = true };
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
         const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
+        if (t.input.import_step) |own| own.queueAdvance(r, t.head);
         t.later = .{ .skills = .of(admission_id, &t.head, &message.bound) };
         t.admission_id = admission_id;
         return t.saveSkills(r);
