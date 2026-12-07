@@ -166,7 +166,7 @@ notice: session_chrome.Board(notice_capacity) = .{},
 failures: held_failure.Hold(failure_capacity) = .{},
 chrome: SessionChrome = undefined,
 line: reads.Line = .{},
-hint: reads.Hint = .unread,
+hint: session_line.Hint = .{},
 
 const rejection_suffix = session_notice.rejection_suffix;
 const too_large_advice = "\nUnset or shorten them in another shell, then run rui request recover there.";
@@ -884,7 +884,7 @@ fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
 
 pub fn titleName(self: *const Self) []const u8 {
     if (self.prospective != null) return "New chat";
-    return self.line.title(&self.hint, self.session);
+    return self.line.title(self.hint.line(), self.session);
 }
 
 fn nowMs(self: *const Self) u64 {
@@ -2928,9 +2928,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
                 const job = self.freeze(.hint);
                 job.request.hint_first = self.line.first.?;
                 // A worker that cannot start has no result to retry.
-                self.launch(job, reads.readTitleHint) catch {
-                    self.hint = .absent;
-                };
+                self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
             },
             else => {
                 const job = self.freeze(if (feed.read == .fill_above or feed.read == .fill_below) .fill else .activity);
@@ -3480,7 +3478,7 @@ fn feedState(self: *Self) FeedPolicy.State {
         .scan_due_ns = self.pace.due(if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own),
         .opening = self.reading.opening.owed,
         .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
-        .hint_due = self.hint == .unread and self.line.read != null and self.line.label == null and self.line.first != null,
+        .hint_due = self.hint.owed() and self.line.read != null and self.line.label == null and self.line.first != null,
         .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
         .at_end = screen.feed.at_end,
         .low = screen.feed.low,
@@ -4141,7 +4139,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         .phase = phase,
         .feed_landed = read == .opening or read == .scan,
         .diagnostic = self.reading.diagnostic.owing() != null,
-        .hint_owed = self.hint == .unread and self.line.label == null,
+        .hint_owed = self.hint.owed() and self.line.label == null,
         .same_first = if (self.line.first) |first| request.hint_first != null and std.meta.eql(first, request.hint_first.?) else false,
     });
     const result = switch (applied) {
@@ -4184,9 +4182,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.status.owed or self.tools.open } });
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
-    if (result.hint) if (self.job.result.hint) |hint| {
-        self.hint = hint;
-    };
+    if (result.hint) if (self.job.result.hint) |found| self.hint.update(.{ .found = found });
     if (observed) |snapshot| try self.lender.observed(self.lender.context, snapshot, read == .opening);
 }
 
@@ -4216,7 +4212,7 @@ test "feed reads wait for a measured viewport before the optional title" {
     try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(state, .allow_margin).?);
     self.reading.fills = self.reading.fills.failed(.fill_above, FeedPolicy.request(.fill_above, state).?);
     try std.testing.expectEqual(feed_reads.Read.hint, FeedPolicy.nextRead(self.feedState(), .allow_margin).?);
-    self.hint = .absent;
+    self.hint.update(.unavailable);
     try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .allow_margin) == null);
 }
 
@@ -4227,7 +4223,7 @@ test "deferred hint settles only for the first message still shown" {
     const first: reads.Line.First = .{ .position = 3, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(1) } } } };
     for ([_]enum { same, absence, cancelled, position, content, missing, label, replaced }{ .same, .absence, .cancelled, .position, .content, .missing, .label, .replaced }) |case| {
         self.line = .{ .read = .{ .revision = 1, .end = 3 }, .first = first };
-        self.hint = .unread;
+        self.hint = .{};
         self.job = .{ .request = .{ .phase = .hint, .hint_first = first } };
         var text: @import("bounded.zig").Bounded(@import("session_line.zig").max_line_bytes) = .{};
         try text.set("First message");
@@ -4239,15 +4235,15 @@ test "deferred hint settles only for the first message still shown" {
             .content => self.line.first.?.content.value.text.digest[0] += 1,
             .missing => self.line.first = null,
             .label => self.line.label = .{},
-            .replaced => self.hint = .absent,
+            .replaced => self.hint.update(.unavailable),
         }
         try self.applyReader(if (case == .cancelled) .{ .cancelled = .{ .phase = .hint, .rendering = false } } else .complete, null);
         if (case == .same) {
-            try std.testing.expectEqualStrings("First message", self.line.title(&self.hint, "k7m2qx"));
+            try std.testing.expectEqualStrings("First message", self.line.title(self.hint.line(), "k7m2qx"));
         } else if (case == .absence or case == .replaced) {
-            try std.testing.expect(self.hint == .absent);
+            try std.testing.expect(!self.hint.owed() and self.hint.line() == null);
         } else {
-            try std.testing.expect(self.hint == .unread);
+            try std.testing.expect(self.hint.owed());
         }
     }
 }
@@ -8675,7 +8671,7 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
         self.line.effort = .high;
         self.line.folder = .{};
         try self.line.folder.?.set("/work/project");
-        self.hint = .absent;
+        self.hint.update(.unavailable);
         var environ: std.process.Environ.Map = .init(std.testing.allocator);
         defer environ.deinit();
         const big: [200]u8 = @splat('x');
@@ -12584,7 +12580,7 @@ test "empty chat footer folder comes from current line with frontend home" {
     var self: Self = undefined;
     self.home = "/home/u";
     self.session = "ref";
-    self.hint = .absent;
+    self.hint.update(.unavailable);
     self.line = .{ .read = .{ .revision = 1, .end = 0 } };
     try self.line.model.set("gpt-6.1-sol");
     self.line.effort = .low;
@@ -12637,7 +12633,7 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
         held.self.line.read = .{ .revision = 1, .end = 0 };
         try held.self.line.model.set("gpt-5.5");
         held.self.line.effort = .high;
-        held.self.hint = .absent;
+        held.self.hint.update(.unavailable);
         held.self.line.folder = .{};
         try held.self.line.folder.?.set("/work");
         _ = held.self.input.append("draft");
@@ -12702,7 +12698,7 @@ test "App Session composer click recovers submission from every drawn focus targ
             held.self.line.read = .{ .revision = 1, .end = 0 };
             try held.self.line.model.set("gpt-5.5");
             held.self.line.effort = .high;
-            held.self.hint = .absent;
+            held.self.hint.update(.unavailable);
             held.self.line.folder = .{};
             try held.self.line.folder.?.set("/work");
             _ = held.self.input.append("click recovered draft");
