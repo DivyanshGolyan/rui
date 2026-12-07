@@ -178,7 +178,7 @@ pub const routes = [_]Route{
         .kind = .read_action,
         .summary = "Reads one Session-owned Action's status and one bounded final-result window without waiting or consuming it.",
         .variants = &.{variant(protocol.read_action_request.head ++ .{ Optional(protocol.read_action_request.offset), Optional(protocol.read_action_request.after) } ++ protocol.read_action_request.tail, .{})},
-        .reply = jsonReply(.{ protocol.action_read_reply.head ++ protocol.action_read_reply.pending ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.final ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.parts ++ actionValuesShape() }),
+        .reply = jsonReply(.{ protocol.action_read_reply.head ++ protocol.action_read_reply.pending ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.final ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.without_window ++ actionValuesShape() }),
     },
     .{
         .path = "/v1/observe-command",
@@ -1940,12 +1940,14 @@ test "action read replies conform to the published schema" {
     action.* = .{ .session = .{}, .action_id = 1, .status = .{ .pending = .queued } };
     try action.session.set("k7m2qx");
     for ([_]bool{ false, true }) |populated| {
-        action.values.count = if (populated) 1 else 0;
-        action.values.next = if (populated) 17 else 0;
+        action.values.count = if (populated) 2 else 0;
+        action.values.next = if (populated) 18 else 0;
         action.values.more = populated;
         if (populated) {
-            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .published_at = 1_700_000_000, .start = 0, .length = 3 };
+            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .published_at = 1_700_000_000, .content = .{ .value = .{ .text = .{ .length = 3, .digest = protocol.contentDigest("雪") } } }, .start = 0, .length = 3 };
             try action.values.items[0].key.set("key");
+            action.values.items[1] = .{ .ordinal = 18, .key = .{}, .published_at = 1_700_000_001, .content = .unavailable, .start = 3, .length = 0 };
+            try action.values.items[1].key.set("gone");
             @memcpy(action.values.bytes[0..3], "雪");
             action.values.length = 3;
         }
@@ -1957,7 +1959,7 @@ test "action read replies conform to the published schema" {
             out.clearRetainingCapacity();
         }
         action.status = .{ .resolved = .{
-            .resolution = .{ .position = 2, .code = .{}, .content = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } },
+            .resolution = .{ .position = 2, .code = .{}, .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } } },
             .window = .{ .offset = 0, .next = 0, .more = false, .text = .{} },
         } };
         try action.status.resolved.resolution.code.set("succeeded");
@@ -1966,12 +1968,14 @@ test "action read replies conform to the published schema" {
         try std.testing.expect(conforms(schemas, schema, json));
         out.clearRetainingCapacity();
         var resolution = action.status.resolved.resolution;
-        resolution.content = .{ .parts = .{ .identity = .{ .length = 0, .digest = protocol.contentDigest("") }, .owner = .{ .action = 1 } } };
-        action.status = .{ .resolved_parts = resolution };
-        try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
-        const parts_json = try std.json.parseFromSliceLeaky(Value, a, out.written(), .{});
-        try std.testing.expect(conforms(schemas, schema, parts_json));
-        out.clearRetainingCapacity();
+        for ([_]protocol.content_value.Available{ .{ .value = .{ .parts = .{ .identity = .{ .length = 0, .digest = protocol.contentDigest("") }, .owner = .{ .action = 1 } } } }, .unavailable }) |content| {
+            resolution.content = content;
+            action.status = .{ .resolved_without_window = resolution };
+            try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
+            const unwindowed_json = try std.json.parseFromSliceLeaky(Value, a, out.written(), .{});
+            try std.testing.expect(conforms(schemas, schema, unwindowed_json));
+            out.clearRetainingCapacity();
+        }
     }
 }
 
@@ -2022,18 +2026,24 @@ fn publishedReplyExamples() !void {
         out.clearRetainingCapacity();
     }
     const empty: protocol.content_value.Reference = .{ .length = 0, .digest = protocol.contentDigest("") };
-    var resolution: action_read.Resolution = .{ .position = 2, .code = .{}, .content = .{ .text = empty } };
+    var resolution: action_read.Resolution = .{ .position = 2, .code = .{}, .content = .{ .value = .{ .text = empty } } };
     try resolution.code.set("succeeded");
     action.status = .{ .resolved = .{ .resolution = resolution, .window = .{ .offset = 0, .next = 0, .more = false, .text = .{} } } };
     try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
     try Case.check(schemas, "ReadActionReply", out.written(), a);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"content\":{\"type\":\"text\",\"bytes\":\"0\",") != null);
     out.clearRetainingCapacity();
-    resolution.content = .{ .parts = .{ .identity = empty, .owner = .{ .action = 1 } } };
-    action.status = .{ .resolved_parts = resolution };
+    resolution.content = .{ .value = .{ .parts = .{ .identity = empty, .owner = .{ .action = 1 } } } };
+    action.status = .{ .resolved_without_window = resolution };
     try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
     try Case.check(schemas, "ReadActionReply", out.written(), a);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"owner\":{\"action\":\"1\"}") != null);
+    out.clearRetainingCapacity();
+    resolution.content = .unavailable;
+    action.status = .{ .resolved_without_window = resolution };
+    try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
+    try Case.check(schemas, "ReadActionReply", out.written(), a);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"content\":{\"type\":\"unavailable\"},\"window\":null") != null);
     out.clearRetainingCapacity();
     var configured: reply.ConfigureReply = .{ .rejected = .{ .replayed = false, .code = .mcp_server_unavailable } };
     var host_tool_set = @import("tools.zig").built_in_tool_set;
