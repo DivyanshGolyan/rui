@@ -236,7 +236,7 @@ test "keys reference aliases are explicit under their listed rows" {
     missing_alias[list.len - 1].aliases = &.{};
     try std.testing.expectEqual(@as(?ListError, .missing_bound_key), referenceError(&missing_alias, .{bindable}));
     var duplicate = list;
-    duplicate[1].aliases = &.{ .escape };
+    duplicate[1].aliases = &.{.escape};
     try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
     duplicate[1].aliases = &.{ .ctrl_d, .ctrl_d };
     try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));

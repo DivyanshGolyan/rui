@@ -496,7 +496,7 @@ pub fn sui4RootRouting() !void {
     const shown = [_]LayerCase{ .main, .settings };
     const signing = [_]LayerCase{ .sign_in_over_main, .sign_in_over_settings };
     const pressed = [_]Event{ .printable, .pasted_printable, .enter, .pasted_enter, .escape, .ctrl_c };
-    const closing = [_]Event{ .escape };
+    const closing = [_]Event{.escape};
     const Row = struct {
         layers: []const LayerCase = all_layers,
         sessions: []const bool = &.{ false, true },
@@ -696,7 +696,7 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .layers = &.{.sign_in_over_main}, .events = &.{.close_sign_in}, .layer = .main },
         .{ .layers = &.{.sign_in_over_settings}, .events = &.{.close_sign_in}, .layer = .settings },
         .{ .layers = &.{.settings}, .events = &.{.printable}, .layer = .main, .area = .main },
-        .{ .layers = &.{.settings}, .events = &.{ .escape }, .layer = .main },
+        .{ .layers = &.{.settings}, .events = &.{.escape}, .layer = .main },
         .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .printable, .escape, .tab, .paste_start }, .area = .main },
         .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .printable, .escape, .tab, .paste_start } },
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape } },
